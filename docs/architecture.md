@@ -27,9 +27,9 @@ CPU 單核、多核和 GPU 共用資料定義、評分、驗證及寫入規則�
 | Window 與 truth table | 批次運算資料 | 包含快照版本、有序輸入、全部外接輸出和內部節點。最多 6 個輸入可用 `uint64_t` 表示一個輸出的完整真值表。統一 bit order，小於 6 輸入時比較前遮掉未使用的 bits。 |
 | 替換描述 | 首版的局部 IR | 用拓撲有序的二輸入 AND 列表及輸出 literal 描述替換。引用只指向邊界輸入、常數或前面已定義的區域節點，可帶反相。兩個輸出可引用同一個中間節點。候選只占一份小描述，通過選擇後才配置全圖節點。 |
 | CIRCT／MLIR | 互通和未來排程的候選 | CIRCT 已有 `synth.aig.and_inv` 和 synthesis pipeline，可以評估匯入匯出。若將來需要表達並轉換多個可組合流程，再衡量用既有 dialect 或加一層 IR 的價值。 |
-| LLVM IR | kernel 和 CPU 程式的編譯表示 | 供 Clang 做內聯、常數傳播與目標機器最佳化。圖的拓撲、分析是否有效及何時可同時套用，由引擎管理。首版用預先編譯的 C++ 函式組成流程。 |
+| LLVM IR | Clang/LLVM 對照組的編譯表示 | 在 Clang 對照組中用來觀察內聯、特化及目標機器最佳化。引擎以 C++ 函式組成流程，自行管理圖拓撲、分析失效及批次套用。 |
 
-AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。結果帶快照版本。首版遇到圖更新就重算所需分析，接下來依量測逐項加入有明確失效條件的重用。自訂 MLIR dialect 或 LLVM JIT 要等到有具體的排程或特化，且端到端能穩定省時才採用。 [CIRCT Synth](https://circt.llvm.org/docs/Dialects/Synth/) · [Clang CUDA](https://llvm.org/docs/CompileCudaWithLLVM.html)
+AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。結果帶快照版本。首版遇到圖更新就重算所需分析，接下來依量測逐項加入有明確失效條件的重用。自訂 MLIR dialect 或 LLVM JIT 要等到有具體的排程或特化，且端到端能穩定省時才採用。 [CIRCT Synth](https://circt.llvm.org/docs/Dialects/Synth/)
 
 ## 第一個演算法
 
@@ -48,18 +48,22 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 | 套用 | 每個候選整筆接受或拒絕。排除跨候選讀寫衝突，再驗證合併後的拓撲與深度。引用計數包含所有 PO，活節點只能在確認無引用後回收。新圖通過檢查才發布，配置或 GPU 失敗保留上一版。 |
 | 回歸 | 測空 AND 圖、常數與反相、重複 PO、共享節點、過期候選、彼此衝突及深度超限。加小型隨機 DAG 比對全真值表，匯入匯出和各後端的測例由 ABC CEC 驗證。CEC 逾時或未判定不能算通過。 |
 
-每個新演算法先加一個最小重現 fixture，再以短迭代合入。原型開始後，每個 PR 的快速檢查跑 CPU 單核與多核的核心測試、AIGER roundtrip 和小圖 CEC。改到 GPU 時再跑同一批 fixtures 的 GPU 結果比對，以及一個能覆蓋變更路徑的記憶體檢查。對照測試直接保存失敗的 AIG、參數和種子，讓修正可以用小案例重跑。跨電路的效能 sweep 留給會影響執行行為的變更。單核、多核和 GPU 的輸出差異應能定位到某一輪、某個 window 和候選。
+每個新演算法先加一個最小重現 fixture，再以短迭代合入。原型開始後，每個 PR 的快速檢查跑 CPU 單核與多核的核心測試、AIGER roundtrip 和小圖 CEC。改到 GPU 或工具鏈時，先用下列已驗證的 GCC 15.2 + CUDA Toolkit 13.3.1 編譯並執行最小 host/device 測例，再跑同一批 fixtures 的 GPU 結果比對，以及一個能覆蓋變更路徑的記憶體檢查。Clang 對照組在做效能比較前也跑同一個 host/device 測例。對照測試直接保存失敗的 AIG、參數和種子，讓修正可以用小案例重跑。跨電路的效能 sweep 留給會影響執行行為的變更。單核、多核和 GPU 的輸出差異應能定位到某一輪、某個 window 和候選。
 
 ## 語言與工具鏈
 
 | 選項 | 首版決定 |
 | --- | --- |
-| C++20 + Clang/LLVM + CUDA | 唯一的引擎實作語言和主要工具鏈。主機用具所有權的型別管理資源，kernel 介面用定寬、可平移的資料與長度。純評估函式供 CPU 和 GPU 共用，裝置轉移和 CUDA API 集中於後端。 |
-| C++ + nvcc | 選用的編譯器對照。只有同一份可編譯的 kernel、相同 GPU 目標與相同候選工作量，才用來量 LLVM 的影響。 |
+| C++23 + GCC + nvcc | Linux 預設工具鏈。CPU 端及 CUDA host code 用 GCC，CUDA kernel 用 `nvcc`。主機用具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。CPU 和 GPU 共用同一份候選評估原始碼，kernel 介面使用定寬索引、長度及可直接搬運的資料。 |
+| Clang/LLVM + Clang CUDA | 編譯器對照。CPU 比較 GCC 16.2 與 Clang。GPU 比較固定 `-ccbin` 的 `nvcc` 與 Clang CUDA，兩組共用 CUDA Toolkit、GPU 目標、候選工作量和 kernel 原始碼。 |
 | Rust host + CUDA C++ | Rust 對 host 資源管理有優勢，會多出 FFI、建置和跨邊界測試。若未來有獨立的 host 元件，再重新評估。 |
 | Rust to NVPTX | 可作獨立工具鏈試驗。官方 PTX 路徑涉及 `no_std`、nightly 和額外 linker，先等 C++ 版本有固定可重跑的比較對象。 |
 
-開工先鎖定一組 Clang、CUDA Toolkit、driver 與 GPU 架構。在目標機器編譯並跑一個最小的 host/device 共用函式，驗證工具鏈和 device code 路徑，再建立 CPU/GPU 測試入口。用每輪的候選數、成功提交數和端到端成本決定是否做 kernel fusion 或資料搬運最佳化。 [Clang CUDA](https://llvm.org/docs/CompileCudaWithLLVM.html) · [LLVM NVPTX](https://llvm.org/docs/NVPTXUsage.html) · [Rust NVPTX](https://doc.rust-lang.org/stable/rustc/platform-support/nvptx64-nvidia-cuda.html)
+- **CPU-only 建置**固定採用 **GCC 16.2** 和 C++23。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/)
+- **目前可重現的 CUDA 建置**採用 GCC 15.2 + CUDA Toolkit 13.3.1。valkyrie 上的 Ubuntu 26.04.1、`nvcc` 13.3.73、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試。編譯旗標為 `--std=c++23 -ccbin /usr/bin/g++-15 -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`，共用函式在 CPU 和 GPU 的結果一致。CUDA 13.3 支援 C++23，該版的 host compiler 支援到 GCC 15.x。 [CUDA 13.3 Release Notes](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-toolkit-release-notes/index.html) · [CUDA 13.3 Linux host compiler 支援表](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
+- **CUDA 升級目標**為 GCC 16.2 + CUDA Toolkit 13.5。先在目標 server 跑通同一個 host/device 測例，再固定通過的 GCC、Toolkit、driver 與 GPU 架構。 [NVIDIA Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
+
+Clang/LLVM 對照組先核對候選與輸出一致，再量 kernel 時間和端到端成本，並記錄兩組的 host compiler 與版本。kernel 計時量裝置執行時間，端到端計時包含 host 工作。各輪也記錄候選數及成功提交數，用來決定 kernel fusion 或資料搬運是否值得做。 [Clang CUDA](https://llvm.org/docs/CompileCudaWithLLVM.html) · [LLVM NVPTX](https://llvm.org/docs/NVPTXUsage.html) · [Rust NVPTX](https://doc.rust-lang.org/stable/rustc/platform-support/nvptx64-nvidia-cuda.html)
 
 ## 實作順序與效能門檻
 
