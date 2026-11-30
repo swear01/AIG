@@ -2,26 +2,30 @@
 
 ## 範圍與研究問題
 
-首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一個演算法在最多 6 個輸入、2 個輸出的子圖內一起搜尋兩個輸出的接法，目標是在相同時間與深度限制下，比逐輸出改寫省更多 AND。ABC 負責全圖等價驗證，也提供 CPU baseline。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
+首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一階段照搬 ABC `rewrite` 的單輸出改寫，用 CULS-fast 的平行選擇方式，先把 CPU 單核、多核與 GPU 三個後端做到結果一致。第二階段的 `rewrite_pair` 在最多 6 個輸入、2 個輸出的子圖內一起搜尋兩個輸出的接法，目標是在相同時間與深度限制下，比逐輸出改寫省更多 AND。ABC 負責全圖等價驗證，也提供 CPU baseline。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
 
 CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，作為效能 baseline。聯合重合成本身已有先例，本專案要驗證的是有界候選搜尋能否在 GPU 上以低成本擴展，且收益能留到完整電路。 [CULS-fast PR #79](https://github.com/swear01/CULS-fast/pull/79) · [Boolean Rewriting Strikes Back](https://people.eecs.berkeley.edu/~alanmi/publications/2022/aspdac22_rwr.pdf) · [eSLIM](https://doi.org/10.4230/LIPICS.SAT.2024.23)
 
 ## 首版指令
 
-對外只提供一個 `aig` 執行檔。CLI 使用 `alice` 現成的批次與互動模式，兩種模式共用同一套命令與 C++ 引擎。自動化在批次模式執行 `alice` 指令腳本。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步。 [alice CLI 文件](https://libalice.readthedocs.io/en/latest/cli.html)
+對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
+
+命令迴圈約百行，自行撰寫：讀一行、切 token、查指令表，再交給該指令的 CLI11 `CLI::App` 解析參數。CLI11 固定在 v2.7.2，只用 header。 [CLI11](https://github.com/CLIUtils/CLI11)
 
 程序在整個互動 session 內持有目前的 AIG 與可重用的工作緩衝區。GPU 路徑也可在輪次之間保留裝置端資料。每次提交後的 AIG 直接供下一條指令使用，只有 `write` 才匯出 AIGER。
 
 | 指令 | 參數 | 用途 |
 | --- | --- | --- |
 | `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫時回報錯誤，原圖與佇列保留。 |
-| `rewrite` | `[--max-depth N] [--max-candidates N]` | 對單輸出 window 搜尋替換，作為逐輸出改寫的對照組。 |
-| `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
+| `rewrite` | `[--max-depth N]` | 第一階段。用 4 輸入 cut 與 ABC 的 NPN 子圖庫做一輪單輸出改寫，也是逐輸出改寫的對照組。 |
+| `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回到命令提示。 |
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
 | `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
 
-兩種改寫共用 `--max-depth` 和 `--max-candidates`。`--max-depth` 是全圖的邏輯層數上限，預設採用最近一次 `read` 所載入的 AIG 深度，也可指定整數層數。`--max-candidates` 限制每次改寫指令評估的候選總數。排程在評估前按固定 window 順序分配額度，各 window 按固定列舉順序用掉自己的額度。當輪剩餘額度留到該輪結束，CPU、拆分 GPU 和融合 GPU 共用同一份額度分配。實驗用同一份輸入 AIG、相同深度上限和候選預算分別跑兩種改寫，輸出由外部 ABC CEC 驗等價。
+每條改寫指令恰好執行一輪：在一份快照上評估、選擇、提交一次，不在指令內反覆到收斂。要多輪就多下幾次指令。
+
+`--max-depth` 是全圖的邏輯層數上限，預設採用最近一次 `read` 所載入的 AIG 深度，也可指定整數層數；小於目前深度時回報錯誤。`rewrite` 的候選數由 cut 與子圖庫限定，不另設預算。`--max-candidates` 只用於 `rewrite_pair`，限制該指令評估的候選總數：按 window 順序依次分配，每個 window 取 `min(自身候選數, 剩餘額度)`，用完即停，後面的 window 不評估。CPU、拆分 GPU 和融合 GPU 共用同一份分配。實驗用同一份輸入 AIG、相同深度上限和候選預算分別跑兩種改寫，輸出由外部 ABC CEC 驗等價。
 
 ## 下一階段的轉換
 
@@ -46,9 +50,9 @@ CPU 單核、多核和 GPU 共用資料定義、評分、驗證及寫入規則�
 
 引擎把改寫請求放入佇列，收到 `run`、`stats`、`write` 或抵達批次腳本結尾時執行排隊的工作。Planner 自動決定哪些搜尋排在同一輪、哪些分析可共用、哪些操作可在同一個 kernel 執行。`stats` 和 `write` 讀取提交後的快照。執行改寫失敗時，指令回報錯誤並清除當批剩餘請求，圖維持在最後一次成功提交的快照。
 
-批次入口由 `aig` 負責執行腳本結尾尚待提交的工作。指令或提交失敗時，停止該批次並以非零狀態退出，讓自動化流程能判斷結果。這兩項行為由 `aig` 的 C++ 入口定義。 [alice 批次執行原始碼](https://github.com/msoeken/alice/blob/master/include/alice/cli.hpp)
+批次腳本或 stdin 結束時，`aig` 先執行尚待提交的工作再退出。批次模式下指令或提交失敗時，停止該批次並以非零狀態退出，讓自動化流程能判斷結果。互動模式回報錯誤後繼續等待下一條指令。
 
-首版的 `rewrite` 與 `rewrite_pair` 分別把單輸出與雙輸出候選搜尋排入佇列。兩個請求相鄰，且採用相同的深度上限和接受規則時，planner 自動排到同一輪。兩者讀同一份快照，各自保留指定的搜尋預算，候選交給同一套固定排序與衝突檢查。若要讓 `rewrite_pair` 讀取 `rewrite` 提交後的圖，依序下達 `rewrite`、`run`、`rewrite_pair`、`run`。輪次由指令語意與設定決定，效能估計用於選擇該輪的執行方式。
+第一階段每個請求自成一輪。第二階段加入 `rewrite_pair` 後，`rewrite` 與 `rewrite_pair` 分別把單輸出與雙輸出候選搜尋排入佇列。兩個請求相鄰且深度上限相同時，planner 自動排到同一輪。兩者讀同一份快照，各自保留指定的搜尋預算，候選交給同一套固定排序與衝突檢查。若要讓 `rewrite_pair` 讀取 `rewrite` 提交後的圖，依序下達 `rewrite`、`run`、`rewrite_pair`、`run`。輪次由指令語意與設定決定，效能估計用於選擇該輪的執行方式。
 
 每個內部操作宣告讀取的快照、所需分析及參數、輸出的中間資料，以及是否發布新快照。Planner 依這些依賴產生執行計畫。
 
@@ -64,20 +68,46 @@ CPU 單核、多核和 GPU 共用資料定義、評分、驗證及寫入規則�
 
 | 表示 | 決定 | 用途與代價 |
 | --- | --- | --- |
-| AIGER | 作為檔案邊界 | 保留與 ABC、CULS 的互通。匯入轉成運算用陣列，匯出重建合法的 AIGER 編號。 |
-| AIG SoA | 首版的圖表示 | 以兩條 fanin literal 陣列和有序 PI／PO 表表示 DAG。32-bit literal 的最低位記反相，節點 0 表示常數 false。快照內 ID 穩定。輸出允許常數、PI、反相和重複引用。指標式節點會增加跨裝置搬運與間接讀取，先用索引。 |
+| AIGER | 作為檔案邊界 | 保留與 ABC、CULS 的互通。讀取 binary `aig` 與 ASCII `aag`，latch 數必須為 0，AIGER 1.9 的 B、C、J、F 欄位不為 0 時回報錯誤。Symbol 表與註解讀取時略過，PI／PO 只按順序對應。一律寫出 binary `aig`，不含 symbol 與註解。匯入轉成運算用陣列，匯出重建合法的 AIGER 編號。 |
+| AIG SoA | 首版的圖表示 | 以兩條 fanin literal 陣列和有序 PI／PO 表表示 DAG。32-bit literal 的最低位記反相，節點 0 表示常數 false。輸出允許常數、PI、反相和重複引用。指標式節點會增加跨裝置搬運與間接讀取，先用索引。 |
+| 規範順序 | 每次匯入與提交後套用 | 節點 0 為常數，接著依序是 PI。AND 節點按 PO 順序做 DFS，先走 literal 較小的 fanin，以後序編號；每個 AND 的兩個 fanin 也是 literal 較小者在前。重建時做結構雜湊，並化簡 `x & 0`、`x & 1`、`x & x`、`x & !x`；沒有被 PO 引用的節點自然丟掉。因此快照內 ID 穩定、fanin 的 ID 一定較小，後端之間的輸出可以逐位元比對。 |
 | Window 與 truth table | 批次運算資料 | 包含快照版本、有序輸入、全部外接輸出和內部節點。最多 6 個輸入可用 `uint64_t` 表示一個輸出的完整真值表。統一 bit order，小於 6 輸入時比較前遮掉未使用的 bits。 |
 | 替換描述 | 首版的局部 IR | 用拓撲有序的二輸入 AND 列表及輸出 literal 描述替換。引用只指向邊界輸入、常數或前面已定義的區域節點，可帶反相。兩個輸出可引用同一個中間節點。候選只占一份小描述，通過選擇後才配置全圖節點。 |
 
 AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。結果帶快照版本。首版遇到圖更新就重算所需分析，接下來依量測逐項加入有明確失效條件的重用。
 
-## 第一個演算法
+## 第一階段：`rewrite`
 
-選兩個邏輯錐有交集的輸出，合成一個小 window。邊界列出所有由外部進入的訊號，以及所有仍被窗外或 PO 引用的內部訊號。超過輸出上限或邊界無法滿足拓撲檢查的 window 直接跳過。先實作一個有界的搜尋族，枚舉一個兩輸出可共用的中間 AND，為各輸出找相符的接法。GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批內使用固定容量的資料，重用暫存，避免在候選迴圈配置記憶體。GPU 完成套用後，讓圖留在裝置上供下一輪使用。
+候選與 gain 照搬 ABC `rewrite`，平行選擇照搬 CULS-fast `rw`。ABC 逐節點立即套用，後面的節點看得到前面的修改；這裡一輪只看一份快照，所以結果不會和 ABC 逐位元相同，用 AND 數與深度對照。 [DAG-aware AIG rewriting](https://people.eecs.berkeley.edu/~alanmi/publications/2006/dac06_rwr.pdf) · [ABC `src/opt/rwr`](https://github.com/berkeley-abc/abc/tree/master/src/opt/rwr)
+
+| 步驟 | 規則 |
+| --- | --- |
+| Cut | 逐層由下往上列舉，同一層的節點互不相依，可以平行。每個節點最多 8 個 cut，每個 cut 最多 4 個葉子，永遠保留 trivial cut。依序合併 fanin0 的第 i 個 cut 與 fanin1 的第 j 個 cut（i 在外層），葉子超過 4 個的丟掉，再做 support 最小化與支配過濾。存滿時照 CULS-fast `FindCut` 淘汰：先在 3–4 葉子的 cut 中淘汰 value 最低者，沒有才輪到 2 葉子，再來更小的；value 相同時淘汰 slot 最小者。Value 是葉子 fanout 數的總和，每項上限 1000；超過 3 個葉子的 fanout 為 1 時，改成 `5 −（fanout 為 1 的葉子數）`。 |
+| 子圖庫 | 每個 cut 帶 16-bit 真值表。3 葉子的 cut 補常數葉子成 4 個，更少葉子的 cut 不評估。用 ABC 預先算好的 222 個 NPN 類別，用 65536 項的表直接查出類別、葉子排列與相位，執行期不做正規化。每個類別有多個預先算好的子圖。資料從 ABC 原始碼匯入，並保留授權聲明。 |
+| Gain | 從根往下做 dereference，停在 cut 葉子，得到 MFFC。MFFC 超過 48 個節點時跳過這個 cut。超過 2 個葉子的 fanout 為 1 時也跳過，這是 ABC 的啟發式。子圖的每個節點先查快照的結構雜湊：命中 MFFC 外、且 ID 小於根的節點時算重用，不計成本；命中根本身時丟棄這個子圖。gain = MFFC 大小 − 新節點數，只收 gain > 0。同一個根取 gain 最大的候選；相同時依序取新根層數較低、cut slot 較小、子圖編號較小者。 |
+| 深度 | 以 `--max-depth` D 算每個節點的 required level，即 D 減去反向層數。新根層數用快照的葉子層數計算，超過根的 required level 就拒絕。提交後重算全圖深度。若超過 D，這一輪只保留新根層數不高於原層數的替換，再重新提交；這組替換保證不會加深。 |
+| 選擇 | 候選依 gain 由大到小、再依根 ID 由小到大排成全序。own 是候選的 MFFC，prot 是 cut 葉子加上重用的舊節點。兩個候選在下列情況衝突：own 相交，或一方去掉根以後的 own 與另一方的 prot 相交。選擇結果定義為按全序貪婪挑選，依序收下不和已收者衝突的候選。平行版本照 CULS-fast 的多輪 claim/win：每輪中，排在所有尚存衝突者之前的候選勝出，勝出者的衝突者出局。要一直跑到沒有尚存候選，不設輪數上限，也不提早停止，結果才會等於貪婪解。 |
+| 提交 | 每個勝出候選的根改接新子圖的輸出 literal，接著依「規範順序」整批重建。重用的節點 ID 都小於根，所以不會形成環。 |
+
+CULS-fast 為了顯存做的取捨不照搬，例如 MFFC 只追 8 個節點、依層寬切換 top-down cut 列舉、選擇輪數上限。這些都會讓結果隨 GPU 型號或設定改變。之後若要加入，必須讓 CPU 參考版跟著改，輸出才能維持一致。
+
+## 第二階段：`rewrite_pair`
+
+Window 照搬 Riener 等人（ASP-DAC'22）的 Algorithm W：從 pivot 往上找 5 層內的 reconvergence，往 TFI 擴張到最多 6 個葉子，再把 fanin 全在 window 內的 fanout 收進來。被 window 外或 PO 引用的節點就是 window 的輸出，只保留恰好 2 個輸出的 window。Window 順序依 pivot ID。 [Boolean Rewriting Strikes Back](https://people.eecs.berkeley.edu/~alanmi/publications/2022/aspdac22_rwr.pdf)
+
+已發表的多輸出聯合重合成（eSLIM、ABC `netexact`）都靠 SAT，不適合 GPU。這裡改用有界的列舉：
+
+- 共用節點 `t = AND(p, q)`，p、q 是邊界輸入的帶極性 literal，且 p < q。
+- 每個輸出取下列其中之一：常數；邊界輸入或 t 的帶極性 literal；或 `AND(x, y)`，其中 x、y 取自邊界輸入與 t 的帶極性 literal，且 x < y。
+- 一個候選就是一個 t，至多新增 3 個 AND。兩個輸出各自依上述順序取第一個真值表相符的實作。
+- 真值表用 `uint64_t` 比對，6 個邊界輸入時每個 window 至多 60 個候選（排除 `p = !q`）。
+- Gain 是 window 內部節點數減去新節點數；選擇、深度與提交規則同第一階段。own 是 window 內部節點，prot 是邊界輸入加上重用的舊節點。
+
+GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批內使用固定容量的資料，重用暫存，避免在候選迴圈配置記憶體。GPU 完成套用後，讓圖留在裝置上供下一輪使用。
 
 例如兩個輸出分別是 `(a & b) | (a & c)` 和 `(d & b) | (d & c)`。以 `t = b | c` 為共用訊號，可用 `a & t` 和 `d & t` 同時實作兩個輸出。深度和 AND 收益以實際輸入 arrival level、結構共用及窗外引用計算。
 
-候選先經真值表和深度篩選，依預估 gain、深度、window 編號及候選編號建立固定的總排序。編號由輸入資料及列舉順序決定。初版保守地拒絕有重疊寫入，或會改動彼此邊界讀取的候選。全域結構去重用精確的 fanin literal 對。預估 gain 只用來排序，套用時按照實際仍被引用和新建的節點重新算成本。以整批重建產生下一版圖，量出多輪重建成本後再決定要不要做增量更新。
+兩個階段的候選放在同一套總排序裡：gain 由大到小，再依根或 pivot 的 ID 由小到大，最後依候選編號。編號由輸入資料及列舉順序決定。全域結構去重用精確的 fanin literal 對。預估 gain 只用來篩選與排序，提交時依實際仍被引用和新建的節點重新計算。以整批重建產生下一版圖，量出多輪重建成本後再決定要不要做增量更新。
 
 ## 正確性與安全
 
@@ -92,7 +122,9 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 
 ## Linux 工具鏈
 
-引擎、CLI 與自動化介接統一用 C++，批次流程使用 `alice` 指令腳本。專案禁止使用 Python 程式、bindings 或執行期依賴，適用範圍包含測試、benchmark 與 CI 腳本。
+引擎、CLI 與自動化介接統一用 C++，批次流程使用 `aig` 指令腳本。專案禁止使用 Python 程式、bindings 或執行期依賴，適用範圍包含測試、benchmark 與 CI 腳本。
+
+建置用 CMake，測試用 CTest。每個測試是一支小型 C++ 執行檔，失敗時回傳非零值，不引入測試框架。多核用 GCC 內建的 OpenMP。CLI11 以 FetchContent 固定在 v2.7.2 的 tag 與雜湊。CEC 測試呼叫外部 `abc` 執行檔，路徑由 CMake 變數 `ABC_EXECUTABLE` 指定，版本固定在第一次接入時記錄的 commit。找不到 ABC 時 CEC 測試算失敗，不算略過。
 
 開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。CPU 程式和 CUDA host code 用 GCC，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。CPU 和 GPU 共用同一份候選評估原始碼，kernel 介面使用定寬索引、長度及可直接搬運的資料。
 
@@ -104,7 +136,8 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 
 ## 實作順序與效能門檻
 
-1. **打通單核。** 完成 AIGER 匯入匯出和一個雙輸出 window 的重寫。用 CEC 驗等價，測到確實有跨輸出的新共用，也能正確拒絕會破壞共享節點或深度的候選。
-2. **平行化候選評估。** 同一份 windows 和候選預算，跑單核、多核與 GPU。驗證相鄰的 `rewrite` 與 `rewrite_pair` 自動進入同一輪，並驗證中間有 `stats` 時會各自執行。用同一份計畫比較拆分及融合 kernel 的候選、選擇結果和規範化輸出。量 window 發現、排程、資料傳輸、kernel 時間與 launch 次數、暫存流量、套用時間與峰值顯存，包含冷啟動和暖跑。
-3. **分別量演算法和後端。** 在同一批 windows 上比較逐輸出搜尋與聯合搜尋。再用同機、相同輸入、相同深度上限和牆鐘預算對照 CULS-fast 與 ABC。報告驗證後省下的 AND 數、最終深度、牆鐘時間、峰值顯存及可用 window 比例。小圖可用 CPU，GPU 要在有足夠工作量的圖上展現可重複的端到端收益。大圖同時挑寬圖與窄深圖，以免把圖的大小當成可平行度。 [EPFL benchmarks](https://github.com/lsils/benchmarks)
-4. **只擴張量到的瓶頸。** 若候選套用主導，將同一提交語意移到 GPU。若合格 windows 稀少，先改 window 產生。
+1. **打通單核 `rewrite`。** 完成 AIGER 匯入匯出、規範順序與第一階段的 `rewrite`。用 CEC 驗等價，在 EPFL 小圖上和 ABC `rewrite` 對照 AND 數與深度，並測到會正確拒絕破壞共享節點或深度的候選。
+2. **平行化 `rewrite`。** 單核、多核與 GPU 的輸出必須逐位元相同。用同一份計畫比較拆分及融合 kernel 的候選、選擇結果和規範化輸出，並對照 CULS-fast `rw`。量 cut 列舉、資料傳輸、kernel 時間與 launch 次數、暫存流量、套用時間與峰值顯存，包含冷啟動和暖跑。
+3. **加入 `rewrite_pair`。** 先做單核，再接上同一套平行選擇與提交。測到確實有跨輸出的新共用。驗證相鄰的 `rewrite` 與 `rewrite_pair` 自動進入同一輪，中間有 `stats` 時則各自執行。
+4. **分別量演算法和後端。** 在同一批 windows 上比較逐輸出搜尋與聯合搜尋。再用同機、相同輸入、相同深度上限和牆鐘預算對照 CULS-fast 與 ABC。報告驗證後省下的 AND 數、最終深度、牆鐘時間、峰值顯存及可用 window 比例。小圖可用 CPU，GPU 要在有足夠工作量的圖上展現可重複的端到端收益。大圖同時挑寬圖與窄深圖，以免把圖的大小當成可平行度。 [EPFL benchmarks](https://github.com/lsils/benchmarks)
+5. **只擴張量到的瓶頸。** 若候選套用主導，將同一提交語意移到 GPU。若合格 windows 稀少，先改 window 產生。
