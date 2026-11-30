@@ -2,9 +2,16 @@
 
 ## 範圍與研究問題
 
-首版是獨立的組合 AIG 最佳化工具，讀寫 AIGER，保留 PI／PO 的順序與對應。第一個演算法在最多 6 個輸入、2 個輸出的子圖內一起搜尋兩個輸出的接法，目標是在相同時間與深度限制下，比逐輸出改寫省更多 AND。ABC 負責全圖等價驗證，也提供 CPU baseline。對外先交付一個 AIGER 到 AIGER 的執行檔。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
+首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一個演算法在最多 6 個輸入、2 個輸出的子圖內一起搜尋兩個輸出的接法，目標是在相同時間與深度限制下，比逐輸出改寫省更多 AND。ABC 負責全圖等價驗證，也提供 CPU baseline。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
 
 CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，作為效能 baseline。聯合重合成本身已有先例，本專案要驗證的是有界候選搜尋能否在 GPU 上以低成本擴展，且收益能留到完整電路。 [CULS-fast PR #79](https://github.com/swear01/CULS-fast/pull/79) · [Boolean Rewriting Strikes Back](https://people.eecs.berkeley.edu/~alanmi/publications/2022/aspdac22_rwr.pdf) · [eSLIM](https://doi.org/10.4230/LIPICS.SAT.2024.23)
+
+## 下一階段的轉換
+
+- **AIG → 其他表示。** 將 AIG 轉成 LUT 網路或 BDD 以使用對應的合成方法。
+- **其他表示 → AIG。** 將 LUT 網路或 BDD 轉回 AIG，或從完整的多輸出真值表建立初始 AIG。這些轉換保留 PI／PO 的順序與對應，並驗證轉換前後的功能等價。
+
+首版的局部真值表由既有 AIG 的 window 計算，供候選搜尋與等價檢查使用。每輪提交的完整電路仍是 AIG。
 
 ## 一套改寫語意
 
