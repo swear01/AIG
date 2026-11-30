@@ -14,14 +14,14 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 | 指令 | 參數 | 用途 |
 | --- | --- | --- |
-| `read` | `<input.aig>` | 先完成排隊的改寫，再讀入組合 AIGER，保留 PI／PO 的順序與對應。 |
+| `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫時回報錯誤，原圖與佇列保留。 |
 | `rewrite` | `[--max-depth N] [--max-candidates N]` | 對單輸出 window 搜尋替換，作為逐輸出改寫的對照組。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回到命令提示。 |
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
 | `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
 
-兩種改寫共用 `--max-depth` 和 `--max-candidates`。`--max-depth` 是全圖的邏輯層數上限，預設採用最近一次 `read` 所載入的 AIG 深度，也可指定整數層數。`--max-candidates` 限制每次改寫指令評估的候選總數，按固定順序計數。實驗用同一份輸入 AIG、相同深度上限和候選預算分別跑兩種改寫，輸出由外部 ABC CEC 驗等價。
+兩種改寫共用 `--max-depth` 和 `--max-candidates`。`--max-depth` 是全圖的邏輯層數上限，預設採用最近一次 `read` 所載入的 AIG 深度，也可指定整數層數。`--max-candidates` 限制每次改寫指令評估的候選總數。排程在評估前按固定 window 順序分配額度，各 window 按固定列舉順序用掉自己的額度。當輪剩餘額度留到該輪結束，CPU、拆分 GPU 和融合 GPU 共用同一份額度分配。實驗用同一份輸入 AIG、相同深度上限和候選預算分別跑兩種改寫，輸出由外部 ABC CEC 驗等價。
 
 ## 下一階段的轉換
 
@@ -44,7 +44,7 @@ CPU 單核、多核和 GPU 共用資料定義、評分、驗證及寫入規則�
 
 ## 指令排程與自動 kernel fusion
 
-引擎把改寫請求放入佇列，收到 `run`、`stats`、`write`、`read` 或抵達批次腳本結尾時執行排隊的工作。Planner 自動決定哪些搜尋排在同一輪、哪些分析可共用、哪些操作可在同一個 kernel 執行。`stats` 和 `write` 讀取提交後的快照，`read` 則在前置工作成功後才載入新圖。前置工作失敗時，指令回傳該錯誤。
+引擎把改寫請求放入佇列，收到 `run`、`stats`、`write` 或抵達批次腳本結尾時執行排隊的工作。Planner 自動決定哪些搜尋排在同一輪、哪些分析可共用、哪些操作可在同一個 kernel 執行。`stats` 和 `write` 讀取提交後的快照。執行改寫失敗時，指令回報錯誤並清除當批剩餘請求，圖維持在最後一次成功提交的快照。
 
 批次入口由 `aig` 負責執行腳本結尾尚待提交的工作。指令或提交失敗時，停止該批次並以非零狀態退出，讓自動化流程能判斷結果。這兩項行為由 `aig` 的 C++ 入口定義。 [alice 批次執行原始碼](https://github.com/msoeken/alice/blob/master/include/alice/cli.hpp)
 
