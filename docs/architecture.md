@@ -25,7 +25,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 每條改寫指令恰好執行一輪：在一份快照上評估、選擇、提交一次，不在指令內反覆到收斂。要多輪就多下幾次指令。
 
-`--max-depth` 是全圖的邏輯層數上限，預設採用最近一次 `read` 所載入的 AIG 深度，也可指定整數層數；小於目前深度時回報錯誤。`rewrite` 的候選數由 cut 與子圖庫限定，不另設預算。`--max-candidates` 只用於 `rewrite_pair`，限制該指令評估的候選總數：按 window 順序依次分配，每個 window 取 `min(自身候選數, 剩餘額度)`，用完即停，後面的 window 不評估。CPU、拆分 GPU 和融合 GPU 共用同一份分配。實驗用同一份輸入 AIG、相同深度上限和候選預算分別跑兩種改寫，輸出由外部 ABC CEC 驗等價。
+`--max-depth` 是全圖的邏輯層數上限，預設採用最近一次 `read` 所載入的 AIG 深度，也可指定整數層數；小於目前深度時回報錯誤。`rewrite` 的候選數由 cut 與子圖庫限定，不另設預算。`--max-candidates` 只用於 `rewrite_pair`，限制該指令評估的候選總數：按 window 順序依次分配，每個 window 取 `min(自身候選數, 剩餘額度)`，用完即停，後面的 window 不評估。CPU、拆分 GPU 和融合 GPU 共用同一份分配。實驗用同一份輸入 AIG 和相同深度上限分別跑兩種改寫，`rewrite_pair` 另記錄所用的候選預算，輸出由外部 ABC CEC 驗等價。
 
 ## 下一階段的轉換
 
