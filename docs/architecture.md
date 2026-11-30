@@ -8,15 +8,15 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 ## 首版指令
 
-對外只提供一個 `aig` 執行檔。CLI 使用 `alice` 現成的批次與互動模式，兩種模式共用同一套命令與 C++ 引擎。自動化在批次模式執行 `alice` 指令腳本。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步。 [alice 介面文件](https://libalice.readthedocs.io/en/latest/modes.html)
+對外只提供一個 `aig` 執行檔。CLI 使用 `alice` 現成的批次與互動模式，兩種模式共用同一套命令與 C++ 引擎。自動化在批次模式執行 `alice` 指令腳本。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步。 [alice CLI 文件](https://libalice.readthedocs.io/en/latest/cli.html)
 
 程序在整個互動 session 內持有目前的 AIG 與可重用的工作緩衝區。GPU 路徑也可在輪次之間保留裝置端資料。每次提交後的 AIG 直接供下一條指令使用，只有 `write` 才匯出 AIGER。
 
 | 指令 | 參數 | 用途 |
 | --- | --- | --- |
-| `read` | `<input.aig>` | 讀入組合 AIGER，保留 PI／PO 的順序與對應。 |
-| `rewrite` | 深度上限、候選預算 | 對單輸出 window 搜尋替換，作為逐輸出改寫的對照組。 |
-| `rewrite_pair` | 深度上限、候選預算 | 聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
+| `read` | `<input.aig>` | 先完成排隊的改寫，再讀入組合 AIGER，保留 PI／PO 的順序與對應。 |
+| `rewrite` | `[--max-depth N] [--max-candidates N]` | 對單輸出 window 搜尋替換，作為逐輸出改寫的對照組。 |
+| `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回到命令提示。 |
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
 | `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
@@ -44,7 +44,7 @@ CPU 單核、多核和 GPU 共用資料定義、評分、驗證及寫入規則�
 
 ## 指令排程與自動 kernel fusion
 
-引擎把改寫請求放入佇列，收到 `run`、`stats`、`write` 或抵達批次腳本結尾時才建立執行計畫，自動決定哪些搜尋排在同一輪、哪些分析可共用、哪些操作可在同一個 kernel 執行。`stats` 和 `write` 等排隊工作完成後才讀取已發布的快照。前置工作失敗時，指令回傳該錯誤。
+引擎把改寫請求放入佇列，收到 `run`、`stats`、`write`、`read` 或抵達批次腳本結尾時執行排隊的工作。Planner 自動決定哪些搜尋排在同一輪、哪些分析可共用、哪些操作可在同一個 kernel 執行。`stats` 和 `write` 讀取提交後的快照，`read` 則在前置工作成功後才載入新圖。前置工作失敗時，指令回傳該錯誤。
 
 首版的 `rewrite` 與 `rewrite_pair` 分別請求單輸出與雙輸出候選搜尋。兩個請求相鄰，且採用相同的深度上限和接受規則時，planner 自動排到同一輪。兩者讀同一份快照，各自保留指定的搜尋預算，候選交給同一套固定排序與衝突檢查。如果某個指令依定義要讀取前一個指令更新後的圖，planner 會先完成前一輪提交，再從新快照執行該指令。輪次由指令語意與設定決定，效能估計用於選擇該輪的執行方式。
 
