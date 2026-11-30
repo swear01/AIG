@@ -48,7 +48,7 @@ CPU 單核、多核和 GPU 共用資料定義、評分、驗證及寫入規則�
 
 批次入口由 `aig` 負責執行腳本結尾尚待提交的工作。指令或提交失敗時，停止該批次並以非零狀態退出，讓自動化流程能判斷結果。這兩項行為由 `aig` 的 C++ 入口定義。 [alice 批次執行原始碼](https://github.com/msoeken/alice/blob/master/include/alice/cli.hpp)
 
-首版的 `rewrite` 與 `rewrite_pair` 分別請求單輸出與雙輸出候選搜尋。兩個請求相鄰，且採用相同的深度上限和接受規則時，planner 自動排到同一輪。兩者讀同一份快照，各自保留指定的搜尋預算，候選交給同一套固定排序與衝突檢查。如果某個指令依定義要讀取前一個指令更新後的圖，planner 會先完成前一輪提交，再從新快照執行該指令。輪次由指令語意與設定決定，效能估計用於選擇該輪的執行方式。
+首版的 `rewrite` 與 `rewrite_pair` 分別把單輸出與雙輸出候選搜尋排入佇列。兩個請求相鄰，且採用相同的深度上限和接受規則時，planner 自動排到同一輪。兩者讀同一份快照，各自保留指定的搜尋預算，候選交給同一套固定排序與衝突檢查。若要讓 `rewrite_pair` 讀取 `rewrite` 提交後的圖，依序下達 `rewrite`、`run`、`rewrite_pair`、`run`。輪次由指令語意與設定決定，效能估計用於選擇該輪的執行方式。
 
 每個內部操作宣告讀取的快照、所需分析及參數、輸出的中間資料，以及是否發布新快照。Planner 依這些依賴產生執行計畫。
 
@@ -92,7 +92,7 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 
 ## Linux 工具鏈
 
-引擎、CLI 與自動化介接統一用 C++。專案禁止使用 Python 程式、bindings 或執行期依賴，批次流程使用 `alice` 指令腳本。
+引擎、CLI 與自動化介接統一用 C++，批次流程使用 `alice` 指令腳本。專案禁止使用 Python 程式、bindings 或執行期依賴，適用範圍包含測試、benchmark 與 CI 腳本。
 
 開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。CPU 程式和 CUDA host code 用 GCC，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。CPU 和 GPU 共用同一份候選評估原始碼，kernel 介面使用定寬索引、長度及可直接搬運的資料。
 
