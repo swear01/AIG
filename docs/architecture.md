@@ -54,12 +54,14 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 
 | 選項 | 首版決定 |
 | --- | --- |
-| C++20 + Clang/LLVM + CUDA | 唯一的引擎實作語言和主要工具鏈。主機用具所有權的型別管理資源，kernel 介面用定寬、可平移的資料與長度。純評估函式供 CPU 和 GPU 共用，裝置轉移和 CUDA API 集中於後端。 |
-| C++ + nvcc | 選用的編譯器對照。只有同一份可編譯的 kernel、相同 GPU 目標與相同候選工作量，才用來量 LLVM 的影響。 |
+| C++23 + GCC + nvcc | Linux 預設工具鏈。CPU 端及 CUDA host code 用 GCC，CUDA kernel 用 `nvcc`。主機用具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。CPU 和 GPU 共用同一份候選評估原始碼，kernel 介面使用定寬索引、長度及可直接搬運的資料。 |
+| Clang/LLVM + Clang CUDA | 編譯器對照。CPU 比較 GCC 與 Clang，GPU 固定 CUDA Toolkit、GPU 目標、候選工作量和 kernel 原始碼，比較 `nvcc` 與 Clang CUDA。 |
 | Rust host + CUDA C++ | Rust 對 host 資源管理有優勢，會多出 FFI、建置和跨邊界測試。若未來有獨立的 host 元件，再重新評估。 |
 | Rust to NVPTX | 可作獨立工具鏈試驗。官方 PTX 路徑涉及 `no_std`、nightly 和額外 linker，先等 C++ 版本有固定可重跑的比較對象。 |
 
-開工先鎖定一組 Clang、CUDA Toolkit、driver 與 GPU 架構。在目標機器編譯並跑一個最小的 host/device 共用函式，驗證工具鏈和 device code 路徑，再建立 CPU/GPU 測試入口。用每輪的候選數、成功提交數和端到端成本決定是否做 kernel fusion 或資料搬運最佳化。 [Clang CUDA](https://llvm.org/docs/CompileCudaWithLLVM.html) · [LLVM NVPTX](https://llvm.org/docs/NVPTXUsage.html) · [Rust NVPTX](https://doc.rust-lang.org/stable/rustc/platform-support/nvptx64-nvidia-cuda.html)
+首選 CUDA Toolkit 支援的最新穩定 GCC。首批驗證目標為 **GCC 16.2 + CUDA Toolkit 13.5**，host 和 CUDA 都明確啟用 C++23。CUDA 13.3 起支援 `nvcc --std=c++23`，各 Toolkit 的 GCC 支援範圍依其 Linux 安裝指南。先在目標 server 跑通最小的 host/device 共用函式，再固定實際通過的 GCC、Toolkit、driver 與 GPU 架構供重現。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/) · [CUDA 13.3 Release Notes](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-toolkit-release-notes/index.html) · [NVIDIA Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
+
+Clang/LLVM 對照組先核對候選與輸出一致，再量 kernel 時間和端到端成本。各輪也記錄候選數及成功提交數，用來決定 kernel fusion 或資料搬運是否值得做。 [Clang CUDA](https://llvm.org/docs/CompileCudaWithLLVM.html) · [LLVM NVPTX](https://llvm.org/docs/NVPTXUsage.html) · [Rust NVPTX](https://doc.rust-lang.org/stable/rustc/platform-support/nvptx64-nvidia-cuda.html)
 
 ## 實作順序與效能門檻
 
