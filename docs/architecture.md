@@ -27,9 +27,9 @@ CPU 單核、多核和 GPU 共用資料定義、評分、驗證及寫入規則�
 | Window 與 truth table | 批次運算資料 | 包含快照版本、有序輸入、全部外接輸出和內部節點。最多 6 個輸入可用 `uint64_t` 表示一個輸出的完整真值表。統一 bit order，小於 6 輸入時比較前遮掉未使用的 bits。 |
 | 替換描述 | 首版的局部 IR | 用拓撲有序的二輸入 AND 列表及輸出 literal 描述替換。引用只指向邊界輸入、常數或前面已定義的區域節點，可帶反相。兩個輸出可引用同一個中間節點。候選只占一份小描述，通過選擇後才配置全圖節點。 |
 | CIRCT／MLIR | 互通和未來排程的候選 | CIRCT 已有 `synth.aig.and_inv` 和 synthesis pipeline，可以評估匯入匯出。若將來需要表達並轉換多個可組合流程，再衡量用既有 dialect 或加一層 IR 的價值。 |
-| LLVM IR | kernel 和 CPU 程式的編譯表示 | 供 Clang 做內聯、常數傳播與目標機器最佳化。圖的拓撲、分析是否有效及何時可同時套用，由引擎管理。首版用預先編譯的 C++ 函式組成流程。 |
+| LLVM IR | Clang/LLVM 對照組的編譯表示 | 在 Clang 對照組中用來觀察內聯、特化及目標機器最佳化。引擎以 C++ 函式組成流程，自行管理圖拓撲、分析失效及批次套用。 |
 
-AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。結果帶快照版本。首版遇到圖更新就重算所需分析，接下來依量測逐項加入有明確失效條件的重用。自訂 MLIR dialect 或 LLVM JIT 要等到有具體的排程或特化，且端到端能穩定省時才採用。 [CIRCT Synth](https://circt.llvm.org/docs/Dialects/Synth/) · [Clang CUDA](https://llvm.org/docs/CompileCudaWithLLVM.html)
+AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。結果帶快照版本。首版遇到圖更新就重算所需分析，接下來依量測逐項加入有明確失效條件的重用。自訂 MLIR dialect 或 LLVM JIT 要等到有具體的排程或特化，且端到端能穩定省時才採用。 [CIRCT Synth](https://circt.llvm.org/docs/Dialects/Synth/)
 
 ## 第一個演算法
 
@@ -61,7 +61,7 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 
 首選 CUDA Toolkit 支援的最新穩定 GCC。升級目標為 **GCC 16.2 + CUDA Toolkit 13.5**，host 和 CUDA 都明確啟用 C++23。CUDA 13.3 起支援 `nvcc --std=c++23`，各 Toolkit 的 GCC 支援範圍依其 Linux 安裝指南。先在目標 server 跑通最小的 host/device 共用函式，再固定實際通過的 GCC、Toolkit、driver 與 GPU 架構供重現。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/) · [CUDA 13.3 Release Notes](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-toolkit-release-notes/index.html) · [NVIDIA Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 
-valkyrie 的已驗證基準為 Ubuntu 26.04.1、GCC 15.2、CUDA Toolkit 13.3.1（`nvcc` 13.3.73）、NVIDIA driver 595.91.07、RTX 4090（`sm_89`）。以 `nvcc --std=c++23 -ccbin /usr/bin/g++-15` 產生 `sm_89` 原生碼，確認 host 端的 `std::expected` 可編譯，共用函式在 CPU 和 GPU 的結果一致。GCC 16.2 與 CUDA 13.5 仍待同機驗證。
+valkyrie 的已驗證基準為 Ubuntu 26.04.1、GCC 15.2、CUDA Toolkit 13.3.1（`nvcc` 13.3.73）、NVIDIA driver 595.91.07、RTX 4090（`sm_89`）。以 `nvcc --std=c++23 -ccbin /usr/bin/g++-15 -gencode arch=compute_89,code=sm_89` 編譯最小測試，確認 host 端的 `std::expected` 可編譯，共用函式在 CPU 和 GPU 的結果一致。GCC 16.2 與 CUDA 13.5 仍待同機驗證。
 
 Clang/LLVM 對照組先核對候選與輸出一致，再量 kernel 時間和端到端成本。各輪也記錄候選數及成功提交數，用來決定 kernel fusion 或資料搬運是否值得做。 [Clang CUDA](https://llvm.org/docs/CompileCudaWithLLVM.html) · [LLVM NVPTX](https://llvm.org/docs/NVPTXUsage.html) · [Rust NVPTX](https://doc.rust-lang.org/stable/rustc/platform-support/nvptx64-nvidia-cuda.html)
 
