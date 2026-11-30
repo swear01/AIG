@@ -59,7 +59,9 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 | Rust host + CUDA C++ | Rust 對 host 資源管理有優勢，會多出 FFI、建置和跨邊界測試。若未來有獨立的 host 元件，再重新評估。 |
 | Rust to NVPTX | 可作獨立工具鏈試驗。官方 PTX 路徑涉及 `no_std`、nightly 和額外 linker，先等 C++ 版本有固定可重跑的比較對象。 |
 
-首選 CUDA Toolkit 支援的最新穩定 GCC。首批驗證目標為 **GCC 16.2 + CUDA Toolkit 13.5**，host 和 CUDA 都明確啟用 C++23。CUDA 13.3 起支援 `nvcc --std=c++23`，各 Toolkit 的 GCC 支援範圍依其 Linux 安裝指南。先在目標 server 跑通最小的 host/device 共用函式，再固定實際通過的 GCC、Toolkit、driver 與 GPU 架構供重現。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/) · [CUDA 13.3 Release Notes](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-toolkit-release-notes/index.html) · [NVIDIA Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
+首選 CUDA Toolkit 支援的最新穩定 GCC。升級目標為 **GCC 16.2 + CUDA Toolkit 13.5**，host 和 CUDA 都明確啟用 C++23。CUDA 13.3 起支援 `nvcc --std=c++23`，各 Toolkit 的 GCC 支援範圍依其 Linux 安裝指南。先在目標 server 跑通最小的 host/device 共用函式，再固定實際通過的 GCC、Toolkit、driver 與 GPU 架構供重現。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/) · [CUDA 13.3 Release Notes](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-toolkit-release-notes/index.html) · [NVIDIA Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
+
+valkyrie 的已驗證基準為 Ubuntu 26.04.1、GCC 15.2、CUDA Toolkit 13.3.1（`nvcc` 13.3.73）、NVIDIA driver 595.91.07、RTX 4090（`sm_89`）。以 `nvcc --std=c++23 -ccbin /usr/bin/g++-15` 產生 `sm_89` 原生碼，確認 host 端的 `std::expected` 可編譯，共用函式在 CPU 和 GPU 的結果一致。GCC 16.2 與 CUDA 13.5 仍待同機驗證。
 
 Clang/LLVM 對照組先核對候選與輸出一致，再量 kernel 時間和端到端成本。各輪也記錄候選數及成功提交數，用來決定 kernel fusion 或資料搬運是否值得做。 [Clang CUDA](https://llvm.org/docs/CompileCudaWithLLVM.html) · [LLVM NVPTX](https://llvm.org/docs/NVPTXUsage.html) · [Rust NVPTX](https://doc.rust-lang.org/stable/rustc/platform-support/nvptx64-nvidia-cuda.html)
 
