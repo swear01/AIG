@@ -6,6 +6,18 @@
 
 CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，作為效能 baseline。聯合重合成本身已有先例，本專案要驗證的是有界候選搜尋能否在 GPU 上以低成本擴展，且收益能留到完整電路。 [CULS-fast PR #79](https://github.com/swear01/CULS-fast/pull/79) · [Boolean Rewriting Strikes Back](https://people.eecs.berkeley.edu/~alanmi/publications/2022/aspdac22_rwr.pdf) · [eSLIM](https://doi.org/10.4230/LIPICS.SAT.2024.23)
 
+## 首版指令
+
+| 指令 | 參數 | 用途 |
+| --- | --- | --- |
+| `read` | `<input.aig>` | 讀入組合 AIGER，保留 PI／PO 的順序與對應。 |
+| `rewrite` | 深度上限、候選預算 | 對單輸出 window 搜尋替換，作為逐輸出改寫的對照組。 |
+| `rewrite_pair` | 深度上限、候選預算 | 聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
+| `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
+| `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
+
+兩種改寫共用 `--max-depth` 和 `--max-candidates`。`--max-depth` 是全圖的邏輯層數上限，預設採用最近一次 `read` 所載入的 AIG 深度，也可指定整數層數。`--max-candidates` 限制每次改寫指令評估的候選總數，按固定順序計數。實驗用同一份輸入 AIG、相同深度上限和候選預算分別跑兩種改寫，輸出由外部 ABC CEC 驗等價。
+
 ## 下一階段的轉換
 
 - **AIG → 其他表示。** 將 AIG 轉成 LUT 網路或 BDD 以使用對應的合成方法。
