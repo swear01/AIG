@@ -48,7 +48,7 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 | 套用 | 每個候選整筆接受或拒絕。排除跨候選讀寫衝突，再驗證合併後的拓撲與深度。引用計數包含所有 PO，活節點只能在確認無引用後回收。新圖通過檢查才發布，配置或 GPU 失敗保留上一版。 |
 | 回歸 | 測空 AND 圖、常數與反相、重複 PO、共享節點、過期候選、彼此衝突及深度超限。加小型隨機 DAG 比對全真值表，匯入匯出和各後端的測例由 ABC CEC 驗證。CEC 逾時或未判定不能算通過。 |
 
-每個新演算法先加一個最小重現 fixture，再以短迭代合入。原型開始後，每個 PR 的快速檢查跑 CPU 單核與多核的核心測試、AIGER roundtrip 和小圖 CEC。改到 GPU 或工具鏈時，先用下列已驗證的 GCC 15.2 + CUDA Toolkit 13.3.1 編譯並執行最小 host/device 測例，再跑同一批 fixtures 的 GPU 結果比對，以及一個能覆蓋變更路徑的記憶體檢查。Clang 對照組在做效能比較前也跑同一個 host/device 測例。對照測試直接保存失敗的 AIG、參數和種子，讓修正可以用小案例重跑。跨電路的效能 sweep 留給會影響執行行為的變更。單核、多核和 GPU 的輸出差異應能定位到某一輪、某個 window 和候選。
+每個新演算法先加一個最小重現 fixture，再以短迭代合入。原型開始後，每個 PR 的快速檢查跑 CPU 單核與多核的核心測試、AIGER roundtrip 和小圖 CEC。改到 GPU 時，用當前已驗證的 CUDA 組合編譯並執行最小 host/device 測例，再跑同一批 fixtures 的 GPU 結果比對和記憶體檢查。改到工具鏈時，再用候選組合執行同一套驗證，通過後才更新固定版本。Clang 對照組在做效能比較前也跑同一個 host/device 測例。對照測試直接保存失敗的 AIG、參數和種子，讓修正可以用小案例重跑。跨電路的效能 sweep 留給會影響執行行為的變更。單核、多核和 GPU 的輸出差異應能定位到某一輪、某個 window 和候選。
 
 ## 語言與工具鏈
 
@@ -61,7 +61,7 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 
 - **CPU-only 建置**固定採用 **GCC 16.2** 和 C++23。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/)
 - **目前可重現的 CUDA 建置**採用 GCC 15.2 + CUDA Toolkit 13.3.1。valkyrie 上的 Ubuntu 26.04.1、`nvcc` 13.3.73、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試。編譯旗標為 `--std=c++23 -ccbin /usr/bin/g++-15 -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`，共用函式在 CPU 和 GPU 的結果一致。CUDA 13.3 支援 C++23，該版的 host compiler 支援到 GCC 15.x。 [CUDA 13.3 Release Notes](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-toolkit-release-notes/index.html) · [CUDA 13.3 Linux host compiler 支援表](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
-- **CUDA 升級目標**為 GCC 16.2 + CUDA Toolkit 13.5。先在目標 server 跑通同一個 host/device 測例，再固定通過的 GCC、Toolkit、driver 與 GPU 架構。 [NVIDIA Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
+- **CUDA 升級目標**為 GCC 16.2 + CUDA Toolkit 13.5。先在目標 server 跑通同一個 host/device 測例，再固定通過的 GCC、Toolkit、driver 與 GPU 架構。 [NVIDIA CUDA 功能版本紀錄](https://docs.nvidia.com/cuda/cuda-features-archive/index.html)
 
 Clang/LLVM 對照組先核對候選與輸出一致，再量 kernel 時間和端到端成本，並記錄兩組的 host compiler 與版本。kernel 計時量裝置執行時間，端到端計時包含 host 工作。各輪也記錄候選數及成功提交數，用來決定 kernel fusion 或資料搬運是否值得做。 [Clang CUDA](https://llvm.org/docs/CompileCudaWithLLVM.html) · [LLVM NVPTX](https://llvm.org/docs/NVPTXUsage.html) · [Rust NVPTX](https://doc.rust-lang.org/stable/rustc/platform-support/nvptx64-nvidia-cuda.html)
 
