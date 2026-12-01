@@ -17,3 +17,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 選項：`-DAIG_ENABLE_CUDA=ON`（nvcc 13.5，不在 PATH 時設 `CUDACXX`）、`-DABC_EXECUTABLE=<abc>`、`-DAIG_ENABLE_CEC_TESTS=OFF`（只給沒有 ABC 的 CI 用）。
+
+## 使用
+
+`aig -f <script>` 跑批次腳本，遇到第一個錯誤就停並以非零狀態退出；`aig` 從 stdin 逐行讀指令（互動模式，錯誤後繼續，EOF 時曾失敗就非零退出）。每條指令結束時印一行 `ok` 或 `error: <訊息>`。目前 `read`／`rewrite`／`rewrite_pair`／`stats`／`write` 尚未接上圖，會回報 `error: not implemented`。

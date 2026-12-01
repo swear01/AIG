@@ -1,0 +1,9 @@
+aig 4 2 0 2 2
+6
+9
+i0 a
+i1 b
+o0 and
+o1 or
+c
+hand-written fixture: o0 = a & b, o1 = a | b
