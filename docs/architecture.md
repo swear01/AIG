@@ -16,16 +16,18 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 | 指令 | 參數 | 用途 |
 | --- | --- | --- |
-| `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫時回報錯誤，原圖與佇列保留。 |
+| `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫或檔案無法解析時回報錯誤，原圖與佇列保留。 |
 | `rewrite` | `[--max-depth N]` | 第一階段。用 4 輸入 cut 與 ABC 的 NPN 子圖庫做一輪單輸出改寫，也是逐輸出改寫的對照組。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
-| `run` | 無 | 執行排隊的改寫，完成驗證和提交後回到命令提示。 |
+| `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
 | `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
 
 每條改寫指令恰好執行一輪：在一份快照上評估、選擇、提交一次，不在指令內反覆到收斂。要多輪就多下幾次指令。
 
-`--max-depth` 是全圖的邏輯層數上限，預設採用最近一次 `read` 所載入的 AIG 深度，也可指定整數層數；小於目前深度時回報錯誤。`rewrite` 的候選數由 cut 與子圖庫限定，不另設預算。`--max-candidates` 只用於 `rewrite_pair`，限制該指令評估的候選總數：按 window 順序依次分配，每個 window 取 `min(自身候選數, 剩餘額度)`，用完即停，後面的 window 不評估。CPU、拆分 GPU 和融合 GPU 共用同一份分配。實驗用同一份輸入 AIG 和相同深度上限分別跑兩種改寫，`rewrite_pair` 另記錄所用的候選預算，輸出由外部 ABC CEC 驗等價。
+每條指令結束時在 stdout 輸出恰好一行結束標記：成功為 `ok`，失敗為 `error: <訊息>`，指令本身的輸出都在標記之前，印出標記後立即 flush stdout。`stats` 先輸出一行 `ands=<N> depth=<N> pis=<N> pos=<N>`。只有 stdin 是終端機時才在 stderr 印提示字元，管線讀取端只要讀到結束標記就知道指令完成。尚未載入圖時，`read` 以外的指令都回報錯誤。
+
+`--max-depth` 是全圖的邏輯層數上限，可指定整數層數。未指定時取 `max(最近一次 read 的深度, 目前深度)`，兩者都以規範化後的圖計算，所以放寬過一次之後，不帶參數的指令仍可執行。指定值只對該條指令有效，不會延續到後續指令；要持續放寬就每條都指定。指定值在執行時與當下快照比較，小於目前深度時回報錯誤。`rewrite` 的候選數由 cut 與子圖庫限定，不另設預算。`--max-candidates` 只用於 `rewrite_pair`，限制該指令評估的候選總數：按 window 順序依次分配，每個 window 取 `min(自身候選數, 剩餘額度)`，用完即停，後面的 window 不評估。CPU、拆分 GPU 和融合 GPU 共用同一份分配。實驗用同一份輸入 AIG 和相同深度上限分別跑兩種改寫，`rewrite_pair` 另記錄所用的候選預算，輸出由外部 ABC CEC 驗等價。
 
 ## 下一階段的轉換
 
@@ -48,7 +50,9 @@ CPU 單核、多核和 GPU 共用資料定義、評分、驗證及寫入規則�
 
 ## 指令排程與自動 kernel fusion
 
-引擎把改寫請求放入佇列，收到 `run`、`stats`、`write` 或抵達批次腳本結尾時執行排隊的工作。Planner 自動決定哪些搜尋排在同一輪、哪些分析可共用、哪些操作可在同一個 kernel 執行。`stats` 和 `write` 讀取提交後的快照。執行改寫失敗時，指令回報錯誤並清除當批剩餘請求，圖維持在最後一次成功提交的快照。
+第一階段的改寫指令直接執行，不經佇列與 planner。本節描述從第二階段起的做法。
+
+引擎把改寫請求放入佇列，收到 `run`、`stats`、`write` 或抵達批次腳本結尾時執行排隊的工作。Planner 自動決定哪些搜尋排在同一輪、哪些分析可共用、哪些操作可在同一個 kernel 執行。`stats` 和 `write` 讀取提交後的快照。執行改寫失敗時，觸發執行的 `run`、`stats` 或 `write` 回報錯誤，本身不執行，並清除當批剩餘請求；圖維持在最後一次成功提交的快照。
 
 批次腳本或 stdin 結束時，`aig` 先執行尚待提交的工作再退出。只有 `-f` 是批次模式：指令或提交失敗時停止該批次，並以非零狀態退出。不帶參數一律是互動模式，不論 stdin 是終端機還是管線，所以 AI 可以用管線維持同一個程序。互動模式回報錯誤後繼續等待下一條指令；讀到 EOF 時，若曾有指令失敗就以非零狀態退出。自動化要在第一個錯誤就停下時用 `-f`。
 
@@ -70,7 +74,7 @@ CPU 單核、多核和 GPU 共用資料定義、評分、驗證及寫入規則�
 | --- | --- | --- |
 | AIGER | 作為檔案邊界 | 保留與 ABC、CULS 的互通。讀取 binary `aig` 與 ASCII `aag`，latch 數必須為 0，AIGER 1.9 的 B、C、J、F 欄位不為 0 時回報錯誤。Symbol 表與註解讀取時略過，PI／PO 只按順序對應。一律寫出 binary `aig`，不含 symbol 與註解。匯入轉成運算用陣列，匯出重建合法的 AIGER 編號。 |
 | AIG SoA | 首版的圖表示 | 以兩條 fanin literal 陣列和有序 PI／PO 表表示 DAG。32-bit literal 的最低位記反相，節點 0 表示常數 false。輸出允許常數、PI、反相和重複引用。指標式節點會增加跨裝置搬運與間接讀取，先用索引。 |
-| 規範順序 | 每次匯入與提交後套用 | 節點 0 為常數，接著依序是 PI。從合併後的圖按 PO 順序做一次 DFS，先走 fanin0 再走 fanin1：舊節點沿用快照裡的 fanin 順序，新節點沿用替換描述裡的順序。每個 AND 在後序位置處理：先把兩個 fanin 換成已決定的新 literal，較小者放前面；再化簡 `x & 0`、`x & 1`、`x & x`、`x & !x`，然後查結構雜湊。化簡或命中時，這個節點直接對應到既有的 literal，不配新 ID；否則配下一個 ID 並寫入雜湊。因為 fanin 一定先處理完，一次走訪就會穩定，不需要反覆化簡。這樣得到的 ID 連續、fanin 的 ID 一定較小，沒有被 PO 引用的節點自然丟掉，後端之間的輸出可以逐位元比對。 |
+| 規範順序 | 每次匯入與提交後套用 | 照 ABC `Gia_ManRehash` 加 `Gia_ManCleanup` 的做法，保留節點的相對順序。節點 0 為常數，接著依序是 PI。合併後的圖依鍵值排序：舊節點的鍵是舊 ID；每個替換的新節點依替換描述的順序，插在它的根之前。重用與葉子的 ID 都小於根，所以這個順序必然是拓撲序。依鍵值順序掃描一次：每個 AND 先把兩個 fanin 換成已決定的新 literal，較小者放前面；再化簡 `x & 0`、`x & 1`、`x & x`、`x & !x`，然後查結構雜湊。化簡或命中時，這個節點對應到既有的 literal；命中時一律對應到鍵值較早的節點。接著從 PO 往回標記用得到的節點，最後依鍵值順序替這些節點配連續 ID。化簡掉的節點，其 fanin 可能已沒人引用，由標記這一步清掉。結果的 ID 連續、fanin 的 ID 一定較小，對規範化後的圖再做一次結果不變，後端之間的輸出可以逐位元比對。匯入時依檔案中的節點順序排列；ASCII 檔不是拓撲序時，用 Kahn 演算法排序，每次取可處理節點中檔案 ID 最小者。 |
 | Window 與 truth table | 批次運算資料 | 包含快照版本、有序輸入、全部外接輸出和內部節點。最多 6 個輸入可用 `uint64_t` 表示一個輸出的完整真值表。統一 bit order，小於 6 輸入時比較前遮掉未使用的 bits。 |
 | 替換描述 | 首版的局部 IR | 用拓撲有序的二輸入 AND 列表及輸出 literal 描述替換。引用只指向邊界輸入、常數或前面已定義的區域節點，可帶反相。兩個輸出可引用同一個中間節點。候選只占一份小描述，通過選擇後才配置全圖節點。 |
 
@@ -82,18 +86,28 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 
 | 步驟 | 規則 |
 | --- | --- |
-| Cut | 逐層由下往上列舉，同一層的節點互不相依，可以平行。每個節點最多 8 個 cut，每個 cut 最多 4 個葉子，永遠保留 trivial cut。依序合併 fanin0 的第 i 個 cut 與 fanin1 的第 j 個 cut（i 在外層），葉子超過 4 個的丟掉，再做 support 最小化與支配過濾。存滿時照 CULS-fast `FindCut` 淘汰：先在 3–4 葉子的 cut 中淘汰 value 最低者，沒有才輪到 2 葉子，再來更小的；value 相同時淘汰 slot 最小者。Value 是葉子 fanout 數的總和，每項上限 1000；fanout 為 1 的葉子超過 3 個時，改成 `5 −（fanout 為 1 的葉子數）`。2 葉子的 cut 不評估，但要留著往上合併成較大的 cut，所以淘汰順序排在 3–4 葉子之後。 |
-| 子圖庫 | 每個 cut 帶 16-bit 真值表。3 葉子的 cut 補常數葉子成 4 個，更少葉子的 cut 不評估。ABC 只評估 4 葉子的 cut；這裡照 CULS-fast 也評估 3 葉子，是刻意的差異，和 ABC 對照 AND 數時要考慮進去。用 ABC 預先算好的 222 個 NPN 類別，用 65536 項的表直接查出類別、葉子排列與相位，執行期不做正規化。每個類別有多個預先算好的子圖。資料從 ABC 原始碼匯入，並保留授權聲明。 |
-| Gain | 從根往下做 dereference，停在 cut 葉子，得到 MFFC。MFFC 超過 48 個節點時跳過這個 cut。fanout 為 1 的葉子超過 2 個時也跳過，這是 ABC 的啟發式。子圖的每個節點先查快照的結構雜湊：命中 MFFC 外、且 ID 小於根的節點時算重用，不計成本；命中根本身時丟棄這個子圖。gain = MFFC 大小 − 新節點數，只收 gain > 0。同一個根取 gain 最大的候選；相同時依序取新根層數較低、cut slot 較小、子圖編號較小者。 |
-| 深度 | 以 `--max-depth` D 算每個節點的 required level，即 D 減去反向層數。新根層數用快照的葉子層數計算，超過根的 required level 就拒絕。提交後重算全圖深度。若超過 D，這一輪只保留新根層數不高於原層數的替換，再重新提交；這組替換保證不會加深。 |
+| Cut | 逐層由下往上列舉，同一層的節點互不相依，可以平行。演算法意義與 CULS-fast 相同，不要求和 CULS 的 cut 集合逐位元一致：每個節點最多 8 個 cut，每個 cut 最多 4 個葉子，葉子依 ID 遞增排列，永遠保留 trivial cut。合併 fanin0 與 fanin1 的 cut 對，葉子超過 4 個的丟掉，做 support 最小化與支配過濾。存滿時照 CULS-fast `FindCut` 的優先序淘汰：先在 3–4 葉子的 cut 中淘汰 value 最低者，沒有才輪到 2 葉子，再來更小的。Value 是葉子 fanout 數的總和，每項上限 1000；fanout 為 1 的葉子超過 3 個時，改成 `5 −（fanout 為 1 的葉子數）`。2 葉子的 cut 不評估，但要留著往上合併成較大的 cut，所以淘汰順序排在 3–4 葉子之後。合併順序、預篩與 tie-break 以 CPU 參考版為準，以速度為優先，所有後端照同一份程式碼實作。fanout 數包含 PO 引用，重複的 PO 各算一次。 |
+| 子圖庫 | 每個 cut 帶 16-bit 真值表。3 葉子的 cut 在 index 3 補常數葉子成 4 個，真值表的高 8 位複製低 8 位，與第 4 個變數無關；更少葉子的 cut 不評估；常數葉子不計入 fanout 相關的判斷。ABC 只評估 4 葉子的 cut；這裡照 CULS-fast 也評估 3 葉子，是刻意的差異，和 ABC 對照 AND 數時要考慮進去。用 ABC 的 222 個 NPN 類別，用 65536 項的表直接查出類別、葉子排列與相位，執行期不做正規化。表和子圖由 C++ 產生器 `tools/gen_rwr_lib` 產生：連結固定 commit 的 ABC 原始碼，呼叫 `Extra_Truth4VarNPN`、`Rwr_ManLoadFromArray` 與 `Rwr_ManPreprocess`，輸出 `src/rwr_lib.inc` 並保留授權聲明。產生結果 commit 進 repo，一般建置不連結 ABC。子圖編號等於 ABC `vClasses[class]` 內的順序。 |
+| Gain | 從根往下做 dereference，停在 cut 葉子，得到 MFFC。MFFC 超過 48 個節點時跳過這個 cut。fanout 為 1 的葉子超過 2 個時也跳過，這是 ABC 的啟發式。子圖的每個節點先查快照的結構雜湊：命中 MFFC 外、且 ID 小於根的節點時算重用，不計成本；命中 MFFC 內的節點時算新節點，不再往上查；命中根本身時丟棄這個子圖。gain = MFFC 大小 − 新節點數，只收 gain > 0。同一個根取 gain 最大的候選；相同時依序取新根層數較低、cut slot 較小、子圖編號較小者。 |
+| 深度 | PI 與常數的層數為 0，AND 為 1 加上兩個 fanin 層數的較大者。反向層數照 ABC：PO 為 0，節點為 1 加上所有 fanout（含 PO）中最大的反向層數。以 `--max-depth` D 算 required level = D + 1 − 反向層數，所以直接被 PO 引用的節點上限是 D。新根層數用快照的葉子與重用節點層數計算，超過根的 required level 就拒絕。提交後重算全圖深度。若超過 D，這一輪只保留新根層數不高於原層數的替換，再重新提交；這組替換保證不會加深。 |
 | 選擇 | 候選依 gain 由大到小、再依根 ID 由小到大排成全序。own 是候選的 MFFC，prot 是 cut 葉子加上重用的舊節點。兩個候選在下列情況衝突：own 相交，或一方的 own 去掉它所有的根以後與另一方的 prot 相交。`rewrite` 的根是 cut 的根，`rewrite_pair` 的根是 window 的兩個輸出。選擇結果定義為按全序貪婪挑選，依序收下不和已收者衝突的候選。平行版本照 CULS-fast 的多輪 claim/win：每輪中，排在所有尚存衝突者之前的候選勝出，勝出者的衝突者出局。要一直跑到沒有尚存候選，不設輪數上限，也不提早停止，結果才會等於貪婪解。 |
 | 提交 | 每個勝出候選的根改接新子圖的輸出 literal，接著依「規範順序」整批重建。重用的節點 ID 都小於根，所以不會形成環。 |
 
 CULS-fast 為了顯存做的取捨不照搬，例如 MFFC 只追 8 個節點、依層寬切換 top-down cut 列舉、選擇輪數上限。這些都會讓結果隨 GPU 型號或設定改變。之後若要加入，必須讓 CPU 參考版跟著改，輸出才能維持一致。
 
+和原始碼的其他刻意差異：
+
+| 項目 | ABC | CULS-fast | 本專案 |
+| --- | --- | --- | --- |
+| 高 fanout 節點 | fanout > 1000 跳過 | 不跳過 | 不跳過 |
+| gain 相同 | 取先遇到的 cut 與子圖 | 先取新根層數較低者 | 同 CULS |
+| 重用舊節點 | 不在 MFFC 內 | 不在 MFFC 內且不是根 | 另外要求 ID 小於根 |
+| MFFC 上限 | 無 | 選擇時超過 48 就放棄整個候選 | 評估時超過 48 只跳過這個 cut |
+| cut 列舉順序 | 每節點最多 250 個 cut | `FindCut` 先淘汰再合併 | 意義同 CULS，順序以 CPU 參考版為準 |
+
 ## 第二階段：`rewrite_pair`
 
-Window 照搬 Riener 等人（ASP-DAC'22）的 Algorithm W：從 pivot 往上找 5 層內的 reconvergence，往 TFI 擴張到最多 6 個葉子，再把 fanin 全在 window 內的 fanout 收進來。被 window 外或 PO 引用的節點就是 window 的輸出，只保留恰好 2 個輸出的 window。Window 順序依 pivot ID。 [Boolean Rewriting Strikes Back](https://people.eecs.berkeley.edu/~alanmi/publications/2022/aspdac22_rwr.pdf)
+Window 照搬 Riener 等人（ASP-DAC'22）的 Algorithm W：從 pivot 的 fanin 往 TFI 方向找 5 層內的 reconvergence，往 TFI 擴張到最多 6 個葉子，再把 fanin 全在 window 內的 fanout 收進來。被 window 外或 PO 引用的節點就是 window 的輸出，只保留恰好 2 個輸出的 window。Window 順序依 pivot ID。 [Boolean Rewriting Strikes Back](https://people.eecs.berkeley.edu/~alanmi/publications/2022/aspdac22_rwr.pdf)
 
 已發表的多輸出聯合重合成（eSLIM、ABC `netexact`）都靠 SAT，不適合 GPU。這裡改用有界的列舉：
 
@@ -107,7 +121,13 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 例如兩個輸出分別是 `(a & b) | (a & c)` 和 `(d & b) | (d & c)`。以 `t = b | c` 為共用訊號，可用 `a & t` 和 `d & t` 同時實作兩個輸出。深度和 AND 收益以實際輸入 arrival level、結構共用及窗外引用計算。
 
-兩個階段的候選放在同一套總排序裡：gain 由大到小，再依根或 pivot 的 ID 由小到大，最後依候選編號。編號由輸入資料及列舉順序決定。全域結構去重用精確的 fanin literal 對。預估 gain 只用來篩選與排序，提交時依實際仍被引用和新建的節點重新計算。以整批重建產生下一版圖，量出多輪重建成本後再決定要不要做增量更新。
+兩個階段的候選放在同一套總排序裡：gain 由大到小，再依根或 pivot 的 ID 由小到大，最後依候選編號。編號由輸入資料及列舉順序決定。全域結構去重用精確的 fanin literal 對。
+
+選擇只用評估時的 gain。提交後的實際節點減少量只用於統計，不改變已選出的替換。在衝突規則下，實際減少量不小於勝出者預估 gain 的總和，差額來自新節點共用、與既有節點合併及連帶消失的節點，各輪分別記錄。CPU 參考版在除錯模式檢查這個不等式，違反時回報錯誤。
+
+以整批重建產生下一版圖。結構雜湊是重建的主要成本，所以只對改動過的節點查雜湊：替換的新節點，以及 fanin 對應已改變的節點。查詢對象是本輪新節點的小表，以及評估時已建好的快照雜湊表；命中快照表時要確認該節點本身未改動。改動過的節點與鍵值較晚、未改動的舊節點結構相同時，把舊節點標成併入，掃到它時改指過去；它的 fanout 因此 fanin 對應改變，同樣算改動過，在掃描中逐層傳遞。結果必須和完整重新雜湊逐位元相同；首版先做完整重新雜湊，增量版以它為對照。
+
+第二階段開工前還要補齊：window 擴張的完整規則與參數、t 在 literal 順序中的位置、候選是否查結構雜湊、雙根候選排序用的 ID、與 `rewrite` 候選同分時的順序、相鄰指令的分組規則，以及非凸 window 下的無環保證。
 
 ## 正確性與安全
 
@@ -115,10 +135,11 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 | --- | --- |
 | 匯入 | Literal 與 ID 可表示、索引合法、圖無環，且讀取保留全部有序輸出。用寬整數檢查計數和配置乘法，錯誤輸入或超過資源上限時回傳錯誤。 |
 | 候選 | 核對快照版本及邊界的完整性，對全部邊界輸出的所有輸入組合驗相等。替換資料的索引、拓撲及長度都要驗證。 |
-| 套用 | 每個候選整筆接受或拒絕。排除跨候選讀寫衝突，再驗證合併後的拓撲與深度。引用計數包含所有 PO，活節點只能在確認無引用後回收。新圖通過檢查才發布，配置或 GPU 失敗保留上一版。 |
-| 回歸 | 測空 AND 圖、常數與反相、重複 PO、共享節點、過期候選、彼此衝突及深度超限。加小型隨機 DAG 比對全真值表，匯入匯出和各後端的測例由 ABC CEC 驗證。CEC 逾時或未判定不能算通過。 |
+| 套用 | 每個候選整筆接受或拒絕。排除跨候選讀寫衝突，再驗證合併後的拓撲與深度。引用計數包含所有 PO，活節點只能在確認無引用後回收。新圖通過檢查才發布，配置或 GPU 失敗保留上一版。拓撲檢查失敗時整條指令失敗，圖保留上一版。 |
+| 回歸 | 測空 AND 圖、常數與反相、重複 PO、共享節點、過期候選、彼此衝突及深度超限。加小型隨機 DAG 比對全真值表，匯入匯出和各後端的測例由 ABC CEC 驗證。CEC 逾時或未判定不能算通過。規範化要測 `canon(canon(G)) == canon(G)` 與匯入後匯出的位元組穩定，增量雜湊要和完整重新雜湊逐位元相同。深度退回用專門建構、會讓單一快照判斷超過 D 的 fixture 測試。 |
+| 子圖庫 | 65536 個真值表的類別、排列與相位都和 ABC 執行期算出的一致；每個子圖算出的真值表等於所屬類別的代表函數。 |
 
-每個新演算法先加一個最小重現 fixture，再以短迭代合入。原型開始後，每個 PR 的快速檢查跑 CPU 單核與多核的核心測試、AIGER roundtrip 和小圖 CEC。改到 GPU 時，用下節「目前可重現的 CUDA 建置」編譯並執行最小 host/device 測例，再比對同一批 fixtures 的 GPU 結果，並對變更的執行路徑做記憶體檢查。改到工具鏈時，再用候選組合執行同一套驗證，通過後才更新固定版本。對照測試直接保存失敗的 AIG、參數和種子，讓修正可以用小案例重跑。跨電路的效能 sweep 留給會影響執行行為的變更。單核、多核和 GPU 的輸出差異應能定位到某一輪、某個 window 和候選。
+每個新演算法先加一個最小重現 fixture，再以短迭代合入。原型開始後，每個 PR 的快速檢查跑 CPU 單核與多核的核心測試、AIGER roundtrip 和小圖 CEC。改到 GPU 時，用下節的 CUDA 建置編譯並執行最小 host/device 測例，再比對同一批 fixtures 的 GPU 結果，並對變更的執行路徑做記憶體檢查。改到工具鏈時，再用候選組合執行同一套驗證，通過後才更新固定版本。對照測試直接保存失敗的 AIG、參數和種子，讓修正可以用小案例重跑。跨電路的效能 sweep 留給會影響執行行為的變更。單核、多核和 GPU 的輸出差異應能定位到某一輪、某個 window 和候選。
 
 ## Linux 工具鏈
 
@@ -126,17 +147,16 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 建置用 CMake，測試用 CTest。每個測試是一支小型 C++ 執行檔，失敗時回傳非零值，不引入測試框架。多核用 GCC 內建的 OpenMP。CLI11 以 FetchContent 固定在 v2.7.2 的 tag 與雜湊。CEC 測試呼叫外部 `abc` 執行檔，路徑由 CMake 變數 `ABC_EXECUTABLE` 指定，版本固定在第一次接入時記錄的 commit。找不到 ABC 時 CEC 測試算失敗，不算略過。
 
-開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。CPU 程式和 CUDA host code 用 GCC，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。CPU 和 GPU 共用同一份候選評估原始碼，kernel 介面使用定寬索引、長度及可直接搬運的資料。
+開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。所有 C++ 程式與 CUDA host code 都用 GCC 16.2，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。CPU 和 GPU 共用同一份候選評估原始碼，kernel 介面使用定寬索引、長度及可直接搬運的資料。
 
 - **CPU-only 建置**固定採用 **GCC 16.2** 和 C++23。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/)
-- **目前可重現的 CUDA 建置**採用 GCC 15.2 + CUDA Toolkit 13.3.1。valkyrie 上的 Ubuntu 26.04.1、`nvcc` 13.3.73、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試。編譯旗標為 `--std=c++23 -ccbin /usr/bin/g++-15 -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`，共用函式在 CPU 和 GPU 的結果一致。CUDA 13.3 支援 C++23，該版的 host compiler 支援到 GCC 15.x。 [CUDA 13.3 Release Notes](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-toolkit-release-notes/index.html) · [CUDA 13.3 Linux host compiler 支援表](https://docs.nvidia.com/cuda/archive/13.3.0/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
-- **CUDA 升級目標**為 GCC 16.2 + CUDA Toolkit 13.5。先在目標 server 跑通同一個 host/device 測例，再固定通過的 GCC、Toolkit、driver 與 GPU 架構。 [NVIDIA CUDA 功能版本紀錄](https://docs.nvidia.com/cuda/cuda-features-archive/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
+- **CUDA 建置**採用 GCC 16.2 + CUDA Toolkit 13.5。athena 上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在 CPU 和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 
 效能比較先核對候選與輸出一致。分開量 kernel 的裝置執行時間和包含 host 工作的端到端時間，並記錄 GCC、CUDA Toolkit、driver 和 GPU 架構。各輪也記錄候選數及成功提交數，用來調整融合排程與資料搬運。
 
 ## 實作順序與效能門檻
 
-1. **打通單核 `rewrite`。** 完成 AIGER 匯入匯出、規範順序與第一階段的 `rewrite`。用 CEC 驗等價，在 EPFL 小圖上和 ABC `rewrite` 對照 AND 數與深度，並測到會正確拒絕破壞共享節點或深度的候選。
+1. **打通單核 `rewrite`。** 完成子圖庫產生器、AIGER 匯入匯出、規範順序與第一階段的 `rewrite`，改寫指令直接執行。用 CEC 驗等價，在 EPFL 小圖上和 ABC 的 `strash; rewrite` 對照 AND 數與深度並記錄差距，不設通過門檻；並測到會正確拒絕破壞共享節點或深度的候選。
 2. **平行化 `rewrite`。** 單核、多核與 GPU 的輸出必須逐位元相同。用同一份計畫比較拆分及融合 kernel 的候選、選擇結果和規範化輸出，並對照 CULS-fast `rw`。量 cut 列舉、資料傳輸、kernel 時間與 launch 次數、暫存流量、套用時間與峰值顯存，包含冷啟動和暖跑。
 3. **加入 `rewrite_pair`。** 先做單核，再接上同一套平行選擇與提交。測到確實有跨輸出的新共用。驗證相鄰的 `rewrite` 與 `rewrite_pair` 自動進入同一輪，中間有 `stats` 時則各自執行。
 4. **分別量演算法和後端。** 在同一批 windows 上比較逐輸出搜尋與聯合搜尋。再用同機、相同輸入、相同深度上限和牆鐘預算對照 CULS-fast 與 ABC。報告驗證後省下的 AND 數、最終深度、牆鐘時間、峰值顯存及可用 window 比例。小圖可用 CPU，GPU 要在有足夠工作量的圖上展現可重複的端到端收益。大圖同時挑寬圖與窄深圖，以免把圖的大小當成可平行度。 [EPFL benchmarks](https://github.com/lsils/benchmarks)
