@@ -1,0 +1,9 @@
+aig 7 3 0 2 4
+14
+13
+i0 b
+i1 a
+o0 f
+o1 g
+c
+non-topological
