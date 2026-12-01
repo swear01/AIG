@@ -1,7 +1,6 @@
 // Checks the C++23 library features and OpenMP the project relies on.
 #include <cstdio>
 #include <expected>
-#include <numeric>
 #include <omp.h>
 #include <print>
 #include <ranges>
@@ -28,6 +27,10 @@ int main() {
     std::println(stderr, "ranges mismatch");
     ++failures;
   }
+#ifndef _OPENMP
+  std::println(stderr, "OpenMP is not enabled for this translation unit");
+  ++failures;
+#endif
   long sum = 0;
 #pragma omp parallel for reduction(+ : sum)
   for (int i = 1; i <= 1000; ++i) sum += i;

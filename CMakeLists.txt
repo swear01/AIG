@@ -5,10 +5,9 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/AigSelectCompiler.cmake)
 project(AIG VERSION 0.1.0 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
+include(CTest)
 include(AigToolchain)
 include(AigDependencies)
-
-include(CTest)
 
 # Module directories are owned by different work streams; each is added only
 # once it exists so modules can land independently.

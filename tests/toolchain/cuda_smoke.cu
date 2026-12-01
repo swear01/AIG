@@ -29,7 +29,7 @@ std::expected<void, const char*> check(cudaError_t e) {
 }  // namespace aig
 
 int main() {
-  constexpr std::uint32_t n = 1024;
+  constexpr std::uint32_t n = 1024 + 37;  // not a multiple of the block size
   std::vector<std::uint32_t> in(n), out(n);
   for (std::uint32_t i = 0; i < n; ++i) in[i] = i * 2654435761U;
   std::uint32_t *d_in = nullptr, *d_out = nullptr;
@@ -47,8 +47,9 @@ int main() {
                   return aig::check(cudaMemcpy(out.data(), d_out, n * sizeof(std::uint32_t),
                                                cudaMemcpyDeviceToHost));
                 });
-  cudaFree(d_in);
-  cudaFree(d_out);
+  auto freed_in = aig::check(cudaFree(d_in));
+  auto freed_out = aig::check(cudaFree(d_out));
+  if (ok) ok = freed_in.and_then([&] { return freed_out; });
   if (!ok) {
     std::println(stderr, "CUDA error: {}", ok.error());
     return 1;
