@@ -7,3 +7,13 @@
 專案以 Linux 為開發、測試與部署平台，使用 C++23、GCC 和 `nvcc`。
 
 [架構與開發規則](docs/architecture.md)定義資料表示、改寫語意、工具鏈和驗收方式。目前處於設計階段。
+
+## 建置
+
+```sh
+cmake -S . -B build -G Ninja          # 自動在 PATH 找 g++-16；需 GCC 16.2
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+選項：`-DAIG_ENABLE_CUDA=ON`（nvcc 13.5，不在 PATH 時設 `CUDACXX`）、`-DABC_EXECUTABLE=<abc>`、`-DAIG_ENABLE_CEC_TESTS=OFF`（只給沒有 ABC 的 CI 用）。

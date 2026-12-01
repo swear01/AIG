@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu:
+    name: CPU build and tests (GCC 16.2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Ubuntu runners do not ship GCC 16; conda-forge provides the same
+      # GCC 16.2 build that the athena workstation uses.
+      - uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: aig
+          create-args: >-
+            -c conda-forge
+            gxx_linux-64=16.2
+            cmake>=3.28
+            ninja
+          cache-environment: true
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER="$CONDA_PREFIX/bin/x86_64-conda-linux-gnu-g++" \
+            -DAIG_ENABLE_CEC_TESTS=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --parallel 4
+
+      - name: Note skipped CEC
+        if: always()
+        run: |
+          echo "::warning::CI 未跑 CEC：runner 上沒有 ABC，AIG_ENABLE_CEC_TESTS=OFF。CEC 測試只在本機（athena）執行。"
+          echo "### CI 未跑 CEC" >> "$GITHUB_STEP_SUMMARY"
+          echo "runner 上沒有 ABC，以 \`-DAIG_ENABLE_CEC_TESTS=OFF\` 關閉；CEC 測試需在 athena 本機跑。" >> "$GITHUB_STEP_SUMMARY"
