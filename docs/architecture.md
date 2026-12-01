@@ -25,7 +25,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 每條改寫指令恰好執行一輪：在一份快照上評估、選擇、提交一次，不在指令內反覆到收斂。要多輪就多下幾次指令。
 
-每條指令結束時在 stdout 輸出恰好一行結束標記：成功為 `ok`，失敗為 `error: <訊息>`，指令本身的輸出都在標記之前。`stats` 先輸出一行 `ands=<N> depth=<N> pis=<N> pos=<N>`。只有 stdin 是終端機時才在 stderr 印提示字元，管線讀取端只要讀到結束標記就知道指令完成。尚未載入圖時，`read` 以外的指令都回報錯誤。
+每條指令結束時在 stdout 輸出恰好一行結束標記：成功為 `ok`，失敗為 `error: <訊息>`，指令本身的輸出都在標記之前，印出標記後立即 flush stdout。`stats` 先輸出一行 `ands=<N> depth=<N> pis=<N> pos=<N>`。只有 stdin 是終端機時才在 stderr 印提示字元，管線讀取端只要讀到結束標記就知道指令完成。尚未載入圖時，`read` 以外的指令都回報錯誤。
 
 `--max-depth` 是全圖的邏輯層數上限，可指定整數層數。未指定時取 `max(最近一次 read 的深度, 目前深度)`，兩者都以規範化後的圖計算，所以放寬過一次之後，不帶參數的指令仍可執行。指定值只對該條指令有效，不會延續到後續指令；要持續放寬就每條都指定。指定值在執行時與當下快照比較，小於目前深度時回報錯誤。`rewrite` 的候選數由 cut 與子圖庫限定，不另設預算。`--max-candidates` 只用於 `rewrite_pair`，限制該指令評估的候選總數：按 window 順序依次分配，每個 window 取 `min(自身候選數, 剩餘額度)`，用完即停，後面的 window 不評估。CPU、拆分 GPU 和融合 GPU 共用同一份分配。實驗用同一份輸入 AIG 和相同深度上限分別跑兩種改寫，`rewrite_pair` 另記錄所用的候選預算，輸出由外部 ABC CEC 驗等價。
 
@@ -87,7 +87,7 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 | 步驟 | 規則 |
 | --- | --- |
 | Cut | 逐層由下往上列舉，同一層的節點互不相依，可以平行。演算法意義與 CULS-fast 相同，不要求和 CULS 的 cut 集合逐位元一致：每個節點最多 8 個 cut，每個 cut 最多 4 個葉子，葉子依 ID 遞增排列，永遠保留 trivial cut。合併 fanin0 與 fanin1 的 cut 對，葉子超過 4 個的丟掉，做 support 最小化與支配過濾。存滿時照 CULS-fast `FindCut` 的優先序淘汰：先在 3–4 葉子的 cut 中淘汰 value 最低者，沒有才輪到 2 葉子，再來更小的。Value 是葉子 fanout 數的總和，每項上限 1000；fanout 為 1 的葉子超過 3 個時，改成 `5 −（fanout 為 1 的葉子數）`。2 葉子的 cut 不評估，但要留著往上合併成較大的 cut，所以淘汰順序排在 3–4 葉子之後。合併順序、預篩與 tie-break 以 CPU 參考版為準，以速度為優先，所有後端照同一份程式碼實作。fanout 數包含 PO 引用，重複的 PO 各算一次。 |
-| 子圖庫 | 每個 cut 帶 16-bit 真值表。3 葉子的 cut 在 index 3 補常數葉子成 4 個，更少葉子的 cut 不評估；常數葉子不計入 fanout 相關的判斷。ABC 只評估 4 葉子的 cut；這裡照 CULS-fast 也評估 3 葉子，是刻意的差異，和 ABC 對照 AND 數時要考慮進去。用 ABC 的 222 個 NPN 類別，用 65536 項的表直接查出類別、葉子排列與相位，執行期不做正規化。表和子圖由 C++ 產生器 `tools/gen_rwr_lib` 產生：連結固定 commit 的 ABC 原始碼，呼叫 `Extra_Truth4VarNPN`、`Rwr_ManLoadFromArray` 與 `Rwr_ManPreprocess`，輸出 `src/rwr_lib.inc` 並保留授權聲明。產生結果 commit 進 repo，一般建置不連結 ABC。子圖編號等於 ABC `vClasses[class]` 內的順序。 |
+| 子圖庫 | 每個 cut 帶 16-bit 真值表。3 葉子的 cut 在 index 3 補常數葉子成 4 個，真值表的高 8 位複製低 8 位，與第 4 個變數無關；更少葉子的 cut 不評估；常數葉子不計入 fanout 相關的判斷。ABC 只評估 4 葉子的 cut；這裡照 CULS-fast 也評估 3 葉子，是刻意的差異，和 ABC 對照 AND 數時要考慮進去。用 ABC 的 222 個 NPN 類別，用 65536 項的表直接查出類別、葉子排列與相位，執行期不做正規化。表和子圖由 C++ 產生器 `tools/gen_rwr_lib` 產生：連結固定 commit 的 ABC 原始碼，呼叫 `Extra_Truth4VarNPN`、`Rwr_ManLoadFromArray` 與 `Rwr_ManPreprocess`，輸出 `src/rwr_lib.inc` 並保留授權聲明。產生結果 commit 進 repo，一般建置不連結 ABC。子圖編號等於 ABC `vClasses[class]` 內的順序。 |
 | Gain | 從根往下做 dereference，停在 cut 葉子，得到 MFFC。MFFC 超過 48 個節點時跳過這個 cut。fanout 為 1 的葉子超過 2 個時也跳過，這是 ABC 的啟發式。子圖的每個節點先查快照的結構雜湊：命中 MFFC 外、且 ID 小於根的節點時算重用，不計成本；命中 MFFC 內的節點時算新節點，不再往上查；命中根本身時丟棄這個子圖。gain = MFFC 大小 − 新節點數，只收 gain > 0。同一個根取 gain 最大的候選；相同時依序取新根層數較低、cut slot 較小、子圖編號較小者。 |
 | 深度 | PI 與常數的層數為 0，AND 為 1 加上兩個 fanin 層數的較大者。反向層數照 ABC：PO 為 0，節點為 1 加上所有 fanout（含 PO）中最大的反向層數。以 `--max-depth` D 算 required level = D + 1 − 反向層數，所以直接被 PO 引用的節點上限是 D。新根層數用快照的葉子與重用節點層數計算，超過根的 required level 就拒絕。提交後重算全圖深度。若超過 D，這一輪只保留新根層數不高於原層數的替換，再重新提交；這組替換保證不會加深。 |
 | 選擇 | 候選依 gain 由大到小、再依根 ID 由小到大排成全序。own 是候選的 MFFC，prot 是 cut 葉子加上重用的舊節點。兩個候選在下列情況衝突：own 相交，或一方的 own 去掉它所有的根以後與另一方的 prot 相交。`rewrite` 的根是 cut 的根，`rewrite_pair` 的根是 window 的兩個輸出。選擇結果定義為按全序貪婪挑選，依序收下不和已收者衝突的候選。平行版本照 CULS-fast 的多輪 claim/win：每輪中，排在所有尚存衝突者之前的候選勝出，勝出者的衝突者出局。要一直跑到沒有尚存候選，不設輪數上限，也不提早停止，結果才會等於貪婪解。 |
