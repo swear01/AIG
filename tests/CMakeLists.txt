@@ -12,3 +12,16 @@ if(AIG_ENABLE_CUDA)
   aig_add_test(cuda_smoke toolchain/cuda_smoke.cu)
   set_target_properties(cuda_smoke PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 endif()
+
+if(TARGET aig_cli)
+  aig_add_test(command_loop_test cli/command_loop_test.cpp)
+  target_link_libraries(command_loop_test PRIVATE aig_cli)
+endif()
+
+if(TARGET aig)
+  # aig_test_process is defined in tests/cec.
+  aig_add_test(aig_binary_test cli/aig_binary_test.cpp)
+  target_compile_definitions(aig_binary_test PRIVATE AIG_EXECUTABLE="$<TARGET_FILE:aig>")
+  target_link_libraries(aig_binary_test PRIVATE aig_test_process)
+  set_tests_properties(aig_binary_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endif()
