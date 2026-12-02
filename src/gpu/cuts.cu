@@ -315,6 +315,27 @@ __global__ void enumerate_tiles(AigView g, const std::uint32_t* fanout, CutArray
                               EnumerateReady{g, fanout, cuts});
 }
 
+// A warp owns a consecutive batch in topological order. Older dependencies
+// already belong to running warps, and every pending lane can try again.
+__global__ void enumerate_seeded_tiles(AigView graph, const std::uint32_t* fanout,
+                                        CutArrays cuts, unsigned* next_tile) {
+  constexpr unsigned kLanes = 32;
+  constexpr unsigned kMask = 0xffffffffu;
+  const unsigned lane = threadIdx.x % kLanes;
+  const auto ands = graph.node_count - graph.first_and;
+  const EnumerateReady step{graph, fanout, cuts};
+  for (;;) {
+    unsigned first = lane == 0 ? atomicAdd(next_tile, kLanes) : 0;
+    first = __shfl_sync(kMask, first, 0);
+    if (first >= ands) return;
+    const auto offset = first + lane;
+    const auto node = graph.first_and + offset;
+    bool pending = offset < ands && !cuts.count[node];
+    while (__any_sync(kMask, pending)) {
+      if (pending) pending = !step(node);
+    }
+  }
+}
 }  // namespace
 
 bool DeviceAig::prefer_host_cuts() const {
@@ -344,14 +365,16 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
   init_cuts<<<blocks(graph.first_and), kBlockSize, 0, stream>>>(cuts, graph.first_and);
   if (auto status = detail::check(cudaGetLastError(), "init_cuts"); !status) return status;
   const auto& begin = g.level_begin_;
+  // Keep launch batching for layers too narrow to put many warps on separate blocks.
+  constexpr std::uint32_t kMinWarpWidth = 16;
   for (std::uint32_t first = 0; first + 1 < begin.size();) {
     const auto count = begin[first + 1] - begin[first];
     auto end = first + 1;
-    if (count <= kBlockSize) {
+    if (count < kMinWarpWidth) {
       while (end + 1 < begin.size() && end - first < detail::kMaxNarrowLevels &&
-             begin[end + 1] - begin[end] <= kBlockSize) ++end;
+             begin[end + 1] - begin[end] < kMinWarpWidth) ++end;
     }
-    if (count >= 1024) {
+    if (count >= kMinWarpWidth) {
       constexpr auto nodes_per_block = kBlockSize / kCutLanes;
       enumerate_wide<<<(count + nodes_per_block - 1) / nodes_per_block, kBlockSize, 0, stream>>>(
           graph, a.view().fanout, cuts, g.and_by_level_ + begin[first], count);
@@ -371,7 +394,7 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
 }
 
 Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, bool seeded_bottom_up) {
   const auto graph = g.view();
   const std::size_t n = graph.node_count;
   if (!n || !a.view().node_count || a.revision_ != g.revision_) {
@@ -390,7 +413,17 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
   if (auto status = detail::check(cudaGetLastError(), "init_resident_cuts"); !status) return status;
   if (const auto ands = graph.node_count - graph.first_and; ands) {
     if (g.depth() >= 1024) {
-      enumerate_top_down<<<blocks(ands), kBlockSize, 0, stream>>>(graph, a.view().fanout, cuts);
+      if (seeded_bottom_up) {
+        enumerate_top_down<4><<<blocks(ands), kBlockSize, 0, stream>>>(
+            graph, a.view().fanout, cuts, a.view().level);
+        if (auto status = detail::check(cudaGetLastError(), "seed resident cuts"); !status)
+          return status;
+        enumerate_seeded_tiles<<<detail::tile_blocks(ands), kBlockSize, 0, stream>>>(
+            graph, a.view().fanout, cuts, next_tile);
+      } else {
+        enumerate_top_down<1><<<blocks(ands), kBlockSize, 0, stream>>>(
+            graph, a.view().fanout, cuts, a.view().level);
+      }
     } else {
       enumerate_tiles<<<detail::tile_blocks(ands), kBlockSize, 0, stream>>>(
           graph, a.view().fanout, cuts, next_tile);

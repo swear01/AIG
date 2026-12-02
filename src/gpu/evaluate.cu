@@ -59,6 +59,14 @@ __global__ void build_hash(AigView g, HashView hash) {
 constexpr std::size_t kPermOffset = rwr::kNumTruths;
 constexpr std::size_t kClassOffset = kPermOffset + rwr::kNumPerms;
 constexpr std::size_t kGraphOffset = kClassOffset + rwr::kNumClasses + 1;
+constexpr std::uint32_t kXorClass = 180;  // 0x0ff0, canonical inputs 2 and 3.
+constexpr std::uint8_t kXorA = 2 * (rwr::kSubgraphFirstInput + 2);
+constexpr std::uint8_t kXorB = 2 * (rwr::kSubgraphFirstInput + 3);
+constexpr std::uint8_t kXorAnd = 2 * rwr::kSubgraphFirstNode;
+// This equivalent XOR form can reuse a&b or !a&!b already present in the AIG.
+constexpr rwr::SubgraphNode kXorNodes[] = {
+    {kXorA, kXorB}, {kXorA ^ 1u, kXorB ^ 1u}, {kXorAnd ^ 1u, (kXorAnd + 2u) ^ 1u}};
+constexpr rwr::Subgraph kXorVariant{kXorNodes, kXorAnd + 4u};
 
 struct LibraryView {
   const std::uint32_t* table;
@@ -77,7 +85,9 @@ Status upload_library(detail::WordBuffer& buffer, std::uint32_t& graph_count, cu
   }
   for (std::uint32_t cls = 0; cls < rwr::kNumClasses; ++cls) {
     table[kClassOffset + cls] = table.size() - kGraphOffset;
-    for (const auto& graph : rwr::class_subgraphs(static_cast<std::uint8_t>(cls))) {
+    const auto graphs = rwr::class_subgraphs(static_cast<std::uint8_t>(cls));
+    for (std::size_t i = 0; i < graphs.size() + (cls == kXorClass); ++i) {
+      const auto graph = i < graphs.size() ? graphs[i] : kXorVariant;
       if (edges.size() > 0xffffu) return std::unexpected("GPU subgraph table offset exceeds 16 bits");
       table.push_back(static_cast<std::uint32_t>(edges.size()) |
                       (static_cast<std::uint32_t>(graph.nodes.size()) << 16) |
@@ -244,7 +254,7 @@ __device__ Trial instantiate(AigView g, AnalysisView a, HashView hash, LibraryVi
 
 __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                LibraryView lib, std::uint32_t max_depth, std::int32_t min_gain,
-                               std::uint32_t* count, Match* matches) {
+                               bool try_xor_variant, std::uint32_t* count, Match* matches) {
   const auto i = detail::thread_index();
   if (i >= g.node_count - g.first_and || *a.depth > max_depth) return;
   const auto root = g.first_and + i;
@@ -257,7 +267,8 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
     const auto cut = load_cut(cuts, lib, root, slot);
     if (cut.size == 1 && cut.leaves[0] == root) continue;
     const auto cls = cut.info & 0xffu;
-    const auto subs = lib.table[kClassOffset + cls + 1] - lib.table[kClassOffset + cls];
+    const auto subs = lib.table[kClassOffset + cls + 1] - lib.table[kClassOffset + cls] -
+                      (!try_xor_variant && cls == kXorClass);
     if (cut.size >= 2 && subs == 0) continue;
     if ((cut.size == 0 && cut.truth != 0 && cut.truth != 0xffffu) ||
         (cut.size == 1 && cut.truth != 0xaaaau && cut.truth != 0x5555u)) continue;
@@ -486,7 +497,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   build_hash<<<blocks(n), kBlockSize, 0, stream>>>(g, hash);
   if (auto status = detail::check(cudaGetLastError(), "build_hash"); !status) return status;
   evaluate_roots<<<blocks(n), kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(), hash, lib,
-      max_depth, allow_zero_gain ? 0 : 1, count, matches);
+      max_depth, allow_zero_gain ? 0 : 1, detail::narrow_deep(g, graph.depth()), count, matches);
   if (auto status = detail::check(cudaGetLastError(), "evaluate_roots"); !status) return status;
 
   // Resident scratch is sized for one match per AND so the GPU can keep running.

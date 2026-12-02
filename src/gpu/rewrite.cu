@@ -161,8 +161,14 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     if (previous.ands >= 8192 && previous.depth < 1024) {
       if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
       if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
-    } else if (auto status = enumerate_resident(graph, analysis_, cuts_); !status) {
-      return backend_error(status);
+    } else {
+      // Small deep graphs can afford dependent merges to expose more
+      // opportunities in subsequent zero-gain rounds.
+      constexpr std::uint32_t kMaxSeededAnds = 65536;
+      const bool seeded = allow_zero_gain && previous.ands < kMaxSeededAnds &&
+                          detail::narrow_deep(graph.view(), previous.depth);
+      if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeded); !status)
+        return backend_error(status);
     }
     if (profile) {
       if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU cuts"); !status)
