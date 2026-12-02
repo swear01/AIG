@@ -18,11 +18,12 @@ std::uint32_t available_cpus() {
   if (sched_getaffinity(0, sizeof(set), &set) == 0) {
     return static_cast<std::uint32_t>(CPU_COUNT(&set));
   }
-  return std::max(1u, std::thread::hardware_concurrency());
+  return std::thread::hardware_concurrency();
 }
 }  // namespace
 
-CpuExecutor::CpuExecutor(std::uint32_t threads) : threads_(threads == 0 ? available_cpus() : threads) {}
+CpuExecutor::CpuExecutor(std::uint32_t threads)
+    : threads_(std::max(1u, threads == 0 ? available_cpus() : threads)) {}
 
 CpuExecutor::~CpuExecutor() {
   for (auto& worker : workers_) {

@@ -77,6 +77,7 @@ std::uint32_t build_layers(const Aig& g, const Analysis& a, CpuLayers& layers) {
 }
 
 void raise_reverse(std::uint32_t& dst, std::uint32_t value) {
+  static_assert(std::atomic_ref<std::uint32_t>::required_alignment <= alignof(std::uint32_t));
   const std::atomic_ref ref(dst);
   auto prev = ref.load(std::memory_order_relaxed);
   while (prev < value && !ref.compare_exchange_weak(prev, value, std::memory_order_relaxed)) {}

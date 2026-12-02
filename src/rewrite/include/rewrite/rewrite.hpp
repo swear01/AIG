@@ -27,7 +27,8 @@ struct RewriteStats {
 // Reusable buffers across rounds.
 class RewriteEngine {
  public:
-  RewriteEngine() = default;
+  // Library callers opt in to parallelism. Zero selects the available CPUs.
+  RewriteEngine() : cpu_(1) {}
   explicit RewriteEngine(std::uint32_t threads) : cpu_(threads) {}
   // `g` must be canonical (as produced by read_aiger or a previous round).
   // `max_depth` is the global bound D; D >= depth(g) is required.
