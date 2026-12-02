@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -38,6 +39,7 @@ struct NpnInfo {
 // table. Their perm and phase are still correct for the representative.
 NpnInfo npn_lookup(std::uint16_t truth) noexcept;
 
+// Preconditions: perm < kNumPerms, cls < kNumClasses (values from npn_lookup).
 // ABC Extra_Permutations(4) entry: canonical input i reads cut leaf perm[i].
 const std::array<std::uint8_t, 4>& permutation(std::uint8_t perm) noexcept;
 
@@ -94,8 +96,10 @@ std::uint32_t instantiate(const Subgraph& g, std::uint8_t phase,
   map[kSubgraphConstIndex] = 0;
   for (int i = 0; i < 4; ++i) map[kSubgraphFirstInput + i] = inputs[i];
   auto lit = [&](std::uint8_t l) -> std::uint32_t {
+    assert((l >> 1) < map.size());
     return map[l >> 1] ^ (l & 1u);
   };
+  assert(g.nodes.size() <= kMaxSubgraphNodes);
   std::size_t idx = kSubgraphFirstNode;
   for (const SubgraphNode& n : g.nodes) map[idx++] = make_and(lit(n.lit0), lit(n.lit1));
   return lit(g.root) ^ ((phase >> 4) & 1u);
@@ -108,7 +112,10 @@ std::uint32_t instantiate_for_truth(std::uint16_t truth, std::size_t index,
                                     const std::array<std::uint32_t, 4>& leaves,
                                     MakeAnd&& make_and) {
   const NpnInfo info = npn_lookup(truth);
-  const Subgraph& g = class_subgraphs(info.cls)[index];
+  const auto graphs = class_subgraphs(info.cls);
+  // Class 0 (constants and the 221 stale entries) has no subgraphs.
+  assert(index < graphs.size());
+  const Subgraph& g = graphs[index];
   return instantiate(g, info.phase,
                      canonical_inputs(permutation(info.perm), info.phase, leaves),
                      make_and);

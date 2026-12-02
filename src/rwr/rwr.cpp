@@ -1,5 +1,6 @@
 #include "rwr/rwr.hpp"
 
+#include <cassert>
 #include <cstddef>
 
 namespace aig::rwr {
@@ -38,22 +39,29 @@ NpnInfo npn_lookup(std::uint16_t truth) noexcept {
 }
 
 const std::array<std::uint8_t, 4>& permutation(std::uint8_t perm) noexcept {
+  assert(perm < kNumPerms);
   return detail::kPerms4[perm];
 }
 
-std::uint16_t class_truth(std::uint8_t cls) noexcept { return detail::kClassTruth[cls]; }
+std::uint16_t class_truth(std::uint8_t cls) noexcept {
+  assert(cls < kNumClasses);
+  return detail::kClassTruth[cls];
+}
 
 std::span<const Subgraph> class_subgraphs(std::uint8_t cls) noexcept {
+  if (cls >= kNumClasses) return {};
   const std::size_t b = detail::kClassFirst[cls];
   const std::size_t e = detail::kClassFirst[cls + 1];
   return std::span<const Subgraph>(detail::kSubgraphs.data() + b, e - b);
 }
 
 std::uint16_t subgraph_truth(const Subgraph& g) noexcept {
+  assert(g.nodes.size() <= kMaxSubgraphNodes);
   std::array<std::uint16_t, kSubgraphFirstNode + kMaxSubgraphNodes> val{};
   val[kSubgraphConstIndex] = 0;
   for (int i = 0; i < 4; ++i) val[kSubgraphFirstInput + i] = kVarTruth[i];
   auto lit = [&](std::uint8_t l) -> std::uint16_t {
+    assert((l >> 1) < val.size());
     const std::uint16_t v = val[l >> 1];
     return (l & 1u) ? static_cast<std::uint16_t>(~v) : v;
   };

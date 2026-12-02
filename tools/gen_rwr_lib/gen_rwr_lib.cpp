@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
   o << "inline constexpr std::uint16_t kClassTruth[222] = {";
   for (int c = 0; c < 222; ++c) {
     if (c % 10 == 0) o << "\n   ";
-    std::snprintf(buf, sizeof buf, " 0x%04X,", lib.class_truth[c]);
+    std::snprintf(buf, sizeof buf, " 0x%04X,", static_cast<unsigned>(lib.class_truth[c]));
     o << buf;
   }
   o << "\n};\n\n";

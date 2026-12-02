@@ -112,12 +112,13 @@ void check_structure() {
 void check_all_truths() {
   std::size_t instantiated = 0, stale = 0;
   for (int t = 0; t < aig::rwr::kNumTruths; ++t) {
+    const int failures_before = g_failures;
     const auto truth = static_cast<std::uint16_t>(t);
     const NpnInfo info = aig::rwr::npn_lookup(truth);
     CHECK(info.cls < aig::rwr::kNumClasses && info.perm < aig::rwr::kNumPerms &&
               info.phase < 32,
           "0x%04X: entry out of range", t);
-    if (g_failures) continue;
+    if (g_failures != failures_before) continue;
     const auto& perm = aig::rwr::permutation(info.perm);
     if (info.cls == 0 && truth != 0x0000 && truth != 0xFFFF) {
       // ABC quirk (see aig::rwr::npn_lookup): the complement of a class
