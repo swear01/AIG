@@ -1,0 +1,32 @@
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include "gpu/analysis.hpp"
+
+namespace aig::gpu::detail {
+
+inline Status check(cudaError_t status, const char* operation) {
+  if (status == cudaSuccess) return {};
+  return std::unexpected(std::string(operation) + ": " + cudaGetErrorString(status));
+}
+
+inline Status copy_and_wait(void* to, const void* from, std::size_t bytes,
+                            cudaMemcpyKind kind, cudaStream_t stream) {
+  if (auto status = check(cudaMemcpyAsync(to, from, bytes, kind, stream), "cudaMemcpyAsync");
+      !status) return status;
+  return check(cudaStreamSynchronize(stream), "cudaStreamSynchronize");
+}
+
+inline constexpr std::uint32_t kBlockSize = 128;
+inline constexpr std::uint32_t kMaxNarrowLevels = 256;
+
+constexpr std::uint32_t blocks(std::uint32_t count) {
+  return count / kBlockSize + (count % kBlockSize != 0);
+}
+
+__device__ inline std::uint32_t thread_index() {
+  return blockIdx.x * blockDim.x + threadIdx.x;
+}
+
+}  // namespace aig::gpu::detail
