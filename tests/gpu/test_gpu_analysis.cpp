@@ -201,12 +201,21 @@ Aig deep_layers() {
   return g;
 }
 
+enum class CutPath { uploaded, resident, device_schedule };
+
 bool check_snapshot(const Aig& g, gpu::DeviceAig& graph, gpu::DeviceAnalysis& analysis,
                     gpu::DeviceCutSet& cuts, Analysis& host_analysis, CutSet& host_cuts,
-                    cudaStream_t stream, bool read_once_tree = false) {
-  if (!check_gpu(gpu::upload(g, graph, stream), "upload") ||
-      !check_gpu(gpu::analyze(graph, analysis, stream), "analyze") ||
-      !check_gpu(gpu::enumerate_cuts(graph, analysis, cuts, stream), "enumerate_cuts") ||
+                    cudaStream_t stream, bool read_once_tree = false,
+                    CutPath path = CutPath::uploaded) {
+  const bool resident = path != CutPath::uploaded;
+  const auto upload = resident ? gpu::upload_resident : gpu::upload;
+  const auto analyze_on_device = resident ? gpu::analyze_resident : gpu::analyze;
+  const auto enumerate = path == CutPath::resident ? gpu::enumerate_resident : gpu::enumerate_cuts;
+  if (!check_gpu(upload(g, graph, stream), "upload") ||
+      !check_gpu(analyze_on_device(graph, analysis, stream), "analyze")) return false;
+  if (path == CutPath::device_schedule &&
+      !check_gpu(gpu::prepare_schedule(graph, analysis, stream), "prepare schedule")) return false;
+  if (!check_gpu(enumerate(graph, analysis, cuts, stream), "enumerate_cuts") ||
       !check_gpu(gpu::download(analysis, host_analysis, stream), "download analysis") ||
       !check_gpu(gpu::download(cuts, host_cuts, stream), "download cuts")) return false;
 
@@ -309,6 +318,21 @@ int main() {
     check_host_upload(Aig::with_inputs(0), false);  // shrink reused upload staging
     host_input.begin.back() = 0;
     CHECK(!gpu::upload_cuts(graph, host_input, cuts, stream));
+
+    auto check_resident = [&](const Aig& g, bool read_once_tree = false) {
+      return check_snapshot(g, graph, analysis, cuts, host_analysis, host_cuts, stream,
+                            read_once_tree, CutPath::resident);
+    };
+    check_resident(tree, true);
+    check_resident(deep);
+    check_resident(wide_cuts());
+    check_snapshot(wide_cuts(), graph, analysis, cuts, host_analysis, host_cuts, stream,
+                   false, CutPath::device_schedule);
+    check_resident(Aig::with_inputs(0));
+    if (check_gpu(gpu::upload_resident(tree, graph, stream), "replace resident graph")) {
+      CHECK(!gpu::enumerate_resident(graph, analysis, cuts, stream));
+      CHECK(!gpu::prepare_schedule(graph, analysis, stream));
+    }
   }
   CHECK(cudaStreamDestroy(stream) == cudaSuccess);
   return test::finish("test_gpu_analysis");

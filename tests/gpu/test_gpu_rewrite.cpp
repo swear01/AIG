@@ -1,11 +1,14 @@
 // Exercise candidate evaluation through the same round used by the CLI.
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <random>
+#include <string_view>
 #include <cuda_runtime_api.h>
 
 #include "aig/canon.hpp"
 #include "gpu/rewrite.hpp"
+#include "commit.cuh"
 #include "test_util.hpp"
 
 namespace {
@@ -28,6 +31,16 @@ Result<Aig> check_round(gpu::RewriteEngine& engine, const Aig& graph,
   auto again = canonicalize(*rewritten);
   CHECK(again && *again == *rewritten);
   return rewritten;
+}
+
+void noncanonical_input(gpu::RewriteEngine& engine) {
+  Aig graph = Aig::with_inputs(2);
+  const auto a = graph.pi_lit(0), b = graph.pi_lit(1);
+  graph.add_po(graph.add_and(a, b));
+  graph.add_po(graph.add_and(a, b));
+  graph.add_and(graph.pos[0], b);
+  auto result = check_round(engine, graph, depth(graph));
+  CHECK(result && result->num_ands() == 1);
 }
 
 void small_cuts(gpu::RewriteEngine& engine) {
@@ -87,6 +100,150 @@ void depth_limit(gpu::RewriteEngine& engine) {
   CHECK(tight && tight->num_ands() == 4);
   auto slack = check_round(engine, *canonical, original_depth + 1);
   CHECK(slack && slack->num_ands() == 3);
+}
+
+// Inject winners whose joint depth or dependencies cannot be obtained by
+// rewriting one root at a time. These tests exercise the commit policy itself.
+void device_commit_policy() {
+  const auto run = [](const Aig& graph, const std::array<gpu::ReplacementRecord, 2>& records,
+                      unsigned bound, gpu::detail::DepthRetry mode,
+                      std::string_view expected_error = {}) {
+    gpu::DeviceAig source;
+    gpu::DeviceAnalysis analysis;
+    gpu::detail::WordBuffer selected, scratch, scan, output;
+    gpu::detail::CommitResult result;
+    if (!gpu::upload_resident(graph, source) || !gpu::analyze_resident(source, analysis)) {
+      CHECK(false);
+      return std::pair{result, Aig{}};
+    }
+    std::vector<std::uint32_t> index(graph.num_nodes());
+    for (unsigned i = 0; i < records.size(); ++i) index[records[i].match.root] = i + 1;
+    const auto words = sizeof(records) / sizeof(std::uint32_t);
+    if (!selected.reserve(2 + index.size() + words)) {
+      CHECK(false);
+      return std::pair{result, Aig{}};
+    }
+    const std::uint32_t counts[] = {2, 2};
+    auto* data = selected.data();
+    auto* replacements = reinterpret_cast<gpu::ReplacementRecord*>(data + 2 + index.size());
+    CHECK(cudaMemcpy(data, counts, sizeof(counts), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(data + 2, index.data(), index.size() * sizeof(index[0]),
+                     cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(replacements, records.data(), sizeof(records),
+                     cudaMemcpyHostToDevice) == cudaSuccess);
+    gpu::AigView view;
+    auto status = gpu::detail::commit_device(source.view(), analysis.view(),
+        {data, data + 1, replacements, data + 2}, bound, mode, scratch, scan, output, view, result);
+    if (!expected_error.empty()) {
+      CHECK(!status && status.error() == expected_error);
+      return std::pair{result, Aig{}};
+    }
+    CHECK(status);
+    if (!view.node_count || result.unresolved || result.depth > bound) return std::pair{result, Aig{}};
+    Aig next;
+    next.num_pis = graph.num_pis;
+    next.fanin0.resize(view.node_count);
+    next.fanin1.resize(view.node_count);
+    next.pos.resize(view.po_count);
+    auto copy = [](std::vector<Lit>& dst, const Lit* src) {
+      return cudaMemcpy(dst.data(), src, dst.size() * sizeof(Lit), cudaMemcpyDeviceToHost);
+    };
+    CHECK(copy(next.fanin0, view.fanin0) == cudaSuccess);
+    CHECK(copy(next.fanin1, view.fanin1) == cudaSuccess);
+    CHECK(copy(next.pos, view.pos) == cudaSuccess);
+    CHECK_OK(check_canonical(next));
+    CHECK(test::truth_tables(next) == test::truth_tables(graph));
+    CHECK(depth(next) == result.depth);
+    return std::pair{result, next};
+  };
+
+  using gpu::detail::DepthRetry;
+  auto graph = Aig::with_inputs(3);
+  const auto a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2);
+  const auto p = graph.add_and(a, b), q = graph.add_and(p, c);
+  graph.add_po(q);
+  const auto local0 = make_lit(graph.num_nodes()), local1 = local0 + 2;
+  const std::array<gpu::ReplacementRecord, 2> deeper{{
+      {{lit_id(p), -1, 2, 0, 0}, local1, 2, {a, b, a, local0}},
+      {{lit_id(q), 0, 2, 0, 0}, local0, 1, {p, c}},
+  }};
+  const auto [initial, unused] = run(graph, deeper, 2, DepthRetry::none);
+  CHECK(initial.depth == 3);
+  const auto [filtered, shallow] = run(graph, deeper, 2, DepthRetry::selective);
+  CHECK(filtered.depth == 2 && filtered.committed == 1 && shallow.num_ands() == 2);
+
+  {
+    gpu::detail::WordBuffer scratch, scan, output;
+    gpu::AigView view;
+    gpu::detail::CommitResult result;
+    const auto empty = gpu::detail::commit_device({}, {}, {}, 0, DepthRetry::none,
+                                                   scratch, scan, output, view, result);
+    CHECK(!empty && empty.error() == "GPU commit requires a device selection");
+  }
+  const std::array<gpu::ReplacementRecord, 2> oversized{{
+      {{lit_id(p), 0, 5, 0, 0}, local0 + 8, 5,
+       {a, b, lit_not(local0), c, lit_not(local0 + 2), b,
+        lit_not(local0 + 4), c, lit_not(local0 + 6), b}},
+      deeper[1],
+  }};
+  (void)run(graph, oversized, 10, DepthRetry::none, "GPU commit exceeded rebuild capacity");
+
+
+  graph = Aig::with_inputs(3);
+  const auto ab = graph.add_and(a, b), first = graph.add_and(ab, c);
+  const auto bc = graph.add_and(b, c), second = graph.add_and(a, bc);
+  const auto x = graph.add_and(a, second), y = graph.add_and(b, first);
+  graph.add_po(x);
+  graph.add_po(y);
+  const std::array<gpu::ReplacementRecord, 2> cycle{{
+      {{lit_id(first), 1, 3, 0, 0}, x, 0, {}},
+      {{lit_id(second), 1, 3, 0, 0}, y, 0, {}},
+  }};
+  const auto [broken, acyclic] = run(graph, cycle, 4, DepthRetry::none);
+  CHECK(broken.unresolved == 0 && broken.dropped == 1 && broken.committed == 1);
+  CHECK(acyclic.num_ands() > 0);
+}
+
+void resident_snapshot() {
+  gpu::RewriteEngine engine(1, 0);
+  Aig original = Aig::with_inputs(3);
+  const Lit a = original.pi_lit(0), b = original.pi_lit(1), c = original.pi_lit(2);
+  const auto p = original.add_and(a, b), q = original.add_and(a, lit_not(b));
+  original.add_po(original.add_and(lit_not(p), lit_not(q)));
+  original.add_po(original.add_and(p, c));
+  auto graph = canonicalize(original);
+  CHECK_OK(graph);
+  if (!graph) return;
+
+  std::vector<gpu::RoundStats> rounds;
+  const auto bound = depth(*graph);
+  auto first = engine.rewrite(&*graph, bound, 0, false, &rounds);
+  CHECK(first && first->ands < graph->num_ands());
+  CHECK(rounds.size() >= 2 && rounds.front().upload_ns > 0);
+  for (std::size_t i = 1; i < rounds.size(); ++i) CHECK(rounds[i].upload_ns == 0);
+  auto snapshot = engine.download();
+  CHECK(snapshot && check_canonical(*snapshot));
+  CHECK(snapshot && test::truth_tables(*snapshot) == test::truth_tables(*graph));
+  CHECK(snapshot && first && depth(*snapshot) == first->depth && first->depth <= bound);
+  if (!snapshot || !first) return;
+
+  Aig invalid = *graph;
+  invalid.pos[0] = make_lit(invalid.num_nodes());
+  CHECK_ERR(engine.rewrite(&invalid, bound, 1, false), ErrorCode::kInvalidGraph);
+  auto after_failure = engine.download();
+  CHECK(after_failure && *after_failure == *snapshot);
+  auto later = engine.rewrite(nullptr, bound, 1, true, &rounds);
+  CHECK_OK(later);
+  CHECK(rounds.size() == 1 && rounds.front().upload_ns == 0);
+
+  engine.reset();
+  CHECK_ERR(engine.download(), ErrorCode::kInvalidGraph);
+  CHECK_ERR(engine.rewrite(nullptr, bound, 1, false), ErrorCode::kInvalidGraph);
+  auto empty = Aig::with_inputs(2);
+  empty.add_po(empty.pi_lit(1));
+  CHECK_OK(engine.rewrite(&empty, 0, 0, true));
+  auto result = engine.download();
+  CHECK(result && *result == empty);
 }
 
 void stale_snapshot() {
@@ -195,6 +352,9 @@ int main() {
   gpu::RewriteEngine engine(1, 0);
   small_graph_fallback();
   short_snapshot_levels();
+  resident_snapshot();
+  device_commit_policy();
+  noncanonical_input(engine);
   small_cuts(engine);
   overlapping_owners(engine);
   reuse_later_node(engine);

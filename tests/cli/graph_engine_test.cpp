@@ -2,6 +2,7 @@
 // and a CEC round trip of the written file against the input.
 #include <cstdio>
 #include <filesystem>
+#include <optional>
 #include <print>
 #include <string>
 #include <vector>
@@ -138,6 +139,80 @@ int main() {
     GraphEngine e;
     EXPECT(e.read(kDir / "and2.aig").has_value(), "read and2");
     EXPECT(!e.write(out_dir / "no_such_dir" / "x.aig").has_value(), "write to bad path");
+
+    // Only writes download a resident snapshot. A new read replaces it, and
+    // a failed read or rewrite leaves the current snapshot available.
+    std::optional<Aig> device;
+    unsigned uploads = 0, continues = 0, downloads = 0, resets = 0;
+    bool fail = false;
+    GraphEngine resident(GraphEngine::ResidentBackend{
+        .rewrite = [&](const Aig* in, std::uint32_t bound, std::uint32_t rounds,
+                       bool zero) -> cli::Result<GraphEngine::RewriteSummary> {
+          if (fail) return std::unexpected(std::string("device rewrite failed"));
+          if (in) {
+            ++uploads;
+            EXPECT(!device, "new input does not see an old device graph");
+            if (uploads == 1)
+              EXPECT(bound == depth(*in) && rounds == 0 && zero, "device receives command options");
+            device = *in;
+          } else {
+            ++continues;
+            if (!device) return std::unexpected(std::string("no device graph"));
+          }
+          return GraphEngine::RewriteSummary{device->num_ands(), depth(*device)};
+        },
+        .download = [&]() -> cli::Result<Aig> {
+          ++downloads;
+          if (!device) return std::unexpected(std::string("no device graph"));
+          return *device;
+        },
+        .reset = [&] {
+          ++resets;
+          device.reset();
+        },
+    });
+    EXPECT(resident.read(kDir / "shared_dup.aag").has_value(), "read first resident input");
+    EXPECT(resident.rewrite({.max_depth = std::nullopt, .rounds = 0, .zero_gain = true}).has_value(),
+           "device rewrite to convergence");
+    EXPECT(resident.stats() && resident.stats()->ands == 3 && downloads == 0, "stats use metadata");
+    EXPECT(!resident.read(kDir / "does_not_exist.aig"), "failed read leaves device graph");
+    fail = true;
+    EXPECT(!resident.rewrite({}), "device rewrite error propagated");
+    fail = false;
+    EXPECT(resident.run().has_value(), "run sees device graph");
+    const auto resident_output = out_dir / "resident.aig";
+    EXPECT(resident.write(resident_output).has_value(), "write downloads device graph");
+    const auto saved = read_aiger_file(resident_output);
+    EXPECT(saved && device && *saved == *device, "write used the committed graph");
+    EXPECT(resident.rewrite({}).has_value(), "rewrite after stats and write resumes on device");
+    EXPECT(uploads == 1 && continues == 1 && downloads == 1 && resets == 0,
+           "failed read and write leave residency intact");
+    EXPECT(resident.read(kDir / "and2.aig").has_value(), "read second resident input");
+    EXPECT(resets == 1 && !device, "new read invalidates device snapshot");
+    EXPECT(resident.stats() && resident.stats()->ands == 1, "stats sees second input");
+    EXPECT(resident.write(resident_output).has_value() && downloads == 1,
+           "write sees second host input");
+    const auto saved_new = read_aiger_file(resident_output);
+    EXPECT(saved_new && saved_new->num_pis == 2 && saved_new->num_ands() == 1,
+           "write after read uses new graph");
+    EXPECT(resident.rewrite({}).has_value() && uploads == 2 && device && device->num_ands() == 1,
+           "rewrite uses second input");
+
+    GraphEngine stats_only(GraphEngine::ResidentBackend{
+        .rewrite = [](const Aig* in, std::uint32_t, std::uint32_t, bool)
+            -> cli::Result<GraphEngine::RewriteSummary> {
+          return GraphEngine::RewriteSummary{in->num_ands(), depth(*in)};
+        },
+        .download = {},
+        .reset = {},
+    });
+    EXPECT(stats_only.read(kDir / "shared_dup.aag").has_value(), "read stats-only input");
+    EXPECT(stats_only.rewrite({}).has_value(), "rewrite without optional callbacks");
+    auto unavailable = stats_only.write(resident_output);
+    EXPECT(!unavailable && unavailable.error() == "resident download is not available",
+           "missing download reports an error");
+    EXPECT(stats_only.read(kDir / "and2.aig").has_value(), "read without a reset callback");
+    EXPECT(stats_only.stats() && stats_only.stats()->ands == 1, "read replaces resident stats");
   }
 
   if (failures == 0) std::println("graph engine ok");

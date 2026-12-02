@@ -30,26 +30,42 @@ int main(int argc, char** argv) {
   std::optional<aig::RewriteEngine> cpu;
 #ifdef AIG_ENABLE_CUDA
   std::optional<aig::gpu::RewriteEngine> gpu;
-  if (backend == "gpu") gpu.emplace(threads);
 #else
   if (backend == "gpu") {
     std::cerr << "aig: error: GPU backend requires a CUDA-enabled build\n";
     return 1;
   }
 #endif
-  if (backend == "cpu") cpu.emplace(threads);
-  aig::cli::GraphEngine engine(
-      [&](const aig::Aig& g, std::uint32_t max_depth, bool zero_gain)
-          -> aig::cli::Result<aig::Aig> {
+  using aig::cli::GraphEngine;
+  GraphEngine engine;
+  if (backend == "cpu") {
+    cpu.emplace(threads);
+    engine = GraphEngine([&](const aig::Aig& g, std::uint32_t max_depth, bool zero_gain)
+                             -> aig::cli::Result<aig::Aig> {
+      auto r = cpu->round(g, max_depth, nullptr, zero_gain);
+      if (!r) return std::unexpected(r.error().message);
+      return std::move(*r);
+    });
+  }
 #ifdef AIG_ENABLE_CUDA
-        auto r = gpu ? gpu->round(g, max_depth, nullptr, zero_gain)
-                     : cpu->round(g, max_depth, nullptr, zero_gain);
-#else
-        auto r = cpu->round(g, max_depth, nullptr, zero_gain);
+  else {
+    gpu.emplace(threads);
+    engine = GraphEngine(GraphEngine::ResidentBackend{
+        .rewrite = [&](const aig::Aig* g, std::uint32_t max_depth, std::uint32_t rounds,
+                       bool zero_gain) -> aig::cli::Result<GraphEngine::RewriteSummary> {
+          auto r = gpu->rewrite(g, max_depth, rounds, zero_gain);
+          if (!r) return std::unexpected(r.error().message);
+          return GraphEngine::RewriteSummary{r->ands, r->depth};
+        },
+        .download = [&]() -> aig::cli::Result<aig::Aig> {
+          auto r = gpu->download();
+          if (!r) return std::unexpected(r.error().message);
+          return std::move(*r);
+        },
+        .reset = [&] { gpu->reset(); },
+    });
+  }
 #endif
-        if (!r) return std::unexpected(r.error().message);
-        return std::move(*r);
-      });
   if (file_option->count() > 0) {
     std::ifstream file(script);
     if (!file) {

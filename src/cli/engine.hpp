@@ -60,8 +60,22 @@ class GraphEngine final : public Engine {
   // result must be a topological Aig; the engine checks it before adopting it.
   using RewriteFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth, bool zero_gain)>;
 
+  struct RewriteSummary {
+    std::uint32_t ands;
+    std::uint32_t depth;
+  };
+
+  struct ResidentBackend {
+    // A null input continues the last committed snapshot.
+    std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
+                                         std::uint32_t rounds, bool zero_gain)> rewrite;
+    std::function<Result<Aig>()> download;
+    std::function<void()> reset;
+  };
+
   GraphEngine() = default;
   explicit GraphEngine(RewriteFn rewrite_fn) : rewrite_fn_(std::move(rewrite_fn)) {}
+  explicit GraphEngine(ResidentBackend resident) : resident_(std::move(resident)) {}
 
   Result<> read(const std::filesystem::path& input) override;
   Result<> rewrite(const RewriteOptions& options) override;
@@ -72,8 +86,13 @@ class GraphEngine final : public Engine {
   Result<> finish() override;
 
  private:
+  bool has_graph() const { return graph_ || resident_stats_; }
+
   RewriteFn rewrite_fn_;
+  ResidentBackend resident_;
+  // Exactly one is set when a host or resident snapshot is authoritative.
   std::optional<Aig> graph_;
+  std::optional<Stats> resident_stats_;
   std::uint32_t read_depth_ = 0;  // depth right after the last read
 };
 

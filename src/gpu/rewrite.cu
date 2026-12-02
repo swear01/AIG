@@ -1,8 +1,8 @@
 #include "gpu/rewrite.hpp"
 
 #include <chrono>
-#include <numeric>
 
+#include "commit.cuh"
 #include "internal.cuh"
 
 namespace aig::gpu {
@@ -18,101 +18,214 @@ std::unexpected<Error> backend_error(const Status& status) {
   return std::unexpected(Error{ErrorCode::kUnsupported, status.error()});
 }
 
+std::unexpected<Error> invalid(std::string message) {
+  return std::unexpected(Error{ErrorCode::kInvalidGraph, std::move(message)});
+}
+
+Result<Aig> read_graph(const DeviceAig& graph) {
+  const auto view = graph.view();
+  Aig out;
+  out.num_pis = view.first_and - 1;
+  out.fanin0.resize(view.node_count);
+  out.fanin1.resize(view.node_count);
+  out.pos.resize(view.po_count);
+  auto copy = [](std::vector<Lit>& dst, const Lit* src) {
+    if (dst.empty()) return Status{};
+    return detail::check(cudaMemcpyAsync(dst.data(), src, dst.size() * sizeof(Lit),
+                                         cudaMemcpyDeviceToHost, nullptr), "read GPU graph");
+  };
+  for (auto [dst, src] : {std::pair{&out.fanin0, view.fanin0},
+                          {&out.fanin1, view.fanin1}, {&out.pos, view.pos}}) {
+    if (auto status = copy(*dst, src); !status) {
+      cudaStreamSynchronize(nullptr);
+      return backend_error(status);
+    }
+  }
+  if (auto status = detail::check(cudaStreamSynchronize(nullptr), "read GPU graph"); !status)
+    return backend_error(status);
+  return out;
+}
+
+Snapshot snapshot(const DeviceAig& g) {
+  return {g.view().node_count - g.view().first_and, g.depth()};
+}
+
 }  // namespace
 
+Result<Aig> RewriteEngine::download() const {
+  if (published_ >= 0) return read_graph(graphs_[published_]);
+  if (host_) return *host_;
+  return invalid("GPU rewrite has no snapshot");
+}
+
 Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RoundStats* stats,
-                                bool allow_zero_gain) {
-  if (stats) *stats = {};
-  if (g.num_ands() < min_gpu_ands_) {
+                                 bool allow_zero_gain) {
+  // The original one-round API accepted a topological, noncanonical AIG.
+  // CLI callers already provide a canonical snapshot through rewrite().
+  const Aig* input = &g;
+  std::optional<Aig> normalized;
+  if (auto canonical = check_canonical(g); !canonical) {
+    if (stats) *stats = {};
     if (auto valid = check_topological(g); !valid) return std::unexpected(valid.error());
-    if (!small_graph_) small_graph_.emplace(cpu_.threads());
-    RewriteStats c;
-    auto result = small_graph_->round(g, max_depth, &c, allow_zero_gain);
-    if (stats) {
-      stats->select = c.select;
-      stats->commit = c.commit;
-      stats->candidates = c.candidates;
-      stats->analyze_ns = c.analyze_ns;
-      stats->cuts_ns = c.cuts_ns;
-      stats->eval_ns = c.eval_ns;
-      stats->select_ns = c.select_ns;
-      stats->total_ns = c.total_ns;
+    if (max_depth < depth(g)) return invalid("max depth is below the current depth");
+    auto result = canonicalize(g);
+    if (!result) return std::unexpected(result.error());
+    normalized.emplace(std::move(*result));
+    input = &*normalized;
+  }
+  std::vector<RoundStats> profile;
+  auto result = rewrite(input, max_depth, 1, allow_zero_gain, stats ? &profile : nullptr);
+  if (stats) *stats = profile.empty() ? RoundStats{} : profile.front();
+  if (!result) return std::unexpected(result.error());
+  return download();
+}
+
+Result<Snapshot> RewriteEngine::rewrite(const Aig* input, std::uint32_t max_depth,
+                                       std::uint32_t rounds, bool allow_zero_gain,
+                                       std::vector<RoundStats>* profile) {
+  auto result = rewrite_impl(input, max_depth, rounds, allow_zero_gain, profile);
+  if (!result) cudaStreamSynchronize(nullptr);
+  return result;
+}
+
+Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max_depth,
+                                            std::uint32_t rounds, bool allow_zero_gain,
+                                            std::vector<RoundStats>* profile) {
+  if (profile) profile->clear();
+  int current = input ? -1 : published_;
+  const Aig* host = input ? input : (host_ ? &*host_ : nullptr);
+  std::optional<Aig> work;
+  auto free_slot = [&] {
+    for (int slot = 0; slot < static_cast<int>(graphs_.size()); ++slot) {
+      if (slot != published_ && slot != current) return slot;
     }
-    return result;
-  }
+    std::unreachable();
+  };
 
-  const auto start = Clock::now();
-  auto t = start;
-  if (auto status = upload(g, graph_); !status) return backend_error(status);
-  if (stats) stats->upload_ns = ns_since(t);
-  if (max_depth < graph_.depth()) {
-    return std::unexpected(Error{ErrorCode::kInvalidGraph, "max depth is below the current depth"});
+  std::uint32_t old_depth;
+  if (current >= 0) {
+    old_depth = graphs_[current].depth();
+  } else {
+    if (!host) return invalid("GPU rewrite has no snapshot");
+    if (input) {
+      if (auto valid = check_topological(*input); !valid) return std::unexpected(valid.error());
+      old_depth = depth(*input);
+    } else {
+      old_depth = host_depth_;
+    }
   }
+  if (max_depth < old_depth) return invalid("max depth is below the current depth");
 
-  t = Clock::now();
-  const bool use_host_cuts = graph_.prefer_host_cuts();
-  if (use_host_cuts) {
-    aig::analyze(g, host_analysis_, cpu_, host_layers_);
-    if (auto status = upload_analysis(graph_, host_analysis_, analysis_); !status)
-      return backend_error(status);
-  } else if (auto status = analyze(graph_, analysis_); !status) {
-    return backend_error(status);
-  }
-  if (stats) {
-    if (!use_host_cuts) {
+  for (std::uint32_t round = 0; rounds == 0 || round < rounds; ++round) {
+    const auto start = Clock::now();
+    RoundStats stats;
+    if (current < 0 && host->num_ands() < min_gpu_ands_) {
+      RewriteStats c;
+      auto next = cpu_.round(*host, max_depth, profile ? &c : nullptr, allow_zero_gain);
+      if (!next) return std::unexpected(next.error());
+      if (profile) {
+        stats.select = c.select;
+        stats.commit = c.commit;
+        stats.candidates = c.candidates;
+        stats.analyze_ns = c.analyze_ns;
+        stats.cuts_ns = c.cuts_ns;
+        stats.eval_ns = c.eval_ns;
+        stats.select_ns = c.select_ns;
+        stats.total_ns = ns_since(start);
+        profile->push_back(stats);
+      }
+      if (round && next->num_ands() > host->num_ands()) break;
+      const bool progress = next->num_ands() < host->num_ands();
+      work = std::move(*next);
+      host = &*work;
+      if (!progress) break;
+      continue;
+    }
+
+    if (current < 0) {
+      current = free_slot();
+      if (auto status = upload_resident(*host, graphs_[current]); !status)
+        return backend_error(status);
+      stats.upload_ns = ns_since(start);
+    }
+    auto& graph = graphs_[current];
+    const auto previous = snapshot(graph);
+    auto phase = Clock::now();
+    if (auto status = analyze_resident(graph, analysis_); !status) return backend_error(status);
+    if (profile) {
       if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU analysis"); !status)
         return backend_error(status);
+      stats.analyze_ns = ns_since(phase);
+      phase = Clock::now();
     }
-    stats->analyze_ns = ns_since(t);
-  }
-  t = Clock::now();
-  if (use_host_cuts) {
-    aig::enumerate_cuts(g, host_analysis_, host_cuts_, cpu_, host_layers_);
-    if (auto status = upload_cuts(graph_, host_cuts_, cuts_); !status) return backend_error(status);
-  } else if (auto status = enumerate_cuts(graph_, analysis_, cuts_); !status) {
-    return backend_error(status);
-  }
-  if (stats) {
-    if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU cut enumeration"); !status)
+    if (previous.ands >= 8192 && previous.depth < 1024) {
+      if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
+      if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
+    } else if (auto status = enumerate_resident(graph, analysis_, cuts_); !status) {
       return backend_error(status);
-    stats->cuts_ns = ns_since(t);
-  }
-  t = Clock::now();
-  SelectionStats selection;
-  if (auto status = evaluator_.run_selected(graph_, analysis_, cuts_, max_depth, candidates_,
-                                            selection, allow_zero_gain);
-      !status) return backend_error(status);
-  if (stats) {
-    stats->eval_ns = ns_since(t) - selection.time_ns;
-    stats->select_ns = selection.time_ns;
-    stats->candidates = selection.candidates;
-    stats->select.rounds = selection.rounds;
-    stats->select.selected = candidates_.size();
-    stats->device_bytes = graph_.bytes() + analysis_.bytes() + cuts_.bytes() + evaluator_.bytes();
+    }
+    if (profile) {
+      if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU cuts"); !status)
+        return backend_error(status);
+      stats.cuts_ns = ns_since(phase);
+      phase = Clock::now();
+    }
+    if (auto status = evaluator_.run_device(graph, analysis_, cuts_, max_depth, allow_zero_gain);
+        !status) return backend_error(status);
+    if (profile) {
+      if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU evaluation and selection");
+          !status) return backend_error(status);
+      stats.eval_ns = ns_since(phase);
+    }
+
+    const int next_slot = free_slot();
+    auto& next = graphs_[next_slot];
+    const auto commit_start = Clock::now();
+    AigView view;
+    detail::CommitResult result;
+    using detail::DepthRetry;
+    for (const auto retry : {DepthRetry::none, DepthRetry::selective, DepthRetry::non_deepening}) {
+      if (auto status = detail::commit_device(graph.view(), analysis_.view(),
+              evaluator_.selected_view(), max_depth, retry, commit_scratch_, scan_scratch_,
+              next.storage_, view, result); !status) return backend_error(status);
+      if (result.unresolved || result.depth <= max_depth) break;
+      stats.commit.depth_fallback = true;
+    }
+
+    if (result.unresolved) return invalid("GPU commit could not resolve replacement dependencies");
+    if (result.depth > max_depth)
+      return invalid("depth exceeds the bound after the non-deepening commit");
+    const Snapshot summary{view.node_count - view.first_and, result.depth};
+    stats.commit.committed = result.committed;
+    stats.commit.dropped = result.dropped;
+    stats.commit.gain_sum = result.gain;
+    if (result.winners && (!round || summary.ands <= previous.ands)) {
+      next.set_resident(view, result.depth);
+      current = next_slot;
+    }
+    if (profile) {
+      stats.commit.total_ns = stats.commit.canon_ns = ns_since(commit_start);
+      stats.candidates = result.candidates;
+      stats.select.selected = result.winners;
+      stats.select.rounds = result.candidates ? kSelectionWaves : 0;
+      stats.device_bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() +
+                           commit_scratch_.bytes() + scan_scratch_.bytes();
+      for (const auto& slot : graphs_) stats.device_bytes += slot.bytes();
+      stats.total_ns = ns_since(start);
+      profile->push_back(stats);
+    }
+    if (summary.ands >= previous.ands) break;
   }
 
-  chosen_.resize(candidates_.size());
-  std::iota(chosen_.begin(), chosen_.end(), 0u);
-  ReadSnapshotLevels read_levels;
-  if (!use_host_cuts) {
-    read_levels = [this, n = g.num_nodes()]() -> Result<SnapshotLevels> {
-      const auto device = analysis_.view();
-      const auto copy_levels = [n](std::vector<std::uint32_t>& host, const std::uint32_t* src) {
-        host.resize(n);
-        return detail::copy_and_wait(host.data(), src, host.size() * sizeof(host[0]),
-                                     cudaMemcpyDeviceToHost, nullptr);
-      };
-      if (auto status = copy_levels(host_analysis_.level, device.level); !status)
-        return backend_error(status);
-      if (auto status = copy_levels(host_analysis_.rev_level, device.rev_level); !status)
-        return backend_error(status);
-      return SnapshotLevels{host_analysis_.level, host_analysis_.rev_level};
-    };
+  if (current >= 0) {
+    published_ = current;
+    host_.reset();
+    return snapshot(graphs_[current]);
   }
-  auto result = commit(canon_, g, candidates_, chosen_, host_analysis_.level, max_depth,
-                       stats ? &stats->commit : nullptr, host_analysis_.rev_level, read_levels);
-  if (stats) stats->total_ns = ns_since(start);
-  return result;
+  if (work) host_ = std::move(work);
+  published_ = -1;
+  host_depth_ = depth(*host_);
+  return Snapshot{host_->num_ands(), host_depth_};
 }
 
 }  // namespace aig::gpu

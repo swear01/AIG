@@ -21,7 +21,7 @@ inline Status copy_and_wait(void* to, const void* from, std::size_t bytes,
 inline constexpr std::uint32_t kBlockSize = 128;
 inline constexpr std::uint32_t kMaxNarrowLevels = 256;
 
-constexpr std::uint32_t blocks(std::uint32_t count) {
+__host__ __device__ constexpr std::uint32_t blocks(std::uint32_t count) {
   return count / kBlockSize + (count % kBlockSize != 0);
 }
 
