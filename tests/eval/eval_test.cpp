@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "aig/canon.hpp"
+#include "analysis/cpu_executor.hpp"
 #include "eval/candidate.hpp"
 #include "test_util.hpp"
 
@@ -529,6 +530,39 @@ void no_hot_loop_allocations() {
   CHECK(used <= 16 + 8 * out.size());  // fixed workspace + candidate vectors only
 }
 
+void parallel_root_chunks() {
+  constexpr std::uint32_t copies = 1025;
+  Aig g = Aig::with_inputs(2 * copies);
+  for (std::uint32_t i = 0; i < copies; ++i) {
+    const Lit a = g.pi_lit(2 * i);
+    const Lit b = g.pi_lit(2 * i + 1);
+    const Lit ab = g.add_and(a, b);
+    const Lit anb = g.add_and(a, lit_not(b));
+    g.add_po(lit_not(g.add_and(lit_not(ab), lit_not(anb))));
+  }
+  Analysis a;
+  CutSet cs;
+  analyze(g, a);
+  enumerate_cuts(g, a, cs);
+  CpuExecutor cpu(4);
+  std::vector<Candidate> out;
+  EvalStats st;
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    evaluate(g, a, cs, a.depth, out, st, cpu);
+    CHECK(st.roots == g.num_ands());
+    CHECK(st.cuts_seen > st.roots && st.skipped_trivial_cut == st.roots);
+    CHECK(st.candidates == out.size() && out.size() == copies);
+    CHECK(st.total_gain == 3 * copies);
+    for (std::size_t i = 0; i < out.size() && i < g.pos.size(); ++i) {
+      const Candidate& c = out[i];
+      CHECK(c.root == lit_id(g.pos[i]));
+      CHECK(c.gain == 3 && c.new_level == 0);
+      const Cut& cut = cs.of(c.root)[c.cut_slot];
+      CHECK(rep_truth(g, c, cut) == cut.truth);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -544,5 +578,6 @@ int main() {
   random_graphs();
   random_graphs_real_cuts();
   no_hot_loop_allocations();
+  parallel_root_chunks();
   return finish("eval_test");
 }

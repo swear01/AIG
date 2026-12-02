@@ -32,7 +32,8 @@ class RewriteEngine {
   explicit RewriteEngine(std::uint32_t threads) : cpu_(threads) {}
   // `g` must be canonical (as produced by read_aiger or a previous round).
   // `max_depth` is the global bound D; D >= depth(g) is required.
-  Result<Aig> round(const Aig& g, std::uint32_t max_depth, RewriteStats* stats = nullptr);
+  Result<Aig> round(const Aig& g, std::uint32_t max_depth, RewriteStats* stats = nullptr,
+                     bool zero_gain = false);
 
  private:
   CpuExecutor cpu_;

@@ -15,7 +15,8 @@ std::uint64_t lap(Clock::time_point& t) {
 }
 }  // namespace
 
-Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteStats* stats) {
+Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteStats* stats,
+                                bool zero_gain) {
   RewriteStats local;
   const auto start = Clock::now();
   auto t = start;
@@ -29,12 +30,13 @@ Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteS
   }
   enumerate_cuts(g, analysis_, cuts_, cpu_, layers_);
   local.cuts_ns = lap(t);
-  evaluate(g, analysis_, cuts_, max_depth, cands_, local.eval);
+  evaluate(g, analysis_, cuts_, max_depth, cands_, local.eval, cpu_, zero_gain);
   local.eval_ns = lap(t);
   local.candidates = static_cast<std::uint32_t>(cands_.size());
   selector_.rounds(cands_, g.num_nodes(), chosen_, {}, &local.select, &cpu_);
   local.select_ns = lap(t);
-  auto result = commit(canon_, g, cands_, chosen_, analysis_.level, max_depth, &local.commit);
+  auto result = commit(canon_, g, cands_, chosen_, analysis_.level, max_depth, &local.commit,
+                       analysis_.rev_level);
   local.total_ns = static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
   if (stats) *stats = local;
