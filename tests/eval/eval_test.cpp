@@ -488,6 +488,32 @@ void random_graphs() {
   std::println("random graphs: {} candidates checked", total);
 }
 
+// End-to-end with the real analyzer and cut enumerator.
+void random_graphs_real_cuts() {
+  std::mt19937_64 rng(424242);
+  std::uint64_t total = 0;
+  for (int iter = 0; iter < 150; ++iter) {
+    const auto pis = static_cast<std::uint32_t>(3 + rng() % 7);
+    const auto ands = static_cast<std::uint32_t>(10 + rng() % 200);
+    auto cg = canonicalize(aig::test::random_aig(rng, pis, ands, 1 + rng() % 6));
+    CHECK_OK(cg);
+    if (!cg) continue;
+    Run run;
+    analyze(*cg, run.a);
+    CutSet cs;
+    enumerate_cuts(*cg, run.a, cs);
+    const Analysis mine = make_analysis(*cg);
+    CHECK(mine.level == run.a.level && mine.fanout == run.a.fanout);
+    for (std::uint32_t d : {run.a.depth, run.a.depth + 2}) {
+      evaluate(*cg, run.a, cs, d, run.out, run.st);
+      check_candidates(*cg, cs, run, d);
+      total += run.out.size();
+    }
+  }
+  CHECK(total > 0);
+  std::println("real cuts: {} candidates checked", total);
+}
+
 void no_hot_loop_allocations() {
   std::mt19937_64 rng(7);
   auto cg = canonicalize(aig::test::random_aig(rng, 8, 3000, 6));
@@ -520,6 +546,7 @@ int main() {
   depth_rejection();
   tie_breaks();
   random_graphs();
+  random_graphs_real_cuts();
   no_hot_loop_allocations();
   return finish("eval_test");
 }
