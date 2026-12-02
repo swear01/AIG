@@ -13,6 +13,7 @@ struct CommitResult {
   std::uint32_t winners = 0;
   std::uint32_t committed = 0;
   std::uint32_t dropped = 0;
+  std::uint32_t overflow = 0;
   std::int64_t gain = 0;
 };
 

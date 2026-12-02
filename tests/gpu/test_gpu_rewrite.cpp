@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <random>
+#include <string_view>
 #include <cuda_runtime_api.h>
 
 #include "aig/canon.hpp"
@@ -105,7 +106,8 @@ void depth_limit(gpu::RewriteEngine& engine) {
 // rewriting one root at a time. These tests exercise the commit policy itself.
 void device_commit_policy() {
   const auto run = [](const Aig& graph, const std::array<gpu::ReplacementRecord, 2>& records,
-                      unsigned bound, gpu::detail::DepthRetry mode) {
+                      unsigned bound, gpu::detail::DepthRetry mode,
+                      std::string_view expected_error = {}) {
     gpu::DeviceAig source;
     gpu::DeviceAnalysis analysis;
     gpu::detail::WordBuffer selected, scratch, scan, output;
@@ -130,8 +132,13 @@ void device_commit_policy() {
     CHECK(cudaMemcpy(replacements, records.data(), sizeof(records),
                      cudaMemcpyHostToDevice) == cudaSuccess);
     gpu::AigView view;
-    CHECK(gpu::detail::commit_device(source.view(), analysis.view(),
-          {data, data + 1, replacements, data + 2}, bound, mode, scratch, scan, output, view, result));
+    auto status = gpu::detail::commit_device(source.view(), analysis.view(),
+        {data, data + 1, replacements, data + 2}, bound, mode, scratch, scan, output, view, result);
+    if (!expected_error.empty()) {
+      CHECK(!status && status.error() == expected_error);
+      return std::pair{result, Aig{}};
+    }
+    CHECK(status);
     if (!view.node_count || result.unresolved || result.depth > bound) return std::pair{result, Aig{}};
     Aig next;
     next.num_pis = graph.num_pis;
@@ -164,6 +171,23 @@ void device_commit_policy() {
   CHECK(initial.depth == 3);
   const auto [filtered, shallow] = run(graph, deeper, 2, DepthRetry::selective);
   CHECK(filtered.depth == 2 && filtered.committed == 1 && shallow.num_ands() == 2);
+
+  {
+    gpu::detail::WordBuffer scratch, scan, output;
+    gpu::AigView view;
+    gpu::detail::CommitResult result;
+    const auto empty = gpu::detail::commit_device({}, {}, {}, 0, DepthRetry::none,
+                                                   scratch, scan, output, view, result);
+    CHECK(!empty && empty.error() == "GPU commit requires a device selection");
+  }
+  const std::array<gpu::ReplacementRecord, 2> oversized{{
+      {{lit_id(p), 0, 5, 0, 0}, local0 + 8, 5,
+       {a, b, lit_not(local0), c, lit_not(local0 + 2), b,
+        lit_not(local0 + 4), c, lit_not(local0 + 6), b}},
+      deeper[1],
+  }};
+  (void)run(graph, oversized, 10, DepthRetry::none, "GPU commit exceeded rebuild capacity");
+
 
   graph = Aig::with_inputs(3);
   const auto ab = graph.add_and(a, b), first = graph.add_and(ab, c);

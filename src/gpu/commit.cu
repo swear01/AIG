@@ -126,6 +126,11 @@ __device__ Lit intern(Build b, Lit x, Lit y) {
   if (a == 1 || a == c) return c;
 
   const NodeId node = atomicAdd(&b.state->allocated, 1);
+  if (node >= b.capacity) {
+    atomicExch(&b.state->result.overflow, 1u);
+    // Let dependent threads finish; the whole round will be rejected.
+    return kLitFalse;
+  }
   b.first[node] = a;
   b.second[node] = c;
   b.level[node] = 1 + max(b.level[a >> 1], b.level[c >> 1]);
@@ -334,6 +339,10 @@ __global__ void finish_unresolved(Build b, DepthRetry retry) {
 }
 
 __global__ void prepare_compact(Build b) {
+  if (b.state->result.overflow) {
+    b.state->result.unresolved = 1;
+    return;
+  }
   if (*b.selected.count && !b.state->result.unresolved) b.state->result.depth = 0;
 }
 
@@ -402,6 +411,10 @@ __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
 Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint32_t max_depth,
                      DepthRetry retry, WordBuffer& scratch, WordBuffer& scan, WordBuffer& output,
                      AigView& view, CommitResult& result) {
+  if (!selected.candidate_count || !selected.count ||
+      (g.node_count > g.first_and && (!selected.records || !selected.winner_by_root))) {
+    return std::unexpected("GPU commit requires a device selection");
+  }
   // A local AND costs one unit of MFFC, and selected MFFCs are disjoint.
   const NodeId capacity = g.node_count + (g.node_count - g.first_and);
   const auto hash_size = std::bit_ceil(2 * std::size_t{capacity - g.first_and} + 1);
@@ -464,6 +477,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   if (auto status = check(cudaGetLastError(), "GPU commit"); !status) return status;
   if (auto status = copy_and_wait(&result, &state->result, sizeof(result), cudaMemcpyDeviceToHost,
                                   nullptr); !status) return status;
+  if (result.overflow) return std::unexpected("GPU commit exceeded rebuild capacity");
   view = {out0, out1, pos, result.nodes, g.first_and, g.po_count};
   return {};
 }
