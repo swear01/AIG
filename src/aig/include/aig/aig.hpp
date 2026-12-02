@@ -62,12 +62,16 @@ struct Aig {
   std::vector<Lit> pos;  // ordered outputs; may repeat or be constant
 
   // Empty graph with `pis` inputs and no ANDs or outputs.
+  // Requires pis < kMaxNodeId.
   static Aig with_inputs(std::uint32_t pis);
 
   std::uint32_t num_nodes() const noexcept {
     return static_cast<std::uint32_t>(fanin0.size());
   }
-  std::uint32_t num_ands() const noexcept { return num_nodes() - 1 - num_pis; }
+  std::uint32_t num_ands() const noexcept {
+    const std::uint32_t nodes = num_nodes();
+    return nodes > num_pis ? nodes - 1 - num_pis : 0;
+  }
   std::uint32_t num_pos() const noexcept {
     return static_cast<std::uint32_t>(pos.size());
   }
@@ -99,6 +103,7 @@ Result<void> check_canonical(const Aig& g);
 // Logic level per node (constant and PIs are 0). Requires a topological Aig.
 std::vector<std::uint32_t> compute_levels(const Aig& g);
 // Largest level over PO-referenced nodes (0 when there are no POs).
+// Requires a topological Aig.
 std::uint32_t depth(const Aig& g);
 
 }  // namespace aig

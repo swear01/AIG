@@ -26,11 +26,19 @@ inline int g_failures = 0;
 // Like CHECK for a Result; prints the error message on failure.
 #define CHECK_OK(res)                                                       \
   do {                                                                      \
-    if (!(res)) {                                                           \
+    auto&& aig_res = (res);                                                 \
+    if (!aig_res) {                                                         \
       std::println(stderr, "{}:{}: CHECK_OK failed: {}: {}", __FILE__,      \
-                   __LINE__, #res, (res).error().message);                  \
+                   __LINE__, #res, aig_res.error().message);                \
       ++::aig::test::g_failures;                                            \
     }                                                                       \
+  } while (0)
+
+// Expects a failed Result whose error has the given code (no UB if it succeeds).
+#define CHECK_ERR(res, errcode)                                             \
+  do {                                                                      \
+    auto&& aig_res = (res);                                                 \
+    CHECK(!aig_res && aig_res.error().code == (errcode));                   \
   } while (0)
 
 inline int finish(const char* name) {

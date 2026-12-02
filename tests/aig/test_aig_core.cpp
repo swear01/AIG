@@ -42,7 +42,7 @@ int main() {
   {
     Aig g = Aig::with_inputs(1);
     g.add_and(make_lit(2), make_lit(1));  // fanin not below node 2
-    CHECK(check_topological(g).error().code == ErrorCode::kInvalidGraph);
+    CHECK_ERR(check_topological(g), ErrorCode::kInvalidGraph);
   }
   {
     Aig g = Aig::with_inputs(1);

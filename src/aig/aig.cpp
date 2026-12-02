@@ -1,8 +1,11 @@
 #include "aig/aig.hpp"
 
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
 #include <format>
 #include <unordered_set>
+#include <utility>
 
 namespace aig {
 
@@ -14,6 +17,7 @@ Error graph_error(std::string message) {
 
 }  // namespace
 
+// Requires pis < kMaxNodeId.
 Aig Aig::with_inputs(std::uint32_t pis) {
   Aig g;
   g.num_pis = pis;
@@ -24,6 +28,7 @@ Aig Aig::with_inputs(std::uint32_t pis) {
 
 Lit Aig::add_and(Lit a, Lit b) {
   const NodeId id = num_nodes();
+  assert(id < kMaxNodeId);
   fanin0.push_back(a);
   fanin1.push_back(b);
   return make_lit(id);

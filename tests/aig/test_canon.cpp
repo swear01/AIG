@@ -49,9 +49,11 @@ void random_dags() {
     // Export and import are byte stable.
     auto bytes = write_aiger(c);
     CHECK_OK(bytes);
+    if (!bytes) return;
     const Aig back = must(read_aiger(*bytes));
     CHECK(back == c);
-    CHECK(*write_aiger(back) == *bytes);
+    auto rewritten = write_aiger(back);
+    CHECK(rewritten && *rewritten == *bytes);
   }
 }
 
@@ -111,7 +113,7 @@ void hand_cases() {
   {
     Aig g = Aig::with_inputs(1);
     g.add_and(make_lit(2), make_lit(1));
-    CHECK(canonicalize(g).error().code == ErrorCode::kInvalidGraph);
+    CHECK_ERR(canonicalize(g), ErrorCode::kInvalidGraph);
   }
 }
 

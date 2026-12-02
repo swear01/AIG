@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <system_error>
 
 #include "aig/aiger.hpp"
 #include "aig/canon.hpp"
@@ -19,6 +20,11 @@ namespace {
 
 std::string read_file(const std::filesystem::path& p) {
   std::ifstream in(p, std::ios::binary);
+  if (!in) {
+    std::println(stderr, "cannot open '{}'", p.string());
+    ++aig::test::g_failures;
+    return {};
+  }
   return std::string((std::istreambuf_iterator<char>(in)),
                      std::istreambuf_iterator<char>());
 }
@@ -39,7 +45,14 @@ int main(int argc, char** argv) {
   const std::filesystem::path dir = AIG_FIXTURE_DIR;
   const std::filesystem::path out_dir =
       argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path();
-  if (!out_dir.empty()) std::filesystem::create_directories(out_dir);
+  if (!out_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+      std::println(stderr, "cannot create '{}': {}", out_dir.string(), ec.message());
+      ++aig::test::g_failures;
+    }
+  }
 
   for (const Fixture& f : kFixtures) {
     auto ascii = read_aiger_file(dir / (std::string(f.name) + ".aag"));
@@ -58,10 +71,13 @@ int main(int argc, char** argv) {
     // Import -> export -> import -> export is byte stable.
     auto bytes = write_aiger(*ascii);
     CHECK_OK(bytes);
+    if (!bytes) continue;
     auto again = read_aiger(*bytes);
     CHECK_OK(again);
+    if (!again) continue;
     CHECK(*again == *ascii);
-    CHECK(*write_aiger(*again) == *bytes);
+    auto rewritten = write_aiger(*again);
+    CHECK(rewritten && *rewritten == *bytes);
     if (!out_dir.empty()) {
       CHECK_OK(write_aiger_file(*ascii, out_dir / (std::string(f.name) + ".aig")));
     }
@@ -82,7 +98,7 @@ int main(int argc, char** argv) {
       CHECK(*ours == *abc);
       auto bytes = write_aiger(*ours);
       CHECK_OK(bytes);
-      CHECK(abc_bytes.starts_with(*bytes));
+      CHECK(bytes && abc_bytes.starts_with(*bytes));
       auto raw = parse_aiger(read_file(dir / "redundant.aig"));
       CHECK_OK(raw);
       if (raw) CHECK(truth_tables(*ours) == truth_tables(*raw));

@@ -36,6 +36,7 @@ int main() {
     // ASCII with symbols and a comment; constant fanin kept by parse.
     auto g = parse_aiger("aag 3 2 0 2 1\n2\n4\n6\n1\n6 2 4\ni0 a\no0 f\nc\nhello\n");
     CHECK_OK(g);
+    if (!g) return finish("test_aiger");
     CHECK(g->num_pis == 2 && g->num_ands() == 1 && g->pos == std::vector<Lit>{6, 1});
     CHECK(g->fanin0[3] == 2 && g->fanin1[3] == 4);
   }
@@ -43,6 +44,7 @@ int main() {
     // Binary with symbols and comment after the AND section.
     auto g = parse_aiger("aig 3 2 0 1 1\n7\n\x02\x02i0 x\nc\nz\n"sv);
     CHECK_OK(g);
+    if (!g) return finish("test_aiger");
     CHECK(g->num_ands() == 1 && g->pos == std::vector<Lit>{7});
     CHECK(g->fanin0[3] == 2 && g->fanin1[3] == 4);
   }
@@ -57,6 +59,7 @@ int main() {
     auto g = parse_aiger(
         "aag 9 3 0 2 4\n4\n2\n6\n18\n17\n18 16 14\n16 8 7\n8 2 4\n14 5 6\n");
     CHECK_OK(g);
+    if (!g) return finish("test_aiger");
     // var2 -> node 1, var1 -> node 2, var3 -> node 3; order var4, 7, 8, 9.
     CHECK(g->num_nodes() == 8);
     CHECK(g->fanin0[4] == 4 && g->fanin1[4] == 2);    // var4 = v1 & v2
@@ -69,6 +72,7 @@ int main() {
     // Line-topological ASCII with unsorted variables keeps line order.
     auto g = parse_aiger("aag 4 2 0 2 2\n2\n4\n8\n6\n8 2 4\n6 3 5\n");
     CHECK_OK(g);
+    if (!g) return finish("test_aiger");
     CHECK(g->fanin0[3] == 2 && g->fanin0[4] == 3);
     CHECK((g->pos == std::vector<Lit>{6, 8}));
   }
@@ -76,6 +80,7 @@ int main() {
     // Unused variable indices below M are allowed in ASCII.
     auto g = parse_aiger("aag 10 1 0 1 0\n20\n21\n");
     CHECK_OK(g);
+    if (!g) return finish("test_aiger");
     CHECK(g->num_pis == 1 && g->pos == std::vector<Lit>{3});
   }
   {
@@ -88,12 +93,16 @@ int main() {
     g.add_po(kLitFalse);
     auto c = canonicalize(g);
     CHECK_OK(c);
+    if (!c) return finish("test_aiger");
     auto bytes = write_aiger(*c);
     CHECK_OK(bytes);
+    if (!bytes) return finish("test_aiger");
     auto back = parse_aiger(*bytes);
     CHECK_OK(back);
+    if (!back) return finish("test_aiger");
     CHECK(*back == *c);
-    CHECK(*write_aiger(*back) == *bytes);
+    auto rewritten = write_aiger(*back);
+    CHECK(rewritten && *rewritten == *bytes);
     CHECK(bytes->starts_with("aig 202 200 0 3 2\n"));
   }
   {
@@ -104,7 +113,7 @@ int main() {
   }
   {
     // Files.
-    CHECK(read_aiger_file("/nonexistent/x.aig").error().code == ErrorCode::kIo);
+    CHECK_ERR(read_aiger_file("/nonexistent/x.aig"), ErrorCode::kIo);
   }
 
   // --- malformed inputs ---------------------------------------------------
@@ -170,6 +179,6 @@ int main() {
   EXPECT_ERROR("aag 1 1 0 0 0\nx\n", ErrorCode::kFormat);
 
   // read_aiger propagates parse errors.
-  CHECK(read_aiger("aag 1 0 1 0 0\n2 3\n").error().code == ErrorCode::kUnsupported);
+  CHECK_ERR(read_aiger("aag 1 0 1 0 0\n2 3\n"), ErrorCode::kUnsupported);
   return finish("test_aiger");
 }

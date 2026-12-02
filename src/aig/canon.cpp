@@ -24,17 +24,23 @@ Result<void> Canonicalizer::validate(const Aig& g,
   root_of_.assign(n, kNone);
   root_out_.assign(n, 0);
   local_base_.assign(reps.size() + 1, 0);
+  // RepRef packs its index in 30 bits.
+  constexpr std::uint64_t kMaxRepIndex = 0x3fffffffu;
+  std::uint64_t total_local = 0;
   for (std::size_t r = 0; r < reps.size(); ++r) {
-    local_base_[r + 1] = local_base_[r] + static_cast<std::uint32_t>(reps[r].ands.size());
+    total_local += reps[r].ands.size();
+    if (total_local > kMaxRepIndex) break;
+    local_base_[r + 1] = static_cast<std::uint32_t>(total_local);
   }
-  if (std::uint64_t{n} + local_base_.back() > kMaxNodeId) {
+  if ((!reps.empty() && n > kMaxRepIndex) || total_local > kMaxRepIndex ||
+      std::uint64_t{n} + total_local > kMaxNodeId) {
     return std::unexpected(
         Error{ErrorCode::kLimit, "replacements exceed the node limit"});
   }
   local_key_.assign(local_base_.back(), kNone);
   emit_.clear();
 
-  std::vector<std::uint32_t> stack;
+  std::vector<RepRef> stack;
   std::vector<std::uint32_t> seen;  // per-output visit stamp for local ANDs
   for (std::size_t r = 0; r < reps.size(); ++r) {
     const Replacement& rep = reps[r];
@@ -77,9 +83,9 @@ Result<void> Canonicalizer::validate(const Aig& g,
     for (std::size_t i = 0; i < rep.roots.size(); ++i) {
       const NodeId root = rep.roots[i];
       const auto stamp = static_cast<std::uint32_t>(i);
-      stack.assign(1, rep.outputs[i].raw());
+      stack.assign(1, rep.outputs[i]);
       while (!stack.empty()) {
-        const RepRef ref = std::bit_cast<RepRef>(stack.back());
+        const RepRef ref = stack.back();
         stack.pop_back();
         if (!ref.is_local()) {
           if (ref.index() >= root) {
@@ -94,8 +100,8 @@ Result<void> Canonicalizer::validate(const Aig& g,
         seen[k] = stamp;
         std::uint32_t& key = local_key_[local_base_[r] + k];
         key = std::min(key, root);
-        stack.push_back(rep.ands[k][0].raw());
-        stack.push_back(rep.ands[k][1].raw());
+        stack.push_back(rep.ands[k][0]);
+        stack.push_back(rep.ands[k][1]);
       }
     }
     for (std::uint32_t k = 0; k < nl; ++k) {
@@ -108,11 +114,12 @@ Result<void> Canonicalizer::validate(const Aig& g,
 }
 
 void Canonicalizer::hash_reset(std::size_t expected) {
+  // At least twice the insertions (expected bounds them), so the table never
+  // exceeds half load. expected <= 2^31 keeps bit_ceil in range on 64-bit.
   const std::size_t cap = std::bit_ceil(std::max<std::size_t>(16, expected * 2));
   table_keys_.assign(cap, kEmptyKey);
   table_vals_.resize(cap);
   table_mask_ = cap - 1;
-  table_size_ = 0;
 }
 
 Lit Canonicalizer::hash_and(Lit a, Lit b) {
@@ -133,25 +140,6 @@ Lit Canonicalizer::hash_and(Lit a, Lit b) {
   tmp1_.push_back(b);
   table_keys_[slot] = key;
   table_vals_[slot] = lit;
-  if (++table_size_ * 2 > table_keys_.size()) {
-    // Grow; only reachable when replacements add more ANDs than expected.
-    std::vector<std::uint64_t> keys = std::move(table_keys_);
-    std::vector<Lit> vals = std::move(table_vals_);
-    const std::size_t cap = keys.size() * 2;
-    table_keys_.assign(cap, kEmptyKey);
-    table_vals_.resize(cap);
-    table_mask_ = cap - 1;
-    for (std::size_t s = 0; s < keys.size(); ++s) {
-      if (keys[s] == kEmptyKey) continue;
-      std::uint64_t t = (keys[s] * 0x9E3779B97F4A7C15ull) >> 20;
-      for (;; ++t) {
-        t &= table_mask_;
-        if (table_keys_[t] == kEmptyKey) break;
-      }
-      table_keys_[t] = keys[s];
-      table_vals_[t] = vals[s];
-    }
-  }
   return lit;
 }
 
@@ -178,7 +166,8 @@ Result<Aig> Canonicalizer::run(const Aig& g, std::span<const Replacement> reps) 
   std::size_t e = 0;
   for (NodeId id = g.first_and(); id < n; ++id) {
     for (; e < emit_.size() && emit_[e][0] == id; ++e) {
-      const auto [root, r, k] = emit_[e];
+      const std::uint32_t r = emit_[e][1];
+      const std::uint32_t k = emit_[e][2];
       const Replacement& rep = reps[r];
       const std::span<const Lit> locals(local_lit_.data() + local_base_[r],
                                         rep.ands.size());

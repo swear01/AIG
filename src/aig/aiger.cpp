@@ -35,8 +35,6 @@ class Cursor {
   explicit Cursor(std::string_view data) : data_(data) {}
 
   std::size_t remaining() const { return data_.size() - pos_; }
-  bool at_end() const { return pos_ >= data_.size(); }
-  std::size_t offset() const { return pos_; }
 
   bool consume(char c) {
     if (pos_ < data_.size() && data_[pos_] == c) {
@@ -418,12 +416,16 @@ Result<Aig> read_aiger_file(const std::filesystem::path& path,
     return std::unexpected(
         Error{ErrorCode::kIo, std::format("cannot open '{}'", path.string())});
   }
-  std::string data((std::istreambuf_iterator<char>(in)),
-                   std::istreambuf_iterator<char>());
-  if (in.bad()) {
+  auto io_error = [&] {
     return std::unexpected(
         Error{ErrorCode::kIo, std::format("cannot read '{}'", path.string())});
-  }
+  };
+  in.seekg(0, std::ios::end);
+  const std::streamoff size = in.tellg();
+  if (size < 0) return io_error();
+  in.seekg(0, std::ios::beg);
+  std::string data(static_cast<std::size_t>(size), '\0');
+  if (!in.read(data.data(), size)) return io_error();
   return read_aiger(data, options);
 }
 

@@ -27,9 +27,11 @@ namespace aig {
 class RepRef {
  public:
   constexpr RepRef() = default;
+  // `lit`'s node ID and `index` must be < 2^30 to fit the packed field.
   static constexpr RepRef old_lit(Lit lit) {
     return RepRef((lit_id(lit) << 2) | (lit & 1u));
   }
+  // `index` must be < 2^30.
   static constexpr RepRef local(std::uint32_t index, bool complement = false) {
     return RepRef((index << 2) | 2u | static_cast<std::uint32_t>(complement));
   }
@@ -89,7 +91,6 @@ class Canonicalizer {
   std::vector<std::uint64_t> table_keys_;
   std::vector<Lit> table_vals_;
   std::uint64_t table_mask_ = 0;
-  std::size_t table_size_ = 0;
   std::vector<NodeId> new_id_;
 };
 
