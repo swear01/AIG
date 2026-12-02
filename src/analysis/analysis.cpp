@@ -1,6 +1,7 @@
 #include "analysis/analysis.hpp"
 
 #include <algorithm>
+#include <cassert>
 
 namespace aig {
 
@@ -138,6 +139,7 @@ struct SlotSet {
         return ans;
       }
     }
+    assert(false);
     return 0;  // unreachable: 8 slots, at most 2 of them with < 2 leaves
   }
 
@@ -279,6 +281,7 @@ done:
 
 void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out) {
   const std::uint32_t n = g.num_nodes();
+  assert(a.fanout.size() == n && a.level.size() == n);
   // Fixed 8-slot stride while building, compacted in place afterwards.
   std::vector<std::uint8_t> counts(n, 0);
   out.cuts.assign(std::size_t{n} * kStride, Cut{});

@@ -1,6 +1,7 @@
 // cut_bench file.aig [repeats]: times analyze() and enumerate_cuts().
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <print>
 
@@ -8,8 +9,11 @@
 #include "analysis/analysis.hpp"
 
 int main(int argc, char** argv) {
-  if (argc < 2) return 2;
   const int reps = argc > 2 ? std::atoi(argv[2]) : 5;
+  if (argc < 2 || reps < 1) {
+    std::println(stderr, "usage: cut_bench file.aig [repeats >= 1]");
+    return 2;
+  }
   auto g = aig::read_aiger_file(argv[1]);
   if (!g) {
     std::println(stderr, "{}", g.error().message);

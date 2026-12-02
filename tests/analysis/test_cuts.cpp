@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdio>
 #include <random>
 
 #include "analysis/analysis.hpp"
@@ -75,7 +76,11 @@ void validate(const Aig& g, const Analysis& a, const CutSet& cs, const char* tag
     if (n != 0) CHECK(cuts[0].size == 1 && cuts[0].leaves[0] == n && cuts[0].truth == 0xAAAA);
     for (std::size_t s = 0; s < cuts.size(); ++s) {
       const Cut& c = cuts[s];
-      CHECK(c.size <= 4);
+      if (c.size > kMaxCutLeaves) {
+        std::println(stderr, "{}: node {} slot {} has invalid size {}", tag, n, s, c.size);
+        ++aig::test::g_failures;
+        continue;
+      }
       for (int i = 1; i < c.size; ++i) CHECK(c.leaves[i - 1] < c.leaves[i]);
       for (int i = c.size; i < 4; ++i) CHECK(c.leaves[i] == 0);
       for (int i = 0; i < c.size; ++i) {
@@ -221,8 +226,9 @@ int main() {
       analyze(g, a);
       CutSet cs;
       enumerate_cuts(g, a, cs);
+      const int before = aig::test::g_failures;
       validate(g, a, cs, "random");
-      if (aig::test::g_failures) {
+      if (aig::test::g_failures != before) {
         std::println(stderr, "failing seed {}", seed);
         break;
       }
