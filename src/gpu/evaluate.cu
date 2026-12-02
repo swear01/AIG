@@ -358,15 +358,16 @@ Status CandidateEvaluator::run(const DeviceAig& graph, const DeviceAnalysis& ana
   const LibraryView lib{library_.data(), library_.data() + kGraphOffset + library_graphs_};
   std::size_t cap = 16;
   while (cap < 2 * std::size_t{n}) cap *= 2;
-  if (auto status = hash_.reserve(3 * cap); !status) return status;
+  const auto hash_words = 3 * cap;
+  if (auto status = hash_.reserve(hash_words); !status) return status;
   if (auto status = winners_.reserve(1 + std::size_t{n} * (sizeof(Match) / sizeof(std::uint32_t)));
       !status) return status;
-  auto* keys = reinterpret_cast<HashKey*>(hash_.data());
-  const HashView hash{keys, hash_.data() + 2 * cap, cap - 1};
+  const HashView hash{reinterpret_cast<HashKey*>(hash_.data()), hash_.data() + 2 * cap, cap - 1};
   auto* count = winners_.data();
   auto* matches = reinterpret_cast<Match*>(count + 1);
-  if (auto status = detail::check(cudaMemsetAsync(keys, 0xff, 3 * cap * sizeof(NodeId), stream),
-                                  "initialize GPU structural hash"); !status) return status;
+  if (auto status = detail::check(cudaMemsetAsync(hash_.data(), 0xff,
+          hash_words * sizeof(*hash_.data()), stream), "initialize GPU structural hash");
+      !status) return status;
   if (auto status = detail::check(cudaMemsetAsync(count, 0, sizeof(*count), stream),
                                   "initialize GPU candidate count"); !status) return status;
   using detail::blocks;
