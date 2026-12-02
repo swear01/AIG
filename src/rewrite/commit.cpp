@@ -68,7 +68,7 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
   };
 
   auto result = run(winners);
-  if (result && depth(*result) > max_depth && !rev_levels.empty()) {
+  if (result && depth(*result) > max_depth && rev_levels.size() >= g.num_nodes()) {
     // Drop only the winners whose actual new level (leaves and reused nodes
     // at their levels after the earlier winners) exceeds the root's required
     // level, then rebuild. Costs one linear pass; the blanket fallback below
