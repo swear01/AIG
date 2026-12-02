@@ -94,7 +94,7 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 | 提交 | 每個勝出候選的根改接新子圖的輸出 literal，接著依「規範順序」整批重建。評估階段產生的單一候選不會成環（見 Gain），但整批提交時跨候選可能成環（見「規範順序」，規範化器本身對任意替換描述都會偵測並丟根）：遇到環就丟掉環上一個勝出者（單根候選即整個候選），不重跑；`CommitStats::dropped` 記錄被丟掉的根數，每次提交都要驗證全圖深度。重用的舊節點若是另一個勝出候選的根，照「替換描述」的規則改指：A 換成既有的 U、B 重用 A 建 `A&d` 時，提交結果是 `U&d`，不重建 A 的舊結構。 |
 
 第一階段目前將單一 cut 的 MFFC 上限固定為 48。Cut 的搜尋順序、預算及選擇收尾門檻依速度、記憶體和輸出品質的量測調整。
-GPU 評估以同一份裝置快照查 NPN 子圖庫、計算 MFFC 與 gain，並用裝置端結構雜湊查重用。每個根最多產生一個候選。裝置依 gain 與根 ID 做三次 claim/win，排除與之前勝出者衝突的候選。每次互相保護的節點可共用，寫入 own 的節點則照衝突規則決定歸屬。勝出者以根 ID 查表，直接交給裝置提交。
+GPU 評估以同一份裝置快照查 NPN 子圖庫、計算 MFFC 與 gain，並用裝置端結構雜湊查重用。窄深圖另評估一個二輸入 XOR 的等價子圖，可重用同極性的既有 AND。AND 至少 65,536 的窄深圖，會略過提高根層數的零增益候選，以減少整批提交超限後的深度修復。每個根最多產生一個候選。裝置依 gain 與根 ID 做三次 claim/win，排除與之前勝出者衝突的候選。每次互相保護的節點可共用，寫入 own 的節點則照衝突規則決定歸屬。勝出者以根 ID 查表，直接交給裝置提交。
 
 深度至少 1,024 且 AND 數除以深度小於 64 時，先在裝置平行接好原 AND 與替換描述，給新 AND 獨立編號。批次反覆化簡與合併相同的 fanin 對，直到代表 literal 穩定。遇到前向引用時，主機檢查原始替換圖的拓撲並還原成環根。最後在裝置剝除沒有輸出引用的 cone 並壓實，主機對壓實圖排拓撲序、計算精確的 PO 深度並上傳重編號的結果。若平行查重未在預定輪數內穩定，改走分塊提交。
 
@@ -169,7 +169,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 - **CPU-only 建置**固定採用 **GCC 16.2** 和 C++23。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/)
 - **CUDA 建置**採用 GCC 16.2 + CUDA Toolkit 13.5。athena 上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在 CPU 和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 
-`-DAIG_ENABLE_CUDA=ON` 建置 `aig_gpu` 與裝置回讀測試。窄深圖沿拓撲序在主機計算 fanout 和正反向層數，再上傳分析結果。分析沿用上一輪重編號的快照，首次執行或分塊提交之後批次回讀 fanin 與 PO。其餘圖依拓撲編號在裝置分析。少於 1,024 層、至少 8,192 個 AND 的圖在裝置依層分組，以各層的邊界索引安排 kernel。至少 1,024 個 AND 的層用一個 warp 處理一個根，平行合併 fanin cut 對。較小的淺圖以依賴就緒的區塊列舉。深度至少 1,024 層時，每個根各自從根的真值表向 fanin 展開，每次替換一個邊界葉子，每個根最多搜尋 32 個結構 cut，套用同樣的 support 最小化、支配過濾、4 葉與 8 cut 上限。Cut 測試回讀後檢查葉子、真值表、支配過濾及容量。
+`-DAIG_ENABLE_CUDA=ON` 建置 `aig_gpu` 與裝置回讀測試。窄深圖沿拓撲序在主機計算 fanout 和正反向層數，再上傳分析結果。分析沿用上一輪重編號的快照，首次執行或分塊提交之後批次回讀 fanin 與 PO。其餘圖依拓撲編號在裝置分析。少於 1,024 層、至少 8,192 個 AND 的圖在裝置依層分組，以各層的邊界索引安排 kernel。至少 16 個 AND 的層用一個 warp 處理一個根，平行合併 fanin cut 對。更窄的相鄰層合併到同一個 block。較小的淺圖以依賴就緒的區塊列舉。深度至少 1,024 層時，可由根的真值表向 fanin 獨立展開，每次替換一個邊界葉子，每個根最多搜尋 32 個結構 cut。窄深圖的 `rewrite -z` 在 AND 少於 65,536 時，只在每第四層用這個獨立搜尋建立起始 cut。其餘節點由 warp 按拓撲編號領取，兩個 fanin 的 cut 都就緒就由葉向根合併，全圖無須逐層同步。兩種搜尋都套用 support 最小化、支配過濾、4 葉與 8 cut 上限。Cut 測試回讀後檢查葉子、真值表、支配過濾及容量。
 
 效能比較先驗 CEC 等價、深度上限及規範化冪等，再對照 AND 數與深度。分開量 kernel 的裝置執行時間和包含 host 工作的端到端時間，並記錄 GCC、CUDA Toolkit、driver、GPU 架構、CPU 執行緒上限與程序可用的 CPU 數。各輪也記錄候選數及成功提交數，用來調整融合排程與資料搬運。
 

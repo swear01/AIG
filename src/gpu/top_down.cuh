@@ -80,9 +80,14 @@ __device__ bool same_cut(const LocalCut& a, const LocalCut& b) {
   return true;
 }
 
-__global__ void enumerate_top_down(AigView g, const std::uint32_t* fanout, CutArrays cuts) {
+template <unsigned Period>
+__global__ void enumerate_top_down(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                                   const std::uint32_t* level) {
   const auto node = g.first_and + detail::thread_index();
   if (node >= g.node_count) return;
+  if constexpr (Period > 1) {
+    if (level[node] % Period != 0) return;
+  }
 
   constexpr unsigned kSearchBudget = 32;
   LocalCut queue[kSearchBudget], result[kMaxCutsPerNode - 1];

@@ -17,8 +17,9 @@ namespace {
 using namespace aig;
 
 Result<Aig> check_round(gpu::RewriteEngine& engine, const Aig& graph,
-                        std::uint32_t max_depth, gpu::RoundStats* stats = nullptr) {
-  auto rewritten = engine.round(graph, max_depth, stats);
+                        std::uint32_t max_depth, gpu::RoundStats* stats = nullptr,
+                        bool allow_zero_gain = false) {
+  auto rewritten = engine.round(graph, max_depth, stats, allow_zero_gain);
   CHECK_OK(rewritten);
   if (!rewritten) return rewritten;
 
@@ -426,7 +427,34 @@ void deep_narrow(gpu::RewriteEngine& engine) {
   graph.add_po(tail);
   auto canonical = canonicalize(graph);
   CHECK_OK(canonical);
-  if (canonical) (void)check_round(engine, *canonical, 1030);
+  if (!canonical) return;
+  const auto bound = depth(*canonical);
+  CHECK(bound >= 1024);
+  (void)check_round(engine, *canonical, bound);
+  // Small deep graphs use seeded cut enumeration when zero gain is allowed.
+  (void)check_round(engine, *canonical, bound, nullptr, true);
+}
+
+void deep_xor_reuses_existing_product(gpu::RewriteEngine& engine) {
+  Aig graph = Aig::with_inputs(4);
+  const Lit a = graph.pi_lit(0), b = graph.pi_lit(1);
+  const Lit ab = graph.add_and(a, b);
+  const Lit p = graph.add_and(a, lit_not(b)), q = graph.add_and(lit_not(a), b);
+  graph.add_po(lit_not(graph.add_and(lit_not(p), lit_not(q))));
+  graph.add_po(ab);
+  Lit tail = graph.pi_lit(2);
+  for (std::uint32_t i = 0; i < 1030; ++i) {
+    tail = lit_not(graph.add_and(tail, graph.pi_lit(2 + i % 2)));
+  }
+  graph.add_po(tail);
+  const auto original = canonicalize(graph);
+  CHECK_OK(original);
+  if (!original) return;
+  const auto result = check_round(engine, *original, depth(*original));
+  if (!result) return;
+  const auto root = lit_id(result->pos[0]);
+  CHECK(lit_id(result->fanin0[root]) == lit_id(result->pos[1]) ||
+        lit_id(result->fanin1[root]) == lit_id(result->pos[1]));
 }
 
 void zero_gain(gpu::RewriteEngine& engine) {
@@ -461,6 +489,7 @@ int main() {
   depth_limit(engine);
   zero_gain(engine);
   deep_narrow(engine);
+  deep_xor_reuses_existing_product(engine);
   stale_snapshot();
 
   std::mt19937_64 rng(2026);
