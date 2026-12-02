@@ -412,18 +412,16 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
                                                                         next_tile);
   if (auto status = detail::check(cudaGetLastError(), "init_resident_cuts"); !status) return status;
   if (const auto ands = graph.node_count - graph.first_and; ands) {
-    if (g.depth() >= 1024) {
-      if (seeded_bottom_up) {
-        enumerate_top_down<4><<<blocks(ands), kBlockSize, 0, stream>>>(
-            graph, a.view().fanout, cuts, a.view().level);
-        if (auto status = detail::check(cudaGetLastError(), "seed resident cuts"); !status)
-          return status;
-        enumerate_seeded_tiles<<<detail::tile_blocks(ands), kBlockSize, 0, stream>>>(
-            graph, a.view().fanout, cuts, next_tile);
-      } else {
-        enumerate_top_down<1><<<blocks(ands), kBlockSize, 0, stream>>>(
-            graph, a.view().fanout, cuts, a.view().level);
-      }
+    if (seeded_bottom_up) {
+      enumerate_top_down<4><<<blocks(ands), kBlockSize, 0, stream>>>(
+          graph, a.view().fanout, cuts, a.view().level);
+      if (auto status = detail::check(cudaGetLastError(), "seed resident cuts"); !status)
+        return status;
+      enumerate_seeded_tiles<<<detail::tile_blocks(ands), kBlockSize, 0, stream>>>(
+          graph, a.view().fanout, cuts, next_tile);
+    } else if (g.depth() >= 1024) {
+      enumerate_top_down<1><<<blocks(ands), kBlockSize, 0, stream>>>(
+          graph, a.view().fanout, cuts, a.view().level);
     } else {
       enumerate_tiles<<<detail::tile_blocks(ands), kBlockSize, 0, stream>>>(
           graph, a.view().fanout, cuts, next_tile);

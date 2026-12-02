@@ -118,6 +118,15 @@ struct Trial {
   std::array<std::array<Lit, 2>, kMaxLocal> ands{};
   std::array<std::uint32_t, kMaxLocal> local_level{};
   std::array<NodeId, kMaxLocal> reused{};
+
+  void reset(NodeId new_root, std::int32_t new_mffc, std::int32_t new_abort_below) {
+    root = new_root;
+    mffc = new_mffc;
+    abort_below = new_abort_below;
+    num_new = 0;
+    dead = root_hit = false;
+    n_local = n_reused = 0;
+  }
 };
 
 struct Best {
@@ -165,7 +174,6 @@ class Evaluator {
 
   // make_and of ABC's Dec_GraphToNetworkCount, see architecture.md "Gain".
   Lit make_and(Trial& t, Lit a, Lit b) {
-    if (t.dead) return 0;
     if (a > b) std::swap(a, b);
     if (a == 0) return 0;
     if (a == 1) return b;
@@ -192,6 +200,7 @@ class Evaluator {
       }
     }
     bump(t);
+    if (t.dead) return 0;
     const std::uint8_t k = t.n_local++;
     t.ands[k] = {a, b};
     t.local_level[k] = 1 + std::max(level_of(a, t), level_of(b, t));
@@ -271,9 +280,7 @@ class Evaluator {
 
       Trial& t = trial_;
       if (cut.size < 2) {
-        t = Trial{};
-        t.root = root;
-        t.mffc = mffc;
+        t.reset(root, mffc, min_gain_);
         const Lit out = cut.size == 0 ? (cut.truth == 0xFFFF ? kLitTrue : kLitFalse)
                                       : make_lit(cut.leaves[0], cut.truth == 0x5555);
         consider(t, out, req, static_cast<std::uint8_t>(slot), 0, cut);
@@ -285,13 +292,10 @@ class Evaluator {
           rwr::permutation(info.perm), info.phase, leaf_lits);
       for (std::size_t s = 0; s < subs.size(); ++s) {
         ++st_.subgraphs_tried;
-        t = Trial{};
-        t.root = root;
-        t.mffc = mffc;
-        t.abort_below = std::max<std::int32_t>(min_gain_, best_.valid ? best_.gain : min_gain_);
+        t.reset(root, mffc, best_.valid ? best_.gain : min_gain_);
         const Lit out = rwr::instantiate(
             subs[s], info.phase, inputs,
-            [&](Lit x, Lit y) { return make_and(t, x, y); });
+            [&](Lit x, Lit y) { return make_and(t, x, y); }, [&] { return t.dead; });
         if (t.dead) {
           if (t.root_hit) ++st_.discarded_root_hit;
           else ++(t.mffc - t.num_new < min_gain_ ? st_.rejected_gain : st_.pruned_not_better);
@@ -316,9 +320,7 @@ class Evaluator {
       return;
 
     Trial& t = trial_;
-    t = Trial{};
-    t.root = root;
-    t.mffc = 3;
+    t.reset(root, 3, min_gain_);
     t.num_new = 1;
     t.n_local = 1;
     t.n_reused = 2;

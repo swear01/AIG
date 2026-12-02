@@ -116,10 +116,16 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   }
   if (max_depth < old_depth) return invalid("max depth is below the current depth");
 
+  const auto ands = current < 0 ? host->num_ands() : 0;
+  // Small narrow cones underfill the GPU while waiting for dependent cuts.
+  const bool narrow = !min_gpu_ands_ && ands < 4096 && old_depth >= 128 &&
+                      old_depth < 1024 && ands <= 16 * old_depth;
+  const bool use_cpu = current < 0 && (ands < min_gpu_ands_.value_or(kMinGpuAnds) || narrow);
+
   for (std::uint32_t round = 0; rounds == 0 || round < rounds; ++round) {
     const auto start = Clock::now();
     RoundStats stats;
-    if (current < 0 && host->num_ands() < min_gpu_ands_) {
+    if (use_cpu) {
       RewriteStats c;
       auto next = cpu_.round(*host, max_depth, profile ? &c : nullptr, allow_zero_gain);
       if (!next) return std::unexpected(next.error());
@@ -158,15 +164,22 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.analyze_ns = ns_since(phase);
       phase = Clock::now();
     }
-    if (previous.ands >= 8192 && previous.depth < 1024) {
+    constexpr std::uint32_t kMaxSeededAnds = 65536;
+    // Seed a bounded fraction of roots to shorten dependency chains in convergence mode.
+    const bool shallow_seeded = allow_zero_gain && rounds == 0 &&
+        previous.ands >= 4096 && previous.ands < 8192 &&
+        previous.depth >= 128 && previous.depth < 1024 && previous.ands < 32 * previous.depth;
+    // Very shallow graphs can use wide layers without paying many launches.
+    const bool layered = !shallow_seeded && previous.depth < 1024 &&
+        (previous.ands >= 8192 || (previous.depth <= 32 && previous.ands >= kMinGpuAnds));
+    if (layered) {
       if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
       if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
     } else {
       // Small deep graphs can afford dependent merges to expose more
       // opportunities in subsequent zero-gain rounds.
-      constexpr std::uint32_t kMaxSeededAnds = 65536;
-      const bool seeded = allow_zero_gain && previous.ands < kMaxSeededAnds &&
-                          detail::narrow_deep(graph.view(), previous.depth);
+      const bool seeded = shallow_seeded || (allow_zero_gain && previous.ands < kMaxSeededAnds &&
+                          detail::narrow_deep(graph.view(), previous.depth));
       if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeded); !status)
         return backend_error(status);
     }

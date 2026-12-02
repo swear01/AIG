@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace aig::rwr {
 
@@ -87,21 +88,26 @@ constexpr std::array<std::uint32_t, 4> canonical_inputs(
 // including the output phase (bit 4 of `phase`). `make_and(a, b)` must return
 // a literal for a & b; it is called once per subgraph node in order, so
 // callers may simplify, hash or count. Constant literals 0/1 are passed
-// through unchanged.
-template <class MakeAnd>
+// through unchanged. If `stop()` returns true after any gate, returns 0
+// immediately instead of evaluating the remaining gates.
+template <class MakeAnd, class Stop = std::false_type>
 std::uint32_t instantiate(const Subgraph& g, std::uint8_t phase,
                           const std::array<std::uint32_t, 4>& inputs,
-                          MakeAnd&& make_and) {
-  std::array<std::uint32_t, kSubgraphFirstNode + kMaxSubgraphNodes> map{};
+                          MakeAnd&& make_and, Stop stop = {}) {
+  std::array<std::uint32_t, kSubgraphFirstNode + kMaxSubgraphNodes> map;
   map[kSubgraphConstIndex] = 0;
   for (int i = 0; i < 4; ++i) map[kSubgraphFirstInput + i] = inputs[i];
+  std::size_t idx = kSubgraphFirstNode;
   auto lit = [&](std::uint8_t l) -> std::uint32_t {
-    assert((l >> 1) < map.size());
+    assert(static_cast<std::size_t>(l >> 1) < idx);
     return map[l >> 1] ^ (l & 1u);
   };
   assert(g.nodes.size() <= kMaxSubgraphNodes);
-  std::size_t idx = kSubgraphFirstNode;
-  for (const SubgraphNode& n : g.nodes) map[idx++] = make_and(lit(n.lit0), lit(n.lit1));
+  for (const SubgraphNode& n : g.nodes) {
+    const auto gate = make_and(lit(n.lit0), lit(n.lit1));
+    if (stop()) return 0;
+    map[idx++] = gate;
+  }
   return lit(g.root) ^ ((phase >> 4) & 1u);
 }
 
