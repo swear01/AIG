@@ -137,12 +137,12 @@ class Evaluator {
           bump(t);
           return make_lit(hit);
         }
-        if (hit < t.root) {  // outside the MFFC and below the root: free reuse
-          t.reused[t.n_reused++] = hit;
-          ++st_.reused_nodes;
-          return make_lit(hit);
-        }
-        // outside the MFFC but not below the root: miss, new, no lookup above
+        // Outside the MFFC (any ID): free reuse. It cannot depend on the root:
+        // its fanins are leaves, reused nodes or MFFC nodes, and MFFC nodes
+        // only feed the MFFC.
+        t.reused[t.n_reused++] = hit;
+        ++st_.reused_nodes;
+        return make_lit(hit);
       }
     }
     bump(t);

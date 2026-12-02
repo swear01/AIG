@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <exception>
 #include <format>
 #include <limits>
 
@@ -10,6 +11,7 @@ namespace aig {
 namespace {
 
 constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
+constexpr Lit kInProgress = 0xfffffffeu;  // old_map_ marker, never a valid literal
 constexpr std::uint64_t kEmptyKey = std::numeric_limits<std::uint64_t>::max();
 
 Error rep_error(std::string message) {
@@ -24,6 +26,7 @@ Result<void> Canonicalizer::validate(const Aig& g,
   root_of_.assign(n, kNone);
   root_out_.assign(n, 0);
   local_base_.assign(reps.size() + 1, 0);
+  rep_fast_.assign(reps.size(), 0);
   // RepRef packs its index in 30 bits.
   constexpr std::uint64_t kMaxRepIndex = 0x3fffffffu;
   std::uint64_t total_local = 0;
@@ -37,28 +40,12 @@ Result<void> Canonicalizer::validate(const Aig& g,
     return std::unexpected(
         Error{ErrorCode::kLimit, "replacements exceed the node limit"});
   }
-  local_key_.assign(local_base_.back(), kNone);
-  emit_.clear();
 
-  std::vector<RepRef> stack;
-  std::vector<std::uint32_t> seen;  // per-output visit stamp for local ANDs
   for (std::size_t r = 0; r < reps.size(); ++r) {
     const Replacement& rep = reps[r];
     if (rep.roots.empty() || rep.roots.size() != rep.outputs.size()) {
       return std::unexpected(rep_error(std::format(
           "replacement {} needs one output per root and at least one root", r)));
-    }
-    const auto nl = static_cast<std::uint32_t>(rep.ands.size());
-    auto check_ref = [&](RepRef ref, std::uint32_t local_limit) -> bool {
-      return ref.is_local() ? ref.index() < local_limit : ref.index() < n;
-    };
-    for (std::uint32_t k = 0; k < nl; ++k) {
-      for (RepRef ref : rep.ands[k]) {
-        if (!check_ref(ref, k)) {
-          return std::unexpected(rep_error(std::format(
-              "replacement {} AND {} has an invalid reference", r, k)));
-        }
-      }
     }
     for (std::size_t i = 0; i < rep.roots.size(); ++i) {
       const NodeId root = rep.roots[i];
@@ -72,44 +59,39 @@ Result<void> Canonicalizer::validate(const Aig& g,
       }
       root_of_[root] = static_cast<std::uint32_t>(r);
       root_out_[root] = static_cast<std::uint32_t>(i);
+    }
+  }
+  // References: in range, locals only backwards, and never to a root of the
+  // same replacement. Other old nodes may have any ID; cycles through them
+  // are resolved in run().
+  for (std::size_t r = 0; r < reps.size(); ++r) {
+    const Replacement& rep = reps[r];
+    const auto nl = static_cast<std::uint32_t>(rep.ands.size());
+    // In the fast path every old reference is below the (single) root, so the
+    // scan has already built it.
+    bool fast = rep.roots.size() == 1;
+    auto check_ref = [&](RepRef ref, std::uint32_t local_limit) -> bool {
+      if (ref.is_local()) return ref.index() < local_limit;
+      if (ref.index() >= n || root_of_[ref.index()] == r) return false;
+      if (ref.index() > rep.roots[0]) fast = false;
+      return true;
+    };
+    for (std::uint32_t k = 0; k < nl; ++k) {
+      for (RepRef ref : rep.ands[k]) {
+        if (!check_ref(ref, k)) {
+          return std::unexpected(rep_error(std::format(
+              "replacement {} AND {} has an invalid reference", r, k)));
+        }
+      }
+    }
+    for (std::size_t i = 0; i < rep.roots.size(); ++i) {
       if (!check_ref(rep.outputs[i], nl)) {
         return std::unexpected(rep_error(std::format(
             "replacement {} output {} has an invalid reference", r, i)));
       }
     }
-    // Walk each root's output cone: assign each local AND its earliest root
-    // and require every old node in the cone to be below that root.
-    seen.assign(nl, kNone);
-    for (std::size_t i = 0; i < rep.roots.size(); ++i) {
-      const NodeId root = rep.roots[i];
-      const auto stamp = static_cast<std::uint32_t>(i);
-      stack.assign(1, rep.outputs[i]);
-      while (!stack.empty()) {
-        const RepRef ref = stack.back();
-        stack.pop_back();
-        if (!ref.is_local()) {
-          if (ref.index() >= root) {
-            return std::unexpected(rep_error(std::format(
-                "replacement {} root {} uses old node {} that is not below it",
-                r, root, ref.index())));
-          }
-          continue;
-        }
-        const std::uint32_t k = ref.index();
-        if (seen[k] == stamp) continue;
-        seen[k] = stamp;
-        std::uint32_t& key = local_key_[local_base_[r] + k];
-        key = std::min(key, root);
-        stack.push_back(rep.ands[k][0]);
-        stack.push_back(rep.ands[k][1]);
-      }
-    }
-    for (std::uint32_t k = 0; k < nl; ++k) {
-      const std::uint32_t key = local_key_[local_base_[r] + k];
-      if (key != kNone) emit_.push_back({key, static_cast<std::uint32_t>(r), k});
-    }
+    rep_fast_[r] = fast;
   }
-  std::ranges::sort(emit_);
   return {};
 }
 
@@ -148,42 +130,146 @@ Lit Canonicalizer::resolve(RepRef ref, std::span<const Lit> local) const {
   return lit_not_cond(base, ref.is_complement());
 }
 
+// Builds old node `start` (a root whose replacement reads an old node above
+// it, or any root of a multi-root replacement) and everything it depends on
+// that is not built yet, in dependency order. A dependency cycle across
+// replacements (A reuses a node that needs B's new output, B reuses one that
+// needs A's) is broken by dropping a replaced root on the cycle: it keeps
+// its old structure.
+void Canonicalizer::build_deps(const Aig& g, std::span<const Replacement> reps, NodeId start) {
+  auto& st = frames_;
+  st.clear();
+  st.push_back({start, 0, false, false});
+  NodeId hit = 0;  // old node reached again while still on the path
+
+  // Pushes the dependency `ref` (of replacement r) unless it is built.
+  // Returns false when it closes a cycle.
+  auto want = [&](RepRef ref, std::uint32_t r) -> bool {
+    if (ref.is_local()) {
+      if (local_lit_[local_base_[r] + ref.index()] == kLitInvalid)
+        st.push_back({ref.index(), r, true, false});
+      return true;
+    }
+    const Lit m = old_map_[ref.index()];
+    if (m == kInProgress) {
+      hit = ref.index();
+      return false;
+    }
+    if (m == kLitInvalid) st.push_back({ref.index(), 0, false, false});
+    return true;
+  };
+
+  while (!st.empty()) {
+    const std::size_t top = st.size() - 1;
+    const Frame f = st[top];
+    bool ok = true;
+    if (f.is_local) {
+      const std::uint32_t gid = local_base_[f.rep] + f.id;
+      if (local_lit_[gid] != kLitInvalid) { st.pop_back(); continue; }
+      const Replacement& rep = reps[f.rep];
+      if (!f.expanded) {
+        st[top].expanded = true;
+        for (RepRef ref : rep.ands[f.id]) ok = ok && want(ref, f.rep);
+      } else {
+        const std::span<const Lit> locals(local_lit_.data() + local_base_[f.rep], rep.ands.size());
+        local_lit_[gid] = hash_and(resolve(rep.ands[f.id][0], locals), resolve(rep.ands[f.id][1], locals));
+        st.pop_back();
+      }
+    } else {
+      const NodeId id = f.id;
+      const std::uint32_t r = root_of_[id];
+      if (!f.expanded) {
+        if (old_map_[id] != kLitInvalid) {  // built meanwhile, or in progress
+          if (old_map_[id] == kInProgress) { hit = id; ok = false; }
+          else st.pop_back();
+        } else {
+          st[top].expanded = true;
+          old_map_[id] = kInProgress;
+          if (r != kNone) {
+            ok = want(reps[r].outputs[root_out_[id]], r);
+          } else {
+            ok = want(RepRef::old_lit(g.fanin0[id]), 0);
+            ok = ok && want(RepRef::old_lit(g.fanin1[id]), 0);
+          }
+        }
+      } else if (r != kNone) {
+        const Replacement& rep = reps[r];
+        const std::span<const Lit> locals(local_lit_.data() + local_base_[r], rep.ands.size());
+        old_map_[id] = resolve(rep.outputs[root_out_[id]], locals);
+        st.pop_back();
+      } else {
+        const Lit a = g.fanin0[id], b = g.fanin1[id];
+        old_map_[id] = hash_and(lit_not_cond(old_map_[lit_id(a)], lit_is_complement(a)),
+                                lit_not_cond(old_map_[lit_id(b)], lit_is_complement(b)));
+        st.pop_back();
+      }
+    }
+    if (ok) continue;
+
+    // The expanded frames from `hit` up to the top form the cycle. At least
+    // one is a replaced root (the old graph alone is acyclic). Drop the
+    // topmost one: reset every expanded frame above it and rebuild it as a
+    // plain node.
+    std::size_t pos = st.size();
+    NodeId root = kNone;
+    while (pos-- > 0) {
+      const Frame& c = st[pos];
+      if (!c.expanded) continue;
+      if (!c.is_local && root_of_[c.id] != kNone) {
+        root = c.id;
+        break;
+      }
+      if (!c.is_local && c.id == hit) break;
+    }
+    if (root == kNone) std::terminate();  // impossible: the old graph is acyclic
+    for (std::size_t i = pos; i < st.size(); ++i) {
+      if (!st[i].is_local && st[i].expanded) old_map_[st[i].id] = kLitInvalid;
+    }
+    st.resize(pos);
+    root_of_[root] = kNone;
+    dropped_roots_.push_back(root);
+    st.push_back({root, 0, false, false});
+  }
+}
+
 Result<Aig> Canonicalizer::run(const Aig& g, std::span<const Replacement> reps) {
+  dropped_roots_.clear();
   if (auto ok = check_topological(g); !ok) return std::unexpected(ok.error());
   if (auto ok = validate(g, reps); !ok) return std::unexpected(ok.error());
 
   const NodeId n = g.num_nodes();
   const std::size_t pis_end = std::size_t{g.num_pis} + 1;
+
   tmp0_.assign(pis_end, 0);
   tmp1_.assign(pis_end, 0);
   tmp0_.reserve(std::size_t{n} + local_base_.back());
   tmp1_.reserve(std::size_t{n} + local_base_.back());
   hash_reset(std::size_t{g.num_ands()} + local_base_.back());
-  old_map_.resize(n);
+  old_map_.assign(n, kLitInvalid);
   for (NodeId id = 0; id < pis_end; ++id) old_map_[id] = make_lit(id);
   local_lit_.assign(local_base_.back(), kLitInvalid);
 
-  std::size_t e = 0;
+  // Old nodes are scanned in ID order, which builds every fanin and every old
+  // node a replacement reads below its root. Roots that read higher nodes
+  // are built on demand by build_deps; the scan then skips what is done.
   for (NodeId id = g.first_and(); id < n; ++id) {
-    for (; e < emit_.size() && emit_[e][0] == id; ++e) {
-      const std::uint32_t r = emit_[e][1];
-      const std::uint32_t k = emit_[e][2];
-      const Replacement& rep = reps[r];
-      const std::span<const Lit> locals(local_lit_.data() + local_base_[r],
-                                        rep.ands.size());
-      local_lit_[local_base_[r] + k] =
-          hash_and(resolve(rep.ands[k][0], locals), resolve(rep.ands[k][1], locals));
-    }
-    if (const std::uint32_t r = root_of_[id]; r != kNone) {
-      const Replacement& rep = reps[r];
-      const std::span<const Lit> locals(local_lit_.data() + local_base_[r],
-                                        rep.ands.size());
-      old_map_[id] = resolve(rep.outputs[root_out_[id]], locals);
-    } else {
+    if (old_map_[id] != kLitInvalid) continue;
+    const std::uint32_t r = root_of_[id];
+    if (r == kNone) {
       const Lit a = g.fanin0[id];
       const Lit b = g.fanin1[id];
       old_map_[id] = hash_and(lit_not_cond(old_map_[lit_id(a)], lit_is_complement(a)),
                               lit_not_cond(old_map_[lit_id(b)], lit_is_complement(b)));
+    } else if (rep_fast_[r]) {
+      const Replacement& rep = reps[r];
+      Lit* locals = local_lit_.data() + local_base_[r];
+      const std::span<const Lit> view(locals, rep.ands.size());
+      for (std::size_t k = 0; k < rep.ands.size(); ++k) {
+        locals[k] = hash_and(resolve(rep.ands[k][0], view), resolve(rep.ands[k][1], view));
+      }
+      old_map_[id] = resolve(rep.outputs[0], view);
+    } else {
+      build_deps(g, reps, id);
     }
   }
 

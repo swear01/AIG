@@ -118,6 +118,35 @@ int main() {
     EXPECT(r.has_value() && *r == g, "identity");
   }
 
+  // Mutually dependent winners: A (-> X, which reads B) and B (-> Y, which
+  // reads A). The canonicalizer drops one; stats count only the other.
+  {
+    Aig g = Aig::with_inputs(3);
+    const Lit a = g.pi_lit(0), b = g.pi_lit(1), c = g.pi_lit(2);
+    const Lit n5 = g.add_and(a, b);
+    const Lit ra = g.add_and(n5, c);
+    const Lit n7 = g.add_and(b, c);
+    const Lit rb = g.add_and(a, n7);
+    const Lit x = g.add_and(rb, a);
+    const Lit y = g.add_and(ra, b);
+    g.add_po(x);
+    g.add_po(y);
+    std::vector<Candidate> c2(2);
+    c2[0].root = lit_id(ra);
+    c2[0].gain = 1;
+    c2[0].rep.roots = {lit_id(ra)};
+    c2[0].rep.outputs = {RepRef::old_lit(x)};
+    c2[1].root = lit_id(rb);
+    c2[1].gain = 1;
+    c2[1].rep.roots = {lit_id(rb)};
+    c2[1].rep.outputs = {RepRef::old_lit(y)};
+    Canonicalizer canon;
+    CommitStats st;
+    auto r = commit(canon, g, c2, std::vector<std::uint32_t>{0, 1}, compute_levels(g), 100, &st);
+    EXPECT(r.has_value(), "commit cycle");
+    EXPECT(st.dropped == 1 && st.committed == 1 && st.gain_sum == 1, "cycle stats");
+  }
+
   if (failures == 0) std::println("commit ok");
   return failures == 0 ? 0 : 1;
 }

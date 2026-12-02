@@ -1,5 +1,6 @@
 #include "rewrite/commit.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <utility>
@@ -38,13 +39,31 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
     auto r = canon.run(g, reps);
     local.canon_ns += ns_since(t);
     if (!r) return r;
+    // A winner with a root dropped for a dependency cycle realises no gain;
+    // count each candidate once even if several of its roots were dropped.
+    local.dropped = canon.dropped();
+    std::uint32_t dropped_cands = 0;
+    if (local.dropped != 0) {
+      const auto& dr = canon.dropped_roots();
+      for (std::uint32_t i : ids) {
+        bool hit = false;
+        for (NodeId r : cands[i].rep.roots) {
+          hit = hit || std::find(dr.begin(), dr.end(), r) != dr.end();
+        }
+        if (hit) {
+          gain -= cands[i].gain;
+          ++dropped_cands;
+        }
+      }
+    }
 #ifndef NDEBUG
-    if (static_cast<std::int64_t>(g.num_ands()) - static_cast<std::int64_t>(r->num_ands()) < gain) {
+    if (
+        static_cast<std::int64_t>(g.num_ands()) - static_cast<std::int64_t>(r->num_ands()) < gain) {
       return std::unexpected(invalid("commit removed fewer ANDs than the summed gain"));
     }
 #endif
     local.gain_sum = gain;
-    local.committed = static_cast<std::uint32_t>(ids.size());
+    local.committed = static_cast<std::uint32_t>(ids.size()) - dropped_cands;
     return r;
   };
 
