@@ -52,6 +52,8 @@ int main() {
   expect(run_fake("nonzero") == Verdict::abc_failed, "fake nonzero exit");
   expect(run_fake("crash") == Verdict::abc_failed, "fake crash");
   expect(run_fake("hang", std::chrono::milliseconds(300)) == Verdict::timeout, "fake timeout");
+  expect(run_fake("close_then_hang", std::chrono::milliseconds(300)) == Verdict::timeout,
+         "output closed but child still running");
 
   auto missing = aig::cec::check_equivalence("/nonexistent/abc", "a.aig", "b.aig");
   expect(missing.verdict == Verdict::abc_missing && !missing.passed(), "missing ABC fails");

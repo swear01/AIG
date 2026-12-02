@@ -85,7 +85,8 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::strin
       ::execvp(args[0], args.data());
     }
     int e = errno;
-    (void)!::write(exec_w.fd, &e, sizeof e);
+    if (::write(exec_w.fd, &e, sizeof e) < 0) {
+    }
     ::_exit(127);
   }
   in_r.reset();
@@ -102,7 +103,8 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::strin
   if (n != 0) {
     if (n != static_cast<ssize_t>(sizeof exec_errno)) exec_errno = n < 0 ? errno : EIO;
     ::kill(pid, SIGKILL);
-    ::waitpid(pid, nullptr, 0);
+    while (::waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
+    }
     result.error = "exec " + argv[0] + ": " + std::strerror(exec_errno);
     return result;
   }
@@ -170,11 +172,25 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::strin
     drain_nonblocking(err_r, result.err);
   }
 
+  // Output streams closed does not mean the child exited: reap against the
+  // same deadline, then kill.
   int status = 0;
-  pid_t waited;
-  do {
-    waited = ::waitpid(pid, &status, 0);
-  } while (waited < 0 && errno == EINTR);
+  pid_t waited = 0;
+  while (!result.timed_out) {
+    waited = ::waitpid(pid, &status, WNOHANG);
+    if (waited != 0 && !(waited < 0 && errno == EINTR)) break;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      result.timed_out = true;
+      break;
+    }
+    ::usleep(2000);
+  }
+  if (result.timed_out && waited == 0) ::kill(pid, SIGKILL);
+  if (waited == 0) {
+    do {
+      waited = ::waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+  }
   if (waited != pid) {
     result.error += (result.error.empty() ? "" : "; ") + std::string("waitpid: ") + std::strerror(errno);
     return result;

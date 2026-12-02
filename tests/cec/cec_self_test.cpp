@@ -38,13 +38,15 @@ int main() {
         "two different POs swapped");
 
   const std::filesystem::path tricky = "Networks are equivalent.aig";
-  if (std::filesystem::exists(tricky)) {
-    std::println(stderr, "FAIL: '{}' unexpectedly exists in the working directory", tricky.string());
-    return 1;
+  std::error_code ec;
+  if (std::filesystem::exists(tricky, ec) || ec) {
+    std::println(stderr, "FAIL: '{}' exists or cannot be checked in the working directory", tricky.string());
+    ++failures;
+  } else {
+    check(Verdict::undecided, tricky, dir / "and_or.aig",
+          "missing file named 'Networks are equivalent.aig'");
+    check(Verdict::undecided, dir / "and_or.aig", tricky, "missing file as second argument");
   }
-  check(Verdict::undecided, tricky, dir / "and_or.aig",
-        "missing file named 'Networks are equivalent.aig'");
-  check(Verdict::undecided, dir / "and_or.aig", tricky, "missing file as second argument");
 
   if (failures == 0) std::println("cec self-test ok");
   return failures == 0 ? 0 : 1;

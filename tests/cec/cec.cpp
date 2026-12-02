@@ -35,13 +35,14 @@ Verdict classify_output(const std::string& output) {
   std::string line;
   bool equivalent = false;
   bool different = false;
+  auto is_phrase = [](const std::string& s, std::string_view phrase) {
+    return s.starts_with(phrase) && (s.size() == phrase.size() || s[phrase.size()] == ' ' || s[phrase.size()] == '.');
+  };
   while (std::getline(lines, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     // Boundary check: "Networks are equivalent: Cannot open ..." is not a verdict.
-    constexpr std::string_view kEq = "Networks are equivalent";
-    if (line.starts_with(kEq) && (line.size() == kEq.size() || line[kEq.size()] == ' ' || line[kEq.size()] == '.')) {
-      equivalent = true;
-    }
-    if (line.starts_with("Networks are NOT EQUIVALENT")) different = true;
+    if (is_phrase(line, "Networks are equivalent")) equivalent = true;
+    if (is_phrase(line, "Networks are NOT EQUIVALENT")) different = true;
   }
   if (different) return Verdict::not_equivalent;
   if (equivalent) return Verdict::equivalent;
@@ -80,13 +81,19 @@ CecResult check_equivalence(const std::string& abc, const std::filesystem::path&
   result.output = run.out;
   if (!run.err.empty()) result.output += "\n[stderr]\n" + run.err;
   if (!run.started) {
-    result.verdict = Verdict::abc_missing;
+    // Only an exec failure means ABC is missing; pipe/fork failures are harness errors.
+    result.verdict = run.error.starts_with("exec ") ? Verdict::abc_missing : Verdict::abc_failed;
     result.detail = run.error;
     return result;
   }
   if (run.timed_out) {
     result.verdict = Verdict::timeout;
     result.detail = "ABC did not finish in time";
+    return result;
+  }
+  if (!run.error.empty()) {
+    result.verdict = Verdict::abc_failed;
+    result.detail = "harness error: " + run.error;
     return result;
   }
   if (!run.exit_code || *run.exit_code != 0) {

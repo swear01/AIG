@@ -9,7 +9,11 @@
 int main(int argc, char** argv) {
   const char* env = std::getenv("FAKE_ABC_MODE");
   std::string_view mode = env ? env : "";
-  const char* cmd = argc > 2 ? argv[2] : "";
+  if (argc < 3 || std::string_view(argv[1]) != "-c") {
+    std::fputs("fake_abc: expected -c <command>\n", stderr);
+    return 2;
+  }
+  const char* cmd = argv[2];
   std::printf("======== ABC command line \"%s\"\n", cmd);
   if (mode == "equivalent") {
     std::puts("Networks are equivalent after structural hashing.  Time =     0.00 sec");
@@ -27,7 +31,14 @@ int main(int argc, char** argv) {
   } else if (mode == "hang") {
     std::puts("Networks are equivalent");
     std::fflush(stdout);
-    std::this_thread::sleep_for(std::chrono::seconds(30));
+    // Hang until killed: the wrapper timeout must be the only way out.
+    for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+  } else if (mode == "close_then_hang") {
+    std::puts("Networks are equivalent");
+    std::fflush(stdout);
+    std::fclose(stdout);
+    std::fclose(stderr);
+    for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
   } else if (mode == "crash") {
     std::fflush(stdout);
     std::abort();

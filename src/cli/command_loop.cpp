@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <functional>
 #include <istream>
-#include <optional>
 #include <ostream>
 #include <ranges>
 
@@ -30,9 +29,6 @@ Result<ParseOutcome> parse(CLI::App& app, const std::vector<std::string>& args, 
     app.parse(reversed);
   } catch (const CLI::CallForHelp&) {
     out << app.help();
-    return ParseOutcome::help;
-  } catch (const CLI::CallForAllHelp&) {
-    out << app.help("", CLI::AppFormatMode::All);
     return ParseOutcome::help;
   } catch (const CLI::ParseError& e) {
     return std::unexpected(std::string(app.get_name()) + ": " + e.what());
