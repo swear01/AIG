@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "analysis/cpu_executor.hpp"
+#include "eval/factor.hpp"
 #include "rwr/rwr.hpp"
 
 namespace aig {
@@ -300,6 +301,38 @@ class Evaluator {
                  static_cast<std::uint16_t>(s), cut);
       }
     }
+    if (min_gain_ == 0 && (!best_.valid || best_.gain <= kProductFactoringGain))
+      eval_product_factoring(root, req);
+  }
+
+  void eval_product_factoring(NodeId root, std::int64_t req) {
+    ProductFactoring factor{};
+    auto lookup = [&](Lit x, Lit y) {
+      ++st_.hash_lookups;
+      return hash_.find(x, y);
+    };
+    if (!find_product_factoring(g_.fanin0.data(), g_.fanin1.data(),
+                                a_.fanout.data(), g_.first_and(), root, lookup, factor))
+      return;
+
+    Trial& t = trial_;
+    t = Trial{};
+    t.root = root;
+    t.mffc = 3;
+    t.num_new = 1;
+    t.n_local = 1;
+    t.n_reused = 2;
+    t.ands[0] = {factor.common, factor.alternatives};
+    t.local_level[0] = 1 + std::max(level_of(factor.common, t),
+                                    level_of(factor.alternatives, t));
+    t.reused[0] = lit_id(factor.common);
+    t.reused[1] = lit_id(factor.alternatives);
+    st_.reused_nodes += 2;
+    mffc_[0] = root;
+    mffc_[1] = factor.left;
+    mffc_[2] = factor.right;
+    mffc_n_ = 3;
+    consider(t, make_lit(n_, true), req, kProductFactoringSlot, 0, {});
   }
 
   void consider(const Trial& t, Lit out, std::int64_t req, std::uint8_t slot,

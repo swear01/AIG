@@ -93,6 +93,28 @@ inline std::vector<std::vector<std::uint64_t>> truth_tables(const Aig& g) {
   return tt;
 }
 
+inline Aig disjunction_with_shared_factors() {
+  Aig g = Aig::with_inputs(6);
+  const Lit a = lit_not(g.pi_lit(0)), b = g.pi_lit(1);
+  const Lit c = g.pi_lit(2), d = g.pi_lit(3);
+  const Lit e = g.pi_lit(4), f = lit_not(g.pi_lit(5));
+  const Lit ac = g.add_and(a, c), bd = g.add_and(b, d);
+  const Lit ae = g.add_and(a, e), bf = g.add_and(b, f);
+  const Lit left = g.add_and(ac, bd), right = g.add_and(ae, bf);
+  g.add_po(lit_not(g.add_and(lit_not(left), lit_not(right))));
+
+  // Reuse the later (c&d)|(e&f) and the common a&b. Keep the original
+  // pair products live as well, so only the two branch ANDs can disappear.
+  const Lit cd = g.add_and(c, d), ef = g.add_and(e, f);
+  g.add_po(lit_not(g.add_and(lit_not(cd), lit_not(ef))));
+  g.add_po(g.add_and(a, b));
+  g.add_po(ac);
+  g.add_po(bd);
+  g.add_po(ae);
+  g.add_po(bf);
+  return g;
+}
+
 // Random topological AIG with constant fanins, repeated pairs and dangling
 // nodes so that canonicalization has work to do.
 inline Aig random_aig(std::mt19937_64& rng, std::uint32_t pis, std::uint32_t ands,
