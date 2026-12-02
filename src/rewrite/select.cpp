@@ -50,12 +50,17 @@ void mark_bits(std::uint8_t& slot, std::uint8_t bits, bool parallel) {
 }
 }  // namespace
 
-void Selector::order(std::span<const Candidate> cands) {
+void Selector::order(std::span<const Candidate> cands, bool prefer_smaller_footprint) {
   const auto n = static_cast<std::uint32_t>(cands.size());
   order_.resize(n);
   for (std::uint32_t i = 0; i < n; ++i) order_[i] = i;
   std::sort(order_.begin(), order_.end(), [&](std::uint32_t a, std::uint32_t b) {
     if (cands[a].gain != cands[b].gain) return cands[a].gain > cands[b].gain;
+    if (prefer_smaller_footprint) {
+      const auto footprint_a = cands[a].own.size() + cands[a].prot.size();
+      const auto footprint_b = cands[b].own.size() + cands[b].prot.size();
+      if (footprint_a != footprint_b) return footprint_a < footprint_b;
+    }
     return cands[a].root < cands[b].root;
   });
 }
@@ -89,10 +94,10 @@ void Selector::greedy_tail(std::span<const Candidate> cands,
 }
 
 void Selector::greedy(std::span<const Candidate> cands, std::uint32_t num_nodes,
-                      std::vector<std::uint32_t>& chosen) {
+                      std::vector<std::uint32_t>& chosen, const SelectOptions& opt) {
   chosen.clear();
   if (cands.empty()) return;
-  order(cands);
+  order(cands, opt.prefer_smaller_footprint);
   flags_.assign(num_nodes, 0);
   chosen.reserve(cands.size());
   greedy_tail(cands, order_, chosen);
@@ -107,13 +112,13 @@ void Selector::rounds(std::span<const Candidate> cands, std::uint32_t num_nodes,
   const auto n = static_cast<std::uint32_t>(cands.size());
   const auto min_alive = executor ? std::max(opt.min_alive, kParallelCandidates) : opt.min_alive;
   if (n == 0 || n < min_alive || (executor && executor->threads() == 1)) {
-    greedy(cands, num_nodes, chosen);
+    greedy(cands, num_nodes, chosen, opt);
     local.tail_alive = n;
     local.selected = static_cast<std::uint32_t>(chosen.size());
     if (stats) *stats = local;
     return;
   }
-  order(cands);
+  order(cands, opt.prefer_smaller_footprint);
   flags_.assign(num_nodes, 0);
   min_own_.assign(num_nodes, kNone);
   min_own_nr_.assign(num_nodes, kNone);

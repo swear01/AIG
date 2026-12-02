@@ -81,6 +81,9 @@ int main() {
   // own/own overlap: the larger gain wins; equal gain -> smaller root.
   both({make(5, 1, {4, 5}, {1}), make(6, 2, {4, 6}, {2})}, 8, {1}, "own-own, gain");
   both({make(5, 1, {4, 5}, {1}), make(6, 1, {4, 6}, {2})}, 8, {0}, "own-own, tie by root");
+  EXPECT(rounds({make(6, 1, {5, 6}, {1, 2}), make(7, 1, {5, 7}, {0})}, 8, nullptr,
+                {.min_alive = 1, .min_winners = 0, .prefer_smaller_footprint = true}) == Vec{1},
+         "claim/win can prefer the candidate touching fewer nodes at equal gain");
 
   // B's prot contains A's non-root own node: conflict, A (higher gain) wins.
   both({make(6, 3, {5, 6}, {1}), make(7, 1, {7}, {5, 2})}, 8, {0}, "prot hits own non-root");

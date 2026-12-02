@@ -1,6 +1,7 @@
 // Candidate selection (docs/architecture.md, 第一階段 選擇).
 //
-// Total order: gain descending, then root ID ascending (roots are unique).
+// Total order: gain descending, optionally smaller own/prot sets first,
+// then root ID ascending (roots are unique).
 // Two candidates conflict when their own sets intersect, or when one's own
 // set minus its root intersects the other's prot set. Greedy and claim/win
 // selection both return compatible candidate indices in ascending order.
@@ -21,6 +22,8 @@ struct SelectOptions {
   // or a round keeps fewer winners than this.
   std::uint32_t min_alive = 256;
   std::uint32_t min_winners = 16;
+  // Among equal gains, prefer a smaller own.size() + prot.size().
+  bool prefer_smaller_footprint = false;
 };
 
 struct SelectStats {
@@ -32,16 +35,16 @@ struct SelectStats {
 // Reusable buffers; sized lazily to the node count.
 class Selector {
  public:
-  // Reference: greedy over the total order.
+  // Greedy over the total order. The round thresholds do not apply.
   void greedy(std::span<const Candidate> cands, std::uint32_t num_nodes,
-              std::vector<std::uint32_t>& chosen);
+              std::vector<std::uint32_t>& chosen, const SelectOptions& opt = {});
   // Claim/win rounds with a greedy tail. Large rounds use the executor if supplied.
   void rounds(std::span<const Candidate> cands, std::uint32_t num_nodes,
               std::vector<std::uint32_t>& chosen, const SelectOptions& opt = {},
               SelectStats* stats = nullptr, CpuExecutor* executor = nullptr);
 
  private:
-  void order(std::span<const Candidate> cands);
+  void order(std::span<const Candidate> cands, bool prefer_smaller_footprint);
   bool conflicts(const Candidate& c) const;
   void mark(const Candidate& c, bool parallel = false);
   void greedy_tail(std::span<const Candidate> cands, std::span<const std::uint32_t> alive,
