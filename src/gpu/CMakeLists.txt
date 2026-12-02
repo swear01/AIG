@@ -1,3 +1,3 @@
-add_library(aig_gpu STATIC analysis.cu cuts.cu)
+add_library(aig_gpu STATIC analysis.cu cuts.cu evaluate.cu rewrite.cu)
 target_include_directories(aig_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(aig_gpu PUBLIC aig_analysis CUDA::cudart PRIVATE aig_warnings)
+target_link_libraries(aig_gpu PUBLIC aig_rewrite CUDA::cudart PRIVATE aig_rwr aig_warnings)
