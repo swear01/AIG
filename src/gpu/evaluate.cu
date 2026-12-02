@@ -254,11 +254,13 @@ __device__ Trial instantiate(AigView g, AnalysisView a, HashView hash, LibraryVi
 
 __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                LibraryView lib, std::uint32_t max_depth, std::int32_t min_gain,
-                               bool try_xor_variant, std::uint32_t* count, Match* matches) {
+                               bool narrow_deep, std::uint32_t* count, Match* matches) {
   const auto i = detail::thread_index();
   if (i >= g.node_count - g.first_and || *a.depth > max_depth) return;
   const auto root = g.first_and + i;
   if (a.fanout[root] == 0) return;
+  // Reserving level slack on large narrow graphs avoids costly depth repair.
+  const bool preserve_zero_gain_levels = narrow_deep && g.node_count - g.first_and >= 65'536;
 
   Match best{root, min_gain, 0xffffffffu, 0, 0};
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
@@ -268,7 +270,7 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
     if (cut.size == 1 && cut.leaves[0] == root) continue;
     const auto cls = cut.info & 0xffu;
     const auto subs = lib.table[kClassOffset + cls + 1] - lib.table[kClassOffset + cls] -
-                      (!try_xor_variant && cls == kXorClass);
+                      (!narrow_deep && cls == kXorClass);
     if (cut.size >= 2 && subs == 0) continue;
     if ((cut.size == 0 && cut.truth != 0 && cut.truth != 0xffffu) ||
         (cut.size == 1 && cut.truth != 0xaaaau && cut.truth != 0x5555u)) continue;
@@ -286,6 +288,7 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
       if (trial.output == kLitInvalid || std::uint64_t{trial.level} + a.rev_level[root] > limit)
         continue;
       const auto gain = static_cast<std::int32_t>(nown) - trial.cost;
+      if (gain == 0 && preserve_zero_gain_levels && trial.level > a.level[root]) continue;
       if (gain > best.gain || (gain == best.gain && trial.level < best.level)) {
         best = {root, gain, trial.level, slot, s};
       }
