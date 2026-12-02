@@ -184,12 +184,13 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     AigView view;
     detail::CommitResult result;
     using detail::DepthRetry;
-    for (const auto retry : {DepthRetry::none, DepthRetry::selective, DepthRetry::non_deepening}) {
+    for (const auto retry : {DepthRetry::none, DepthRetry::budget, DepthRetry::non_deepening}) {
+      stats.commit.depth_retries += retry != DepthRetry::none;
+      stats.commit.depth_fallback = retry == DepthRetry::non_deepening;
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
-              evaluator_.selected_view(), max_depth, retry, commit_scratch_, scan_scratch_,
-              next.storage_, view, result); !status) return backend_error(status);
+              evaluator_.selected_view(), previous.depth, max_depth, retry, commit_scratch_,
+              scan_scratch_, next.storage_, view, result); !status) return backend_error(status);
       if (result.unresolved || result.depth <= max_depth) break;
-      stats.commit.depth_fallback = true;
     }
 
     if (result.unresolved) return invalid("GPU commit could not resolve replacement dependencies");
@@ -198,6 +199,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const Snapshot summary{view.node_count - view.first_and, result.depth};
     stats.commit.committed = result.committed;
     stats.commit.dropped = result.dropped;
+    stats.commit.depth_dropped = result.winners - result.committed - result.dropped;
+    if (stats.commit.depth_fallback) stats.commit.depth_fallback_dropped = stats.commit.depth_dropped;
     stats.commit.gain_sum = result.gain;
     if (result.winners && (!round || summary.ands <= previous.ands)) {
       next.set_resident(view, result.depth);

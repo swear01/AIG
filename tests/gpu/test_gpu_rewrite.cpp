@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <random>
+#include <span>
 #include <string_view>
 #include <cuda_runtime_api.h>
 
@@ -105,7 +106,7 @@ void depth_limit(gpu::RewriteEngine& engine) {
 // Inject winners whose joint depth or dependencies cannot be obtained by
 // rewriting one root at a time. These tests exercise the commit policy itself.
 void device_commit_policy() {
-  const auto run = [](const Aig& graph, const std::array<gpu::ReplacementRecord, 2>& records,
+  const auto run = [](const Aig& graph, std::span<const gpu::ReplacementRecord> records,
                       unsigned bound, gpu::detail::DepthRetry mode,
                       std::string_view expected_error = {}) {
     gpu::DeviceAig source;
@@ -118,22 +119,24 @@ void device_commit_policy() {
     }
     std::vector<std::uint32_t> index(graph.num_nodes());
     for (unsigned i = 0; i < records.size(); ++i) index[records[i].match.root] = i + 1;
-    const auto words = sizeof(records) / sizeof(std::uint32_t);
+    const auto words = records.size_bytes() / sizeof(std::uint32_t);
     if (!selected.reserve(2 + index.size() + words)) {
       CHECK(false);
       return std::pair{result, Aig{}};
     }
-    const std::uint32_t counts[] = {2, 2};
+    const auto count = static_cast<std::uint32_t>(records.size());
+    const std::uint32_t counts[] = {count, count};
     auto* data = selected.data();
     auto* replacements = reinterpret_cast<gpu::ReplacementRecord*>(data + 2 + index.size());
     CHECK(cudaMemcpy(data, counts, sizeof(counts), cudaMemcpyHostToDevice) == cudaSuccess);
     CHECK(cudaMemcpy(data + 2, index.data(), index.size() * sizeof(index[0]),
                      cudaMemcpyHostToDevice) == cudaSuccess);
-    CHECK(cudaMemcpy(replacements, records.data(), sizeof(records),
+    CHECK(cudaMemcpy(replacements, records.data(), records.size_bytes(),
                      cudaMemcpyHostToDevice) == cudaSuccess);
     gpu::AigView view;
     auto status = gpu::detail::commit_device(source.view(), analysis.view(),
-        {data, data + 1, replacements, data + 2}, bound, mode, scratch, scan, output, view, result);
+        {data, data + 1, replacements, data + 2}, source.depth(), bound, mode, scratch, scan, output,
+        view, result);
     if (!expected_error.empty()) {
       CHECK(!status && status.error() == expected_error);
       return std::pair{result, Aig{}};
@@ -169,14 +172,14 @@ void device_commit_policy() {
   }};
   const auto [initial, unused] = run(graph, deeper, 2, DepthRetry::none);
   CHECK(initial.depth == 3);
-  const auto [filtered, shallow] = run(graph, deeper, 2, DepthRetry::selective);
+  const auto [filtered, shallow] = run(graph, deeper, 2, DepthRetry::budget);
   CHECK(filtered.depth == 2 && filtered.committed == 1 && shallow.num_ands() == 2);
 
   {
     gpu::detail::WordBuffer scratch, scan, output;
     gpu::AigView view;
     gpu::detail::CommitResult result;
-    const auto empty = gpu::detail::commit_device({}, {}, {}, 0, DepthRetry::none,
+    const auto empty = gpu::detail::commit_device({}, {}, {}, 0, 0, DepthRetry::none,
                                                    scratch, scan, output, view, result);
     CHECK(!empty && empty.error() == "GPU commit requires a device selection");
   }
@@ -202,6 +205,72 @@ void device_commit_policy() {
   const auto [broken, acyclic] = run(graph, cycle, 4, DepthRetry::none);
   CHECK(broken.unresolved == 0 && broken.dropped == 1 && broken.committed == 1);
   CHECK(acyclic.num_ands() > 0);
+  const auto add_deep_tail = [&](Lit tail) {
+    for (unsigned i = 0; i < 1030; ++i)
+      tail = lit_not(graph.add_and(tail, i % 2 ? a : b));
+    graph.add_po(tail);
+  };
+  add_deep_tail(c);
+  const auto [deep_cycle, repaired] = run(graph, cycle, depth(graph), DepthRetry::none);
+  CHECK(deep_cycle.unresolved == 0 && deep_cycle.dropped == 1 && deep_cycle.committed == 1);
+  CHECK(repaired.num_ands() > 1030);
+
+  // Forward alias chains delay both operands of a join and share one fanin.
+  graph = Aig::with_inputs(6);
+  const auto d = graph.pi_lit(3), e = graph.pi_lit(4), f = graph.pi_lit(5);
+  std::vector<gpu::ReplacementRecord> aliases;
+  const auto alias_chain = [&](Lit x, Lit y) {
+    const auto start = make_lit(graph.num_nodes());
+    for (unsigned i = 0; i < 64; ++i) {
+      const auto id = lit_id(graph.add_and(x, y));
+      aliases.push_back({{id, 0, 1, 0, 0}, make_lit(id + 1), 0, {}});
+    }
+    graph.add_and(x, y);
+    return start;
+  };
+  const auto lhs = alias_chain(a, b), rhs = alias_chain(c, d);
+  graph.add_po(graph.add_and(lhs, rhs));
+  graph.add_po(graph.add_and(lhs, e));
+  graph.add_po(graph.add_and(lhs, lit_not(e)));
+
+  // Removing the old output cone peels through both arms, but preserves a PO.
+  const auto ep = graph.add_and(c, e), eq = graph.add_and(c, lit_not(e));
+  const auto rp = graph.add_and(ep, f), rq = graph.add_and(eq, f);
+  const auto detached = graph.add_and(lit_not(rp), lit_not(rq));
+  const auto cf = graph.add_and(c, f);
+  aliases.push_back({{lit_id(detached), 0, 1, 0, 0}, lit_not(cf), 0, {}});
+  graph.add_po(detached);
+  graph.add_po(cf);
+  graph.add_po(cf);
+  graph.add_po(ep);
+
+  add_deep_tail(f);
+  const auto [resolved, reduced] = run(graph, aliases, depth(graph), DepthRetry::none);
+  CHECK(resolved.unresolved == 0 && resolved.dropped == 0 && resolved.committed == aliases.size());
+  CHECK(reduced.num_ands() == 1037);
+
+  // The later replacement consumes the slack relied on by the earlier one.
+  // A compatible deepening replacement on a separate output still fits.
+  graph = Aig::with_inputs(5);
+  const auto old_bc = graph.add_and(b, c);
+  const auto reuse = graph.add_and(old_bc, a);
+  const auto later = graph.add_and(a, b), independent = graph.add_and(d, e);
+  const auto later_bc = graph.add_and(b, c);
+  const auto bc_consumer = graph.add_and(b, later_bc);
+  for (Lit lit : {reuse, later, independent, bc_consumer}) graph.add_po(lit);
+  const auto new0 = make_lit(graph.num_nodes()), new1 = new0 + 2;
+  const std::array<gpu::ReplacementRecord, 4> competing{{
+      {{lit_id(reuse), 0, 2, 0, 0}, new0, 1, {later, c}},
+      {{lit_id(later), -1, 2, 0, 0}, new1, 2, {a, b, a, new0}},
+      {{lit_id(independent), -1, 2, 0, 0}, new1, 2, {d, e, d, new0}},
+      // Rebuilding the original fanin can park the rejected root.
+      {{lit_id(old_bc), 0, 1, 0, 0}, later_bc, 0, {}},
+  }};
+  const auto [overflow, ignored] = run(graph, competing, 2, DepthRetry::none);
+  CHECK(overflow.depth == 3);
+  const auto [budgeted, valid] = run(graph, competing, 2, DepthRetry::budget);
+  CHECK(budgeted.depth == 2 && budgeted.committed == 3 && budgeted.gain == -2);
+  CHECK(valid.num_ands() == 7);
 }
 
 void resident_snapshot() {
