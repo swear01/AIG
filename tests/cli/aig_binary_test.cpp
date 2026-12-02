@@ -1,0 +1,90 @@
+// End-to-end checks of the `aig` executable: batch vs interactive exit
+// codes, markers, comments, and no prompt when stdin is a pipe.
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <print>
+#include <string>
+#include <vector>
+
+#include "process.hpp"
+
+namespace {
+
+int failures = 0;
+
+template <class A, class B>
+void expect_eq(const A& got, const B& want, const char* what) {
+  if (!(got == want)) {
+    std::println(stderr, "FAIL: {}\n--- got ---\n{}\n--- want ---\n{}", what, got, want);
+    ++failures;
+  }
+}
+
+aig::test::ProcessResult aig_run(std::vector<std::string> args, const std::string& input) {
+  args.insert(args.begin(), AIG_EXECUTABLE);
+  auto r = aig::test::run_process(args, input, std::chrono::seconds(20));
+  if (!r.started || r.timed_out) {
+    std::println(stderr, "FAIL: could not run aig: {}", r.error);
+    ++failures;
+  }
+  return r;
+}
+
+std::filesystem::path write_script(const char* name, const std::string& text) {
+  auto path = std::filesystem::current_path() / name;
+  std::ofstream out(path);
+  out << text;
+  if (!out) {
+    std::println(stderr, "FAIL: cannot write script {}", path.string());
+    ++failures;
+  }
+  return path;
+}
+
+}  // namespace
+
+int main() {
+  // Interactive over a pipe: errors continue, prompt suppressed, exit 1.
+  {
+    auto r = aig_run({}, "# comment\n\nstats\nrun\nnope\n");
+    // Only the marker shape is pinned; messages come from the engine.
+    expect_eq(r.out.starts_with("error: ") && r.out.ends_with("error: unknown command 'nope'\n"), true,
+              "interactive markers");
+    expect_eq(std::count(r.out.begin(), r.out.end(), '\n'), 3, "one marker per command");
+    expect_eq(r.err, std::string(), "no prompt on a pipe");
+    expect_eq(r.exit_code.value_or(-1), 1, "interactive exit after errors");
+  }
+  // Interactive with only comments and blank lines: exit 0, no output.
+  {
+    auto r = aig_run({}, "# only comments\n\n   \n");
+    expect_eq(r.out, std::string(), "comments only output");
+    expect_eq(r.exit_code.value_or(-1), 0, "comments only exit");
+  }
+  // Batch: stops at the first error with a non-zero exit.
+  {
+    auto script = write_script("aig_binary_test_batch.aig", "# batch\n\nread x.aig\nstats\n");
+    auto r = aig_run({"-f", script.string()}, "");
+    expect_eq(std::count(r.out.begin(), r.out.end(), '\n'), 1, "batch stops after first error");
+    expect_eq(r.out.starts_with("error: "), true, "batch error marker");
+    expect_eq(r.exit_code.value_or(-1), 1, "batch exit after error");
+  }
+  // Batch with only comments succeeds.
+  {
+    auto script = write_script("aig_binary_test_empty.aig", "# nothing\n\n");
+    auto r = aig_run({"-f", script.string()}, "run\n");  // stdin ignored in batch mode
+    expect_eq(r.out, std::string(), "batch ignores stdin");
+    expect_eq(r.exit_code.value_or(-1), 0, "batch comments only exit");
+  }
+  // Missing script and bad command-line arguments.
+  {
+    auto r = aig_run({"-f", "/nonexistent/script.aig"}, "");
+    expect_eq(r.exit_code.value_or(0) != 0, true, "missing script exit");
+    auto u = aig_run({"--bogus"}, "");
+    expect_eq(u.exit_code.value_or(0) != 0, true, "unknown option exit");
+  }
+
+  if (failures == 0) std::println("aig binary ok");
+  return failures == 0 ? 0 : 1;
+}

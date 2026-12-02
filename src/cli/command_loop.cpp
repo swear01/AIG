@@ -1,0 +1,193 @@
+#include "command_loop.hpp"
+
+#include <CLI/CLI.hpp>
+
+#include <algorithm>
+#include <functional>
+#include <istream>
+#include <ostream>
+#include <ranges>
+
+namespace aig::cli {
+
+namespace {
+
+using Handler = std::function<Result<>(Engine&, const std::vector<std::string>&, std::ostream&)>;
+
+struct Command {
+  std::string_view name;
+  Handler handler;
+};
+
+// Parses `args` (without the command name) with `app`. Help output goes to
+// `out`; the caller should then report success without running the command.
+enum class ParseOutcome { run, help };
+
+Result<ParseOutcome> parse(CLI::App& app, const std::vector<std::string>& args, std::ostream& out) {
+  std::vector<std::string> reversed(args.rbegin(), args.rend());  // CLI11 expects reverse order
+  try {
+    app.parse(reversed);
+  } catch (const CLI::CallForHelp&) {
+    out << app.help();
+    return ParseOutcome::help;
+  } catch (const CLI::ParseError& e) {
+    return std::unexpected(std::string(app.get_name()) + ": " + e.what());
+  }
+  return ParseOutcome::run;
+}
+
+Result<> cmd_read(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("Read a combinational AIGER file", "read");
+  std::string input;
+  app.add_option("input", input, "Input .aig/.aag file")->required();
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  return engine.read(input);
+}
+
+Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("One round of single-output rewriting", "rewrite");
+  RewriteOptions options;
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  return engine.rewrite(options);
+}
+
+Result<> cmd_rewrite_pair(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("One round of two-output joint rewriting", "rewrite_pair");
+  RewritePairOptions options;
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  app.add_option("--max-candidates", options.max_candidates, "Total candidate budget");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  return engine.rewrite_pair(options);
+}
+
+Result<> cmd_run(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("Execute queued rewrites", "run");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  return engine.run();
+}
+
+Result<> cmd_stats(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("Report AND count and depth", "stats");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  auto stats = engine.stats();
+  if (!stats) return std::unexpected(stats.error());
+  out << "ands=" << stats->ands << " depth=" << stats->depth << " pis=" << stats->pis
+      << " pos=" << stats->pos << '\n';
+  return {};
+}
+
+Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("Write the current AIG as binary AIGER", "write");
+  std::string output;
+  app.add_option("output", output, "Output .aig file")->required();
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  return engine.write(output);
+}
+
+const Command kCommands[] = {
+    {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
+    {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
+};
+
+// The marker must stay on one line.
+std::string one_line(std::string message) {
+  std::ranges::replace(message, '\n', ' ');
+  std::ranges::replace(message, '\r', ' ');
+  while (!message.empty() && message.back() == ' ') message.pop_back();
+  return message.empty() ? std::string("unknown error") : message;
+}
+
+bool is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
+
+bool is_blank_or_comment(std::string_view line) {
+  auto first = std::ranges::find_if_not(line, is_space);
+  return first == line.end() || *first == '#';
+}
+
+}  // namespace
+
+Result<std::vector<std::string>> tokenize(std::string_view line) {
+  std::vector<std::string> tokens;
+  std::size_t i = 0;
+  while (i < line.size()) {
+    while (i < line.size() && is_space(line[i])) ++i;
+    if (i == line.size()) break;
+    std::string token;
+    while (i < line.size() && !is_space(line[i])) {
+      if (line[i] == '"') {
+        auto close = line.find('"', i + 1);
+        if (close == std::string_view::npos) return std::unexpected("unterminated quote");
+        token.append(line.substr(i + 1, close - i - 1));
+        i = close + 1;
+      } else {
+        token.push_back(line[i++]);
+      }
+    }
+    tokens.push_back(std::move(token));
+  }
+  return tokens;
+}
+
+Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::ostream& out) {
+  if (tokens.empty()) return std::unexpected("empty command");
+  auto it = std::ranges::find(kCommands, tokens.front(), &Command::name);
+  if (it == std::ranges::end(kCommands)) {
+    return std::unexpected("unknown command '" + tokens.front() + "'");
+  }
+  std::vector<std::string> args(tokens.begin() + 1, tokens.end());
+  try {
+    return it->handler(engine, args, out);
+  } catch (const std::exception& e) {
+    return std::unexpected(std::string(tokens.front()) + ": " + e.what());
+  }
+}
+
+int run_command_loop(Engine& engine, std::istream& in, std::ostream& out, std::ostream& err,
+                     const LoopOptions& options) {
+  bool failed = false;
+  std::string line;
+  while (true) {
+    if (options.prompt) err << "aig> " << std::flush;
+    if (!std::getline(in, line)) {
+      if (in.bad()) {
+        err << "aig: error: read error\n" << std::flush;
+        return 1;
+      }
+      break;
+    }
+    if (is_blank_or_comment(line)) continue;
+
+    auto result = tokenize(line).and_then(
+        [&](const std::vector<std::string>& tokens) { return execute(engine, tokens, out); });
+    if (result) {
+      out << "ok\n" << std::flush;
+    } else {
+      out << "error: " << one_line(result.error()) << '\n' << std::flush;
+      failed = true;
+      if (options.mode == Mode::batch) return 1;
+    }
+  }
+  if (options.prompt) err << '\n';
+
+  // End of script / EOF: run pending work without printing a marker.
+  if (auto done = engine.finish(); !done) {
+    err << "aig: error: " << one_line(done.error()) << '\n' << std::flush;
+    return 1;
+  }
+  return failed ? 1 : 0;
+}
+
+}  // namespace aig::cli

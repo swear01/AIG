@@ -1,0 +1,169 @@
+// Command loop behaviour with a scripted engine: markers, comments, blank
+// lines, batch stop-on-error, interactive exit status and the EOF flush.
+#include <expected>
+#include <filesystem>
+#include <print>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "command_loop.hpp"
+
+namespace {
+
+using aig::cli::Result;
+
+struct FakeEngine final : aig::cli::Engine {
+  std::vector<std::string> calls;
+  bool fail_read = false;
+  bool fail_finish = false;
+
+  Result<> read(const std::filesystem::path& p) override {
+    calls.push_back("read " + p.string());
+    if (fail_read) return std::unexpected(std::string("cannot parse\nsecond line"));
+    return {};
+  }
+  Result<> rewrite(const aig::cli::RewriteOptions& o) override {
+    calls.push_back("rewrite " + (o.max_depth ? std::to_string(*o.max_depth) : "-"));
+    return {};
+  }
+  Result<> rewrite_pair(const aig::cli::RewritePairOptions& o) override {
+    calls.push_back("rewrite_pair " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
+                    (o.max_candidates ? std::to_string(*o.max_candidates) : "-"));
+    return {};
+  }
+  Result<> run() override {
+    calls.push_back("run");
+    return {};
+  }
+  Result<aig::cli::Stats> stats() override {
+    calls.push_back("stats");
+    return aig::cli::Stats{.ands = 7, .depth = 3, .pis = 2, .pos = 1};
+  }
+  Result<> write(const std::filesystem::path& p) override {
+    calls.push_back("write " + p.string());
+    return {};
+  }
+  Result<> finish() override {
+    calls.push_back("finish");
+    if (fail_finish) return std::unexpected(std::string("commit failed"));
+    return {};
+  }
+};
+
+int failures = 0;
+
+template <class A, class B>
+void expect_eq(const A& got, const B& want, const char* what) {
+  if (!(got == want)) {
+    std::println(stderr, "FAIL: {}\n--- got ---\n{}\n--- want ---\n{}", what, got, want);
+    ++failures;
+  }
+}
+
+struct Run {
+  int status;
+  std::string out;
+  std::string err;
+  std::vector<std::string> calls;
+};
+
+Run run(const std::string& script, aig::cli::Mode mode, FakeEngine engine = {}, bool prompt = false) {
+  std::istringstream in(script);
+  std::ostringstream out, err;
+  int status = aig::cli::run_command_loop(engine, in, out, err, {.mode = mode, .prompt = prompt});
+  return {status, out.str(), err.str(), engine.calls};
+}
+
+std::string join(const std::vector<std::string>& v) {
+  std::string s;
+  for (const auto& x : v) s += x + ";";
+  return s;
+}
+
+}  // namespace
+
+int main() {
+  using aig::cli::Mode;
+
+  // Comments and blank lines produce no marker; output precedes the marker.
+  {
+    auto r = run("# header\n\n   \n  # indented comment\nread in.aig\nstats\r\nrewrite --max-depth 5\n"
+                 "rewrite_pair --max-candidates 10\nrun\nwrite \"out dir/o.aig\"\n",
+                 Mode::batch);
+    expect_eq(r.status, 0, "batch success status");
+    expect_eq(r.out, std::string("ok\nands=7 depth=3 pis=2 pos=1\nok\nok\nok\nok\nok\n"), "batch markers");
+    expect_eq(join(r.calls),
+              std::string("read in.aig;stats;rewrite 5;rewrite_pair - 10;run;write out dir/o.aig;finish;"),
+              "batch calls");
+    expect_eq(r.err, std::string(), "no prompt without a terminal");
+  }
+  // Batch: the first error stops the script, exit non-zero, no EOF flush.
+  {
+    auto r = run("run\nbogus\nrun\n", Mode::batch);
+    expect_eq(r.status, 1, "batch error status");
+    expect_eq(r.out, std::string("ok\nerror: unknown command 'bogus'\n"), "batch stops at error");
+    expect_eq(join(r.calls), std::string("run;"), "batch skips rest");
+  }
+  // Interactive: errors are reported and the loop continues; EOF exits 1.
+  {
+    FakeEngine e;
+    e.fail_read = true;
+    auto r = run("read x.aig\nrun\nrewrite --max-depth -1\nrewrite --bogus\nstats extra\nread\nrun\n",
+                 Mode::interactive, e);
+    expect_eq(r.status, 1, "interactive status after error");
+    std::istringstream lines(r.out);
+    std::string line;
+    std::vector<std::string> got;
+    while (std::getline(lines, line)) got.push_back(line);
+    expect_eq(got.size(), std::size_t{7}, "one marker per command");
+    if (got.size() < 7) got.resize(7);  // keep the checks below safe when the count is wrong
+    expect_eq(got.at(0), std::string("error: cannot parse second line"), "multi-line message folded");
+    expect_eq(got.at(1), std::string("ok"), "continues after error");
+    for (std::size_t i : {2u, 3u, 4u, 5u}) {
+      expect_eq(got.at(i).starts_with("error: "), true, "argument errors reported");
+    }
+    expect_eq(got.at(6), std::string("ok"), "last command ok");
+    expect_eq(join(r.calls), std::string("read x.aig;run;run;finish;"), "bad arguments never reach engine");
+  }
+  // Interactive success exits 0; prompt only when requested, on err.
+  {
+    auto r = run("run\n", Mode::interactive, {}, true);
+    expect_eq(r.status, 0, "interactive success status");
+    expect_eq(r.out, std::string("ok\n"), "prompt not on stdout");
+    expect_eq(r.err.starts_with("aig> "), true, "prompt on stderr");
+  }
+  // EOF flush failure: error on stderr, no extra marker, non-zero exit.
+  {
+    FakeEngine e;
+    e.fail_finish = true;
+    auto r = run("run", Mode::interactive, e);  // last line without newline
+    expect_eq(r.status, 1, "finish failure status");
+    expect_eq(r.out, std::string("ok\n"), "no marker for EOF flush");
+    expect_eq(r.err.find("commit failed") != std::string::npos, true, "finish error on stderr");
+  }
+  // Empty input: no markers, success.
+  {
+    auto r = run("", Mode::interactive);
+    expect_eq(r.status, 0, "empty input status");
+    expect_eq(r.out, std::string(), "empty input output");
+  }
+  // Help prints before ok and does not call the engine.
+  {
+    auto r = run("rewrite_pair --help\n", Mode::batch);
+    expect_eq(r.status, 0, "help status");
+    expect_eq(r.out.ends_with("\nok\n"), true, "help then ok");
+    expect_eq(join(r.calls), std::string("finish;"), "help does not run");
+  }
+  // Tokenizer.
+  {
+    auto t = aig::cli::tokenize("  write  \"a b\"c  x ");
+    expect_eq(t.has_value() && *t == std::vector<std::string>{"write", "a bc", "x"}, true, "tokenize");
+    expect_eq(aig::cli::tokenize("read \"x").has_value(), false, "unterminated quote");
+    auto r = run("read \"x\n", Mode::batch);
+    expect_eq(r.out, std::string("error: unterminated quote\n"), "quote error marker");
+  }
+
+  if (failures == 0) std::println("command loop ok");
+  return failures == 0 ? 0 : 1;
+}
