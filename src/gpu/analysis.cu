@@ -305,6 +305,7 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
     // the cross-block fanout dependencies of the resident kernels.
     auto& host = out.host_graph_;
     if (out.host_revision_ != g.revision_) {
+      out.host_revision_ = 0;
       host.num_pis = graph.first_and - 1;
       host.fanin0.resize(n);
       host.fanin1.resize(n);

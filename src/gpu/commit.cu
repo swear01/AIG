@@ -678,6 +678,8 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   const auto tiles = tile_blocks(g.node_count - g.first_and);
   const bool narrow = narrow_deep(g, old_depth);
   const bool use_parallel = host && narrow;
+  if (retry == DepthRetry::prune && (!host || host->pruned.size() != g.node_count))
+    return std::unexpected("GPU pruning requires a mask for the current graph");
   if (host) host->has_ordered = false;
   const auto prepare = [&](bool parallel) -> Status {
     if (auto status = check(cudaMemsetAsync(hash, 0, hash_size * sizeof(*hash)),
