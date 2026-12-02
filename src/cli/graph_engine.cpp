@@ -19,6 +19,7 @@ Result<> GraphEngine::read(const std::filesystem::path& input) {
 
 Result<> GraphEngine::rewrite(const RewriteOptions& options) {
   if (!graph_) return no_graph();
+  if (!rewrite_fn_) return std::unexpected(std::string("rewrite is not available"));
   const std::uint32_t current = depth(*graph_);
   std::uint32_t bound = std::max(read_depth_, current);
   if (options.max_depth) {
@@ -28,9 +29,9 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
     }
     bound = *options.max_depth;
   }
-  if (!rewrite_fn_) return std::unexpected(std::string("rewrite is not available"));
   auto next = rewrite_fn_(*graph_, bound);
   if (!next) return std::unexpected(next.error());
+  if (auto ok = check_topological(*next); !ok) return std::unexpected(ok.error().message);
   graph_ = std::move(*next);  // old snapshot stays on error
   return {};
 }

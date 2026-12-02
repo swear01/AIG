@@ -63,11 +63,12 @@ int main() {
     EXPECT(e.read(kDir / "redundant.aig").has_value(), "read redundant");
     const auto s = e.stats();
     EXPECT(s.has_value(), "stats");
+    if (!s) return 1;
     const std::uint32_t depth0 = static_cast<std::uint32_t>(s->depth);
     EXPECT(e.rewrite({}).has_value(), "rewrite default");
-    EXPECT(seen.back() == depth0, "default D = max(read, current)");
+    EXPECT(!seen.empty() && seen.back() == depth0, "default D = max(read, current)");
     EXPECT(e.rewrite({.max_depth = depth0 + 5}).has_value(), "rewrite explicit");
-    EXPECT(seen.back() == depth0 + 5, "explicit D");
+    EXPECT(!seen.empty() && seen.back() == depth0 + 5, "explicit D");
     auto bad = e.rewrite({.max_depth = depth0 - 1});
     EXPECT(!bad && bad.error().find("below the current depth") != std::string::npos,
            "D below current depth is an error");
@@ -88,10 +89,12 @@ int main() {
       return h;
     });
     EXPECT(e.read(kDir / "redundant.aig").has_value(), "read");
-    const std::uint32_t d0 = static_cast<std::uint32_t>(e.stats()->depth);
+    auto s0 = e.stats();
+    if (!s0) return 1;
+    const std::uint32_t d0 = static_cast<std::uint32_t>(s0->depth);
     shallow = true;
     EXPECT(e.rewrite({}).has_value(), "shallow rewrite");
-    EXPECT(e.stats()->depth == 1, "graph replaced");
+    EXPECT(e.stats() && e.stats()->depth == 1, "graph replaced");
     shallow = false;
     EXPECT(e.rewrite({}).has_value(), "second rewrite");
     EXPECT(seen == d0, "default D keeps depth at last read");
@@ -106,7 +109,7 @@ int main() {
     EXPECT(e.read(kDir / "and2.aig").has_value(), "read");
     auto r = e.rewrite({});
     EXPECT(!r && r.error() == "boom", "error propagated");
-    EXPECT(e.stats()->ands == 1, "snapshot kept");
+    EXPECT(e.stats() && e.stats()->ands == 1, "snapshot kept");
   }
 
   // read -> write -> CEC against the original, for each fixture with a binary.

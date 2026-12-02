@@ -54,7 +54,8 @@ class Engine {
 // `finish` have nothing to do.
 class GraphEngine final : public Engine {
  public:
-  // One rewrite round over a snapshot with the resolved depth bound D.
+  // One rewrite round over a snapshot with the resolved depth bound D. The
+  // result must be a topological Aig; the engine checks it before adopting it.
   using RewriteFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth)>;
 
   GraphEngine() = default;
