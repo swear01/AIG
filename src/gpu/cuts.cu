@@ -1,0 +1,298 @@
+#include "internal.cuh"
+
+#include <limits>
+
+namespace aig::gpu {
+namespace {
+
+constexpr std::size_t kLeafPlanes = kMaxCutsPerNode * kMaxCutLeaves;
+constexpr std::size_t kCutPlanes = kLeafPlanes + kMaxCutsPerNode + 1;
+static_assert(kMaxCutLeaves == 4 && kMaxCutsPerNode > 1);
+
+struct LocalCut {
+  NodeId leaves[kMaxCutLeaves];
+  std::uint32_t meta;
+};
+
+__host__ __device__ constexpr std::uint32_t pack(unsigned size, unsigned value,
+                                                  unsigned truth) {
+  return (size << 26) | (value << 16) | truth;
+}
+
+__host__ __device__ constexpr unsigned size_of(std::uint32_t meta) { return meta >> 26; }
+__host__ __device__ constexpr unsigned value_of(std::uint32_t meta) { return (meta >> 16) & 1023u; }
+__host__ __device__ constexpr unsigned truth_of(std::uint32_t meta) { return meta & 0xFFFFu; }
+
+struct CutArrays {
+  NodeId* leaves;
+  std::uint32_t* metadata;
+  std::uint32_t* count;
+  std::uint32_t n;
+
+  __device__ LocalCut load(NodeId node, unsigned slot) const {
+    LocalCut cut;
+    for (unsigned i = 0; i < kMaxCutLeaves; ++i) {
+      cut.leaves[i] = leaves[(std::size_t{slot} * kMaxCutLeaves + i) * n + node];
+    }
+    cut.meta = metadata[std::size_t{slot} * n + node];
+    return cut;
+  }
+
+  __device__ void store(NodeId node, unsigned slot, const LocalCut& cut) const {
+    for (unsigned i = 0; i < kMaxCutLeaves; ++i) {
+      leaves[(std::size_t{slot} * kMaxCutLeaves + i) * n + node] = cut.leaves[i];
+    }
+    metadata[std::size_t{slot} * n + node] = cut.meta;
+  }
+};
+
+__device__ LocalCut trivial(NodeId node) {
+  return node == 0 ? LocalCut{{}, pack(0, 1001, 0)}
+                   : LocalCut{{node}, pack(1, 1001, 0xAAAA)};
+}
+
+__global__ void init_cuts(CutArrays cuts, NodeId first_and) {
+  const NodeId node = detail::thread_index();
+  if (node >= first_and) return;
+  cuts.store(node, 0, trivial(node));
+  cuts.count[node] = 1;
+}
+
+// Swap adjacent variables of a replicated four-variable truth table.
+__device__ unsigned swap_adjacent(unsigned table, int i) {
+  switch (i) {
+    case 0: return (table & 0x9999) | ((table & 0x2222) << 1) | ((table & 0x4444) >> 1);
+    case 1: return (table & 0xC3C3) | ((table & 0x0C0C) << 2) | ((table & 0x3030) >> 2);
+    default: return (table & 0xF00F) | ((table & 0x00F0) << 4) | ((table & 0x0F00) >> 4);
+  }
+}
+
+__device__ unsigned stretch(unsigned table, int size, unsigned positions) {
+  int var = size - 1;
+  for (int i = 3; i >= 0; --i) {
+    if ((positions >> i) & 1u) {
+      for (int j = var; j < i; ++j) table = swap_adjacent(table, j);
+      --var;
+    }
+  }
+  return table;
+}
+
+__device__ unsigned variable_mask(int i) {
+  switch (i) {
+    case 0: return 0x5555;
+    case 1: return 0x3333;
+    case 2: return 0x0F0F;
+    default: return 0x00FF;
+  }
+}
+
+__device__ bool merge(const LocalCut& left, const LocalCut& right, unsigned inv0,
+                      unsigned inv1, const std::uint32_t* fanout, LocalCut& out) {
+  const int left_size = size_of(left.meta), right_size = size_of(right.meta);
+  unsigned pos0 = 0, pos1 = 0;
+  int p = 0, q = 0, size = 0;
+  while (p < left_size || q < right_size) {
+    if (size == kMaxCutLeaves) return false;
+    const NodeId x = p < left_size ? left.leaves[p] : kMaxNodeId;
+    const NodeId y = q < right_size ? right.leaves[q] : kMaxNodeId;
+    if (x <= y) {
+      pos0 |= 1u << size;
+      ++p;
+    }
+    if (y <= x) {
+      pos1 |= 1u << size;
+      ++q;
+    }
+    out.leaves[size++] = min(x, y);
+  }
+  unsigned truth = stretch(truth_of(left.meta) ^ inv0, left_size, pos0) &
+                   stretch(truth_of(right.meta) ^ inv1, right_size, pos1);
+
+  unsigned kept = 0;
+  for (int i = 0; i < size; ++i) {
+    const unsigned mask = variable_mask(i);
+    if ((truth & mask) != ((truth >> (1 << i)) & mask)) kept |= 1u << i;
+  }
+
+  int support = 0;
+  unsigned value = 0, ones = 0;
+  for (int i = 0; i < size; ++i) {
+    if ((kept >> i) & 1u) {
+      for (int j = i - 1; j >= support; --j) truth = swap_adjacent(truth, j);
+      const NodeId leaf = out.leaves[i];
+      out.leaves[support++] = leaf;
+      const unsigned f = fanout[leaf];
+      value += min(f, 1000u);
+      ones += f == 1;
+    }
+  }
+  for (unsigned i = support; i < kMaxCutLeaves; ++i) out.leaves[i] = 0;
+  value = support < 2 ? 1001 : ones == 4 ? 1 : min(value, 1000u);
+  out.meta = pack(support, value, truth);
+  return true;
+}
+
+__device__ bool subset(const LocalCut& a, const LocalCut& b) {
+  unsigned j = 0;
+  const unsigned size = size_of(b.meta);
+  for (unsigned i = 0; i < size_of(a.meta); ++i) {
+    while (j < size && b.leaves[j] < a.leaves[i]) ++j;
+    if (j == size || b.leaves[j] != a.leaves[i]) return false;
+    ++j;
+  }
+  return true;
+}
+
+__device__ unsigned eviction_priority(std::uint32_t meta) {
+  const unsigned size = size_of(meta);
+  const unsigned group = size > 2 ? 0 : size == 2 ? 1 : 2;
+  return (group << 10) + value_of(meta);
+}
+
+__device__ void save_cut(LocalCut* cuts, unsigned& count, const LocalCut& candidate) {
+  const unsigned new_size = size_of(candidate.meta);
+  unsigned i = 0;
+  while (i < count) {
+    const unsigned stored_size = size_of(cuts[i].meta);
+    if (stored_size <= new_size && subset(cuts[i], candidate)) return;
+    if (new_size < stored_size && subset(candidate, cuts[i])) {
+      cuts[i] = cuts[--count];
+    } else {
+      ++i;
+    }
+  }
+  if (count < kMaxCutsPerNode - 1) {
+    cuts[count++] = candidate;
+    return;
+  }
+  unsigned victim = 0;
+  for (unsigned j = 1; j < count; ++j) {
+    if (eviction_priority(cuts[j].meta) < eviction_priority(cuts[victim].meta)) victim = j;
+  }
+  cuts[victim] = candidate;
+}
+
+__device__ void enumerate_node(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                               NodeId node) {
+  const Lit l0 = g.fanin0[node], l1 = g.fanin1[node];
+  const NodeId left = l0 >> 1, right = l1 >> 1;
+  const unsigned inv0 = l0 & 1u ? 0xFFFFu : 0;
+  const unsigned inv1 = l1 & 1u ? 0xFFFFu : 0;
+  const unsigned left_count = cuts.count[left], right_count = cuts.count[right];
+  LocalCut stored[kMaxCutsPerNode - 1];
+  unsigned count = 0;
+  cuts.store(node, 0, trivial(node));
+  for (unsigned p = 0; p < left_count; ++p) {
+    const LocalCut a = cuts.load(left, p);
+    for (unsigned q = 0; q < right_count; ++q) {
+      LocalCut candidate;
+      if (!merge(a, cuts.load(right, q), inv0, inv1, fanout, candidate)) continue;
+      if (size_of(candidate.meta) == 0) {
+        cuts.store(node, 1, candidate);
+        cuts.count[node] = 2;
+        return;
+      }
+      save_cut(stored, count, candidate);
+    }
+  }
+  for (unsigned slot = 0; slot < count; ++slot) cuts.store(node, slot + 1, stored[slot]);
+  cuts.count[node] = count + 1;
+}
+
+__global__ void enumerate_level(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                                const NodeId* nodes, std::uint32_t node_count) {
+  const auto i = detail::thread_index();
+  if (i < node_count) enumerate_node(g, fanout, cuts, nodes[i]);
+}
+
+// Consecutive layers that fit in one block only need a block-wide barrier.
+__global__ void enumerate_narrow(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                                 const NodeId* nodes, const std::uint32_t* begin,
+                                 std::uint32_t level_count) {
+  for (std::uint32_t level = 0; level < level_count; ++level) {
+    const auto i = begin[level] + threadIdx.x;
+    if (i < begin[level + 1]) enumerate_node(g, fanout, cuts, nodes[i]);
+    __syncthreads();
+  }
+}
+
+}  // namespace
+
+Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
+                      cudaStream_t stream) {
+  const auto graph = g.view();
+  if (!graph.node_count || !a.view().node_count || a.graph_ != &g || a.revision_ != g.revision_) {
+    return std::unexpected("GPU cuts require analysis of the uploaded graph");
+  }
+  const std::size_t n = graph.node_count;
+  out.view_ = {};
+  if (auto status = out.storage_.reserve(kCutPlanes * n); !status) return status;
+  auto* data = out.storage_.data();
+  const CutArrays cuts{data, data + kLeafPlanes * n, data + (kCutPlanes - 1) * n,
+                       graph.node_count};
+  using detail::blocks;
+  using detail::kBlockSize;
+  init_cuts<<<blocks(graph.first_and), kBlockSize, 0, stream>>>(cuts, graph.first_and);
+  if (auto status = detail::check(cudaGetLastError(), "init_cuts"); !status) return status;
+  const auto& begin = g.level_begin_;
+  for (std::uint32_t first = 0; first + 1 < begin.size();) {
+    const auto count = begin[first + 1] - begin[first];
+    auto end = first + 1;
+    if (count <= kBlockSize) {
+      while (end + 1 < begin.size() && end - first < detail::kMaxNarrowLevels &&
+             begin[end + 1] - begin[end] <= kBlockSize) ++end;
+    }
+    if (end == first + 1) {
+      enumerate_level<<<blocks(count), kBlockSize, 0, stream>>>(
+          graph, a.view().fanout, cuts, g.and_by_level_ + begin[first], count);
+    } else {
+      enumerate_narrow<<<1, kBlockSize, 0, stream>>>(graph, a.view().fanout, cuts,
+          g.and_by_level_, g.device_level_begin_ + first, end - first);
+    }
+    if (auto status = detail::check(cudaGetLastError(), "enumerate_cuts"); !status) return status;
+    first = end;
+  }
+  out.view_ = {cuts.leaves, cuts.metadata, cuts.count, cuts.n};
+  return {};
+}
+
+Status download(const DeviceCutSet& cuts, CutSet& out, cudaStream_t stream) {
+  const auto view = cuts.view();
+  const std::size_t n = view.node_count;
+  if (!n) return std::unexpected("GPU cuts are unavailable");
+  std::vector<std::uint32_t> data(kCutPlanes * n);
+  if (auto status = detail::copy_and_wait(data.data(), view.leaves,
+          data.size() * sizeof(data[0]), cudaMemcpyDeviceToHost, stream); !status) return status;
+  const auto* counts = data.data() + (kCutPlanes - 1) * n;
+  std::size_t total = 0;
+  for (std::size_t node = 0; node < n; ++node) {
+    if (counts[node] == 0 || counts[node] > kMaxCutsPerNode) {
+      return std::unexpected("invalid device cut count");
+    }
+    total += counts[node];
+  }
+  if (total > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected("GPU cuts exceed host CutSet offset range");
+  }
+  out.cuts.resize(total);
+  out.begin.resize(n + 1);
+  std::uint32_t pos = 0;
+  for (std::size_t node = 0; node < n; ++node) {
+    out.begin[node] = pos;
+    for (std::size_t slot = 0; slot < counts[node]; ++slot) {
+      auto& cut = out.cuts[pos++];
+      const auto meta = data[(kLeafPlanes + slot) * n + node];
+      cut.size = static_cast<std::uint8_t>(size_of(meta));
+      cut.truth = static_cast<std::uint16_t>(truth_of(meta));
+      cut.value = static_cast<std::uint16_t>(value_of(meta));
+      for (std::size_t i = 0; i < kMaxCutLeaves; ++i) {
+        cut.leaves[i] = data[(slot * kMaxCutLeaves + i) * n + node];
+      }
+    }
+  }
+  out.begin[n] = pos;
+  return {};
+}
+
+}  // namespace aig::gpu

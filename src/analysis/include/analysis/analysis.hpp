@@ -4,8 +4,8 @@
 // Cuts follow CULS-fast `CutEnumerate` (see docs/architecture.md, "Cut"):
 // at most 8 cuts per node, at most 4 leaves each, leaves in increasing ID
 // order, the trivial cut always kept in slot 0. All functions take a
-// topological Aig (fanins below the node ID) and never mutate shared state
-// across nodes, so a level can later be processed in parallel.
+// topological Aig (fanins below the node ID). Cut enumeration reads completed
+// fanin cuts and writes the slots of one node at a time.
 #pragma once
 
 #include <array>
@@ -17,6 +17,8 @@
 #include "aig/aig.hpp"
 
 namespace aig {
+
+class CpuExecutor;
 
 inline constexpr std::uint32_t kMaxCutsPerNode = 8;
 // SlotSet::used is a 64-bit slot mask and per-node counts are uint8_t.
@@ -40,6 +42,16 @@ struct Analysis {
 
 // Fills `out` for the snapshot `g`, reusing its buffers.
 void analyze(const Aig& g, Analysis& out);
+
+struct CpuLayers {
+  // ANDs grouped by forward level. Empty begin selects ID-order traversal;
+  // nodes may still hold scratch data from the previous snapshot.
+  std::vector<std::uint32_t> begin;
+  std::vector<NodeId> nodes;
+};
+
+// Also prepares or clears the reusable layer schedule for this snapshot.
+void analyze(const Aig& g, Analysis& out, CpuExecutor& executor, CpuLayers& layers);
 
 struct Cut {
   std::array<NodeId, 4> leaves{};  // increasing; entries >= size are 0; the padding 0 is not a leaf (constants never appear as leaves)
@@ -73,5 +85,8 @@ struct CutSet {
 // Enumerates the cuts of every node. `a` must be analyze(g) of the same g.
 // Reuses the buffers of `out`.
 void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out);
+// The layer schedule must also come from analyze() of the same snapshot.
+void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out,
+                    CpuExecutor& executor, const CpuLayers& layers);
 
 }  // namespace aig

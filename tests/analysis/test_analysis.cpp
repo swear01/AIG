@@ -1,4 +1,7 @@
+#include <algorithm>
+
 #include "analysis/analysis.hpp"
+#include "analysis/cpu_executor.hpp"
 #include "test_util.hpp"
 
 using namespace aig;
@@ -68,6 +71,45 @@ int main() {
     CHECK(a.fanout[4] == 2 && a.fanout[5] == 1 && a.fanout[6] == 0);
     CHECK(a.rev_level[5] == 1 && a.rev_level[6] == 1 && a.rev_level[4] == 2);
     CHECK(a.rev_level[1] == 3 && a.rev_level[3] == 2);
+  }
+  {
+    // Same-layer branches update a shared fanin. The longest branch is dangling.
+    constexpr std::uint32_t width = 4096;
+    Aig g = Aig::with_inputs(width + 2);
+    const Lit shared = g.add_and(g.pi_lit(0), g.pi_lit(1));
+    const Lit first = g.add_and(shared, g.pi_lit(2));
+    for (std::uint32_t i = 1; i < width; ++i) g.add_and(shared, g.pi_lit(i + 2));
+    const Lit tail = g.add_and(first, lit_not(g.pi_lit(3)));
+    const Lit end = g.add_and(tail, g.pi_lit(4));
+    g.add_po(first);
+    g.add_po(first);
+
+    Analysis a;
+    CutSet cuts;
+    CpuExecutor executor(4);
+    CpuLayers layers;
+    analyze(g, a, executor, layers);
+    CHECK(a.depth == 2 && a.level[lit_id(end)] == 4);
+    CHECK(a.fanout[lit_id(shared)] == width && a.fanout[lit_id(first)] == 3);
+    CHECK(a.rev_level[lit_id(shared)] == 4 && a.rev_level[lit_id(first)] == 3);
+    CHECK(a.rev_level[lit_id(tail)] == 2 && a.rev_level[lit_id(end)] == 1);
+    enumerate_cuts(g, a, cuts, executor, layers);
+    CHECK(std::ranges::any_of(cuts.of(lit_id(first)), [](const Cut& cut) {
+      return cut.size == 3 && cut.leaves == std::array<NodeId, 4>{1, 2, 3, 0} &&
+             cut.truth == 0x8080;
+    }));
+
+    Lit deep = end;
+    for (std::uint32_t i = 0; i < width + 8; ++i) deep = g.add_and(deep, g.pi_lit(0));
+    analyze(g, a, executor, layers);
+    CHECK(a.depth == 2 && a.level[lit_id(deep)] == width + 12);
+    CHECK(a.rev_level[lit_id(shared)] == width + 12);
+
+    g = tree8();
+    analyze(g, a, executor, layers);
+    enumerate_cuts(g, a, cuts, executor, layers);
+    CHECK(a.depth == 3 && a.rev_level[1] == 4);
+    CHECK(cuts.of(15).front().leaves[0] == 15);
   }
   return aig::test::finish("test_analysis");
 }
