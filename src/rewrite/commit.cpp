@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <string>
 #include <utility>
+
+#include "analysis/analysis.hpp"
 
 namespace aig {
 
@@ -17,6 +20,95 @@ std::uint64_t ns_since(Clock::time_point t) {
 }
 
 Error invalid(std::string msg) { return Error{ErrorCode::kInvalidGraph, std::move(msg)}; }
+
+// Use both the original and rebuilt timing to identify roots that can be
+// restored to shorten an overflowing path. The rebuilt batch is checked again.
+void prune_delaying_winners(const Aig& g, const Aig& rewritten, const Canonicalizer& canon,
+                            std::span<const Candidate> cands, SnapshotLevels snapshot,
+                            std::uint32_t max_depth, std::vector<std::uint32_t>& kept) {
+  Analysis timing;
+  analyze(rewritten, timing);
+  const auto mapped = canon.old_to_new();
+  const auto limit = std::uint64_t{max_depth} + 1;
+  const auto mapped_level = [&](NodeId id) {
+    return mapped[id] == kLitInvalid ? snapshot.forward[id] : timing.level[lit_id(mapped[id])];
+  };
+  std::erase_if(kept, [&](std::uint32_t i) {
+    const auto root = cands[i].root;
+    const auto lit = mapped[root];
+    if (lit == kLitInvalid) return false;
+    const auto out = lit_id(lit);
+    const auto level = timing.level[out];
+    if (level + std::uint64_t{timing.rev_level[out]} <= limit ||
+        level + std::uint64_t{snapshot.reverse[root]} <= limit) return false;
+    const auto restored = 1 + std::max(mapped_level(lit_id(g.fanin0[root])),
+                                       mapped_level(lit_id(g.fanin1[root])));
+    return level > restored;
+  });
+}
+
+std::vector<std::uint32_t> budget_winners(const Aig& g, std::span<const Candidate> cands,
+                                          std::span<const std::uint32_t> winners,
+                                          SnapshotLevels snapshot, std::uint32_t max_depth) {
+  constexpr auto unset = std::numeric_limits<std::uint32_t>::max();
+  const auto n = g.num_nodes();
+  std::vector<std::uint32_t> win_of(n, unset);
+  std::size_t max_local = 0;
+  for (std::uint32_t i : winners) {
+    win_of[cands[i].root] = i;
+    max_local = std::max(max_local, cands[i].rep.ands.size());
+  }
+  std::vector<std::uint32_t> required(n);
+  for (NodeId id = 0; id < n; ++id) {
+    const auto cap = static_cast<std::int64_t>(max_depth) + 1 - snapshot.reverse[id];
+    required[id] = static_cast<std::uint32_t>(std::max<std::int64_t>(snapshot.forward[id], cap));
+  }
+
+  std::vector<std::uint32_t> loc;
+  loc.reserve(max_local);
+  const auto constrain = [](std::uint32_t& slot, std::uint32_t cap) {
+    slot = std::min(slot, cap);
+  };
+  for (NodeId id = n; id-- > g.first_and();) {
+    const auto limit = required[id];
+    // A dependency cycle can restore the original edges of a winner.
+    constrain(required[lit_id(g.fanin0[id])], limit - 1);
+    constrain(required[lit_id(g.fanin1[id])], limit - 1);
+    if (win_of[id] == unset) continue;
+    const auto& rep = cands[win_of[id]].rep;
+    loc.resize(rep.ands.size());
+    const auto level_of = [&](RepRef r) {
+      if (r.is_local()) return loc[r.index()];
+      // Lower IDs can still keep their snapshot levels. Higher IDs have
+      // already committed to their required levels.
+      return r.index() < id ? snapshot.forward[r.index()] : required[r.index()];
+    };
+    for (std::size_t k = 0; k < loc.size(); ++k)
+      loc[k] = 1 + std::max(level_of(rep.ands[k][0]), level_of(rep.ands[k][1]));
+    if (level_of(rep.outputs[0]) > limit) {
+      win_of[id] = unset;
+      continue;
+    }
+
+    loc.assign(loc.size(), unset);
+    const auto require = [&](RepRef r, std::uint32_t cap) {
+      constrain(r.is_local() ? loc[r.index()] : required[r.index()], cap);
+    };
+    require(rep.outputs[0], limit);
+    for (std::size_t k = loc.size(); k-- > 0;) {
+      if (loc[k] == unset) continue;
+      require(rep.ands[k][0], loc[k] - 1);
+      require(rep.ands[k][1], loc[k] - 1);
+    }
+  }
+
+  std::vector<std::uint32_t> kept;
+  kept.reserve(winners.size());
+  for (std::uint32_t i : winners) {
+    if (win_of[cands[i].root] == i) kept.push_back(i);
+  }
+  return kept;
+}
 
 }  // namespace
 
@@ -64,8 +156,7 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
       }
     }
 #ifndef NDEBUG
-    if (
-        static_cast<std::int64_t>(g.num_ands()) - static_cast<std::int64_t>(r->num_ands()) < gain) {
+    if (static_cast<std::int64_t>(g.num_ands()) - static_cast<std::int64_t>(r->num_ands()) < gain) {
       return std::unexpected(invalid("commit removed fewer ANDs than the summed gain"));
     }
 #endif
@@ -85,37 +176,30 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
     old_levels = levels->forward;
     rev_levels = levels->reverse;
   }
-  if (too_deep && rev_levels.size() >= g.num_nodes()) {
-    // Drop only the winners whose actual new level (leaves and reused nodes
-    // at their levels after the earlier winners) exceeds the root's required
-    // level, then rebuild. Costs one linear pass; the blanket fallback below
-    // stays as the guarantee.
-    const std::uint32_t n = g.num_nodes();
-    std::vector<std::int32_t> win_of(n, -1);
-    for (std::uint32_t i : winners) win_of[cands[i].root] = static_cast<std::int32_t>(i);
-    std::vector<std::uint32_t> lv(old_levels.begin(), old_levels.end());
-    std::vector<std::uint32_t> loc;
-    std::vector<std::uint32_t> kept;
-    for (NodeId id = g.first_and(); id < n; ++id) {
-      const std::uint32_t natural =
-          1 + std::max(lv[lit_id(g.fanin0[id])], lv[lit_id(g.fanin1[id])]);
-      lv[id] = natural;
-      if (win_of[id] < 0) continue;
-      const Candidate& c = cands[static_cast<std::uint32_t>(win_of[id])];
-      loc.assign(c.rep.ands.size(), 0);
-      auto level_of = [&](RepRef r) { return r.is_local() ? loc[r.index()] : lv[r.index()]; };
-      for (std::size_t k = 0; k < c.rep.ands.size(); ++k)
-        loc[k] = 1 + std::max(level_of(c.rep.ands[k][0]), level_of(c.rep.ands[k][1]));
-      const std::uint32_t out = level_of(c.rep.outputs[0]);
-      if (static_cast<std::int64_t>(out) + rev_levels[id] <=
-          static_cast<std::int64_t>(max_depth) + 1) {
-        lv[id] = out;
-        kept.push_back(static_cast<std::uint32_t>(win_of[id]));
-      }
-    }
-    local.depth_fallback = true;
+  Analysis snapshot;
+  if (too_deep && (old_levels.size() < g.num_nodes() || rev_levels.size() < g.num_nodes())) {
+    analyze(g, snapshot);
+    old_levels = snapshot.level;
+    rev_levels = snapshot.rev_level;
+  }
+  const auto retry = [&](std::span<const std::uint32_t> kept) {
+    ++local.depth_retries;
+    local.depth_dropped = static_cast<std::uint32_t>(winners.size() - kept.size());
     result = run(kept);
     too_deep = result && depth(*result) > max_depth;
+  };
+  if (too_deep) {
+    const SnapshotLevels levels{old_levels, rev_levels};
+    std::vector<std::uint32_t> pruned(winners.begin(), winners.end());
+    prune_delaying_winners(g, *result, canon, cands, levels, max_depth, pruned);
+    const auto budgeted = budget_winners(g, cands, winners, levels, max_depth);
+    const auto score = [&](std::span<const std::uint32_t> kept) {
+      std::int64_t gain = 0;
+      for (auto i : kept) gain += cands[i].gain;
+      return std::pair{gain, kept.size()};
+    };
+    if (pruned.size() < winners.size() && score(pruned) > score(budgeted)) retry(pruned);
+    if (too_deep) retry(budgeted);
   }
   if (too_deep) {
     std::vector<std::uint32_t> kept;
@@ -123,8 +207,9 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
       if (cands[i].new_level <= old_levels[cands[i].root]) kept.push_back(i);
     }
     local.depth_fallback = true;
-    result = run(kept);
-    if (result && depth(*result) > max_depth) {
+    retry(kept);
+    local.depth_fallback_dropped = local.depth_dropped;
+    if (too_deep) {
       result = std::unexpected(invalid("depth exceeds the bound after the non-deepening commit"));
     }
   }

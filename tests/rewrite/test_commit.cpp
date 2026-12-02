@@ -1,5 +1,5 @@
 // Commit with fixed winner sets, compared against hand-built expected graphs
-// (not just CEC): reuse of another winner's root and the depth fallback.
+// and check that depth repair preserves compatible winners.
 #include <print>
 #include <vector>
 
@@ -68,9 +68,8 @@ int main() {
 
   // Depth fallback. a b c = 1..3, A = a&b (4), B = A&c (5), PO = B, D = 2.
   // Winner A' (gain -1 only to stay consistent with the debug inequality)
-  // rebuilds A as a&(a&b): level 2, allowed by A's slack. Winner B reuses A
-  // with the snapshot level 1, so the batch gives depth 3 > D. The fallback
-  // keeps only B, whose new level does not exceed its old one.
+  // rebuilds A as a&(a&b), giving depth 3 in the new batch. B's rebuild
+  // has the same AND as before and can stay once A is restored.
   {
     Aig g = Aig::with_inputs(3);
     g.add_and(g.pi_lit(0), g.pi_lit(1));  // 4
@@ -97,7 +96,9 @@ int main() {
     auto r = commit(canon, g, c, std::vector<std::uint32_t>{0, 1}, levels, 2, &st);
     EXPECT(r.has_value(), "commit fallback");
     if (r) {
-      EXPECT(st.depth_fallback && st.committed == 1, "fallback kept only B");
+      EXPECT(!st.depth_fallback && st.depth_retries == 1 && st.depth_dropped == 1 &&
+                 st.committed == 1,
+             "depth repair kept only B");
       EXPECT(depth(*r) == 2, "depth within D");
       auto canon_g = canonicalize(g);
       EXPECT(canon_g.has_value() && *r == *canon_g, "B's rebuild equals the original");
@@ -106,6 +107,51 @@ int main() {
     CommitStats st2;
     auto r2 = commit(canon, g, c, std::vector<std::uint32_t>{0, 1}, levels, 3, &st2);
     EXPECT(r2.has_value() && !st2.depth_fallback && depth(*r2) == 3, "no fallback within D=3");
+  }
+
+  // Both K and R' fit D=2 on the old snapshot. R' reads the later K and
+  // the deeper K' makes them incompatible in one batch. C' can safely
+  // deepen on a separate output and should survive depth repair.
+  {
+    Aig g = Aig::with_inputs(5);
+    const Lit a = g.pi_lit(0), b = g.pi_lit(1), c = g.pi_lit(2);
+    const Lit d = g.pi_lit(3), e = g.pi_lit(4);
+    const Lit r = g.add_and(g.add_and(b, c), a);
+    const Lit k = g.add_and(a, b);
+    const Lit independent = g.add_and(d, e);
+    for (Lit out : {r, k, independent}) g.add_po(out);
+
+    std::vector<Candidate> candidates(3);
+    auto& reuse = candidates[0];
+    reuse.root = lit_id(r);
+    reuse.new_level = 2;
+    reuse.rep = {{reuse.root}, {{RepRef::old_lit(k), RepRef::old_lit(c)}},
+                 {RepRef::local(0)}};
+    auto deepen = [](Candidate& candidate, Lit root, Lit x, Lit y) {
+      candidate.root = lit_id(root);
+      candidate.gain = -1;
+      candidate.new_level = 2;
+      candidate.rep = {{candidate.root},
+                       {{RepRef::old_lit(x), RepRef::old_lit(y)},
+                        {RepRef::old_lit(x), RepRef::local(0)}},
+                       {RepRef::local(1)}};
+    };
+    deepen(candidates[1], k, a, b);
+    deepen(candidates[2], independent, d, e);
+
+    Canonicalizer canon;
+    CommitStats st;
+    auto result = commit(canon, g, candidates, std::vector<std::uint32_t>{0, 1, 2},
+                         compute_levels(g), 2, &st);
+    EXPECT(result.has_value(), "repair forward reuse");
+    if (result) {
+      EXPECT(st.depth_retries == 1 && st.depth_dropped == 1 && !st.depth_fallback &&
+                 st.committed == 2 && st.gain_sum == -2,
+             "keep both safe deepening winners");
+      EXPECT(depth(*result) == 2 && check_canonical(*result).has_value(), "canonical at D=2");
+      auto again = canonicalize(*result);
+      EXPECT(again && *again == *result, "canon is idempotent");
+    }
   }
 
   // Empty winner set is the identity on a canonical graph.
