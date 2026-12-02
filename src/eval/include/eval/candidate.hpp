@@ -51,6 +51,10 @@ struct EvalStats {
 // addition, never as an unsigned subtraction). `out` is cleared first.
 void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
               std::uint32_t max_depth, std::vector<Candidate>& out,
-              EvalStats& st, bool zero_gain = false);
+              EvalStats& st);
+// Large root ranges are evaluated in parallel using the supplied executor.
+void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
+              std::uint32_t max_depth, std::vector<Candidate>& out,
+              EvalStats& st, CpuExecutor& cpu);
 
 }  // namespace aig

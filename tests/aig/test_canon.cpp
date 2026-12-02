@@ -25,6 +25,20 @@ Aig must(Result<Aig> r) {
 RepRef old(Lit lit) { return RepRef::old_lit(lit); }
 RepRef loc(std::uint32_t k, bool c = false) { return RepRef::local(k, c); }
 
+void hash_tag_collision() {
+  // These distinct fanin pairs share a tag and initial slot at capacity 16.
+  Aig g = Aig::with_inputs(lit_id(62491));
+  g.add_po(g.add_and(31666, 36708));
+  g.add_po(g.add_and(54983, 62491));
+  g.add_po(g.add_and(62491, 54983));
+  const Aig c = must(canonicalize(g));
+  CHECK_OK(check_canonical(c));
+  CHECK(c.num_ands() == 2 && c.num_pos() == 3);
+  if (c.num_pos() != 3) return;
+  CHECK(c.pos[0] != c.pos[1]);
+  CHECK(c.pos[1] == c.pos[2]);
+}
+
 void random_dags() {
   std::mt19937_64 rng(20261202);
   Canonicalizer reused;
@@ -297,6 +311,7 @@ void replacements() {
 
 int main() {
   hand_cases();
+  hash_tag_collision();
   replacements();
   random_dags();
   return finish("test_canon");
