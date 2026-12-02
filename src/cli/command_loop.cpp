@@ -50,6 +50,7 @@ Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::
   CLI::App app("One round of single-output rewriting", "rewrite");
   RewriteOptions options;
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  app.add_option("--rounds", options.rounds, "Rounds in this command (default 1; 0 = until no AND is removed)");
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};
