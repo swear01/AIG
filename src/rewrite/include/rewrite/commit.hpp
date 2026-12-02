@@ -30,6 +30,7 @@ struct CommitStats {
 Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate> cands,
                    std::span<const std::uint32_t> winners,
                    std::span<const std::uint32_t> old_levels, std::uint32_t max_depth,
-                   CommitStats* stats = nullptr);
+                   CommitStats* stats = nullptr,
+                   std::span<const std::uint32_t> rev_levels = {});
 
 }  // namespace aig

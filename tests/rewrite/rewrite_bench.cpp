@@ -39,10 +39,11 @@ int main(int argc, char** argv) {
     }
   }
   auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) / 1e6; };
-  std::print("{} total={:.2f}ms analyze={:.2f} cuts={:.2f} eval={:.2f} select={:.2f} commit={:.2f} (canon {:.2f}) cands={} chosen={} dropped_cycles={} ands:",
+  std::print("{} total={:.2f}ms analyze={:.2f} cuts={:.2f} eval={:.2f} select={:.2f} commit={:.2f} (canon {:.2f}) cands={} chosen={} dropped_cycles={} committed={} depth_fallback={} ands:",
              argv[1], ms(best.total_ns), ms(best.analyze_ns), ms(best.cuts_ns), ms(best.eval_ns),
              ms(best.select_ns), ms(best.commit.total_ns), ms(best.commit.canon_ns),
-             best.candidates, best.select.selected, best.commit.dropped);
+             best.candidates, best.select.selected, best.commit.dropped, best.commit.committed,
+             best.commit.depth_fallback);
   for (auto a : ands) std::print(" {}", a);
   std::println("");
 }
