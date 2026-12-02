@@ -94,10 +94,10 @@ void Selector::greedy_tail(std::span<const Candidate> cands,
 }
 
 void Selector::greedy(std::span<const Candidate> cands, std::uint32_t num_nodes,
-                      std::vector<std::uint32_t>& chosen, bool prefer_smaller_footprint) {
+                      std::vector<std::uint32_t>& chosen, const SelectOptions& opt) {
   chosen.clear();
   if (cands.empty()) return;
-  order(cands, prefer_smaller_footprint);
+  order(cands, opt.prefer_smaller_footprint);
   flags_.assign(num_nodes, 0);
   chosen.reserve(cands.size());
   greedy_tail(cands, order_, chosen);
@@ -112,7 +112,7 @@ void Selector::rounds(std::span<const Candidate> cands, std::uint32_t num_nodes,
   const auto n = static_cast<std::uint32_t>(cands.size());
   const auto min_alive = executor ? std::max(opt.min_alive, kParallelCandidates) : opt.min_alive;
   if (n == 0 || n < min_alive || (executor && executor->threads() == 1)) {
-    greedy(cands, num_nodes, chosen, opt.prefer_smaller_footprint);
+    greedy(cands, num_nodes, chosen, opt);
     local.tail_alive = n;
     local.selected = static_cast<std::uint32_t>(chosen.size());
     if (stats) *stats = local;

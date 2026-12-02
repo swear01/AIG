@@ -69,7 +69,8 @@ int main() {
   // Depth fallback. a b c = 1..3, A = a&b (4), B = A&c (5), PO = B, D = 2.
   // Winner A' (gain -1 only to stay consistent with the debug inequality)
   // rebuilds A as a&(a&b), giving depth 3 in the new batch. B's rebuild
-  // has the same AND as before and can stay once A is restored.
+  // has the same AND as before and can stay once A is restored. B is visited
+  // first in the budget pass and limits the earlier A to level 1.
   {
     Aig g = Aig::with_inputs(3);
     g.add_and(g.pi_lit(0), g.pi_lit(1));  // 4

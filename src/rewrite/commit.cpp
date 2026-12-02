@@ -80,8 +80,9 @@ std::vector<std::uint32_t> budget_winners(const Aig& g, std::span<const Candidat
     loc.resize(rep.ands.size());
     const auto level_of = [&](RepRef r) {
       if (r.is_local()) return loc[r.index()];
-      // Lower IDs can still keep their snapshot levels. Higher IDs have
-      // already committed to their required levels.
+      // Lower IDs have yet to choose: test against their snapshot levels now,
+      // then propagate required levels before considering their replacements.
+      // Higher IDs have already made their choices within their assigned limits.
       return r.index() < id ? snapshot.forward[r.index()] : required[r.index()];
     };
     for (std::size_t k = 0; k < loc.size(); ++k)
@@ -200,8 +201,16 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
       for (auto i : kept) gain += cands[i].gain;
       return std::pair{gain, kept.size()};
     };
-    if (pruned.size() < winners.size() && score(pruned) > score(budgeted)) retry(pruned);
-    if (too_deep) retry(budgeted);
+    const auto* preferred = &budgeted;
+    const auto* alternate = &pruned;
+    if (pruned.size() < winners.size() &&
+        (budgeted.size() == winners.size() || score(pruned) > score(budgeted))) {
+      std::swap(preferred, alternate);
+    }
+    if (preferred->size() < winners.size()) retry(*preferred);
+    if (too_deep && alternate->size() < winners.size() && *alternate != *preferred) {
+      retry(*alternate);
+    }
   }
   if (too_deep) {
     std::vector<std::uint32_t> kept;

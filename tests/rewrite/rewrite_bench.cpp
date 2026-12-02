@@ -23,7 +23,8 @@ bool parse_uint(std::string_view arg, std::uint32_t& value) {
 }
 
 int usage() {
-  std::println(stderr, "usage: rewrite_bench file.aig [repeats] [rounds] [--max-depth D] [-z]");
+  std::println(stderr, "usage: rewrite_bench file.aig [repeats] [rounds] [--max-depth D] [-z]\n"
+                       "  rounds 0 runs until no ANDs are removed. D must be at least the input depth.");
   return 2;
 }
 
@@ -89,6 +90,7 @@ int main(int argc, char** argv) {
       RewriteStats st;
       auto out = eng.round(g, d, &st, zero_gain);
       if (!out) return std::println(stderr, "{}", out.error().message), 1;
+      // A rejected round still contributes to the cost of convergence.
       sample.add(st);
       const bool progress = out->num_ands() < g.num_ands();
       // In convergence mode keep the same result as the CLI. Positive round

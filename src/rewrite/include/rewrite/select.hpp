@@ -22,6 +22,7 @@ struct SelectOptions {
   // or a round keeps fewer winners than this.
   std::uint32_t min_alive = 256;
   std::uint32_t min_winners = 16;
+  // Among equal gains, prefer a smaller own.size() + prot.size().
   bool prefer_smaller_footprint = false;
 };
 
@@ -34,9 +35,9 @@ struct SelectStats {
 // Reusable buffers; sized lazily to the node count.
 class Selector {
  public:
-  // Reference: greedy over the total order.
+  // Greedy over the total order. The round thresholds do not apply.
   void greedy(std::span<const Candidate> cands, std::uint32_t num_nodes,
-              std::vector<std::uint32_t>& chosen, bool prefer_smaller_footprint = false);
+              std::vector<std::uint32_t>& chosen, const SelectOptions& opt = {});
   // Claim/win rounds with a greedy tail. Large rounds use the executor if supplied.
   void rounds(std::span<const Candidate> cands, std::uint32_t num_nodes,
               std::vector<std::uint32_t>& chosen, const SelectOptions& opt = {},
