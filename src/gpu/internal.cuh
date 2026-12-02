@@ -21,8 +21,10 @@ inline Status copy_and_wait(void* to, const void* from, std::size_t bytes,
 inline constexpr std::uint32_t kBlockSize = 128;
 inline constexpr std::uint32_t kMaxNarrowLevels = 256;
 
-inline bool narrow_deep(AigView graph, std::uint32_t depth) {
-  return depth >= 1024 && (graph.node_count - graph.first_and) / depth < 64;
+inline constexpr std::uint32_t kVeryNarrowWidth = 8;
+
+inline bool narrow_deep(AigView graph, std::uint32_t depth, std::uint32_t max_width = 64) {
+  return depth >= 1024 && (graph.node_count - graph.first_and) / depth < max_width;
 }
 
 __host__ __device__ constexpr std::uint32_t blocks(std::uint32_t count) {

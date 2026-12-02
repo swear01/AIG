@@ -191,10 +191,10 @@ Aig wide_cuts() {
   return g;
 }
 
-Aig deep_layers() {
+Aig chain_layers(unsigned length) {
   Aig g = reductions();
   Lit chain = g.pos[0];
-  for (unsigned i = 0; i < 1200; ++i) {
+  for (unsigned i = 0; i < length; ++i) {
     chain = g.add_and(lit_not(chain), g.pi_lit(i % 2));
   }
   g.add_po(chain);
@@ -299,7 +299,7 @@ int main() {
           !check_gpu(gpu::download(cuts, host_cuts, stream), "download host cuts")) return;
       validate_cuts(g, reference, host_cuts, false);
     };
-    const Aig deep = deep_layers();
+    const Aig deep = chain_layers(1200);
     check_host_upload(deep, true);
     if (test::g_failures == 0) {
       const auto first_and = deep.first_and();
@@ -328,6 +328,8 @@ int main() {
     check_resident(tree, true);
     check_resident(deep);
     check_snapshot(deep, graph, analysis, cuts, host_analysis, host_cuts, stream,
+                   false, CutPath::seeded);
+    check_snapshot(chain_layers(320), graph, analysis, cuts, host_analysis, host_cuts, stream,
                    false, CutPath::seeded);
     check_resident(wide_cuts());
     check_snapshot(wide_cuts(), graph, analysis, cuts, host_analysis, host_cuts, stream,

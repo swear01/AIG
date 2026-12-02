@@ -164,11 +164,16 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.analyze_ns = ns_since(phase);
       phase = Clock::now();
     }
+    const bool very_narrow = detail::narrow_deep(graph.view(), previous.depth,
+                                                 detail::kVeryNarrowWidth);
     constexpr std::uint32_t kMaxSeededAnds = 65536;
     // Seed a bounded fraction of roots to shorten dependency chains in convergence mode.
-    const bool shallow_seeded = allow_zero_gain && rounds == 0 &&
+    const bool small_seeded =
         previous.ands >= 4096 && previous.ands < 8192 &&
         previous.depth >= 128 && previous.depth < 1024 && previous.ands < 32 * previous.depth;
+    const bool medium_seeded = previous.ands >= 8192 && previous.ands < kMaxSeededAnds &&
+        previous.depth >= 320 && previous.depth < 1024 && previous.ands < 80 * previous.depth;
+    const bool shallow_seeded = allow_zero_gain && rounds == 0 && (small_seeded || medium_seeded);
     // Very shallow graphs can use wide layers without paying many launches.
     const bool layered = !shallow_seeded && previous.depth < 1024 &&
         (previous.ands >= 8192 || (previous.depth <= 32 && previous.ands >= kMinGpuAnds));
@@ -178,7 +183,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     } else {
       // Small deep graphs can afford dependent merges to expose more
       // opportunities in subsequent zero-gain rounds.
-      const bool seeded = shallow_seeded || (allow_zero_gain && previous.ands < kMaxSeededAnds &&
+      const bool seeded = shallow_seeded || (allow_zero_gain && !very_narrow &&
+                           previous.ands < kMaxSeededAnds &&
                           detail::narrow_deep(graph.view(), previous.depth));
       if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeded); !status)
         return backend_error(status);
@@ -207,7 +213,13 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     using detail::DepthRetry;
     host_commit_.pruned.clear();
     host_commit_.rejected.clear();
-    for (const auto retry : {DepthRetry::none, DepthRetry::prune, DepthRetry::budget, DepthRetry::non_deepening}) {
+    // On long chains, pruning every delaying root can discard most of the gain.
+    const auto retries = very_narrow
+        ? std::array{DepthRetry::none, DepthRetry::budget, DepthRetry::prune,
+                     DepthRetry::non_deepening}
+        : std::array{DepthRetry::none, DepthRetry::prune, DepthRetry::budget,
+                     DepthRetry::non_deepening};
+    for (const auto retry : retries) {
       if (retry == DepthRetry::prune && host_commit_.pruned.empty()) continue;
       stats.commit.depth_retries += retry != DepthRetry::none;
       stats.commit.depth_fallback = retry == DepthRetry::non_deepening;
