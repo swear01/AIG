@@ -32,13 +32,13 @@ int main(int argc, char** argv) {
     std::puts("Networks are equivalent");
     std::fflush(stdout);
     // Hang until killed: the wrapper timeout must be the only way out.
-    for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+    for (;;) std::this_thread::sleep_for(std::chrono::minutes(10));
   } else if (mode == "close_then_hang") {
     std::puts("Networks are equivalent");
     std::fflush(stdout);
     std::fclose(stdout);
     std::fclose(stderr);
-    for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+    for (;;) std::this_thread::sleep_for(std::chrono::minutes(10));
   } else if (mode == "crash") {
     std::fflush(stdout);
     std::abort();

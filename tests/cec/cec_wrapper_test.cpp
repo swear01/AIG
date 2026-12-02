@@ -44,6 +44,9 @@ int main() {
          "command echo");
   expect(classify_output("Networks are NOT EQUIVALENT.\n") == Verdict::not_equivalent, "not equivalent");
   expect(classify_output("") == Verdict::undecided, "empty");
+  expect(classify_output("Networks are equivalent\r\n") == Verdict::equivalent, "CRLF line ending");
+  expect(classify_output("Networks are NOT EQUIVALENT: cannot open\n") == Verdict::undecided,
+         "NOT EQUIVALENT needs the same boundary");
 
   expect(run_fake("equivalent") == Verdict::equivalent, "fake equivalent");
   expect(run_fake("echo_only") == Verdict::undecided, "fake echo only");

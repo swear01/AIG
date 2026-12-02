@@ -176,16 +176,18 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::strin
   // same deadline, then kill.
   int status = 0;
   pid_t waited = 0;
-  while (!result.timed_out) {
+  bool overdue = result.timed_out;  // the child was already killed on this path
+  while (!overdue) {
     waited = ::waitpid(pid, &status, WNOHANG);
-    if (waited != 0 && !(waited < 0 && errno == EINTR)) break;
+    if (waited != 0) break;  // reaped, or a real waitpid error
     if (std::chrono::steady_clock::now() >= deadline) {
-      result.timed_out = true;
+      overdue = true;
+      if (result.error.empty()) result.timed_out = true;
+      ::kill(pid, SIGKILL);
       break;
     }
     ::usleep(2000);
   }
-  if (result.timed_out && waited == 0) ::kill(pid, SIGKILL);
   if (waited == 0) {
     do {
       waited = ::waitpid(pid, &status, 0);
