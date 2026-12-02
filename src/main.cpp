@@ -1,6 +1,7 @@
 // aig: `aig -f <script>` runs a batch script, `aig` reads commands from stdin.
 #include <CLI/CLI.hpp>
 
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -14,9 +15,12 @@ int main(int argc, char** argv) {
   CLI::App app("AIG optimizer", "aig");
   std::string script;
   auto* file_option = app.add_option("-f,--file", script, "Run commands from a script (batch mode)");
+  std::uint32_t threads = 0;
+  app.add_option("-t,--threads", threads, "Maximum CPU threads (default: all available)")
+      ->check(CLI::PositiveNumber);
   CLI11_PARSE(app, argc, argv);
 
-  aig::RewriteEngine rewriter;
+  aig::RewriteEngine rewriter(threads);
   aig::cli::GraphEngine engine(
       [&rewriter](const aig::Aig& g, std::uint32_t max_depth) -> aig::cli::Result<aig::Aig> {
         auto r = rewriter.round(g, max_depth);

@@ -8,6 +8,7 @@
 #include "aig/aig.hpp"
 #include "aig/canon.hpp"
 #include "analysis/analysis.hpp"
+#include "analysis/cpu_executor.hpp"
 #include "eval/candidate.hpp"
 #include "rewrite/commit.hpp"
 #include "rewrite/select.hpp"
@@ -26,11 +27,15 @@ struct RewriteStats {
 // Reusable buffers across rounds.
 class RewriteEngine {
  public:
+  RewriteEngine() = default;
+  explicit RewriteEngine(std::uint32_t threads) : cpu_(threads) {}
   // `g` must be canonical (as produced by read_aiger or a previous round).
   // `max_depth` is the global bound D; D >= depth(g) is required.
   Result<Aig> round(const Aig& g, std::uint32_t max_depth, RewriteStats* stats = nullptr);
 
  private:
+  CpuExecutor cpu_;
+  CpuLayers layers_;
   Analysis analysis_;
   CutSet cuts_;
   std::vector<Candidate> cands_;

@@ -1,11 +1,20 @@
 #include "analysis/analysis.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
+#include <numeric>
+
+#include "analysis/cpu_executor.hpp"
 
 namespace aig {
 
-void analyze(const Aig& g, Analysis& out) {
+namespace {
+
+constexpr std::uint32_t kCutGrain = 64;
+constexpr std::uint32_t kReverseGrain = 2048;
+
+void analyze_forward(const Aig& g, Analysis& out) {
   const std::uint32_t n = g.num_nodes();
   out.fanout.assign(n, 0);
   out.level.assign(n, 0);
@@ -23,22 +32,73 @@ void analyze(const Aig& g, Analysis& out) {
     ++out.fanout[lit_id(po)];
     out.depth = std::max(out.depth, out.level[lit_id(po)]);
   }
-
-  // rev_level[x] first holds the largest reverse level over x's fanouts
-  // (0 for a PO reference). All fanouts of x have larger IDs, so going down
-  // by ID a node is final when reached.
-  for (NodeId id = n; id-- > 0;) {
-    const std::uint32_t r = ++out.rev_level[id];
-    if (g.is_and(id)) {
-      std::uint32_t& r0 = out.rev_level[lit_id(g.fanin0[id])];
-      std::uint32_t& r1 = out.rev_level[lit_id(g.fanin1[id])];
-      r0 = std::max(r0, r);
-      r1 = std::max(r1, r);
-    }
-  }
 }
 
-namespace {
+void raise_reverse_serial(std::uint32_t& dst, std::uint32_t value) {
+  dst = std::max(dst, value);
+}
+
+template <class Raise>
+void visit_reverse(const Aig& g, std::uint32_t* reverse, NodeId id, Raise raise) {
+  // All fanouts have already published their reverse levels.
+  const std::uint32_t r = ++reverse[id];
+  raise(reverse[lit_id(g.fanin0[id])], r);
+  raise(reverse[lit_id(g.fanin1[id])], r);
+}
+
+void analyze_reverse(const Aig& g, Analysis& out) {
+  auto* reverse = out.rev_level.data();
+  for (NodeId id = g.num_nodes(); id-- > g.first_and();)
+    visit_reverse(g, reverse, id, raise_reverse_serial);
+  for (NodeId id = 0; id < g.first_and(); ++id) ++reverse[id];
+}
+
+std::uint32_t build_layers(const Aig& g, const Analysis& a, CpuLayers& layers) {
+  const NodeId first = g.first_and();
+  const NodeId n = g.num_nodes();
+  const std::uint32_t max_level = *std::max_element(a.level.begin() + first, a.level.end());
+  layers.begin.assign(std::size_t{max_level} + 1, 0);
+  for (NodeId id = first; id < n; ++id) ++layers.begin[a.level[id]];
+  std::uint32_t max_width = 0, parallel_nodes = 0;
+  for (const auto width : layers.begin) {
+    max_width = std::max(max_width, width);
+    if (width > kCutGrain) parallel_nodes += width;
+  }
+  // Keep ID-order locality when most nodes would still run serially.
+  if (max_width < 2 * kCutGrain || parallel_nodes < g.num_ands() / 2) {
+    layers.begin.clear();
+    return 0;
+  }
+  std::partial_sum(layers.begin.begin(), layers.begin.end(), layers.begin.begin());
+  layers.nodes.resize(g.num_ands());
+  for (NodeId id = n; id-- > first;) layers.nodes[--layers.begin[a.level[id]]] = id;
+  layers.begin.push_back(g.num_ands());
+  return max_width;
+}
+
+void raise_reverse(std::uint32_t& dst, std::uint32_t value) {
+  const std::atomic_ref ref(dst);
+  auto prev = ref.load(std::memory_order_relaxed);
+  while (prev < value && !ref.compare_exchange_weak(prev, value, std::memory_order_relaxed)) {}
+}
+
+void analyze_reverse_layers(const Aig& g, Analysis& out, CpuExecutor& executor,
+                            const CpuLayers& layers) {
+  auto* reverse = out.rev_level.data();
+  for (std::size_t level = layers.begin.size() - 1; --level > 0;) {
+    const auto begin = layers.begin[level], end = layers.begin[level + 1];
+    if (end - begin < 2 * kReverseGrain) {
+      for (auto i = begin; i < end; ++i)
+        visit_reverse(g, reverse, layers.nodes[i], raise_reverse_serial);
+    } else {
+      executor.for_each(begin, end, kReverseGrain, [&](std::uint32_t i) {
+        // Publishers in this layer can share a fanin, which is always below it.
+        visit_reverse(g, reverse, layers.nodes[i], raise_reverse);
+      });
+    }
+  }
+  for (NodeId id = 0; id < g.first_and(); ++id) ++reverse[id];
+}
 
 constexpr std::uint16_t kMask[4][2] = {
     {0x5555, 0xAAAA}, {0x3333, 0xCCCC}, {0x0F0F, 0xF0F0}, {0x00FF, 0xFF00}};
@@ -277,14 +337,13 @@ done:
   counts[id] = cnt;
 }
 
-}  // namespace
-
-void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out) {
+void enumerate_cuts_impl(const Aig& g, const Analysis& a, CutSet& out,
+                         CpuExecutor* executor, const CpuLayers* layers) {
   const std::uint32_t n = g.num_nodes();
   assert(a.fanout.size() == n && a.level.size() == n);
   // Fixed 8-slot stride while building, compacted in place afterwards.
   std::vector<std::uint8_t> counts(n, 0);
-  out.cuts.assign(std::size_t{n} * kStride, Cut{});
+  out.cuts.resize(std::size_t{n} * kStride);
   Cut* cuts = out.cuts.data();
 
   cuts[0] = Cut{};  // constant: one cut with no leaves, truth 0
@@ -299,9 +358,17 @@ void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out) {
     cuts[std::size_t{id} * kStride] = t;
     counts[id] = 1;
   }
-  // IDs are topological, so increasing ID order respects every dependency.
-  // Nodes of equal level only read lower IDs and write their own slots.
-  for (NodeId id = g.first_and(); id < n; ++id) build_node(g, a, id, cuts, counts.data());
+  if (layers && !layers->begin.empty()) {
+    assert(executor && layers->nodes.size() == g.num_ands());
+    for (std::size_t level = 1; level + 1 < layers->begin.size(); ++level) {
+      executor->for_each(layers->begin[level], layers->begin[level + 1], kCutGrain,
+                         [&](std::uint32_t i) {
+                           build_node(g, a, layers->nodes[i], cuts, counts.data());
+                         });
+    }
+  } else {
+    for (NodeId id = g.first_and(); id < n; ++id) build_node(g, a, id, cuts, counts.data());
+  }
 
   out.begin.assign(n + 1, 0);
   std::uint32_t pos = 0;
@@ -312,6 +379,32 @@ void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out) {
   }
   out.begin[n] = pos;
   out.cuts.resize(pos);
+}
+
+}  // namespace
+
+void analyze(const Aig& g, Analysis& out) {
+  analyze_forward(g, out);
+  analyze_reverse(g, out);
+}
+
+void analyze(const Aig& g, Analysis& out, CpuExecutor& executor, CpuLayers& layers) {
+  analyze_forward(g, out);
+  layers.begin.clear();
+  const bool group = executor.threads() > 1 && g.num_ands() >= 2 * kCutGrain;
+  if (group && build_layers(g, out, layers) >= 2 * kReverseGrain)
+    analyze_reverse_layers(g, out, executor, layers);
+  else
+    analyze_reverse(g, out);
+}
+
+void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out) {
+  enumerate_cuts_impl(g, a, out, nullptr, nullptr);
+}
+
+void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out,
+                    CpuExecutor& executor, const CpuLayers& layers) {
+  enumerate_cuts_impl(g, a, out, &executor, &layers);
 }
 
 }  // namespace aig
