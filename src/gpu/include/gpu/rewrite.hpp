@@ -42,8 +42,10 @@ struct Snapshot {
 
 class RewriteEngine {
  public:
-  explicit RewriteEngine(std::uint32_t threads = 1, std::uint32_t min_gpu_ands = 1024)
-      : cpu_(min_gpu_ands <= 1024 ? 1 : threads), min_gpu_ands_(min_gpu_ands) {}
+  explicit RewriteEngine(std::uint32_t threads = 1,
+                         std::optional<std::uint32_t> min_gpu_ands = std::nullopt)
+      : cpu_(min_gpu_ands.value_or(kMinGpuAnds) <= kMinGpuAnds ? 1 : threads),
+        min_gpu_ands_(min_gpu_ands) {}
 
   // Passing a canonical input starts a new graph. A null input continues the
   // last published snapshot. An error leaves that snapshot intact.
@@ -70,7 +72,8 @@ class RewriteEngine {
   detail::WordBuffer commit_scratch_, scan_scratch_;
   detail::HostCommit host_commit_;
   aig::RewriteEngine cpu_;
-  std::uint32_t min_gpu_ands_;
+  static constexpr std::uint32_t kMinGpuAnds = 1024;
+  std::optional<std::uint32_t> min_gpu_ands_;
 };
 
 }  // namespace aig::gpu

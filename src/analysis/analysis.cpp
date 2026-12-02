@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <numeric>
 
@@ -119,7 +120,7 @@ constexpr std::uint32_t swap_adjacent(std::uint32_t t, int i) {
 // Re-expresses a truth table over `nvars` variables on the merged cut:
 // bit i of `phase` says merged position i is one of the table's variables
 // (in order). Same as ABC Kit_TruthStretch.
-constexpr std::uint32_t stretch(std::uint32_t t, int nvars, unsigned phase) {
+constexpr std::uint32_t stretch_bits(std::uint32_t t, int nvars, unsigned phase) {
   int var = nvars - 1;
   for (int i = 3; i >= 0; --i) {
     if ((phase >> i) & 1u) {
@@ -128,6 +129,25 @@ constexpr std::uint32_t stretch(std::uint32_t t, int nvars, unsigned phase) {
     }
   }
   return t;
+}
+
+constexpr auto kStretched = [] {
+  std::array<std::array<std::uint16_t, 256>, 15> tables{};
+  for (unsigned phase = 0; phase < tables.size(); ++phase) {
+    const int nvars = std::popcount(phase);
+    const unsigned period = 1u << nvars;
+    for (unsigned truth = 0; truth < tables[phase].size(); ++truth) {
+      std::uint32_t repeated = 0;
+      for (unsigned i = 0; i < 16; i += period)
+        repeated |= (truth & ((1u << period) - 1)) << i;
+      tables[phase][truth] = static_cast<std::uint16_t>(stretch_bits(repeated, nvars, phase));
+    }
+  }
+  return tables;
+}();
+
+constexpr std::uint32_t stretch(std::uint32_t t, unsigned phase) {
+  return phase == 15 ? t : kStretched[phase][t & 255u];
 }
 
 // Inverse of stretch: removes the variables not in `phase`.
@@ -185,8 +205,8 @@ struct SlotSet {
   // CULS-fast FindCut: first free slot, else evict the lowest value among
   // cuts with > 2 leaves, then == 2, then < 2 (first slot wins ties).
   int find_slot() {
-    for (std::uint32_t i = 0; i < kMaxCutsPerNode; ++i)
-      if (!((used >> i) & 1u)) return static_cast<int>(i);
+    constexpr std::uint64_t all = ~std::uint64_t{0} >> (64 - kMaxCutsPerNode);
+    if (const auto free = ~used & all) return std::countr_zero(free);
     for (int pass = 0; pass < 3; ++pass) {
       int ans = -1;
       for (std::uint32_t i = 0; i < kMaxCutsPerNode; ++i) {
@@ -208,8 +228,9 @@ struct SlotSet {
   // returns true (and frees `id`) if `id` itself is redundant.
   bool filter(int id) {
     const WorkCut& me = s[id];
-    for (std::uint32_t i = 0; i < kMaxCutsPerNode; ++i) {
-      if (static_cast<int>(i) == id || !((used >> i) & 1u)) continue;
+    for (auto remaining = used & ~(std::uint64_t{1} << id); remaining;
+         remaining &= remaining - 1) {
+      const auto i = std::countr_zero(remaining);
       if (i == 0) {  // trivial cut stays even when a size-0 cut dominates it
         if (s[0].cut.size == 1 && me.cut.size == 0) continue;
       }
@@ -259,27 +280,49 @@ void build_node(const Aig& g, const Analysis& a, NodeId id, Cut* cuts,
     for (int j = 0; j < k1; ++j) {
       const Cut& x = c0[i];
       const Cut& y = c1[j];
-      // Merge the two sorted leaf lists; give up beyond 4 leaves.
+      // Record each input's position in the merged cut while merging its leaves.
       Cut m;
+      unsigned ph0 = 0, ph1 = 0;
       int p = 0, q = 0, n = 0;
-      bool ok = true;
-      while (p < x.size || q < y.size) {
-        NodeId v;
-        if (q == y.size || (p < x.size && x.leaves[p] < y.leaves[q])) {
-          v = x.leaves[p++];
-        } else if (p == x.size || y.leaves[q] < x.leaves[p]) {
-          v = y.leaves[q++];
+      if (x.size == 4 || y.size == 4) {
+        const bool lhs_full = x.size == 4;
+        const Cut& largest = lhs_full ? x : y;
+        const Cut& other = lhs_full ? y : x;
+        unsigned matched = 0;
+        if (other.size == 4) {
+          if (largest.leaves != other.leaves) continue;
+          matched = 15;
         } else {
-          v = x.leaves[p++];
-          ++q;
+          for (int k = 0; k < 4 && q < other.size; ++k) {
+            if (largest.leaves[k] == other.leaves[q]) {
+              ++q;
+              matched |= 1u << k;
+            }
+          }
+          if (q != other.size) continue;
         }
-        if (n == 4) {
-          ok = false;
-          break;
+        m.leaves = largest.leaves;
+        ph0 = lhs_full ? 15 : matched;
+        ph1 = lhs_full ? matched : 15;
+        n = 4;
+      } else {
+        while (n < 4 && (p < x.size || q < y.size)) {
+          const unsigned bit = 1u << n;
+          if (q == y.size || (p < x.size && x.leaves[p] < y.leaves[q])) {
+            m.leaves[n++] = x.leaves[p++];
+            ph0 |= bit;
+          } else if (p == x.size || y.leaves[q] < x.leaves[p]) {
+            m.leaves[n++] = y.leaves[q++];
+            ph1 |= bit;
+          } else {
+            m.leaves[n++] = x.leaves[p++];
+            ++q;
+            ph0 |= bit;
+            ph1 |= bit;
+          }
         }
-        m.leaves[n++] = v;
+        if (p != x.size || q != y.size) continue;
       }
-      if (!ok) continue;
       m.size = static_cast<std::uint8_t>(n);
 
       const int slot = set.find_slot();
@@ -289,15 +332,8 @@ void build_node(const Aig& g, const Analysis& a, NodeId id, Cut* cuts,
       set.used |= std::uint64_t{1} << slot;
       if (set.filter(slot)) continue;
 
-      unsigned ph0 = 0, ph1 = 0;
-      for (int k = 0; k < n; ++k) {
-        for (int u = 0; u < x.size; ++u)
-          if (x.leaves[u] == m.leaves[k]) ph0 |= 1u << k;
-        for (int u = 0; u < y.size; ++u)
-          if (y.leaves[u] == m.leaves[k]) ph1 |= 1u << k;
-      }
-      const std::uint32_t t0 = stretch(x.truth ^ inv0, x.size, ph0);
-      const std::uint32_t t1 = stretch(y.truth ^ inv1, y.size, ph1);
+      const std::uint32_t t0 = stretch(x.truth ^ inv0, ph0);
+      const std::uint32_t t1 = stretch(y.truth ^ inv1, ph1);
       std::uint32_t truth = t0 & t1 & 0xFFFFu;
 
       // Support minimisation: drop leaves the function does not depend on.
@@ -332,9 +368,8 @@ void build_node(const Aig& g, const Analysis& a, NodeId id, Cut* cuts,
   }
 done:
   std::uint8_t cnt = 0;
-  for (std::uint32_t i = 0; i < kMaxCutsPerNode; ++i) {
-    if ((set.used >> i) & 1u) cuts[std::size_t{id} * kStride + cnt++] = set.s[i].cut;
-  }
+  for (auto remaining = set.used; remaining; remaining &= remaining - 1)
+    cuts[std::size_t{id} * kStride + cnt++] = set.s[std::countr_zero(remaining)].cut;
   counts[id] = cnt;
 }
 

@@ -381,6 +381,29 @@ void small_graph_fallback() {
   CHECK(stats.device_bytes == 0 && stats.upload_ns == 0);
 }
 
+void narrow_graph_fallback() {
+  Aig graph = Aig::with_inputs(4);
+  for (std::uint32_t chain = 0; chain < 2; ++chain) {
+    Lit tail = graph.pi_lit(chain);
+    for (std::uint32_t i = 0; i < 540; ++i)
+      tail = lit_not(graph.add_and(tail, graph.pi_lit(2 + i % 2)));
+    graph.add_po(tail);
+  }
+  auto input = canonicalize(graph);
+  CHECK(input && input->num_ands() == 1080);
+  if (!input) return;
+  const auto bound = depth(*input);
+
+  gpu::RewriteEngine automatic;
+  gpu::RoundStats stats;
+  CHECK_OK(check_round(automatic, *input, bound, &stats));
+  CHECK(stats.device_bytes == 0);
+
+  gpu::RewriteEngine forced(1, 0);
+  CHECK_OK(check_round(forced, *input, bound, &stats));
+  CHECK(stats.device_bytes > 0);
+}
+
 void short_snapshot_levels() {
   Aig graph = Aig::with_inputs(2);
   const Lit a = graph.pi_lit(0), b = graph.pi_lit(1);
@@ -489,6 +512,7 @@ void factor_shared_disjunction(gpu::RewriteEngine& engine) {
 int main() {
   gpu::RewriteEngine engine(1, 0);
   small_graph_fallback();
+  narrow_graph_fallback();
   short_snapshot_levels();
   resident_snapshot();
   device_commit_policy();

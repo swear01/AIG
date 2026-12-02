@@ -163,7 +163,7 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
 
 // Traverse the resident graph in topological ID order without a level schedule.
 Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nullptr);
-// For deep graphs, seeded_bottom_up publishes independent cuts at periodic
+// seeded_bottom_up publishes independent cuts at periodic
 // levels before merging the remaining nodes in topological ID order.
 Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
                           cudaStream_t stream = nullptr, bool seeded_bottom_up = false);
