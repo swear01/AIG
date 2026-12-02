@@ -37,16 +37,23 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
     const auto t = Clock::now();
     auto r = canon.run(g, reps);
     local.canon_ns += ns_since(t);
-    local.dropped = canon.dropped();
     if (!r) return r;
+    // A winner dropped for a dependency cycle keeps its old structure and
+    // realises no gain.
+    local.dropped = canon.dropped();
+    for (NodeId root : canon.dropped_roots()) {
+      for (std::uint32_t i : ids) {
+        if (cands[i].root == root) gain -= cands[i].gain;
+      }
+    }
 #ifndef NDEBUG
-    if (canon.dropped() == 0 &&
+    if (
         static_cast<std::int64_t>(g.num_ands()) - static_cast<std::int64_t>(r->num_ands()) < gain) {
       return std::unexpected(invalid("commit removed fewer ANDs than the summed gain"));
     }
 #endif
     local.gain_sum = gain;
-    local.committed = static_cast<std::uint32_t>(ids.size());
+    local.committed = static_cast<std::uint32_t>(ids.size()) - local.dropped;
     return r;
   };
 

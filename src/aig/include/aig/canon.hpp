@@ -76,9 +76,11 @@ class Canonicalizer {
   // input graph, or kLitInvalid when the node did not survive cleanup.
   std::span<const Lit> old_to_new() const { return old_to_new_; }
 
-  // Replacements dropped by the last run because they closed a dependency
-  // cycle with other replacements (their roots keep the old structure).
-  std::uint32_t dropped() const { return dropped_; }
+  // Replaced roots dropped by the last run because they closed a dependency
+  // cycle with other replacements; they keep the old structure. Empty when
+  // the run failed.
+  std::span<const NodeId> dropped_roots() const { return dropped_roots_; }
+  std::uint32_t dropped() const { return static_cast<std::uint32_t>(dropped_roots_.size()); }
 
  private:
   Result<void> validate(const Aig& g, std::span<const Replacement> reps);
@@ -102,7 +104,7 @@ class Canonicalizer {
     bool expanded;      // dependencies pushed; on the current DFS path
   };
   std::vector<Frame> frames_;
-  std::uint32_t dropped_ = 0;
+  std::vector<NodeId> dropped_roots_;
   std::vector<Lit> local_lit_;          // flattened (rep, local) -> tmp lit
   std::vector<std::uint64_t> table_keys_;
   std::vector<Lit> table_vals_;

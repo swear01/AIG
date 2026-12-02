@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <bit>
-#include <cassert>
+#include <exception>
 #include <format>
 #include <limits>
 
@@ -169,7 +169,7 @@ void Canonicalizer::build_deps(const Aig& g, std::span<const Replacement> reps, 
       const Replacement& rep = reps[f.rep];
       if (!f.expanded) {
         st[top].expanded = true;
-        for (RepRef ref : rep.ands[f.id]) ok = want(ref, f.rep) && ok;
+        for (RepRef ref : rep.ands[f.id]) ok = ok && want(ref, f.rep);
       } else {
         const std::span<const Lit> locals(local_lit_.data() + local_base_[f.rep], rep.ands.size());
         local_lit_[gid] = hash_and(resolve(rep.ands[f.id][0], locals), resolve(rep.ands[f.id][1], locals));
@@ -189,7 +189,7 @@ void Canonicalizer::build_deps(const Aig& g, std::span<const Replacement> reps, 
             ok = want(reps[r].outputs[root_out_[id]], r);
           } else {
             ok = want(RepRef::old_lit(g.fanin0[id]), 0);
-            ok = want(RepRef::old_lit(g.fanin1[id]), 0) && ok;
+            ok = ok && want(RepRef::old_lit(g.fanin1[id]), 0);
           }
         }
       } else if (r != kNone) {
@@ -215,30 +215,31 @@ void Canonicalizer::build_deps(const Aig& g, std::span<const Replacement> reps, 
     while (pos-- > 0) {
       const Frame& c = st[pos];
       if (!c.expanded) continue;
-      if (!c.is_local && root_of_[c.id] != kNone && root == kNone) {
+      if (!c.is_local && root_of_[c.id] != kNone) {
         root = c.id;
         break;
       }
       if (!c.is_local && c.id == hit) break;
     }
-    assert(root != kNone);
+    if (root == kNone) std::terminate();  // impossible: the old graph is acyclic
     for (std::size_t i = pos; i < st.size(); ++i) {
       if (!st[i].is_local && st[i].expanded) old_map_[st[i].id] = kLitInvalid;
     }
     st.resize(pos);
     root_of_[root] = kNone;
-    ++dropped_;
+    dropped_roots_.push_back(root);
     st.push_back({root, 0, false, false});
   }
 }
 
 Result<Aig> Canonicalizer::run(const Aig& g, std::span<const Replacement> reps) {
+  dropped_roots_.clear();
   if (auto ok = check_topological(g); !ok) return std::unexpected(ok.error());
   if (auto ok = validate(g, reps); !ok) return std::unexpected(ok.error());
 
   const NodeId n = g.num_nodes();
   const std::size_t pis_end = std::size_t{g.num_pis} + 1;
-  dropped_ = 0;
+
   tmp0_.assign(pis_end, 0);
   tmp1_.assign(pis_end, 0);
   tmp0_.reserve(std::size_t{n} + local_base_.back());

@@ -1,9 +1,11 @@
 // Timing tool: rewrite_bench file.aig [repeats] [rounds]
 // Runs `rounds` successive rounds (default 1) per repeat; prints the best
 // total of each phase for round 1 and the AND count after every round.
-#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <print>
+#include <utility>
+#include <vector>
 
 #include "aig/aiger.hpp"
 #include "rewrite/rewrite.hpp"
@@ -14,10 +16,11 @@ int main(int argc, char** argv) {
   if (argc < 2) return 2;
   const int repeats = argc > 2 ? std::atoi(argv[2]) : 5;
   const int rounds = argc > 3 ? std::atoi(argv[3]) : 1;
+  if (repeats <= 0 || rounds <= 0) return 2;
   auto r = read_aiger_file(argv[1]);
   if (!r) return std::println(stderr, "{}", r.error().message), 1;
   auto c = canonicalize(*r);
-  if (!c) return 1;
+  if (!c) return std::println(stderr, "{}", c.error().message), 1;
   const std::uint32_t d = depth(*c);
   RewriteEngine eng;
   RewriteStats best;
