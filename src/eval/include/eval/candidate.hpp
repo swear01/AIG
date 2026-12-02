@@ -47,7 +47,8 @@ struct EvalStats {
 
 // Appends at most one candidate per root with gain > 0, ordered by root ID.
 // `max_depth` is the global level bound D; a new root level above
-// D + 1 - rev_level(root) is rejected. `out` is cleared first.
+// new_level + rev_level(root) > D + 1 is rejected (compare in 64 bits or by
+// addition, never as an unsigned subtraction). `out` is cleared first.
 void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
               std::uint32_t max_depth, std::vector<Candidate>& out,
               EvalStats& st);
