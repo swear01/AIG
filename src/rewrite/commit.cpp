@@ -43,7 +43,12 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
     local.dropped = canon.dropped();
     for (NodeId root : canon.dropped_roots()) {
       for (std::uint32_t i : ids) {
-        if (cands[i].root == root) gain -= cands[i].gain;
+        for (NodeId r : cands[i].rep.roots) {
+          if (r == root) {
+            gain -= cands[i].gain;
+            break;
+          }
+        }
       }
     }
 #ifndef NDEBUG
