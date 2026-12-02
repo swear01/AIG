@@ -72,12 +72,14 @@ class DeviceAig {
  public:
   AigView view() const { return view_; }
   std::size_t bytes() const { return storage_.bytes(); }
+  bool prefer_host_cuts() const;
 
  private:
   friend Status upload(const Aig&, DeviceAig&, cudaStream_t);
   friend Status analyze(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
+  friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
   detail::WordBuffer storage_;
   AigView view_;
@@ -111,9 +113,13 @@ class DeviceCutSet {
  private:
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
+  friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
   detail::WordBuffer storage_;
+  std::vector<std::uint32_t> staging_;
   CutView view_;
+  const DeviceAig* graph_ = nullptr;
+  std::uint64_t revision_ = 0;
 };
 
 // Upload builds the level schedule on the host and waits for the copies.
@@ -123,6 +129,10 @@ Status upload(const Aig& g, DeviceAig& out, cudaStream_t stream = nullptr);
 Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nullptr);
 Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
                       cudaStream_t stream = nullptr);
+
+// Uploads host-enumerated cuts of the same graph snapshot and waits for the copy.
+Status upload_cuts(const DeviceAig& g, const CutSet& cuts, DeviceCutSet& out,
+                   cudaStream_t stream = nullptr);
 
 // Explicit, synchronous readback for host callers and correctness tests.
 Status download(const DeviceAnalysis& a, Analysis& out, cudaStream_t stream = nullptr);
