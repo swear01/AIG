@@ -46,7 +46,7 @@ struct CutArrays {
   }
 };
 
-__device__ LocalCut trivial(NodeId node) {
+__host__ __device__ LocalCut trivial(NodeId node) {
   return node == 0 ? LocalCut{{}, pack(0, 1001, 0)}
                    : LocalCut{{node}, pack(1, 1001, 0xAAAA)};
 }
@@ -291,10 +291,23 @@ Status upload_cuts(const DeviceAig& g, const CutSet& cuts, DeviceCutSet& out,
       if (cut.size > kMaxCutLeaves || cut.value > 1001) {
         return std::unexpected("invalid host cut metadata");
       }
-      metadata[slot * n + node] = pack(cut.size, cut.value, cut.truth);
+      const auto meta = pack(cut.size, cut.value, cut.truth);
+      if (slot == 0) {
+        const auto expected = trivial(node);
+        if (meta != expected.meta || cut.leaves[0] != expected.leaves[0]) {
+          return std::unexpected("invalid trivial host cut");
+        }
+      }
+      metadata[slot * n + node] = meta;
+      const NodeId limit = node + (slot == 0);
+      NodeId previous = 0;
       for (std::size_t i = 0; i < kMaxCutLeaves; ++i) {
-        if (cut.leaves[i] > node) return std::unexpected("invalid host cut leaf");
-        out.staging_[(slot * kMaxCutLeaves + i) * n + node] = cut.leaves[i];
+        const NodeId leaf = cut.leaves[i];
+        if (i < cut.size ? leaf <= previous || leaf >= limit : leaf != 0) {
+          return std::unexpected("invalid host cut leaves");
+        }
+        out.staging_[(slot * kMaxCutLeaves + i) * n + node] = leaf;
+        previous = leaf;
       }
     }
   }

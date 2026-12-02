@@ -278,7 +278,24 @@ int main() {
           !check_gpu(gpu::download(cuts, host_cuts, stream), "download host cuts")) return;
       validate_cuts(g, reference, host_cuts, false);
     };
-    check_host_upload(deep_layers(), true);
+    const Aig deep = deep_layers();
+    check_host_upload(deep, true);
+    if (test::g_failures == 0) {
+      const auto first_and = deep.first_and();
+      CHECK(host_input.of(first_and).size() == 2);
+      if (host_input.of(first_and).size() == 2) {
+        auto& cut = host_input.cuts[host_input.begin[first_and] + 1];
+        CHECK(cut.size == 2);
+        std::swap(cut.leaves[0], cut.leaves[1]);
+        CHECK(!gpu::upload_cuts(graph, host_input, cuts, stream));
+        std::swap(cut.leaves[0], cut.leaves[1]);
+        cut.leaves[2] = 1;
+        CHECK(!gpu::upload_cuts(graph, host_input, cuts, stream));
+        cut.leaves[2] = 0;
+        cut.leaves[1] = first_and;
+        CHECK(!gpu::upload_cuts(graph, host_input, cuts, stream));
+      }
+    }
     check_host_upload(Aig::with_inputs(0), false);  // shrink reused upload staging
     host_input.begin.back() = 0;
     CHECK(!gpu::upload_cuts(graph, host_input, cuts, stream));
