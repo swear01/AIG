@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -29,6 +30,7 @@ struct Analysis {
   // ABC definition: a PO is 0, a node is 1 + the largest reverse level over
   // its fanouts (PO references count as 0). A node without fanout is 1.
   std::vector<std::uint32_t> rev_level;
+  // level and depth equal aig::compute_levels() / aig::depth() (tested).
   // Largest level over PO-referenced nodes (0 without POs).
   std::uint32_t depth = 0;
 };
@@ -37,13 +39,15 @@ struct Analysis {
 void analyze(const Aig& g, Analysis& out);
 
 struct Cut {
-  std::array<NodeId, 4> leaves{};  // increasing; entries >= size are 0
+  std::array<NodeId, 4> leaves{};  // increasing; entries >= size are 0; the padding 0 is not a leaf (constants never appear as leaves)
   std::uint8_t size = 0;           // 0..4
   // 16-bit truth table over the four variables 0xAAAA, 0xCCCC, 0xF0F0,
   // 0xFF00 (leaf i is variable i). For size < 4 the unused variables are
   // don't-cares, i.e. the table is replicated over them.
   std::uint16_t truth = 0;
-  // Eviction priority: sum of leaf fanouts capped at 1000; a 4-leaf cut whose
+  // Eviction priority; the LOWEST value is evicted first, among cuts with
+  // > 2 leaves, then 2 leaves, then fewer (the 1001 sentinel only orders the
+  // < 2-leaf cuts, which are evicted last). Sum of leaf fanouts capped at 1000; a 4-leaf cut whose
   // leaves all have fanout 1 gets 1; a cut with fewer than 2 leaves gets 1001.
   std::uint16_t value = 0;
 };
@@ -57,6 +61,8 @@ struct CutSet {
   // not depend on any (or only one) node has a size 0 (or 1) cut besides the
   // trivial one.
   std::span<const Cut> of(NodeId n) const {
+    assert(n + 1 < begin.size() && begin[n] <= begin[n + 1] &&
+           begin[n + 1] <= cuts.size());
     return {cuts.data() + begin[n], cuts.data() + begin[n + 1]};
   }
 };
