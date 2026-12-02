@@ -1,5 +1,7 @@
 // Command loop behaviour with a scripted engine: markers, comments, blank
 // lines, batch stop-on-error, interactive exit status and the EOF flush.
+#include <expected>
+#include <filesystem>
 #include <print>
 #include <sstream>
 #include <string>
@@ -115,6 +117,7 @@ int main() {
     std::vector<std::string> got;
     while (std::getline(lines, line)) got.push_back(line);
     expect_eq(got.size(), std::size_t{7}, "one marker per command");
+    if (got.size() != 7) return 1;
     expect_eq(got.at(0), std::string("error: cannot parse second line"), "multi-line message folded");
     expect_eq(got.at(1), std::string("ok"), "continues after error");
     for (std::size_t i : {2u, 3u, 4u, 5u}) {

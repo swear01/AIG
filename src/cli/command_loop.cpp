@@ -114,7 +114,7 @@ std::string one_line(std::string message) {
   return message.empty() ? std::string("unknown error") : message;
 }
 
-bool is_space(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f'; }
+bool is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
 
 bool is_blank_or_comment(std::string_view line) {
   auto first = std::ranges::find_if_not(line, is_space);
@@ -165,7 +165,13 @@ int run_command_loop(Engine& engine, std::istream& in, std::ostream& out, std::o
   std::string line;
   while (true) {
     if (options.prompt) err << "aig> " << std::flush;
-    if (!std::getline(in, line)) break;
+    if (!std::getline(in, line)) {
+      if (in.bad()) {
+        err << "aig: error: read error\n" << std::flush;
+        return 1;
+      }
+      break;
+    }
     if (is_blank_or_comment(line)) continue;
 
     auto result = tokenize(line).and_then(

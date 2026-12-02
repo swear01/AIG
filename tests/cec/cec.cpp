@@ -1,6 +1,7 @@
 #include "cec.hpp"
 
 #include <sstream>
+#include <string_view>
 
 #include "process.hpp"
 
@@ -35,7 +36,11 @@ Verdict classify_output(const std::string& output) {
   bool equivalent = false;
   bool different = false;
   while (std::getline(lines, line)) {
-    if (line.starts_with("Networks are equivalent")) equivalent = true;
+    // Boundary check: "Networks are equivalent: Cannot open ..." is not a verdict.
+    constexpr std::string_view kEq = "Networks are equivalent";
+    if (line.starts_with(kEq) && (line.size() == kEq.size() || line[kEq.size()] == ' ' || line[kEq.size()] == '.')) {
+      equivalent = true;
+    }
     if (line.starts_with("Networks are NOT EQUIVALENT")) different = true;
   }
   if (different) return Verdict::not_equivalent;
@@ -63,14 +68,17 @@ CecResult check_equivalence(const std::string& abc, const std::filesystem::path&
     result.detail = "ABC_EXECUTABLE is not set";
     return result;
   }
-  if (!safe_for_abc(a.string()) || !safe_for_abc(b.string())) {
+  const std::string a_path = a.string();
+  const std::string b_path = b.string();
+  if (!safe_for_abc(a_path) || !safe_for_abc(b_path)) {
     result.verdict = Verdict::bad_argument;
     result.detail = "path contains a character ABC cannot take";
     return result;
   }
-  std::string command = "cec -n \"" + a.string() + "\" \"" + b.string() + "\"";
+  std::string command = "cec -n \"" + a_path + "\" \"" + b_path + "\"";
   auto run = aig::test::run_process({abc, "-c", command}, "", timeout);
-  result.output = run.out + run.err;
+  result.output = run.out;
+  if (!run.err.empty()) result.output += "\n[stderr]\n" + run.err;
   if (!run.started) {
     result.verdict = Verdict::abc_missing;
     result.detail = run.error;

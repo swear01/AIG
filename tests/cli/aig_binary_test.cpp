@@ -1,10 +1,12 @@
 // End-to-end checks of the `aig` executable: batch vs interactive exit
 // codes, markers, comments, and no prompt when stdin is a pipe.
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <print>
 #include <string>
+#include <vector>
 
 #include "process.hpp"
 
@@ -32,7 +34,12 @@ aig::test::ProcessResult aig_run(std::vector<std::string> args, const std::strin
 
 std::filesystem::path write_script(const char* name, const std::string& text) {
   auto path = std::filesystem::current_path() / name;
-  std::ofstream(path) << text;
+  std::ofstream out(path);
+  out << text;
+  if (!out) {
+    std::println(stderr, "FAIL: cannot write script {}", path.string());
+    ++failures;
+  }
   return path;
 }
 
@@ -42,8 +49,10 @@ int main() {
   // Interactive over a pipe: errors continue, prompt suppressed, exit 1.
   {
     auto r = aig_run({}, "# comment\n\nstats\nrun\nnope\n");
-    expect_eq(r.out, std::string("error: not implemented\nerror: no AIG loaded\nerror: unknown command 'nope'\n"),
+    // Only the marker shape is pinned; messages come from the engine.
+    expect_eq(r.out.starts_with("error: ") && r.out.ends_with("error: unknown command 'nope'\n"), true,
               "interactive markers");
+    expect_eq(std::count(r.out.begin(), r.out.end(), '\n'), 3, "one marker per command");
     expect_eq(r.err, std::string(), "no prompt on a pipe");
     expect_eq(r.exit_code.value_or(-1), 1, "interactive exit after errors");
   }
@@ -57,7 +66,8 @@ int main() {
   {
     auto script = write_script("aig_binary_test_batch.aig", "# batch\n\nread x.aig\nstats\n");
     auto r = aig_run({"-f", script.string()}, "");
-    expect_eq(r.out, std::string("error: not implemented\n"), "batch stops after first error");
+    expect_eq(std::count(r.out.begin(), r.out.end(), '\n'), 1, "batch stops after first error");
+    expect_eq(r.out.starts_with("error: "), true, "batch error marker");
     expect_eq(r.exit_code.value_or(-1), 1, "batch exit after error");
   }
   // Batch with only comments succeeds.

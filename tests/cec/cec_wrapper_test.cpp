@@ -34,6 +34,9 @@ int main() {
   expect(classify_output("x\nNetworks are equivalent after structural hashing.\n") == Verdict::equivalent,
          "later line");
   expect(classify_output(" Networks are equivalent\n") == Verdict::undecided, "leading space");
+  expect(classify_output("Networks are equivalent: Cannot open file\n") == Verdict::undecided,
+         "file name with the phrase as prefix");
+  expect(classify_output("Networks are equivalent") == Verdict::equivalent, "no trailing newline");
   expect(classify_output("Cannot open input file \"Networks are equivalent.aig\".\n") == Verdict::undecided,
          "file name in read error");
   expect(classify_output("======== ABC command line \"cec -n \"Networks are equivalent.aig\" b\"\n") ==

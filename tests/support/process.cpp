@@ -15,7 +15,6 @@ namespace {
 struct Fd {
   int fd = -1;
   Fd() = default;
-  explicit Fd(int f) : fd(f) {}
   Fd(const Fd&) = delete;
   Fd& operator=(const Fd&) = delete;
   ~Fd() { reset(); }
@@ -31,6 +30,27 @@ bool make_pipe(Fd& r, Fd& w) {
   r.fd = p[0];
   w.fd = p[1];
   return true;
+}
+
+// Ignores SIGPIPE while a child is being fed and restores the old
+// disposition afterwards. Installed after fork, so children keep the default.
+struct SigpipeGuard {
+  using Handler = void (*)(int);
+  Handler previous = ::signal(SIGPIPE, SIG_IGN);
+  SigpipeGuard() = default;
+  SigpipeGuard(const SigpipeGuard&) = delete;
+  SigpipeGuard& operator=(const SigpipeGuard&) = delete;
+  ~SigpipeGuard() {
+    if (previous != SIG_ERR) ::signal(SIGPIPE, previous);
+  }
+};
+
+void drain_nonblocking(Fd& fd, std::string& sink) {
+  if (fd.fd < 0) return;
+  ::fcntl(fd.fd, F_SETFL, ::fcntl(fd.fd, F_GETFL) | O_NONBLOCK);
+  char buf[4096];
+  ssize_t got;
+  while ((got = ::read(fd.fd, buf, sizeof buf)) > 0) sink.append(buf, static_cast<std::size_t>(got));
 }
 
 }  // namespace
@@ -59,10 +79,11 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::strin
     return result;
   }
   if (pid == 0) {
-    ::dup2(in_r.fd, STDIN_FILENO);
-    ::dup2(out_w.fd, STDOUT_FILENO);
-    ::dup2(err_w.fd, STDERR_FILENO);
-    ::execvp(args[0], args.data());
+    // Report any failure before exec through the close-on-exec pipe.
+    if (::dup2(in_r.fd, STDIN_FILENO) >= 0 && ::dup2(out_w.fd, STDOUT_FILENO) >= 0 &&
+        ::dup2(err_w.fd, STDERR_FILENO) >= 0) {
+      ::execvp(args[0], args.data());
+    }
     int e = errno;
     (void)!::write(exec_w.fd, &e, sizeof e);
     ::_exit(127);
@@ -72,19 +93,30 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::strin
   err_w.reset();
   exec_w.reset();
 
+  // The child either execs (pipe closes, read returns 0) or reports errno.
   int exec_errno = 0;
-  ssize_t n = ::read(exec_r.fd, &exec_errno, sizeof exec_errno);
-  if (n == static_cast<ssize_t>(sizeof exec_errno)) {
+  ssize_t n;
+  do {
+    n = ::read(exec_r.fd, &exec_errno, sizeof exec_errno);
+  } while (n < 0 && errno == EINTR);
+  if (n != 0) {
+    if (n != static_cast<ssize_t>(sizeof exec_errno)) exec_errno = n < 0 ? errno : EIO;
+    ::kill(pid, SIGKILL);
     ::waitpid(pid, nullptr, 0);
     result.error = "exec " + argv[0] + ": " + std::strerror(exec_errno);
     return result;
   }
   result.started = true;
 
-  ::signal(SIGPIPE, SIG_IGN);
+  SigpipeGuard sigpipe;
   std::size_t written = 0;
-  if (input.empty()) in_w.reset();
-  else ::fcntl(in_w.fd, F_SETFL, O_NONBLOCK);
+  if (input.empty()) {
+    in_w.reset();
+  } else if (int fl = ::fcntl(in_w.fd, F_GETFL);
+             fl < 0 || ::fcntl(in_w.fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+    result.error = std::string("fcntl: ") + std::strerror(errno);
+    in_w.reset();
+  }
 
   auto deadline = std::chrono::steady_clock::now() + timeout;
   char buf[4096];
@@ -93,7 +125,6 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::strin
         deadline - std::chrono::steady_clock::now());
     if (left.count() <= 0) {
       result.timed_out = true;
-      ::kill(pid, SIGKILL);
       break;
     }
     pollfd fds[3];
@@ -106,28 +137,47 @@ ProcessResult run_process(const std::vector<std::string>& argv, const std::strin
     if (ready < 0) {
       if (errno == EINTR) continue;
       result.error = std::string("poll: ") + std::strerror(errno);
-      ::kill(pid, SIGKILL);
       break;
     }
     auto drain = [&](int idx, Fd& fd, std::string& sink) {
       if (idx < 0 || fds[idx].revents == 0) return;
       ssize_t got = ::read(fd.fd, buf, sizeof buf);
-      if (got > 0) sink.append(buf, static_cast<std::size_t>(got));
-      else if (got == 0 || errno != EINTR) fd.reset();
+      if (got > 0) {
+        sink.append(buf, static_cast<std::size_t>(got));
+      } else if (got == 0) {
+        fd.reset();
+      } else if (errno != EINTR) {
+        result.error = std::string("read: ") + std::strerror(errno);
+        fd.reset();
+      }
     };
     drain(idx_out, out_r, result.out);
     drain(idx_err, err_r, result.err);
     if (idx_in >= 0 && fds[idx_in].revents != 0) {
       ssize_t put = ::write(in_w.fd, input.data() + written, input.size() - written);
       if (put > 0) written += static_cast<std::size_t>(put);
-      if (put < 0 && errno != EAGAIN && errno != EINTR) in_w.reset();
-      else if (written == input.size()) in_w.reset();
+      if ((put < 0 && errno != EAGAIN && errno != EINTR) || written == input.size()) in_w.reset();
     }
   }
   in_w.reset();
 
+  // Timeout or harness failure: stop the child, keep what it already wrote.
+  if (result.timed_out || !result.error.empty()) {
+    if (::kill(pid, SIGKILL) != 0 && errno != ESRCH) {
+      result.error += (result.error.empty() ? "" : "; ") + std::string("kill: ") + std::strerror(errno);
+    }
+    drain_nonblocking(out_r, result.out);
+    drain_nonblocking(err_r, result.err);
+  }
+
   int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  pid_t waited;
+  do {
+    waited = ::waitpid(pid, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (waited != pid) {
+    result.error += (result.error.empty() ? "" : "; ") + std::string("waitpid: ") + std::strerror(errno);
+    return result;
   }
   if (WIFEXITED(status)) result.exit_code = WEXITSTATUS(status);
   if (WIFSIGNALED(status)) result.signal = WTERMSIG(status);

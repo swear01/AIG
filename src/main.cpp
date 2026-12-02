@@ -12,11 +12,11 @@
 int main(int argc, char** argv) {
   CLI::App app("AIG optimizer", "aig");
   std::string script;
-  app.add_option("-f,--file", script, "Run commands from a script (batch mode)");
+  auto* file_option = app.add_option("-f,--file", script, "Run commands from a script (batch mode)");
   CLI11_PARSE(app, argc, argv);
 
   aig::cli::StubEngine engine;
-  if (app.count("-f") > 0) {
+  if (file_option->count() > 0) {
     std::ifstream file(script);
     if (!file) {
       std::cerr << "aig: error: cannot open script '" << script << "'\n";
