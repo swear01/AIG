@@ -51,6 +51,7 @@ Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::
   RewriteOptions options;
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
   app.add_option("--rounds", options.rounds, "Rounds in this command (default 1; 0 = until no AND is removed)");
+  app.add_flag("-z,--zero-gain", options.zero_gain, "Also accept replacements that remove no AND (ABC rewrite -z)");
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};

@@ -16,7 +16,7 @@ namespace aig {
 // One rewrite candidate for a single root.
 struct Candidate {
   NodeId root = 0;
-  std::int32_t gain = 0;          // MFFC size - new nodes, always > 0
+  std::int32_t gain = 0;          // MFFC size - new nodes; > 0 unless zero_gain
   std::uint32_t new_level = 0;    // level of the new root from snapshot levels
   std::uint8_t cut_slot = 0;      // index of the cut in CutSet::of(root)
   std::uint16_t subgraph = 0;     // subgraph number within the NPN class
@@ -45,12 +45,12 @@ struct EvalStats {
   std::uint64_t total_gain = 0;
 };
 
-// Appends at most one candidate per root with gain > 0, ordered by root ID.
+// Appends at most one candidate per root with gain > 0 (gain >= 0 if `zero_gain`), ordered by root ID.
 // `max_depth` is the global level bound D; a new root level above
 // new_level + rev_level(root) > D + 1 is rejected (compare in 64 bits or by
 // addition, never as an unsigned subtraction). `out` is cleared first.
 void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
               std::uint32_t max_depth, std::vector<Candidate>& out,
-              EvalStats& st);
+              EvalStats& st, bool zero_gain = false);
 
 }  // namespace aig

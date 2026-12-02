@@ -93,8 +93,8 @@ struct Best {
 class Evaluator {
  public:
   Evaluator(const Aig& g, const Analysis& a, const CutSet& cuts,
-            std::uint32_t max_depth, EvalStats& st)
-      : g_(g), a_(a), cuts_(cuts), max_depth_(max_depth), st_(st),
+            std::uint32_t max_depth, EvalStats& st, bool zero_gain)
+      : g_(g), a_(a), cuts_(cuts), max_depth_(max_depth), st_(st), min_gain_(zero_gain ? 0 : 1),
         n_(g.num_nodes()) {}
 
   void run(std::vector<Candidate>& out) {
@@ -250,13 +250,13 @@ class Evaluator {
         t = Trial{};
         t.root = root;
         t.mffc = mffc;
-        t.abort_below = std::max<std::int32_t>(1, best_.valid ? best_.gain : 1);
+        t.abort_below = std::max<std::int32_t>(min_gain_, best_.valid ? best_.gain : min_gain_);
         const Lit out = rwr::instantiate(
             subs[s], info.phase, inputs,
             [&](Lit x, Lit y) { return make_and(t, x, y); });
         if (t.dead) {
           if (t.root_hit) ++st_.discarded_root_hit;
-          else ++(t.mffc - t.num_new < 1 ? st_.rejected_gain : st_.pruned_not_better);
+          else ++(t.mffc - t.num_new < min_gain_ ? st_.rejected_gain : st_.pruned_not_better);
           continue;
         }
         consider(t, out, req, static_cast<std::uint8_t>(slot),
@@ -268,7 +268,7 @@ class Evaluator {
   void consider(const Trial& t, Lit out, std::int64_t req, std::uint8_t slot,
                 std::uint16_t sub, const Cut& cut) {
     const std::int32_t gain = t.mffc - t.num_new;
-    if (gain <= 0) {
+    if (gain < min_gain_) {
       ++st_.rejected_gain;
       return;
     }
@@ -330,6 +330,7 @@ class Evaluator {
   const CutSet& cuts_;
   std::uint32_t max_depth_;
   EvalStats& st_;
+  std::int32_t min_gain_;
   std::uint32_t n_;
 
   StructHash hash_;
@@ -347,9 +348,9 @@ class Evaluator {
 
 void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
               std::uint32_t max_depth, std::vector<Candidate>& out,
-              EvalStats& st) {
+              EvalStats& st, bool zero_gain) {
   st = EvalStats{};
-  Evaluator(g, a, cuts, max_depth, st).run(out);
+  Evaluator(g, a, cuts, max_depth, st, zero_gain).run(out);
 }
 
 }  // namespace aig

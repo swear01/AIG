@@ -56,7 +56,7 @@ int main() {
   // --max-depth resolution with a recording rewrite function.
   {
     std::vector<std::uint32_t> seen;
-    GraphEngine e([&](const Aig& g, std::uint32_t d) -> cli::Result<Aig> {
+    GraphEngine e([&](const Aig& g, std::uint32_t d, bool) -> cli::Result<Aig> {
       seen.push_back(d);
       return g;
     });
@@ -73,13 +73,16 @@ int main() {
     EXPECT(!bad && bad.error().find("below the current depth") != std::string::npos,
            "D below current depth is an error");
     EXPECT(seen.size() == 2, "rewrite not run on error");
+    bool z = false;
+    GraphEngine ez([&](const Aig& g, std::uint32_t, bool zero) -> cli::Result<Aig> { z = zero; return g; });
+    EXPECT(ez.read(kDir / "redundant.aig").has_value() && ez.rewrite({.max_depth = std::nullopt, .rounds = 1, .zero_gain = true}).has_value() && z, "zero_gain reaches the rewrite function");
   }
 
   // Default D uses the depth at the last read when the graph got shallower.
   {
     std::uint32_t seen = 0;
     bool shallow = false;
-    GraphEngine e([&](const Aig& g, std::uint32_t d) -> cli::Result<Aig> {
+    GraphEngine e([&](const Aig& g, std::uint32_t d, bool) -> cli::Result<Aig> {
       seen = d;
       if (!shallow) return g;
       // Replace by a single AND of the first two PIs (depth 1).
@@ -103,7 +106,7 @@ int main() {
 
   // A failing rewrite keeps the previous snapshot.
   {
-    GraphEngine e([](const Aig&, std::uint32_t) -> cli::Result<Aig> {
+    GraphEngine e([](const Aig&, std::uint32_t, bool) -> cli::Result<Aig> {
       return std::unexpected(std::string("boom"));
     });
     EXPECT(e.read(kDir / "and2.aig").has_value(), "read");
