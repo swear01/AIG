@@ -1,5 +1,6 @@
 #include "rewrite/commit.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <utility>
@@ -38,16 +39,20 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
     auto r = canon.run(g, reps);
     local.canon_ns += ns_since(t);
     if (!r) return r;
-    // A winner dropped for a dependency cycle keeps its old structure and
-    // realises no gain.
+    // A winner with a root dropped for a dependency cycle realises no gain;
+    // count each candidate once even if several of its roots were dropped.
     local.dropped = canon.dropped();
-    for (NodeId root : canon.dropped_roots()) {
+    std::uint32_t dropped_cands = 0;
+    if (local.dropped != 0) {
+      const auto& dr = canon.dropped_roots();
       for (std::uint32_t i : ids) {
+        bool hit = false;
         for (NodeId r : cands[i].rep.roots) {
-          if (r == root) {
-            gain -= cands[i].gain;
-            break;
-          }
+          hit = hit || std::find(dr.begin(), dr.end(), r) != dr.end();
+        }
+        if (hit) {
+          gain -= cands[i].gain;
+          ++dropped_cands;
         }
       }
     }
@@ -58,7 +63,7 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
     }
 #endif
     local.gain_sum = gain;
-    local.committed = static_cast<std::uint32_t>(ids.size()) - local.dropped;
+    local.committed = static_cast<std::uint32_t>(ids.size()) - dropped_cands;
     return r;
   };
 
