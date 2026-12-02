@@ -1,6 +1,7 @@
 #include "internal.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <numeric>
 #include <utility>
@@ -28,6 +29,8 @@ Status detail::WordBuffer::reserve(std::size_t words) {
 }
 
 namespace {
+// A new DeviceAig in the same storage must get a different snapshot stamp.
+std::atomic<std::uint64_t> next_revision{1};
 
 __global__ void init_analysis(std::uint32_t* data, std::uint32_t n) {
   const auto i = detail::thread_index();
@@ -112,8 +115,9 @@ Status upload(const Aig& g, DeviceAig& out, cudaStream_t stream) {
   }
   std::ranges::copy(begin, upload_data.data() + offsets);
 
+  out.depth_ = 0;
   out.view_ = {};
-  ++out.revision_;
+  out.revision_ = next_revision.fetch_add(1, std::memory_order_relaxed);
   if (auto status = out.storage_.reserve(words); !status) return status;
   auto* data = out.storage_.data();
   if (auto status = detail::copy_and_wait(data, upload_data.data(),
@@ -122,6 +126,7 @@ Status upload(const Aig& g, DeviceAig& out, cudaStream_t stream) {
   out.and_by_level_ = data + schedule;
   out.device_level_begin_ = data + offsets;
   out.level_begin_ = std::move(begin);
+  for (const Lit po : g.pos) out.depth_ = std::max(out.depth_, levels[lit_id(po)]);
   return {};
 }
 
@@ -166,7 +171,6 @@ Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
     if (auto status = detail::check(cudaGetLastError(), "count_outputs"); !status) return status;
   }
   out.view_ = {data, data + n, data + 2 * n, data + 3 * n, graph.node_count};
-  out.graph_ = &g;
   out.revision_ = g.revision_;
   return {};
 }

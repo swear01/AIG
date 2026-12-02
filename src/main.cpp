@@ -4,12 +4,16 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <unistd.h>
 
 #include "command_loop.hpp"
 #include "engine.hpp"
 #include "rewrite/rewrite.hpp"
+#ifdef AIG_ENABLE_CUDA
+#include "gpu/rewrite.hpp"
+#endif
 
 int main(int argc, char** argv) {
   CLI::App app("AIG optimizer", "aig");
@@ -18,12 +22,31 @@ int main(int argc, char** argv) {
   std::uint32_t threads = 0;
   app.add_option("-t,--threads", threads, "Maximum CPU threads (default: all available)")
       ->check(CLI::PositiveNumber);
+  std::string backend = "cpu";
+  app.add_option("--backend", backend, "Rewrite backend (cpu or gpu)")
+      ->check(CLI::IsMember({"cpu", "gpu"}));
   CLI11_PARSE(app, argc, argv);
 
-  aig::RewriteEngine rewriter(threads);
+  std::optional<aig::RewriteEngine> cpu;
+#ifdef AIG_ENABLE_CUDA
+  std::optional<aig::gpu::RewriteEngine> gpu;
+  if (backend == "gpu") gpu.emplace(threads);
+#else
+  if (backend == "gpu") {
+    std::cerr << "aig: error: GPU backend requires a CUDA-enabled build\n";
+    return 1;
+  }
+#endif
+  if (backend == "cpu") cpu.emplace(threads);
   aig::cli::GraphEngine engine(
-      [&rewriter](const aig::Aig& g, std::uint32_t max_depth, bool zero_gain) -> aig::cli::Result<aig::Aig> {
-        auto r = rewriter.round(g, max_depth, nullptr, zero_gain);
+      [&](const aig::Aig& g, std::uint32_t max_depth, bool zero_gain)
+          -> aig::cli::Result<aig::Aig> {
+#ifdef AIG_ENABLE_CUDA
+        auto r = gpu ? gpu->round(g, max_depth, nullptr, zero_gain)
+                     : cpu->round(g, max_depth, nullptr, zero_gain);
+#else
+        auto r = cpu->round(g, max_depth, nullptr, zero_gain);
+#endif
         if (!r) return std::unexpected(r.error().message);
         return std::move(*r);
       });

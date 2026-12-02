@@ -64,6 +64,7 @@ class WordBuffer {
 
 class DeviceAnalysis;
 class DeviceCutSet;
+class CandidateEvaluator;
 
 // Views borrow device storage until the owner is overwritten or destroyed.
 // Use one device and order uses of each owner on the same stream, or insert
@@ -71,6 +72,7 @@ class DeviceCutSet;
 class DeviceAig {
  public:
   AigView view() const { return view_; }
+  std::uint32_t depth() const { return depth_; }
   std::size_t bytes() const { return storage_.bytes(); }
   bool prefer_host_cuts() const;
 
@@ -81,8 +83,11 @@ class DeviceAig {
                                cudaStream_t);
   friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
+  friend class CandidateEvaluator;
+
   detail::WordBuffer storage_;
   AigView view_;
+  std::uint32_t depth_ = 0;
   const NodeId* and_by_level_ = nullptr;
   const std::uint32_t* device_level_begin_ = nullptr;
   std::vector<std::uint32_t> level_begin_;
@@ -99,9 +104,10 @@ class DeviceAnalysis {
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
 
+  friend class CandidateEvaluator;
+
   detail::WordBuffer storage_;
   AnalysisView view_;
-  const DeviceAig* graph_ = nullptr;
   std::uint64_t revision_ = 0;
 };
 
@@ -115,10 +121,11 @@ class DeviceCutSet {
                                cudaStream_t);
   friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
+  friend class CandidateEvaluator;
+
   detail::WordBuffer storage_;
   std::vector<std::uint32_t> staging_;
   CutView view_;
-  const DeviceAig* graph_ = nullptr;
   std::uint64_t revision_ = 0;
 };
 

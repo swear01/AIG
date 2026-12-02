@@ -231,7 +231,7 @@ bool DeviceAig::prefer_host_cuts() const {
 Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
                       cudaStream_t stream) {
   const auto graph = g.view();
-  if (!graph.node_count || !a.view().node_count || a.graph_ != &g || a.revision_ != g.revision_) {
+  if (!graph.node_count || !a.view().node_count || a.revision_ != g.revision_) {
     return std::unexpected("GPU cuts require analysis of the uploaded graph");
   }
   const std::size_t n = graph.node_count;
@@ -263,7 +263,6 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
     first = end;
   }
   out.view_ = {cuts.leaves, cuts.metadata, cuts.count, cuts.n};
-  out.graph_ = &g;
   out.revision_ = g.revision_;
   return {};
 }
@@ -320,7 +319,6 @@ Status upload_cuts(const DeviceAig& g, const CutSet& cuts, DeviceCutSet& out,
     return status;
   }
   out.view_ = {data, data + kLeafPlanes * n, data + (kCutPlanes - 1) * n, graph.node_count};
-  out.graph_ = &g;
   out.revision_ = g.revision_;
   return {};
 }
