@@ -53,6 +53,7 @@ int main() {
     CHECK(a.fanout.size() == 16 && a.depth == 3);
     analyze(g, a);
     CHECK(a.fanout.size() == 3 && a.level.size() == 3 && a.rev_level.size() == 3);
+    CHECK(a.depth == 0 && a.fanout[0] == 1 && a.fanout[2] == 0);
   }
   {
     // Chain with a dangling AND and a side branch: levels vs reverse levels.
