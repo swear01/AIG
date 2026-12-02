@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <optional>
 
 #include "aig/aiger.hpp"
 #include "engine.hpp"
@@ -29,10 +30,19 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
     }
     bound = *options.max_depth;
   }
-  auto next = rewrite_fn_(*graph_, bound);
-  if (!next) return std::unexpected(next.error());
-  if (auto ok = check_topological(*next); !ok) return std::unexpected(ok.error().message);
-  graph_ = std::move(*next);  // old snapshot stays on error
+  // Each round starts from the previous result; the old snapshot stays on
+  // error. Rounds with 0 stop at the first round that removes no AND.
+  std::optional<Aig> work;
+  for (std::uint32_t round = 0; options.rounds == 0 || round < options.rounds; ++round) {
+    const Aig& in = work ? *work : *graph_;
+    auto next = rewrite_fn_(in, bound);
+    if (!next) return std::unexpected(next.error());
+    if (auto ok = check_topological(*next); !ok) return std::unexpected(ok.error().message);
+    const bool progress = next->num_ands() < in.num_ands();
+    work = std::move(*next);
+    if (!progress) break;
+  }
+  graph_ = std::move(*work);
   return {};
 }
 

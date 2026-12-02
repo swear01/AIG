@@ -20,6 +20,7 @@ using Result = std::expected<T, std::string>;
 
 struct RewriteOptions {
   std::optional<std::uint32_t> max_depth;  // unset: max(depth at last read, current depth)
+  std::uint32_t rounds = 1;  // rounds in one command; 0 = until a round removes no AND
 };
 
 struct RewritePairOptions {

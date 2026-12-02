@@ -24,7 +24,8 @@ struct FakeEngine final : aig::cli::Engine {
     return {};
   }
   Result<> rewrite(const aig::cli::RewriteOptions& o) override {
-    calls.push_back("rewrite " + (o.max_depth ? std::to_string(*o.max_depth) : "-"));
+    calls.push_back("rewrite " + (o.max_depth ? std::to_string(*o.max_depth) : "-") +
+                    (o.rounds == 1 ? "" : " r" + std::to_string(o.rounds)));
     return {};
   }
   Result<> rewrite_pair(const aig::cli::RewritePairOptions& o) override {
@@ -88,13 +89,13 @@ int main() {
 
   // Comments and blank lines produce no marker; output precedes the marker.
   {
-    auto r = run("# header\n\n   \n  # indented comment\nread in.aig\nstats\r\nrewrite --max-depth 5\n"
+    auto r = run("# header\n\n   \n  # indented comment\nread in.aig\nstats\r\nrewrite --max-depth 5\nrewrite --rounds 0\n"
                  "rewrite_pair --max-candidates 10\nrun\nwrite \"out dir/o.aig\"\n",
                  Mode::batch);
     expect_eq(r.status, 0, "batch success status");
-    expect_eq(r.out, std::string("ok\nands=7 depth=3 pis=2 pos=1\nok\nok\nok\nok\nok\n"), "batch markers");
+    expect_eq(r.out, std::string("ok\nands=7 depth=3 pis=2 pos=1\nok\nok\nok\nok\nok\nok\n"), "batch markers");
     expect_eq(join(r.calls),
-              std::string("read in.aig;stats;rewrite 5;rewrite_pair - 10;run;write out dir/o.aig;finish;"),
+              std::string("read in.aig;stats;rewrite 5;rewrite - r0;rewrite_pair - 10;run;write out dir/o.aig;finish;"),
               "batch calls");
     expect_eq(r.err, std::string(), "no prompt without a terminal");
   }
