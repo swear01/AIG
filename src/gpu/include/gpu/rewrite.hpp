@@ -17,6 +17,24 @@ struct RoundStats {
   std::size_t device_bytes = 0;  // buffers retained after a device round
 };
 
+
+namespace detail {
+
+struct HostCommit {
+  Aig ordered;
+  bool has_ordered = false;
+  std::vector<Lit> first, second, pos;
+  std::vector<NodeId> order, stack;
+  std::vector<std::uint32_t> level, required, rejected;
+  std::vector<Lit> winner_words;
+  std::vector<NodeId> map, topological, dropped;
+  std::vector<std::uint32_t> reverse, pruned;
+  const Aig* graph = nullptr;
+  const Analysis* timing = nullptr;
+};
+
+}  // namespace detail
+
 struct Snapshot {
   std::uint32_t ands;
   std::uint32_t depth;
@@ -50,6 +68,7 @@ class RewriteEngine {
   DeviceCutSet cuts_;
   CandidateEvaluator evaluator_;
   detail::WordBuffer commit_scratch_, scan_scratch_;
+  detail::HostCommit host_commit_;
   aig::RewriteEngine cpu_;
   std::uint32_t min_gpu_ands_;
 };

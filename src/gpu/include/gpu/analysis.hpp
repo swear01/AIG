@@ -122,8 +122,12 @@ class DeviceAnalysis {
                                    cudaStream_t);
 
   friend class CandidateEvaluator;
+  friend class RewriteEngine;
 
   detail::WordBuffer storage_;
+  Aig host_graph_;
+  std::uint64_t host_revision_ = 0;
+  Analysis host_analysis_;
   AnalysisView view_;
   std::uint64_t revision_ = 0;
 };
@@ -157,7 +161,7 @@ Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nu
 Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
                       cudaStream_t stream = nullptr);
 
-// Traverse the device graph in topological ID order without a host schedule.
+// Traverse the resident graph in topological ID order without a level schedule.
 Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nullptr);
 Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
                           cudaStream_t stream = nullptr);

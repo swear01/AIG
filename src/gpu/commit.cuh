@@ -17,11 +17,11 @@ struct CommitResult {
   std::int64_t gain = 0;
 };
 
-enum class DepthRetry { none, budget, non_deepening };
+enum class DepthRetry { none, prune, budget, non_deepening };
 
 Status commit_device(AigView graph, AnalysisView analysis, SelectedView selection,
                      std::uint32_t old_depth, std::uint32_t max_depth, DepthRetry retry,
                      WordBuffer& scratch, WordBuffer& scan, WordBuffer& output, AigView& view,
-                     CommitResult& result);
+                     CommitResult& result, HostCommit* host = nullptr);
 
 }  // namespace aig::gpu::detail
