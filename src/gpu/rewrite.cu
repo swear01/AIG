@@ -60,8 +60,21 @@ Result<Aig> RewriteEngine::download() const {
 
 Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RoundStats* stats,
                                  bool allow_zero_gain) {
+  // The original one-round API accepted a topological, noncanonical AIG.
+  // CLI callers already provide a canonical snapshot through rewrite().
+  const Aig* input = &g;
+  std::optional<Aig> normalized;
+  if (auto canonical = check_canonical(g); !canonical) {
+    if (stats) *stats = {};
+    if (auto valid = check_topological(g); !valid) return std::unexpected(valid.error());
+    if (max_depth < depth(g)) return invalid("max depth is below the current depth");
+    auto result = canonicalize(g);
+    if (!result) return std::unexpected(result.error());
+    normalized.emplace(std::move(*result));
+    input = &*normalized;
+  }
   std::vector<RoundStats> profile;
-  auto result = rewrite(&g, max_depth, 1, allow_zero_gain, stats ? &profile : nullptr);
+  auto result = rewrite(input, max_depth, 1, allow_zero_gain, stats ? &profile : nullptr);
   if (stats) *stats = profile.empty() ? RoundStats{} : profile.front();
   if (!result) return std::unexpected(result.error());
   return download();

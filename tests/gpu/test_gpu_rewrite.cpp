@@ -32,6 +32,16 @@ Result<Aig> check_round(gpu::RewriteEngine& engine, const Aig& graph,
   return rewritten;
 }
 
+void noncanonical_input(gpu::RewriteEngine& engine) {
+  Aig graph = Aig::with_inputs(2);
+  const auto a = graph.pi_lit(0), b = graph.pi_lit(1);
+  graph.add_po(graph.add_and(a, b));
+  graph.add_po(graph.add_and(a, b));
+  graph.add_and(graph.pos[0], b);
+  auto result = check_round(engine, graph, depth(graph));
+  CHECK(result && result->num_ands() == 1);
+}
+
 void small_cuts(gpu::RewriteEngine& engine) {
   Aig graph = Aig::with_inputs(2);
   const Lit a = graph.pi_lit(0), b = graph.pi_lit(1);
@@ -320,6 +330,7 @@ int main() {
   short_snapshot_levels();
   resident_snapshot();
   device_commit_policy();
+  noncanonical_input(engine);
   small_cuts(engine);
   overlapping_owners(engine);
   reuse_later_node(engine);
