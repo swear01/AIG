@@ -1,0 +1,42 @@
+#include "rewrite/rewrite.hpp"
+
+#include <chrono>
+
+namespace aig {
+
+namespace {
+using Clock = std::chrono::steady_clock;
+std::uint64_t lap(Clock::time_point& t) {
+  const auto now = Clock::now();
+  const auto d = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now - t).count());
+  t = now;
+  return d;
+}
+}  // namespace
+
+Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteStats* stats) {
+  RewriteStats local;
+  const auto start = Clock::now();
+  auto t = start;
+  analyze(g, analysis_);
+  local.analyze_ns = lap(t);
+  if (max_depth < analysis_.depth) {
+    return std::unexpected(Error{ErrorCode::kInvalidGraph,
+                                 "max depth is below the current depth"});
+  }
+  enumerate_cuts(g, analysis_, cuts_);
+  local.cuts_ns = lap(t);
+  evaluate(g, analysis_, cuts_, max_depth, cands_, local.eval);
+  local.eval_ns = lap(t);
+  local.candidates = static_cast<std::uint32_t>(cands_.size());
+  selector_.rounds(cands_, g.num_nodes(), chosen_, {}, &local.select);
+  local.select_ns = lap(t);
+  auto result = commit(canon_, g, cands_, chosen_, analysis_.level, max_depth, &local.commit);
+  local.total_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
+  if (stats) *stats = local;
+  return result;
+}
+
+}  // namespace aig

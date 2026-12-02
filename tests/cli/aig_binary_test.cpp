@@ -67,7 +67,7 @@ int main() {
     const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
     auto r = aig_run({}, "read " + fixture + "\nstats\nwrite aig_binary_test_out.aig\nrewrite\n");
     expect_eq(r.out.starts_with("ok\nands=1 depth=1 pis=2 pos=1\nok\nok\n"), true, "read/stats/write");
-    expect_eq(r.out.ends_with("error: rewrite is not available\n"), true, "rewrite before wiring");
+    expect_eq(r.out.ends_with("ok\n"), true, "rewrite runs");
     expect_eq(std::filesystem::exists("aig_binary_test_out.aig"), true, "write created file");
   }
   // Batch: stops at the first error with a non-zero exit.

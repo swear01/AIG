@@ -1,0 +1,34 @@
+// Commit of the selected candidates (docs/architecture.md, 第一階段 提交 /
+// 深度). The winners' replacements go to Canonicalizer::run in one batch. If
+// the result is deeper than D, only the winners whose new root level does not
+// exceed the old level of their root are kept and the batch is rebuilt.
+#pragma once
+
+#include <cstdint>
+#include <span>
+#include <vector>
+
+#include "aig/aig.hpp"
+#include "aig/canon.hpp"
+#include "eval/candidate.hpp"
+
+namespace aig {
+
+struct CommitStats {
+  std::uint32_t committed = 0;       // winners in the final graph
+  bool depth_fallback = false;       // second commit with non-deepening winners
+  std::int64_t gain_sum = 0;         // sum of gains of the committed winners
+  std::uint64_t canon_ns = 0;        // time inside Canonicalizer::run
+  std::uint64_t total_ns = 0;        // whole commit()
+};
+
+// `winners` are indices into `cands`, ascending. `old_levels` are the
+// snapshot levels the candidates were evaluated against. On error the input
+// graph is untouched (it is const) and the caller keeps its snapshot.
+// In debug builds also checks removed ANDs >= sum of gains.
+Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate> cands,
+                   std::span<const std::uint32_t> winners,
+                   std::span<const std::uint32_t> old_levels, std::uint32_t max_depth,
+                   CommitStats* stats = nullptr);
+
+}  // namespace aig

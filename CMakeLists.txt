@@ -20,6 +20,7 @@ foreach(_aig_dir IN ITEMS
     src/rwr
     src/analysis
     src/eval
+    src/rewrite
     src/cli)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_aig_dir}/CMakeLists.txt)
     add_subdirectory(${_aig_dir})
@@ -28,11 +29,11 @@ endforeach()
 
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp AND TARGET aig_cli)
   add_executable(aig src/main.cpp)
-  target_link_libraries(aig PRIVATE aig_cli aig_warnings)
+  target_link_libraries(aig PRIVATE aig_cli aig_rewrite aig_warnings)
 endif()
 
 if(BUILD_TESTING)
-  foreach(_aig_dir IN ITEMS tests tests/aig tests/rwr tests/cec tests/eval tests/analysis)
+  foreach(_aig_dir IN ITEMS tests tests/aig tests/rwr tests/cec tests/eval tests/analysis tests/rewrite)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_aig_dir}/CMakeLists.txt)
       add_subdirectory(${_aig_dir})
     endif()
