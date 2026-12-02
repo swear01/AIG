@@ -1,0 +1,42 @@
+// One `rewrite` round: analyze -> enumerate_cuts -> evaluate -> select ->
+// commit, exactly once on a single snapshot.
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "aig/aig.hpp"
+#include "aig/canon.hpp"
+#include "analysis/analysis.hpp"
+#include "eval/candidate.hpp"
+#include "rewrite/commit.hpp"
+#include "rewrite/select.hpp"
+
+namespace aig {
+
+struct RewriteStats {
+  EvalStats eval;
+  SelectStats select;
+  CommitStats commit;
+  std::uint32_t candidates = 0;
+  std::uint64_t analyze_ns = 0, cuts_ns = 0, eval_ns = 0, select_ns = 0;
+  std::uint64_t total_ns = 0;
+};
+
+// Reusable buffers across rounds.
+class RewriteEngine {
+ public:
+  // `g` must be canonical (as produced by read_aiger or a previous round).
+  // `max_depth` is the global bound D; D >= depth(g) is required.
+  Result<Aig> round(const Aig& g, std::uint32_t max_depth, RewriteStats* stats = nullptr);
+
+ private:
+  Analysis analysis_;
+  CutSet cuts_;
+  std::vector<Candidate> cands_;
+  std::vector<std::uint32_t> chosen_;
+  Selector selector_;
+  Canonicalizer canon_;
+};
+
+}  // namespace aig
