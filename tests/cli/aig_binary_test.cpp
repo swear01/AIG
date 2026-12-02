@@ -2,6 +2,7 @@
 // codes, markers, comments, and no prompt when stdin is a pipe.
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <print>
@@ -42,6 +43,51 @@ std::filesystem::path write_script(const char* name, const std::string& text) {
   }
   return path;
 }
+
+#ifdef AIG_BINARY_TEST_CUDA
+void gpu_snapshot_commands() {
+  // Disjoint (a & b) & (a & !b) cones exercise device rewrite and converge
+  // to a graph containing only inputs and constant outputs.
+  constexpr std::uint32_t cones = 4096;
+  constexpr std::uint32_t first_and = 2 * cones + 1;
+  const auto input = std::filesystem::current_path() / "aig_binary_test_gpu.aag";
+  {
+    std::ofstream fixture(input);
+    std::println(fixture, "aag {} {} 0 {} {}", 5 * cones, 2 * cones, cones, 3 * cones);
+    for (std::uint32_t i = 1; i <= 2 * cones; ++i) std::println(fixture, "{}", 2 * i);
+    for (std::uint32_t i = 0; i < cones; ++i)
+      std::println(fixture, "{}", 2 * (first_and + 3 * i + 2));
+    for (std::uint32_t i = 0; i < cones; ++i) {
+      const std::uint32_t a = 4 * i + 2, b = a + 2, left = 2 * (first_and + 3 * i);
+      std::println(fixture, "{} {} {}\n{} {} {}\n{} {} {}", left, a, b, left + 2, a, b + 1,
+                   left + 4, left, left + 2);
+    }
+    fixture.close();
+    expect_eq(static_cast<bool>(fixture), true, "write device fixture");
+  }
+  constexpr auto rewritten_stats = "ands=0 depth=0 pis=8192 pos=4096\nok\n";
+  constexpr auto tiny_stats = "ands=1 depth=1 pis=2 pos=1\nok\n";
+  const std::string small = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
+  auto r = aig_run({"--backend", "gpu", "-t", "1"},
+                   "read \"" + input.string() + "\"\nrewrite --rounds 0\nstats\n"
+                   "read aig_binary_test_missing_input.aig\nstats\n"
+                   "write aig_binary_test_gpu_result.aig\nrewrite -z --rounds 2\nstats\n"
+                   "read \"" + small + "\"\nstats\nrewrite --rounds 2\nstats\n");
+  expect_eq(r.out.starts_with(std::string("ok\nok\n") + rewritten_stats + "error: "), true,
+            "GPU converges and reports failed read");
+  expect_eq(r.out.ends_with(std::string(rewritten_stats) + "ok\nok\n" + rewritten_stats +
+                            "ok\n" + tiny_stats + "ok\n" + tiny_stats),
+            true, "GPU snapshot survives failed read and is replaced by successful read");
+  expect_eq(r.exit_code.value_or(-1), 1, "GPU interactive exit after failed read");
+
+  auto cpu = aig_run({"--backend", "cpu", "-t", "1"},
+                     "read aig_binary_test_gpu_result.aig\nstats\nread \"" + small +
+                     "\"\nrewrite\nstats\n");
+  expect_eq(cpu.out, std::string("ok\n") + rewritten_stats + "ok\nok\n" + tiny_stats,
+            "CPU backend starts independently and reads the device output");
+  expect_eq(cpu.exit_code.value_or(-1), 0, "CPU backend exit");
+}
+#endif
 
 }  // namespace
 
@@ -103,6 +149,15 @@ int main() {
     auto u = aig_run({"--bogus"}, "");
     expect_eq(u.exit_code.value_or(0) != 0, true, "unknown option exit");
   }
+
+#ifdef AIG_BINARY_TEST_CUDA
+  gpu_snapshot_commands();
+#else
+  {
+    auto no_cuda = aig_run({"--backend", "gpu"}, "");
+    expect_eq(no_cuda.exit_code.value_or(-1), 1, "GPU backend unavailable in CPU build");
+  }
+#endif
 
   if (failures == 0) std::println("aig binary ok");
   return failures == 0 ? 0 : 1;

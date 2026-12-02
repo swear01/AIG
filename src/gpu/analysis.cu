@@ -1,10 +1,13 @@
 #include "internal.cuh"
+#include "tiles.cuh"
 
 #include <algorithm>
 #include <atomic>
 #include <limits>
 #include <numeric>
 #include <utility>
+
+#include <cub/device/device_scan.cuh>
 
 namespace aig::gpu {
 
@@ -86,7 +89,95 @@ __global__ void count_outputs(AigView g, std::uint32_t* data) {
   atomicMax(data + std::size_t{3} * g.node_count, data[std::size_t{g.node_count} + node]);
 }
 
+__global__ void init_resident_analysis(AigView g, std::uint32_t* data) {
+  const auto node = detail::thread_index();
+  const std::size_t n = g.node_count;
+  if (node >= n) return;
+  data[node] = 0;
+  data[n + node] = node < g.first_and ? 0u : kLitInvalid;
+  data[2 * n + node] = 1;
+  if (node == 0) {
+    data[3 * n] = 0;  // depth
+    data[3 * n + 1] = 0;  // forward tile counter
+    data[3 * n + 2] = 0;  // reverse tile counter
+  }
+}
+
+__global__ void count_and_uses(AigView g, std::uint32_t* fanout) {
+  const auto node = detail::thread_index() + g.first_and;
+  if (node >= g.node_count) return;
+  atomicAdd(fanout + (g.fanin0[node] >> 1), 1u);
+  atomicAdd(fanout + (g.fanin1[node] >> 1), 1u);
+}
+
+struct ForwardLevel {
+  AigView g;
+  std::uint32_t* levels;
+
+  __device__ bool operator()(NodeId node) const {
+    const auto left = detail::DeviceAtomic(levels[g.fanin0[node] >> 1])
+                          .load(cuda::memory_order_relaxed);
+    const auto right = detail::DeviceAtomic(levels[g.fanin1[node] >> 1])
+                           .load(cuda::memory_order_relaxed);
+    if (left == kLitInvalid || right == kLitInvalid) return false;
+    detail::DeviceAtomic(levels[node]).store(1 + max(left, right), cuda::memory_order_relaxed);
+    return true;
+  }
+};
+
+struct ReverseLevel {
+  AigView g;
+  std::uint32_t* levels;
+  std::uint32_t* pending;
+
+  __device__ bool operator()(NodeId node) const {
+    if (detail::DeviceAtomic(pending[node]).load(cuda::memory_order_acquire) != 0) return false;
+    const auto level = levels[node] + 1;
+    const NodeId left = g.fanin0[node] >> 1, right = g.fanin1[node] >> 1;
+    atomicMax(levels + left, level);
+    atomicMax(levels + right, level);
+    detail::DeviceAtomic(pending[left]).fetch_sub(1u, cuda::memory_order_release);
+    detail::DeviceAtomic(pending[right]).fetch_sub(1u, cuda::memory_order_release);
+    return true;
+  }
+};
+
+__global__ void forward_levels(AigView g, std::uint32_t* level, std::uint32_t* next_tile) {
+  detail::tile_traverse<false>(g.node_count, g.first_and, next_tile, ForwardLevel{g, level});
+}
+
+__global__ void reverse_levels(AigView g, std::uint32_t* level, std::uint32_t* pending,
+                               std::uint32_t* next_tile) {
+  detail::tile_traverse<true>(g.node_count, g.first_and, next_tile,
+                             ReverseLevel{g, level, pending});
+}
+
+__global__ void count_levels(AigView g, const std::uint32_t* level, std::uint32_t max_level,
+                              std::uint32_t* offsets) {
+  const auto node = detail::thread_index() + g.first_and;
+  if (node >= g.node_count) return;
+  const auto l = level[node];
+  if (l && l <= max_level) atomicAdd(offsets + l, 1u);
+}
+
+__global__ void place_nodes(AigView g, const std::uint32_t* level, std::uint32_t max_level,
+                             const std::uint32_t* offsets, std::uint32_t* next, NodeId* nodes) {
+  const auto node = detail::thread_index() + g.first_and;
+  if (node >= g.node_count) return;
+  const auto l = level[node];
+  if (l && l <= max_level) nodes[offsets[l - 1] + atomicAdd(next + l, 1u)] = node;
+}
+
 }  // namespace
+
+void DeviceAig::set_resident(AigView view, std::uint32_t depth) {
+  view_ = view;
+  depth_ = depth;
+  and_by_level_ = nullptr;
+  device_level_begin_ = nullptr;
+  level_begin_.clear();
+  revision_ = next_revision.fetch_add(1, std::memory_order_relaxed);
+}
 
 Status upload(const Aig& g, DeviceAig& out, cudaStream_t stream) {
   if (auto valid = check_topological(g); !valid) return std::unexpected(valid.error().message);
@@ -130,10 +221,39 @@ Status upload(const Aig& g, DeviceAig& out, cudaStream_t stream) {
   return {};
 }
 
+Status upload_resident(const Aig& g, DeviceAig& out, cudaStream_t stream) {
+  if (auto valid = check_topological(g); !valid) return std::unexpected(valid.error().message);
+  if (g.pos.size() > std::numeric_limits<std::uint32_t>::max()) {
+    return std::unexpected("too many primary outputs for GPU analysis");
+  }
+  const std::size_t n = g.num_nodes();
+  const auto graph_depth = aig::depth(g);
+  out.view_ = {};
+  out.depth_ = 0;
+  if (auto status = out.storage_.reserve(2 * n + g.pos.size()); !status) return status;
+  auto* data = out.storage_.data();
+  const auto copy = [stream](Lit* dst, const std::vector<Lit>& src) -> Status {
+    if (src.empty()) return {};
+    auto status = detail::check(cudaMemcpyAsync(dst, src.data(), src.size() * sizeof(Lit),
+                                                cudaMemcpyHostToDevice, stream),
+                                "upload GPU AIG");
+    if (!status) cudaStreamSynchronize(stream);
+    return status;
+  };
+  if (auto status = copy(data, g.fanin0); !status) return status;
+  if (auto status = copy(data + n, g.fanin1); !status) return status;
+  if (auto status = copy(data + 2 * n, g.pos); !status) return status;
+  if (auto status = detail::check(cudaStreamSynchronize(stream), "upload GPU AIG"); !status)
+    return status;
+  out.set_resident({data, data + n, data + 2 * n, g.num_nodes(), g.first_and(), g.num_pos()},
+                   graph_depth);
+  return {};
+}
+
 Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
   const auto graph = g.view();
   const std::size_t n = graph.node_count;
-  if (!n) return std::unexpected("GPU graph has not been uploaded");
+  if (!n || g.level_begin_.empty()) return std::unexpected("GPU graph has no uploaded schedule");
   out.view_ = {};
   if (auto status = out.storage_.reserve(3 * n + 1); !status) return status;
   auto* data = out.storage_.data();
@@ -172,6 +292,91 @@ Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
   }
   out.view_ = {data, data + n, data + 2 * n, data + 3 * n, graph.node_count};
   out.revision_ = g.revision_;
+  return {};
+}
+
+Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
+  const auto graph = g.view();
+  const std::size_t n = graph.node_count;
+  if (!n) return std::unexpected("GPU graph is unavailable");
+  out.view_ = {};
+  if (auto status = out.storage_.reserve(4 * n + 3); !status) return status;
+  auto* data = out.storage_.data();
+  using detail::blocks;
+  using detail::kBlockSize;
+  init_resident_analysis<<<blocks(graph.node_count), kBlockSize, 0, stream>>>(graph, data);
+  if (auto status = detail::check(cudaGetLastError(), "init_resident_analysis"); !status)
+    return status;
+  if (const auto ands = graph.node_count - graph.first_and; ands) {
+    count_and_uses<<<blocks(ands), kBlockSize, 0, stream>>>(graph, data);
+    if (auto status = detail::check(cudaGetLastError(), "count_and_uses"); !status) return status;
+    auto* pending = data + 3 * n + 3;
+    if (auto status = detail::check(cudaMemcpyAsync(pending, data, n * sizeof(*data),
+                                    cudaMemcpyDeviceToDevice, stream), "copy GPU AND uses");
+        !status) return status;
+    const auto tiles = detail::tile_blocks(ands);
+    forward_levels<<<tiles, kBlockSize, 0, stream>>>(graph, data + n, data + 3 * n + 1);
+    if (auto status = detail::check(cudaGetLastError(), "forward_levels"); !status) return status;
+    reverse_levels<<<tiles, kBlockSize, 0, stream>>>(graph, data + 2 * n, pending, data + 3 * n + 2);
+    if (auto status = detail::check(cudaGetLastError(), "reverse_levels"); !status) return status;
+  }
+  if (graph.po_count) {
+    count_outputs<<<blocks(graph.po_count), kBlockSize, 0, stream>>>(graph, data);
+    if (auto status = detail::check(cudaGetLastError(), "count_outputs"); !status) return status;
+  }
+  out.view_ = {data, data + n, data + 2 * n, data + 3 * n, graph.node_count};
+  out.revision_ = g.revision_;
+  return {};
+}
+
+Status prepare_schedule(DeviceAig& g, const DeviceAnalysis& a, cudaStream_t stream) {
+  const auto graph = g.view();
+  if (!graph.node_count || !a.view().node_count || a.revision_ != g.revision_) {
+    return std::unexpected("GPU schedule requires analysis of the current graph");
+  }
+  if (!g.level_begin_.empty()) return {};
+  const auto ands = graph.node_count - graph.first_and;
+  if (ands == 0) {
+    g.level_begin_.assign(1, 0);
+    return {};
+  }
+  const std::size_t levels = std::size_t{g.depth()} + 1;
+  if (auto status = g.schedule_.reserve(ands + 2 * levels); !status) return status;
+  auto* nodes = g.schedule_.data();
+  auto* offsets = nodes + ands;
+  auto* next = offsets + levels;
+  std::size_t temp_bytes = 0;
+  const auto scan = [&](void* temp) {
+    return detail::check(cub::DeviceScan::InclusiveSum(temp, temp_bytes, offsets, offsets,
+                                                      levels, stream),
+                         "prefix scan GPU level counts");
+  };
+  if (auto status = scan(nullptr); !status) return status;
+  if (auto status = g.schedule_scan_.reserve((temp_bytes + 3) / 4); !status) return status;
+  if (auto status = detail::check(cudaMemsetAsync(offsets, 0, 2 * levels * sizeof(*offsets),
+                                                 stream), "initialize GPU level counts");
+      !status) return status;
+  using detail::blocks;
+  using detail::kBlockSize;
+  count_levels<<<blocks(ands), kBlockSize, 0, stream>>>(graph, a.view().level, g.depth(), offsets);
+  if (auto status = detail::check(cudaGetLastError(), "count_levels"); !status) return status;
+  if (auto status = scan(g.schedule_scan_.data()); !status) return status;
+  place_nodes<<<blocks(ands), kBlockSize, 0, stream>>>(graph, a.view().level, g.depth(),
+                                                     offsets, next, nodes);
+  if (auto status = detail::check(cudaGetLastError(), "place_nodes"); !status) return status;
+  g.level_begin_.resize(levels);
+  if (auto status = detail::copy_and_wait(g.level_begin_.data(), offsets, levels * sizeof(*offsets),
+                                          cudaMemcpyDeviceToHost, stream);
+      !status) {
+    g.level_begin_.clear();
+    return status;
+  }
+  if (g.level_begin_.back() != ands) {
+    g.level_begin_.clear();
+    return std::unexpected("GPU schedule found an AND beyond the graph depth");
+  }
+  g.and_by_level_ = nodes;
+  g.device_level_begin_ = offsets;
   return {};
 }
 

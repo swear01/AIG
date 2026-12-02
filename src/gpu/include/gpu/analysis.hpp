@@ -73,21 +73,30 @@ class DeviceAig {
  public:
   AigView view() const { return view_; }
   std::uint32_t depth() const { return depth_; }
-  std::size_t bytes() const { return storage_.bytes(); }
+  std::size_t bytes() const { return storage_.bytes() + schedule_.bytes() + schedule_scan_.bytes(); }
   bool prefer_host_cuts() const;
 
  private:
   friend Status upload(const Aig&, DeviceAig&, cudaStream_t);
+  friend Status upload_resident(const Aig&, DeviceAig&, cudaStream_t);
   friend Status analyze(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
+  friend Status analyze_resident(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
+  friend Status prepare_schedule(DeviceAig&, const DeviceAnalysis&, cudaStream_t);
   friend Status upload_analysis(const DeviceAig&, const Analysis&, DeviceAnalysis&,
                                 cudaStream_t);
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
+  friend Status enumerate_resident(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
+                                   cudaStream_t);
   friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
   friend class CandidateEvaluator;
+  friend class RewriteEngine;
+
+  void set_resident(AigView view, std::uint32_t depth);
 
   detail::WordBuffer storage_;
+  detail::WordBuffer schedule_, schedule_scan_;
   AigView view_;
   std::uint32_t depth_ = 0;
   const NodeId* and_by_level_ = nullptr;
@@ -103,10 +112,14 @@ class DeviceAnalysis {
 
  private:
   friend Status analyze(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
+  friend Status analyze_resident(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
+  friend Status prepare_schedule(DeviceAig&, const DeviceAnalysis&, cudaStream_t);
   friend Status upload_analysis(const DeviceAig&, const Analysis&, DeviceAnalysis&,
                                 cudaStream_t);
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
+  friend Status enumerate_resident(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
+                                   cudaStream_t);
 
   friend class CandidateEvaluator;
 
@@ -123,6 +136,8 @@ class DeviceCutSet {
  private:
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
+  friend Status enumerate_resident(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
+                                   cudaStream_t);
   friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
   friend class CandidateEvaluator;
@@ -135,11 +150,21 @@ class DeviceCutSet {
 
 // Upload builds the level schedule on the host and waits for the copies.
 Status upload(const Aig& g, DeviceAig& out, cudaStream_t stream = nullptr);
+Status upload_resident(const Aig& g, DeviceAig& out, cudaStream_t stream = nullptr);
 
 // Enqueue kernels on stream. Synchronize the stream to check execution errors.
 Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nullptr);
 Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
                       cudaStream_t stream = nullptr);
+
+// Traverse the device graph in topological ID order without a host schedule.
+Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nullptr);
+Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
+                          cudaStream_t stream = nullptr);
+
+// Build a level schedule for a canonical resident graph. Only the per-level
+// offsets are read back, so scheduled cut kernels can launch from the host.
+Status prepare_schedule(DeviceAig& g, const DeviceAnalysis& a, cudaStream_t stream = nullptr);
 
 // Uploads host analysis for the same graph snapshot and waits for the copies.
 Status upload_analysis(const DeviceAig& g, const Analysis& analysis, DeviceAnalysis& out,

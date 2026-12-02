@@ -1,9 +1,9 @@
 #pragma once
 
+#include <array>
 #include <optional>
 
 #include "gpu/evaluate.hpp"
-#include "analysis/cpu_executor.hpp"
 #include "rewrite/rewrite.hpp"
 
 namespace aig::gpu {
@@ -17,29 +17,41 @@ struct RoundStats {
   std::size_t device_bytes = 0;  // buffers retained after a device round
 };
 
-// Evaluation and selection share one device snapshot. Commit runs on the host.
+struct Snapshot {
+  std::uint32_t ands;
+  std::uint32_t depth;
+};
+
 class RewriteEngine {
  public:
   explicit RewriteEngine(std::uint32_t threads = 1, std::uint32_t min_gpu_ands = 1024)
-      : cpu_(threads), min_gpu_ands_(min_gpu_ands) {}
+      : cpu_(min_gpu_ands <= 1024 ? 1 : threads), min_gpu_ands_(min_gpu_ands) {}
+
+  // Passing a canonical input starts a new graph. A null input continues the
+  // last published snapshot. An error leaves that snapshot intact.
+  Result<Snapshot> rewrite(const Aig* input, std::uint32_t max_depth, std::uint32_t rounds,
+                           bool allow_zero_gain, std::vector<RoundStats>* profile = nullptr);
+  Result<Aig> download() const;
+  void reset() { published_ = -1; host_.reset(); }
 
   Result<Aig> round(const Aig& graph, std::uint32_t max_depth, RoundStats* stats = nullptr,
                     bool allow_zero_gain = false);
 
  private:
-  DeviceAig graph_;
+  Result<Snapshot> rewrite_impl(const Aig* input, std::uint32_t max_depth,
+                                std::uint32_t rounds, bool allow_zero_gain,
+                                std::vector<RoundStats>* profile);
+
+  std::array<DeviceAig, 3> graphs_;
+  int published_ = -1;
+  std::optional<Aig> host_;
+  std::uint32_t host_depth_ = 0;
   DeviceAnalysis analysis_;
   DeviceCutSet cuts_;
   CandidateEvaluator evaluator_;
-  CpuExecutor cpu_;
+  detail::WordBuffer commit_scratch_, scan_scratch_;
+  aig::RewriteEngine cpu_;
   std::uint32_t min_gpu_ands_;
-  std::optional<aig::RewriteEngine> small_graph_;
-  Analysis host_analysis_;
-  CpuLayers host_layers_;
-  CutSet host_cuts_;
-  std::vector<Candidate> candidates_;
-  std::vector<std::uint32_t> chosen_;
-  Canonicalizer canon_;
 };
 
 }  // namespace aig::gpu

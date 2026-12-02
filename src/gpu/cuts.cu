@@ -1,4 +1,5 @@
 #include "internal.cuh"
+#include "tiles.cuh"
 
 #include <limits>
 
@@ -173,13 +174,14 @@ __device__ void save_cut(LocalCut* cuts, unsigned& count, const LocalCut& candid
   cuts[victim] = candidate;
 }
 
-__device__ void enumerate_node(AigView g, const std::uint32_t* fanout, CutArrays cuts,
-                               NodeId node) {
-  const Lit l0 = g.fanin0[node], l1 = g.fanin1[node];
+#include "top_down.cuh"
+
+__device__ unsigned enumerate_node(const std::uint32_t* fanout, CutArrays cuts,
+                                   NodeId node, Lit l0, Lit l1,
+                                   unsigned left_count, unsigned right_count) {
   const NodeId left = l0 >> 1, right = l1 >> 1;
   const unsigned inv0 = l0 & 1u ? 0xFFFFu : 0;
   const unsigned inv1 = l1 & 1u ? 0xFFFFu : 0;
-  const unsigned left_count = cuts.count[left], right_count = cuts.count[right];
   LocalCut stored[kMaxCutsPerNode - 1];
   unsigned count = 0;
   cuts.store(node, 0, trivial(node));
@@ -190,14 +192,20 @@ __device__ void enumerate_node(AigView g, const std::uint32_t* fanout, CutArrays
       if (!merge(a, cuts.load(right, q), inv0, inv1, fanout, candidate)) continue;
       if (size_of(candidate.meta) == 0) {
         cuts.store(node, 1, candidate);
-        cuts.count[node] = 2;
-        return;
+        return 2;
       }
       save_cut(stored, count, candidate);
     }
   }
   for (unsigned slot = 0; slot < count; ++slot) cuts.store(node, slot + 1, stored[slot]);
-  cuts.count[node] = count + 1;
+  return count + 1;
+}
+
+__device__ void enumerate_node(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                               NodeId node) {
+  const Lit l0 = g.fanin0[node], l1 = g.fanin1[node];
+  cuts.count[node] = enumerate_node(fanout, cuts, node, l0, l1,
+                                   cuts.count[l0 >> 1], cuts.count[l1 >> 1]);
 }
 
 __global__ void enumerate_level(AigView g, const std::uint32_t* fanout, CutArrays cuts,
@@ -273,6 +281,40 @@ __global__ void enumerate_narrow(AigView g, const std::uint32_t* fanout, CutArra
   }
 }
 
+__global__ void init_resident_cuts(CutArrays cuts, NodeId first_and, unsigned* next_tile) {
+  const auto node = detail::thread_index();
+  if (node >= cuts.n) return;
+  if (node < first_and) {
+    cuts.store(node, 0, trivial(node));
+    cuts.count[node] = 1;
+  } else {
+    cuts.count[node] = 0;
+  }
+  if (node == 0) *next_tile = 0;
+}
+
+struct EnumerateReady {
+  AigView g;
+  const std::uint32_t* fanout;
+  CutArrays cuts;
+
+  __device__ bool operator()(NodeId node) const {
+    const Lit l0 = g.fanin0[node], l1 = g.fanin1[node];
+    const auto left = detail::DeviceAtomic(cuts.count[l0 >> 1]).load(cuda::memory_order_acquire);
+    const auto right = detail::DeviceAtomic(cuts.count[l1 >> 1]).load(cuda::memory_order_acquire);
+    if (!left || !right) return false;
+    const auto count = enumerate_node(fanout, cuts, node, l0, l1, left, right);
+    detail::DeviceAtomic(cuts.count[node]).store(count, cuda::memory_order_release);
+    return true;
+  }
+};
+
+__global__ void enumerate_tiles(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                                unsigned* next_tile) {
+  detail::tile_traverse<false>(g.node_count, g.first_and, next_tile,
+                              EnumerateReady{g, fanout, cuts});
+}
+
 }  // namespace
 
 bool DeviceAig::prefer_host_cuts() const {
@@ -287,7 +329,8 @@ bool DeviceAig::prefer_host_cuts() const {
 Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
                       cudaStream_t stream) {
   const auto graph = g.view();
-  if (!graph.node_count || !a.view().node_count || a.revision_ != g.revision_) {
+  if (!graph.node_count || !a.view().node_count || a.revision_ != g.revision_ ||
+      g.level_begin_.empty()) {
     return std::unexpected("GPU cuts require analysis of the uploaded graph");
   }
   const std::size_t n = graph.node_count;
@@ -321,6 +364,39 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
     }
     if (auto status = detail::check(cudaGetLastError(), "enumerate_cuts"); !status) return status;
     first = end;
+  }
+  out.view_ = {cuts.leaves, cuts.metadata, cuts.count, cuts.n};
+  out.revision_ = g.revision_;
+  return {};
+}
+
+Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
+                          cudaStream_t stream) {
+  const auto graph = g.view();
+  const std::size_t n = graph.node_count;
+  if (!n || !a.view().node_count || a.revision_ != g.revision_) {
+    return std::unexpected("GPU cuts require analysis of the current graph");
+  }
+  out.view_ = {};
+  if (auto status = out.storage_.reserve(kCutPlanes * n + 1); !status) return status;
+  auto* data = out.storage_.data();
+  auto* next_tile = data + kCutPlanes * n;
+  const CutArrays cuts{data, data + kLeafPlanes * n, data + (kCutPlanes - 1) * n,
+                       graph.node_count};
+  using detail::blocks;
+  using detail::kBlockSize;
+  init_resident_cuts<<<blocks(graph.node_count), kBlockSize, 0, stream>>>(cuts, graph.first_and,
+                                                                        next_tile);
+  if (auto status = detail::check(cudaGetLastError(), "init_resident_cuts"); !status) return status;
+  if (const auto ands = graph.node_count - graph.first_and; ands) {
+    if (g.depth() >= 1024) {
+      enumerate_top_down<<<blocks(ands), kBlockSize, 0, stream>>>(graph, a.view().fanout, cuts);
+    } else {
+      enumerate_tiles<<<detail::tile_blocks(ands), kBlockSize, 0, stream>>>(
+          graph, a.view().fanout, cuts, next_tile);
+    }
+    if (auto status = detail::check(cudaGetLastError(), "enumerate resident cuts"); !status)
+      return status;
   }
   out.view_ = {cuts.leaves, cuts.metadata, cuts.count, cuts.n};
   out.revision_ = g.revision_;
