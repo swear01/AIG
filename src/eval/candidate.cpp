@@ -136,8 +136,8 @@ struct Best {
 class Evaluator {
  public:
   Evaluator(const Aig& g, const Analysis& a, const CutSet& cuts,
-            std::uint32_t max_depth, const StructHash& hash)
-      : g_(g), a_(a), cuts_(cuts), max_depth_(max_depth), n_(g.num_nodes()), hash_(hash),
+            std::uint32_t max_depth, const StructHash& hash, std::int32_t min_gain)
+      : g_(g), a_(a), cuts_(cuts), max_depth_(max_depth), min_gain_(min_gain), n_(g.num_nodes()), hash_(hash),
         refs_(n_) {}
 
   EvalStats run(NodeId first, NodeId end, std::vector<Candidate>& out) {
@@ -287,13 +287,13 @@ class Evaluator {
         t = Trial{};
         t.root = root;
         t.mffc = mffc;
-        t.abort_below = std::max<std::int32_t>(1, best_.valid ? best_.gain : 1);
+        t.abort_below = std::max<std::int32_t>(min_gain_, best_.valid ? best_.gain : min_gain_);
         const Lit out = rwr::instantiate(
             subs[s], info.phase, inputs,
             [&](Lit x, Lit y) { return make_and(t, x, y); });
         if (t.dead) {
           if (t.root_hit) ++st_.discarded_root_hit;
-          else ++(t.mffc - t.num_new < 1 ? st_.rejected_gain : st_.pruned_not_better);
+          else ++(t.mffc - t.num_new < min_gain_ ? st_.rejected_gain : st_.pruned_not_better);
           continue;
         }
         consider(t, out, req, static_cast<std::uint8_t>(slot),
@@ -305,7 +305,7 @@ class Evaluator {
   void consider(const Trial& t, Lit out, std::int64_t req, std::uint8_t slot,
                 std::uint16_t sub, const Cut& cut) {
     const std::int32_t gain = t.mffc - t.num_new;
-    if (gain <= 0) {
+    if (gain < min_gain_) {
       ++st_.rejected_gain;
       return;
     }
@@ -366,6 +366,7 @@ class Evaluator {
   const Analysis& a_;
   const CutSet& cuts_;
   std::uint32_t max_depth_;
+  std::int32_t min_gain_;
   EvalStats st_;
   std::uint32_t n_;
 
@@ -398,7 +399,7 @@ void add_stats(EvalStats& total, const EvalStats& part) {
 
 void evaluate_impl(const Aig& g, const Analysis& a, const CutSet& cuts,
                    std::uint32_t max_depth, std::vector<Candidate>& out,
-                   EvalStats& st, CpuExecutor* cpu) {
+                   EvalStats& st, CpuExecutor* cpu, bool zero_gain) {
   out.clear();
   st = {};
   const NodeId end = g.num_nodes();
@@ -409,7 +410,7 @@ void evaluate_impl(const Aig& g, const Analysis& a, const CutSet& cuts,
   hash.build(g);
   const auto team = cpu ? std::min(cpu->threads(), 1 + (roots - 1) / kRootsPerWorker) : 1u;
   if (team == 1) {
-    st = Evaluator(g, a, cuts, max_depth, hash).run(g.first_and(), end, out);
+    st = Evaluator(g, a, cuts, max_depth, hash, zero_gain ? 0 : 1).run(g.first_and(), end, out);
     return;
   }
 
@@ -426,7 +427,7 @@ void evaluate_impl(const Aig& g, const Analysis& a, const CutSet& cuts,
     const NodeId last = first + width + (worker < extra);
     auto& chunk = chunks[worker];
     try {
-      chunk.stats = Evaluator(g, a, cuts, max_depth, hash).run(first, last, chunk.candidates);
+      chunk.stats = Evaluator(g, a, cuts, max_depth, hash, zero_gain ? 0 : 1).run(first, last, chunk.candidates);
     } catch (...) {
       chunk.error = std::current_exception();
     }
@@ -446,14 +447,14 @@ void evaluate_impl(const Aig& g, const Analysis& a, const CutSet& cuts,
 
 void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
               std::uint32_t max_depth, std::vector<Candidate>& out,
-              EvalStats& st) {
-  evaluate_impl(g, a, cuts, max_depth, out, st, nullptr);
+              EvalStats& st, bool zero_gain) {
+  evaluate_impl(g, a, cuts, max_depth, out, st, nullptr, zero_gain);
 }
 
 void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
               std::uint32_t max_depth, std::vector<Candidate>& out,
-              EvalStats& st, CpuExecutor& cpu) {
-  evaluate_impl(g, a, cuts, max_depth, out, st, &cpu);
+              EvalStats& st, CpuExecutor& cpu, bool zero_gain) {
+  evaluate_impl(g, a, cuts, max_depth, out, st, &cpu, zero_gain);
 }
 
 }  // namespace aig

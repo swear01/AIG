@@ -17,7 +17,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | 指令 | 參數 | 用途 |
 | --- | --- | --- |
 | `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫或檔案無法解析時回報錯誤，原圖與佇列保留。 |
-| `rewrite` | `[--max-depth N] [--rounds N]` | 第一階段。用 4 輸入 cut 與 ABC 的 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
+| `rewrite` | `[--max-depth N] [--rounds N] [-z]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 ABC 的 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |

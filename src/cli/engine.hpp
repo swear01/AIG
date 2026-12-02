@@ -21,6 +21,7 @@ using Result = std::expected<T, std::string>;
 struct RewriteOptions {
   std::optional<std::uint32_t> max_depth;  // unset: max(depth at last read, current depth)
   std::uint32_t rounds = 1;  // rounds in one command; 0 = until a round removes no AND
+  bool zero_gain = false;    // -z: also accept replacements that remove no AND (gain 0)
 };
 
 struct RewritePairOptions {
@@ -57,7 +58,7 @@ class GraphEngine final : public Engine {
  public:
   // One rewrite round over a snapshot with the resolved depth bound D. The
   // result must be a topological Aig; the engine checks it before adopting it.
-  using RewriteFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth)>;
+  using RewriteFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth, bool zero_gain)>;
 
   GraphEngine() = default;
   explicit GraphEngine(RewriteFn rewrite_fn) : rewrite_fn_(std::move(rewrite_fn)) {}

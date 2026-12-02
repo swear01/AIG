@@ -35,7 +35,7 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
   std::optional<Aig> work;
   for (std::uint32_t round = 0; options.rounds == 0 || round < options.rounds; ++round) {
     const Aig& in = work ? *work : *graph_;
-    auto next = rewrite_fn_(in, bound);
+    auto next = rewrite_fn_(in, bound, options.zero_gain);
     if (!next) return std::unexpected(next.error());
     if (auto ok = check_topological(*next); !ok) return std::unexpected(ok.error().message);
     // A later round never replaces a better graph with a larger one.

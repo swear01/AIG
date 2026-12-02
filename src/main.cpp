@@ -22,8 +22,8 @@ int main(int argc, char** argv) {
 
   aig::RewriteEngine rewriter(threads);
   aig::cli::GraphEngine engine(
-      [&rewriter](const aig::Aig& g, std::uint32_t max_depth) -> aig::cli::Result<aig::Aig> {
-        auto r = rewriter.round(g, max_depth);
+      [&rewriter](const aig::Aig& g, std::uint32_t max_depth, bool zero_gain) -> aig::cli::Result<aig::Aig> {
+        auto r = rewriter.round(g, max_depth, nullptr, zero_gain);
         if (!r) return std::unexpected(r.error().message);
         return std::move(*r);
       });
