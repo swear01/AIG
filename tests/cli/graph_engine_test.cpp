@@ -197,6 +197,22 @@ int main() {
            "write after read uses new graph");
     EXPECT(resident.rewrite({}).has_value() && uploads == 2 && device && device->num_ands() == 1,
            "rewrite uses second input");
+
+    GraphEngine stats_only(GraphEngine::ResidentBackend{
+        .rewrite = [](const Aig* in, std::uint32_t, std::uint32_t, bool)
+            -> cli::Result<GraphEngine::RewriteSummary> {
+          return GraphEngine::RewriteSummary{in->num_ands(), depth(*in)};
+        },
+        .download = {},
+        .reset = {},
+    });
+    EXPECT(stats_only.read(kDir / "shared_dup.aag").has_value(), "read stats-only input");
+    EXPECT(stats_only.rewrite({}).has_value(), "rewrite without optional callbacks");
+    auto unavailable = stats_only.write(resident_output);
+    EXPECT(!unavailable && unavailable.error() == "resident download is not available",
+           "missing download reports an error");
+    EXPECT(stats_only.read(kDir / "and2.aig").has_value(), "read without a reset callback");
+    EXPECT(stats_only.stats() && stats_only.stats()->ands == 1, "read replaces resident stats");
   }
 
   if (failures == 0) std::println("graph engine ok");

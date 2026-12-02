@@ -14,7 +14,7 @@ Result<> GraphEngine::read(const std::filesystem::path& input) {
   auto g = read_aiger_file(input);
   if (!g) return std::unexpected(g.error().message);
   read_depth_ = depth(*g);
-  if (resident_stats_) resident_.reset();
+  if (resident_stats_ && resident_.reset) resident_.reset();
   resident_stats_.reset();
   graph_ = std::move(*g);
   return {};
@@ -90,6 +90,7 @@ Result<> GraphEngine::write(const std::filesystem::path& output) {
     return {};
   };
   if (resident_stats_) {
+    if (!resident_.download) return std::unexpected(std::string("resident download is not available"));
     auto snapshot = resident_.download();
     if (!snapshot) return std::unexpected(snapshot.error());
     return save(*snapshot);
