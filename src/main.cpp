@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
   auto* file_option = app.add_option("-f,--file", script, "Run commands from a script (batch mode)");
   CLI11_PARSE(app, argc, argv);
 
-  aig::cli::StubEngine engine;
+  aig::cli::GraphEngine engine;
   if (file_option->count() > 0) {
     std::ifstream file(script);
     if (!file) {
