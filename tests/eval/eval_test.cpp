@@ -327,13 +327,9 @@ void hash_id_rule() {
     if (run.out.size() != 1) continue;
     const Candidate& c = run.out[0];
     CHECK(rep_truth(g, c, cs.of(root)[0]) == 0x8080);
-    if (before) {  // reuse w = b&c: a & w costs 1 new node, MFFC is 3
-      CHECK(c.gain == 2);
-      CHECK(std::binary_search(c.prot.begin(), c.prot.end(), w));
-    } else {  // w has a larger ID than the root: treated as a miss, 2 new
-      CHECK(c.gain == 1);
-      CHECK(!std::binary_search(c.prot.begin(), c.prot.end(), w));
-    }
+    // reuse w = b&c whatever its ID: a & w costs 1 new node, MFFC is 3
+    CHECK(c.gain == 2);
+    CHECK(std::binary_search(c.prot.begin(), c.prot.end(), w));
   }
 }
 
@@ -432,7 +428,7 @@ void check_candidates(const Aig& g, const CutSet& cs, const Run& run, std::uint3
     CHECK(std::is_sorted(c.own.begin(), c.own.end()) && c.own.back() == c.root);
     CHECK(std::is_sorted(c.prot.begin(), c.prot.end()));
     for (NodeId p : c.prot) {
-      CHECK(p < c.root);
+      CHECK(p != c.root);
       CHECK(!std::binary_search(c.own.begin(), c.own.end(), p));
     }
     CHECK(static_cast<std::int64_t>(c.new_level) <=

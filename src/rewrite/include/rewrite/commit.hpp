@@ -18,6 +18,7 @@ struct CommitStats {
   std::uint32_t committed = 0;       // winners in the final graph
   bool depth_fallback = false;       // second commit with non-deepening winners
   std::int64_t gain_sum = 0;         // sum of gains of the committed winners
+  std::uint32_t dropped = 0;         // winners dropped by the canonicalizer (dependency cycle)
   std::uint64_t canon_ns = 0;        // time inside Canonicalizer::run
   std::uint64_t total_ns = 0;        // whole commit()
 };

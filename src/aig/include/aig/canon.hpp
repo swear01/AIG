@@ -1,14 +1,17 @@
 // Canonical order (docs/architecture.md, "規範順序").
 //
 // Mirrors ABC `Gia_ManRehash(p, 0)` followed by `Gia_ManCleanup`: nodes are
-// scanned once in key order, each AND gets its fanins remapped (smaller
-// literal first), is simplified for x&0, x&1, x&x, x&!x and then looked up
-// in a structural hash where the earlier key wins. Nodes reachable from the
-// POs then receive consecutive IDs in key order.
+// built once in a dependency order, each AND gets its fanins remapped
+// (smaller literal first), is simplified for x&0, x&1, x&x, x&!x and then
+// looked up in a structural hash where the earlier node wins. Nodes
+// reachable from the POs then receive consecutive IDs in build order.
 //
-// Keys: an old node's key is its ID. Each replacement's new AND is inserted
-// right before the earliest root whose new output cone uses it, in the order
-// of the replacement list and then of the local AND list.
+// Build order: old nodes in ID order; a replaced root builds its new AND
+// nodes just before itself. A replacement may reuse any old node outside the
+// root's own cone, whatever its ID: if that node is above the root it (and
+// what it needs) is built on demand first. If replacements depend on each
+// other in a cycle, one replaced root on the cycle is dropped (kept as it
+// was) and dropped() counts them.
 #pragma once
 
 #include <array>
@@ -50,10 +53,11 @@ class RepRef {
 
 // One accepted candidate ("替換描述"): roots[i] is re-expressed as outputs[i]
 // over a topologically ordered list of local two-input ANDs. Local ANDs may
-// only reference earlier local ANDs. Every old node in the output cone of a
-// root (leaves and reused nodes, including a root that outputs an old node
-// directly) must have an ID smaller than that root. A reused old node that is
-// itself the root of another replacement follows that root's new output.
+// only reference earlier local ANDs. Old nodes (leaves and reused nodes) may
+// have any ID but must not be a root of the same replacement; they must not
+// depend on the root through nodes the replacement keeps (a reused node
+// outside the root's MFFC never does). A reused old node that is itself the
+// root of another replacement follows that root's new output.
 struct Replacement {
   std::vector<NodeId> roots;
   std::vector<std::array<RepRef, 2>> ands;
@@ -72,11 +76,16 @@ class Canonicalizer {
   // input graph, or kLitInvalid when the node did not survive cleanup.
   std::span<const Lit> old_to_new() const { return old_to_new_; }
 
+  // Replacements dropped by the last run because they closed a dependency
+  // cycle with other replacements (their roots keep the old structure).
+  std::uint32_t dropped() const { return dropped_; }
+
  private:
   Result<void> validate(const Aig& g, std::span<const Replacement> reps);
   Lit hash_and(Lit a, Lit b);
   void hash_reset(std::size_t expected);
   Lit resolve(RepRef ref, std::span<const Lit> local) const;
+  void build_deps(const Aig& g, std::span<const Replacement> reps, NodeId start);
 
   // Temporary graph in key order; IDs are compacted at the end.
   std::vector<Lit> tmp0_, tmp1_;
@@ -84,9 +93,16 @@ class Canonicalizer {
   std::vector<Lit> old_to_new_;         // old node -> final literal
   std::vector<std::uint32_t> root_of_;  // old node -> replacement index or ~0
   std::vector<std::uint32_t> root_out_; // old node -> output index in its rep
-  std::vector<NodeId> local_key_;       // flattened (rep, local) -> first root
-  std::vector<std::uint32_t> local_base_;  // rep -> offset in local_key_
-  std::vector<std::array<std::uint32_t, 3>> emit_;  // (root, rep, local)
+  std::vector<std::uint32_t> local_base_;  // rep -> offset in local_lit_
+  std::vector<char> rep_fast_;          // single root, reads only old nodes below it
+  struct Frame {
+    std::uint32_t id;   // old node ID, or local index when is_local
+    std::uint32_t rep;  // replacement of a local AND
+    bool is_local;
+    bool expanded;      // dependencies pushed; on the current DFS path
+  };
+  std::vector<Frame> frames_;
+  std::uint32_t dropped_ = 0;
   std::vector<Lit> local_lit_;          // flattened (rep, local) -> tmp lit
   std::vector<std::uint64_t> table_keys_;
   std::vector<Lit> table_vals_;

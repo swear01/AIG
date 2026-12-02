@@ -37,9 +37,11 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
     const auto t = Clock::now();
     auto r = canon.run(g, reps);
     local.canon_ns += ns_since(t);
+    local.dropped = canon.dropped();
     if (!r) return r;
 #ifndef NDEBUG
-    if (static_cast<std::int64_t>(g.num_ands()) - static_cast<std::int64_t>(r->num_ands()) < gain) {
+    if (canon.dropped() == 0 &&
+        static_cast<std::int64_t>(g.num_ands()) - static_cast<std::int64_t>(r->num_ands()) < gain) {
       return std::unexpected(invalid("commit removed fewer ANDs than the summed gain"));
     }
 #endif

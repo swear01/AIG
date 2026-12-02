@@ -199,6 +199,41 @@ void replacements() {
     CHECK(out.num_ands() == 0);
     CHECK((out.pos == std::vector<Lit>{5, 1, 0}));
   }
+  // Reuse of a node above the root, and a cross-replacement cycle: A is
+  // replaced by X (which reads B), B by Y (which reads A). All of A, B, X, Y
+  // are a&b&c. One replacement must be dropped; the result stays equivalent.
+  {
+    Aig g = Aig::with_inputs(3);
+    const Lit a = g.pi_lit(0), b = g.pi_lit(1), c = g.pi_lit(2);
+    const Lit n5 = g.add_and(a, b);
+    const Lit ra = g.add_and(n5, c);   // 6
+    const Lit n7 = g.add_and(b, c);
+    const Lit rb = g.add_and(a, n7);   // 8
+    const Lit x = g.add_and(rb, a);    // 9, reads B
+    const Lit y = g.add_and(ra, b);    // 10, reads A
+    g.add_po(x);
+    g.add_po(y);
+    g.add_po(ra);
+    g.add_po(rb);
+    const Replacement rep_a{{lit_id(ra)}, {}, {old(x)}};
+    const Replacement rep_b{{lit_id(rb)}, {}, {old(y)}};
+    Canonicalizer canon;
+    {  // only A -> X: acyclic forward reuse
+      const Aig out = must(canon.run(g, std::vector<Replacement>{rep_a}));
+      CHECK(canon.dropped() == 0);
+      CHECK_OK(check_canonical(out));
+      CHECK(truth_tables(out) == truth_tables(g));
+      CHECK(must(canonicalize(out)) == out);
+    }
+    for (const auto& reps : {std::vector<Replacement>{rep_a, rep_b},
+                             std::vector<Replacement>{rep_b, rep_a}}) {
+      const Aig out = must(canon.run(g, reps));
+      CHECK(canon.dropped() == 1);
+      CHECK_OK(check_canonical(out));
+      CHECK(truth_tables(out) == truth_tables(g));
+      CHECK(must(canonicalize(out)) == out);
+    }
+  }
   // Malformed descriptions.
   {
     Aig g = Aig::with_inputs(2);
@@ -215,7 +250,14 @@ void replacements() {
     CHECK(bad({{{r4}, {}, {}}}));                                // outputs missing
     CHECK(bad({{{}, {}, {}}}));                                  // no roots
     CHECK(bad({{{r4}, {}, {old(2)}}, {{r4}, {}, {old(4)}}}));    // replaced twice
-    CHECK(bad({{{r3}, {}, {old(n4)}}}));                         // old ID >= root
+    // Reusing a node above the root is fine; here it depends on the root, so
+    // the replacement is dropped as a cycle and the graph is just canonicalized.
+    {
+      Canonicalizer c;
+      auto r = c.run(g, std::vector<Replacement>{{{r3}, {}, {old(n4)}}});
+      CHECK(r.has_value()); if (r) { CHECK(*r == must(canonicalize(g))); }
+      CHECK(c.dropped() == 1);
+    }
     CHECK(bad({{{r3}, {}, {old(n3)}}}));                         // root outputs itself
     CHECK(bad({{{r3}, {{old(2), old(n3)}}, {loc(0)}}}));         // via local
     CHECK(bad({{{r4}, {{loc(0), old(2)}}, {loc(0)}}}));          // self reference
