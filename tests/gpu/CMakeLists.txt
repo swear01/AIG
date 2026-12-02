@@ -1,0 +1,3 @@
+aig_add_test(test_gpu_analysis test_gpu_analysis.cpp)
+target_include_directories(test_gpu_analysis PRIVATE ../aig)
+target_link_libraries(test_gpu_analysis PRIVATE aig_gpu)

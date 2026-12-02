@@ -27,6 +27,10 @@ foreach(_aig_dir IN ITEMS
   endif()
 endforeach()
 
+if(AIG_ENABLE_CUDA)
+  add_subdirectory(src/gpu)
+endif()
+
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp AND TARGET aig_cli)
   add_executable(aig src/main.cpp)
   target_link_libraries(aig PRIVATE aig_cli aig_rewrite aig_warnings)
@@ -38,4 +42,7 @@ if(BUILD_TESTING)
       add_subdirectory(${_aig_dir})
     endif()
   endforeach()
+  if(AIG_ENABLE_CUDA)
+    add_subdirectory(tests/gpu)
+  endif()
 endif()

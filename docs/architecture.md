@@ -159,6 +159,8 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 - **CPU-only 建置**固定採用 **GCC 16.2** 和 C++23。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/)
 - **CUDA 建置**採用 GCC 16.2 + CUDA Toolkit 13.5。athena 上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在 CPU 和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 
+`-DAIG_ENABLE_CUDA=ON` 建置 `aig_gpu` 與裝置回讀測試。上傳時主機依拓撲層安排 AND，裝置計算 fanout、正反向層數及 cut。連續窄層共用一個 block，層間用 block barrier；寬層分開 launch。圖、分析與 cut 留在裝置上供後續 kernel 使用，cut 測試回讀後逐一檢查葉子、真值表、支配過濾及容量。
+
 效能比較先驗 CEC 等價、深度上限及規範化冪等，再對照 AND 數與深度。分開量 kernel 的裝置執行時間和包含 host 工作的端到端時間，並記錄 GCC、CUDA Toolkit、driver、GPU 架構、CPU 執行緒上限與程序可用的 CPU 數。各輪也記錄候選數及成功提交數，用來調整融合排程與資料搬運。
 
 ## 實作順序與效能門檻
