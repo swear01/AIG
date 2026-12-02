@@ -234,6 +234,30 @@ void replacements() {
       CHECK(must(canonicalize(out)) == out);
     }
   }
+  // Same cycle with a two-root replacement (B and its duplicate B2 both
+  // become Y, with a shared local AND that nobody needs).
+  {
+    Aig g = Aig::with_inputs(3);
+    const Lit a = g.pi_lit(0), b = g.pi_lit(1), c = g.pi_lit(2);
+    const Lit n5 = g.add_and(a, b);
+    const Lit ra = g.add_and(n5, c);
+    const Lit n7 = g.add_and(b, c);
+    const Lit rb = g.add_and(a, n7);
+    const Lit rb2 = g.add_and(n7, a);
+    const Lit x = g.add_and(rb2, a);   // reads B2
+    const Lit y = g.add_and(ra, b);    // reads A
+    for (Lit l : {x, y, ra, rb, rb2}) g.add_po(l);
+    const Replacement rep_a{{lit_id(ra)}, {}, {old(x)}};
+    const Replacement rep_b{{lit_id(rb), lit_id(rb2)}, {{old(b), old(c)}}, {old(y), old(y)}};
+    Canonicalizer canon;
+    for (const auto& reps : {std::vector<Replacement>{rep_a, rep_b},
+                             std::vector<Replacement>{rep_b, rep_a}}) {
+      const Aig out = must(canon.run(g, reps));
+      CHECK(canon.dropped() >= 1);
+      CHECK_OK(check_canonical(out));
+      CHECK(truth_tables(out) == truth_tables(g));
+    }
+  }
   // Malformed descriptions.
   {
     Aig g = Aig::with_inputs(2);
