@@ -72,8 +72,9 @@ std::vector<std::uint32_t> budget_winners(const Aig& g, std::span<const Candidat
   for (NodeId id = n; id-- > g.first_and();) {
     const auto limit = required[id];
     // A dependency cycle can restore the original edges of a winner.
-    constrain(required[lit_id(g.fanin0[id])], limit - 1);
-    constrain(required[lit_id(g.fanin1[id])], limit - 1);
+    const auto fanin_limit = limit == 0 ? 0 : limit - 1;
+    constrain(required[lit_id(g.fanin0[id])], fanin_limit);
+    constrain(required[lit_id(g.fanin1[id])], fanin_limit);
     if (win_of[id] == unset) continue;
     const auto& rep = cands[win_of[id]].rep;
     loc.resize(rep.ands.size());
@@ -97,8 +98,9 @@ std::vector<std::uint32_t> budget_winners(const Aig& g, std::span<const Candidat
     require(rep.outputs[0], limit);
     for (std::size_t k = loc.size(); k-- > 0;) {
       if (loc[k] == unset) continue;
-      require(rep.ands[k][0], loc[k] - 1);
-      require(rep.ands[k][1], loc[k] - 1);
+      const auto cap = loc[k] == 0 ? 0 : loc[k] - 1;
+      require(rep.ands[k][0], cap);
+      require(rep.ands[k][1], cap);
     }
   }
 

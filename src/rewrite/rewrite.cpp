@@ -33,7 +33,9 @@ Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteS
   evaluate(g, analysis_, cuts_, max_depth, cands_, local.eval, cpu_, zero_gain);
   local.eval_ns = lap(t);
   local.candidates = static_cast<std::uint32_t>(cands_.size());
-  selector_.rounds(cands_, g.num_nodes(), chosen_, {}, &local.select, &cpu_);
+  // Leave more room for other rewrites when zero-gain changes compete.
+  selector_.rounds(cands_, g.num_nodes(), chosen_, {.prefer_smaller_footprint = zero_gain},
+                   &local.select, &cpu_);
   local.select_ns = lap(t);
   auto result = commit(canon_, g, cands_, chosen_, analysis_.level, max_depth, &local.commit,
                        analysis_.rev_level);
