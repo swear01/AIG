@@ -19,6 +19,9 @@
 namespace aig {
 
 inline constexpr std::uint32_t kMaxCutsPerNode = 8;
+// SlotSet::used is a 64-bit slot mask and per-node counts are uint8_t.
+static_assert(kMaxCutsPerNode >= 3 && kMaxCutsPerNode <= 64,
+              "SlotSet::used holds one bit per slot (64 max)");
 inline constexpr std::uint32_t kMaxCutLeaves = 4;
 
 struct Analysis {

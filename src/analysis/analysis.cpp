@@ -119,7 +119,7 @@ std::uint16_t cut_value(const Cut& c, const std::vector<std::uint32_t>& fanout) 
 // The 8 slots of one node while it is being built.
 struct SlotSet {
   std::array<WorkCut, kMaxCutsPerNode> s;
-  std::uint32_t used = 0;  // bit mask
+  std::uint64_t used = 0;  // slot bit mask; one bit per slot, so <= 64 slots
 
   // CULS-fast FindCut: first free slot, else evict the lowest value among
   // cuts with > 2 leaves, then == 2, then < 2 (first slot wins ties).
@@ -135,7 +135,7 @@ struct SlotSet {
           ans = static_cast<int>(i);
       }
       if (ans >= 0) {
-        used &= ~(1u << ans);
+        used &= ~(std::uint64_t{1} << ans);
         return ans;
       }
     }
@@ -155,11 +155,11 @@ struct SlotSet {
       const WorkCut& o = s[i];
       if (o.cut.size > me.cut.size) {
         if ((o.sign & me.sign) != me.sign) continue;
-        if (is_subset(me.cut, o.cut)) used &= ~(1u << i);
+        if (is_subset(me.cut, o.cut)) used &= ~(std::uint64_t{1} << i);
       } else {
         if ((o.sign & me.sign) != o.sign) continue;
         if (is_subset(o.cut, me.cut)) {
-          used &= ~(1u << id);
+          used &= ~(std::uint64_t{1} << id);
           return true;
         }
       }
@@ -225,7 +225,7 @@ void build_node(const Aig& g, const Analysis& a, NodeId id, Cut* cuts,
       WorkCut& w = set.s[slot];
       w.cut = m;
       w.sign = sign_of(m);
-      set.used |= 1u << slot;
+      set.used |= std::uint64_t{1} << slot;
       if (set.filter(slot)) continue;
 
       unsigned ph0 = 0, ph1 = 0;
