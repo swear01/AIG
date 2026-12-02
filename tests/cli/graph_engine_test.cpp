@@ -1,12 +1,15 @@
 // GraphEngine: read/stats/write/run, --max-depth resolution, error paths,
 // and a CEC round trip of the written file against the input.
+#include <cstdio>
 #include <filesystem>
 #include <print>
 #include <string>
 #include <vector>
 
 #include "aig/aiger.hpp"
+#ifdef AIG_GRAPH_ENGINE_CEC
 #include "cec.hpp"
+#endif
 #include "engine.hpp"
 
 namespace {
@@ -108,7 +111,12 @@ int main() {
 
   // read -> write -> CEC against the original, for each fixture with a binary.
   {
-    const auto out_dir = std::filesystem::current_path() / "graph_engine_out";
+    const auto out_dir = std::filesystem::current_path() /
+#ifdef AIG_GRAPH_ENGINE_CEC
+        "graph_engine_cec_out";
+#else
+        "graph_engine_out";
+#endif
     std::filesystem::create_directories(out_dir);
     for (const char* name : {"and2", "const_neg", "shared_dup", "nontopo", "redundant"}) {
       GraphEngine e;
@@ -116,8 +124,10 @@ int main() {
       const auto out = out_dir / (std::string(name) + ".aig");
       EXPECT(e.read(in).has_value(), name);
       EXPECT(e.write(out).has_value(), name);
+#ifdef AIG_GRAPH_ENGINE_CEC
       auto cec = cec::check_equivalence(in, out);
       EXPECT(cec.passed(), std::string(name) + ": " + cec.detail);
+#endif
     }
     GraphEngine e;
     EXPECT(e.read(kDir / "and2.aig").has_value(), "read and2");
