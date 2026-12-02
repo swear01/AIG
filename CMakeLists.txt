@@ -18,6 +18,7 @@ foreach(_aig_dir IN ITEMS
     src/aig
     tools/gen_rwr_lib
     src/rwr
+    src/analysis
     src/cli)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_aig_dir}/CMakeLists.txt)
     add_subdirectory(${_aig_dir})
@@ -30,7 +31,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp AND TARGET aig_cli)
 endif()
 
 if(BUILD_TESTING)
-  foreach(_aig_dir IN ITEMS tests tests/aig tests/rwr tests/cec)
+  foreach(_aig_dir IN ITEMS tests tests/aig tests/rwr tests/cec tests/analysis)
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_aig_dir}/CMakeLists.txt)
       add_subdirectory(${_aig_dir})
     endif()
