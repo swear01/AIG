@@ -123,6 +123,27 @@ void small_graph_fallback() {
   CHECK(stats.device_bytes == 0 && stats.upload_ns == 0);
 }
 
+void short_snapshot_levels() {
+  Aig graph = Aig::with_inputs(2);
+  const Lit a = graph.pi_lit(0), b = graph.pi_lit(1);
+  const Lit root = graph.add_and(a, b);
+  graph.add_po(root);
+  Candidate candidate;
+  candidate.root = lit_id(root);
+  candidate.rep.roots = {candidate.root};
+  candidate.rep.ands = {{{RepRef::old_lit(a), RepRef::old_lit(b)}}};
+  candidate.rep.outputs = {RepRef::local(0)};
+  const std::vector<std::uint32_t> reverse(graph.num_nodes(), 1);
+  const std::uint32_t winner = 0;
+  Canonicalizer canon;
+  CommitStats stats;
+  auto result = commit(canon, graph, std::span{&candidate, 1}, std::span{&winner, 1},
+                       {}, 0, &stats, {}, [&] { return SnapshotLevels{{}, reverse}; });
+  CHECK_ERR(result, ErrorCode::kInvalidGraph);
+  CHECK(!result && result.error().message == "snapshot levels are shorter than the graph");
+  CHECK(stats.total_ns > 0);
+}
+
 void overlapping_owners(gpu::RewriteEngine& engine) {
   Aig graph = Aig::with_inputs(2);
   const Lit a = graph.pi_lit(0), b = graph.pi_lit(1);
@@ -173,6 +194,7 @@ void zero_gain(gpu::RewriteEngine& engine) {
 int main() {
   gpu::RewriteEngine engine(1, 0);
   small_graph_fallback();
+  short_snapshot_levels();
   small_cuts(engine);
   overlapping_owners(engine);
   reuse_later_node(engine);

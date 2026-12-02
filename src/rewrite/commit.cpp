@@ -27,6 +27,11 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
                    const ReadSnapshotLevels& read_levels) {
   const auto t0 = Clock::now();
   CommitStats local;
+  const auto finish = [&](Result<Aig> result) {
+    local.total_ns = ns_since(t0);
+    if (stats) *stats = local;
+    return result;
+  };
 
   std::vector<std::reference_wrapper<const Replacement>> reps;
   auto run = [&](std::span<const std::uint32_t> ids) -> Result<Aig> {
@@ -73,7 +78,10 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
   bool too_deep = result && depth(*result) > max_depth;
   if (too_deep && read_levels) {
     auto levels = read_levels();
-    if (!levels) return std::unexpected(levels.error());
+    if (!levels) return finish(std::unexpected(levels.error()));
+    if (levels->forward.size() < g.num_nodes() || levels->reverse.size() < g.num_nodes()) {
+      return finish(std::unexpected(invalid("snapshot levels are shorter than the graph")));
+    }
     old_levels = levels->forward;
     rev_levels = levels->reverse;
   }
@@ -120,9 +128,7 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
       result = std::unexpected(invalid("depth exceeds the bound after the non-deepening commit"));
     }
   }
-  local.total_ns = ns_since(t0);
-  if (stats) *stats = local;
-  return result;
+  return finish(std::move(result));
 }
 
 }  // namespace aig

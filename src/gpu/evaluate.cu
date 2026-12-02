@@ -492,7 +492,8 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     const std::size_t nodes = g.node_count;
-    const auto rank_words = 3 * nodes * (sizeof(Rank) / sizeof(std::uint32_t));
+    const auto rank_bytes = 3 * nodes * sizeof(Rank);
+    const auto rank_words = rank_bytes / sizeof(std::uint32_t);
     if (auto status = claims_.reserve(rank_words + nodes + size); !status) return status;
     auto* ranks = reinterpret_cast<Rank*>(claims_.data());
     auto* taken = claims_.data() + rank_words;
@@ -513,7 +514,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     constexpr unsigned kWaves = 3;
     for (unsigned wave = 0; wave < kWaves; ++wave) {
       if (auto status = detail::check(cudaMemsetAsync(ranks, 0xff,
-              rank_words * sizeof(*taken), stream), "reset GPU claims"); !status) return status;
+              rank_bytes, stream), "reset GPU claims"); !status) return status;
       claim<<<blocks(size), kBlockSize, 0, stream>>>(result, size, claims);
       if (auto status = detail::check(cudaGetLastError(), "claim"); !status) return status;
       select_winners<<<blocks(size), kBlockSize, 0, stream>>>(result, size, claims, selected, records);

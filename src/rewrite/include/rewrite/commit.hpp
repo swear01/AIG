@@ -29,7 +29,8 @@ struct SnapshotLevels {
   std::span<const std::uint32_t> reverse;
 };
 
-// A device backend can defer readback until commit needs a depth retry.
+// Called only when commit needs a depth retry. Each span must have at least
+// g.num_nodes() entries and remain valid until commit returns.
 using ReadSnapshotLevels = std::function<Result<SnapshotLevels>()>;
 
 // `winners` are indices into `cands`, ascending. `old_levels` are the
