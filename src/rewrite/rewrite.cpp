@@ -22,6 +22,8 @@ Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteS
   analyze(g, analysis_);
   local.analyze_ns = lap(t);
   if (max_depth < analysis_.depth) {
+    local.total_ns = local.analyze_ns;
+    if (stats) *stats = local;
     return std::unexpected(Error{ErrorCode::kInvalidGraph,
                                  "max depth is below the current depth"});
   }

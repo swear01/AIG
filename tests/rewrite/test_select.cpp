@@ -56,7 +56,7 @@ void both(const std::vector<Candidate>& c, std::uint32_t n, const Vec& want, con
   const Vec r = rounds(c, n);
   EXPECT(g == want, what);
   EXPECT(r == g, what);
-  EXPECT(rounds(c, n, nullptr, {.min_alive = 0, .min_winners = 1000}) == g, what);  // pure tail
+  EXPECT(rounds(c, n, nullptr, {.min_alive = 1000000, .min_winners = 1000}) == g, what);  // pure tail
 }
 
 }  // namespace
@@ -111,7 +111,7 @@ int main() {
       const std::uint32_t k = 1 + rng() % 60;
       std::vector<Candidate> c;
       for (std::uint32_t i = 0; i < k; ++i) {
-        const NodeId root = 4 + (i * (nodes - 4)) / k + 0;
+        const NodeId root = 4 + (i * (nodes - 4)) / k;
         if (!c.empty() && c.back().root >= root) continue;  // roots ascending, unique
         std::vector<NodeId> own{root}, prot;
         for (std::uint32_t j = rng() % 4; j > 0; --j) own.push_back(4 + rng() % (nodes - 4));

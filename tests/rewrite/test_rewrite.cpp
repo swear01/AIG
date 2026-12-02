@@ -22,6 +22,7 @@ int main() {
     CHECK_OK(g);
     if (!g) continue;
     const std::uint32_t d0 = depth(*g);
+    if (d0 >= 1) CHECK_ERR(engine.round(*g, d0 - 1), ErrorCode::kInvalidGraph);
     for (std::uint32_t slack : {0u, 2u}) {
       RewriteStats st;
       auto r = engine.round(*g, d0 + slack, &st);
