@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <limits>
 
 #include <cub/device/device_scan.cuh>
@@ -25,7 +26,7 @@ struct State {
   std::uint32_t next_tile[kBuildPasses];
   std::uint32_t depth_tile, live_tile;
   std::uint32_t parked[kBuildPasses];
-  std::uint32_t edge_tail, ready_read, ready_write, active;
+  std::uint32_t edge_tail, ready_read, ready_write, active, changed, forward;
 };
 
 struct Ready {
@@ -59,11 +60,11 @@ struct Build {
   std::uint32_t bound;
 };
 
-__global__ void initialize(Build b) {
+__global__ void initialize(Build b, bool parallel) {
   const auto i = thread_index();
   if (i == 0) {
     *b.state = {};
-    b.state->allocated = b.graph.first_and;
+    b.state->allocated = parallel ? b.graph.node_count : b.graph.first_and;
     b.state->result.candidates = *b.selected.candidate_count;
     b.state->result.winners = *b.selected.count;
     b.state->result.nodes = b.graph.node_count;
@@ -248,7 +249,8 @@ struct Rebuild {
   __device__ const ReplacementRecord* chosen(NodeId root) const {
     const auto* rep = replacement(b, root);
     if (!rep || Atomic(b.parked_at[root]).load(cuda::memory_order_relaxed) == kWaiting) return nullptr;
-    if (retry == DepthRetry::budget && b.dense[root] == kBudgetRejected) return nullptr;
+    if ((retry == DepthRetry::budget || retry == DepthRetry::prune) &&
+        b.dense[root] == kBudgetRejected) return nullptr;
     if (retry == DepthRetry::non_deepening && rep->match.level > b.analysis.level[root]) return nullptr;
     return rep;
   }
@@ -607,11 +609,35 @@ __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
   }
 }
 
+Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& view,
+                     CommitResult& result) {
+  std::size_t bytes = 0;
+  if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, b.live, b.dense, b.capacity),
+                          "size GPU compaction"); !status) return status;
+  if (auto status = scan.reserve((bytes + sizeof(*b.dense) - 1) / sizeof(*b.dense)); !status)
+    return status;
+  if (auto status = check(cub::DeviceScan::ExclusiveSum(scan.data(), bytes, b.live, b.dense, b.capacity),
+                          "scan live GPU nodes"); !status) return status;
+
+  auto* first = output.data();
+  auto* second = first + b.capacity;
+  auto* pos = second + b.capacity;
+  compact<<<blocks(std::max(b.capacity, b.graph.po_count)), kBlockSize>>>(b, first, second, pos);
+  if (auto status = check(cudaGetLastError(), "GPU compact"); !status) return status;
+  if (auto status = copy_and_wait(&result, &b.state->result, sizeof(result),
+                                  cudaMemcpyDeviceToHost, nullptr); !status) return status;
+  if (result.overflow) return std::unexpected("GPU commit exceeded rebuild capacity");
+  view = {first, second, pos, result.nodes, b.graph.first_and, b.graph.po_count};
+  return {};
+}
+
+#include "deep_commit.cuh"
+
 }  // namespace
 
 Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint32_t old_depth,
                      std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
-                     WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result) {
+                     WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result, HostCommit* host) {
   if (!selected.candidate_count || !selected.count ||
       (g.node_count > g.first_and && (!selected.records || !selected.winner_by_root))) {
     return std::unexpected("GPU commit requires a device selection");
@@ -650,16 +676,43 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
           first, second, level, pending, live, dense,
           hash, hash_size - 1, capacity, max_depth};
   const auto tiles = tile_blocks(g.node_count - g.first_and);
-  if (auto status = check(cudaMemsetAsync(hash, 0, hash_size * sizeof(*hash)), "clear commit hash");
-      !status) return status;
-  // Live flags must be initialized even when the selection is empty: the scan is unconditional.
-  if (auto status = check(cudaMemsetAsync(live, 0, capacity * sizeof(*live)), "clear live flags");
-      !status) return status;
-  initialize<<<blocks(capacity), kBlockSize>>>(b);
-  if (retry == DepthRetry::budget && ands) {
+  const bool narrow = narrow_deep(g, old_depth);
+  const bool use_parallel = host && narrow;
+  if (retry == DepthRetry::prune && (!host || host->pruned.size() != g.node_count))
+    return std::unexpected("GPU pruning requires a mask for the current graph");
+  if (host) host->has_ordered = false;
+  const auto prepare = [&](bool parallel) -> Status {
+    if (auto status = check(cudaMemsetAsync(hash, 0, hash_size * sizeof(*hash)),
+                            "clear commit hash"); !status) return status;
+    // The legacy scan is unconditional, even when no winners were selected.
+    if (auto status = check(cudaMemsetAsync(live, 0, capacity * sizeof(*live)),
+                            "clear live flags"); !status) return status;
+    initialize<<<blocks(capacity), kBlockSize>>>(b, parallel);
+    if (retry == DepthRetry::prune)
+      return check(cudaMemcpy(b.dense, host->pruned.data(),
+                              host->pruned.size() * sizeof(std::uint32_t),
+                              cudaMemcpyHostToDevice), "upload depth repair");
+    if (retry != DepthRetry::budget || !ands) return {};
+    if (narrow && host && host->graph && host->timing) {
+      if (host->rejected.empty()) {
+        if (auto status = assign_host_budget(b, *host, *host->graph, *host->timing); !status)
+          return status;
+      }
+      return check(cudaMemcpy(b.dense, host->rejected.data(),
+                              host->rejected.size() * sizeof(std::uint32_t),
+                              cudaMemcpyHostToDevice), "upload depth budget");
+    }
     initialize_budget<<<blocks(ands), kBlockSize>>>(b);
     count_budget_dependencies<<<blocks(ands), kBlockSize>>>(b);
     assign_budget<<<tiles, kBlockSize>>>(b);
+    return {};
+  };
+  if (auto status = prepare(use_parallel); !status) return status;
+  if (use_parallel) {
+    const auto done = parallel_commit(b, retry, *host, scan, output, view, result);
+    if (!done) return std::unexpected(done.error());
+    if (*done) return {};
+    if (auto status = prepare(false); !status) return status;
   }
   for (unsigned pass = 0; pass < kBuildPasses; ++pass) {
     rebuild<<<tiles, kBlockSize>>>(b, retry, pass);
@@ -697,24 +750,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   } else {
     mark_live<<<tile_blocks(capacity - g.first_and), kBlockSize>>>(b);
   }
-  std::size_t bytes = 0;
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, live, dense, capacity),
-                          "size GPU compaction"); !status) return status;
-  if (auto status = scan.reserve((bytes + sizeof(*dense) - 1) / sizeof(*dense)); !status)
-    return status;
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(scan.data(), bytes, live, dense, capacity),
-                          "scan live GPU nodes"); !status) return status;
-
-  auto* out0 = output.data();
-  auto* out1 = out0 + capacity;
-  auto* pos = out1 + capacity;
-  compact<<<blocks(std::max(capacity, g.po_count)), kBlockSize>>>(b, out0, out1, pos);
-  if (auto status = check(cudaGetLastError(), "GPU commit"); !status) return status;
-  if (auto status = copy_and_wait(&result, &state->result, sizeof(result), cudaMemcpyDeviceToHost,
-                                  nullptr); !status) return status;
-  if (result.overflow) return std::unexpected("GPU commit exceeded rebuild capacity");
-  view = {out0, out1, pos, result.nodes, g.first_and, g.po_count};
-  return {};
+  return compact_graph(b, scan, output, view, result);
 }
 
 }  // namespace aig::gpu::detail

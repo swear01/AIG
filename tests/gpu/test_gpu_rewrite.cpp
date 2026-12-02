@@ -108,7 +108,7 @@ void depth_limit(gpu::RewriteEngine& engine) {
 void device_commit_policy() {
   const auto run = [](const Aig& graph, std::span<const gpu::ReplacementRecord> records,
                       unsigned bound, gpu::detail::DepthRetry mode,
-                      std::string_view expected_error = {}) {
+                      std::string_view expected_error = {}, gpu::detail::HostCommit* host = nullptr) {
     gpu::DeviceAig source;
     gpu::DeviceAnalysis analysis;
     gpu::detail::WordBuffer selected, scratch, scan, output;
@@ -136,7 +136,7 @@ void device_commit_policy() {
     gpu::AigView view;
     auto status = gpu::detail::commit_device(source.view(), analysis.view(),
         {data, data + 1, replacements, data + 2}, source.depth(), bound, mode, scratch, scan, output,
-        view, result);
+        view, result, host);
     if (!expected_error.empty()) {
       CHECK(!status && status.error() == expected_error);
       return std::pair{result, Aig{}};
@@ -214,6 +214,14 @@ void device_commit_policy() {
   const auto [deep_cycle, repaired] = run(graph, cycle, depth(graph), DepthRetry::none);
   CHECK(deep_cycle.unresolved == 0 && deep_cycle.dropped == 1 && deep_cycle.committed == 1);
   CHECK(repaired.num_ands() > 1030);
+  gpu::detail::HostCommit cycle_host;
+  cycle_host.graph = &graph;
+  const auto [parallel_cycle, parallel_repaired] =
+      run(graph, cycle, depth(graph), DepthRetry::none, {}, &cycle_host);
+  CHECK(parallel_cycle.unresolved == 0 && parallel_cycle.dropped == 1 &&
+        parallel_cycle.committed == 1);
+  CHECK(parallel_repaired.num_ands() > 1030);
+  CHECK(cycle_host.dropped.size() == 1);
 
   // Forward alias chains delay both operands of a join and share one fanin.
   graph = Aig::with_inputs(6);
@@ -248,6 +256,29 @@ void device_commit_policy() {
   const auto [resolved, reduced] = run(graph, aliases, depth(graph), DepthRetry::none);
   CHECK(resolved.unresolved == 0 && resolved.dropped == 0 && resolved.committed == aliases.size());
   CHECK(reduced.num_ands() == 1037);
+
+  // A complemented alias and a new local AND make two old users share one key.
+  // Their join can only simplify after the structural merge is visible.
+  graph = Aig::with_inputs(3);
+  const auto positive = graph.add_and(a, b), negative = graph.add_and(a, lit_not(b));
+  const auto not_a = graph.add_and(lit_not(positive), lit_not(negative));
+  const auto left = graph.add_and(not_a, c), right = graph.add_and(lit_not(a), c);
+  const auto contradiction = graph.add_and(left, lit_not(right));
+  for (const auto po : {left, lit_not(right), contradiction, not_a, left}) graph.add_po(po);
+  add_deep_tail(c);
+  const std::array<gpu::ReplacementRecord, 2> merge{{
+      {{lit_id(not_a), 3, 0, 0, 0}, lit_not(a), 0, {}},
+      {{lit_id(right), 0, 1, 0, 0}, make_lit(graph.num_nodes()), 1, {c, lit_not(a)}},
+  }};
+  gpu::detail::HostCommit host;
+  const auto [merged, normalized] = run(graph, merge, depth(graph), DepthRetry::none, {}, &host);
+  CHECK(merged.unresolved == 0 && merged.dropped == 0 && merged.committed == merge.size());
+  CHECK(!host.order.empty() && normalized.num_ands() == 1031);
+  CHECK(normalized.num_pos() == graph.num_pos() && normalized.pos[0] == lit_not(normalized.pos[1]) &&
+        normalized.pos[2] == kLitFalse && normalized.pos[3] == lit_not(a) &&
+        normalized.pos[4] == normalized.pos[0]);
+  const auto again = canonicalize(normalized);
+  CHECK(again && *again == normalized);
 
   // The later replacement consumes the slack relied on by the earlier one.
   // A compatible deepening replacement on a separate output still fits.

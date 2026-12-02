@@ -181,15 +181,20 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const int next_slot = free_slot();
     auto& next = graphs_[next_slot];
     const auto commit_start = Clock::now();
+    host_commit_.graph = &analysis_.host_graph_;
+    host_commit_.timing = &analysis_.host_analysis_;
     AigView view;
     detail::CommitResult result;
     using detail::DepthRetry;
-    for (const auto retry : {DepthRetry::none, DepthRetry::budget, DepthRetry::non_deepening}) {
+    host_commit_.pruned.clear();
+    host_commit_.rejected.clear();
+    for (const auto retry : {DepthRetry::none, DepthRetry::prune, DepthRetry::budget, DepthRetry::non_deepening}) {
+      if (retry == DepthRetry::prune && host_commit_.pruned.empty()) continue;
       stats.commit.depth_retries += retry != DepthRetry::none;
       stats.commit.depth_fallback = retry == DepthRetry::non_deepening;
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
               evaluator_.selected_view(), previous.depth, max_depth, retry, commit_scratch_,
-              scan_scratch_, next.storage_, view, result); !status) return backend_error(status);
+              scan_scratch_, next.storage_, view, result, &host_commit_); !status) return backend_error(status);
       if (result.unresolved || result.depth <= max_depth) break;
     }
 
@@ -204,6 +209,10 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     stats.commit.gain_sum = result.gain;
     if (result.winners && (!round || summary.ands <= previous.ands)) {
       next.set_resident(view, result.depth);
+      if (host_commit_.has_ordered) {
+        std::swap(analysis_.host_graph_, host_commit_.ordered);
+        analysis_.host_revision_ = next.revision_;
+      }
       current = next_slot;
     }
     if (profile) {

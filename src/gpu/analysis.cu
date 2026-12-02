@@ -300,6 +300,34 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
   const std::size_t n = graph.node_count;
   if (!n) return std::unexpected("GPU graph is unavailable");
   out.view_ = {};
+  if (detail::narrow_deep(graph, g.depth())) {
+    // Narrow critical paths move faster through a linear host sweep than through
+    // the cross-block fanout dependencies of the resident kernels.
+    auto& host = out.host_graph_;
+    if (out.host_revision_ != g.revision_) {
+      out.host_revision_ = 0;
+      host.num_pis = graph.first_and - 1;
+      host.fanin0.resize(n);
+      host.fanin1.resize(n);
+      host.pos.resize(graph.po_count);
+      const auto copy = [&](std::vector<Lit>& dst, const Lit* src) {
+        if (dst.empty()) return Status{};
+        auto status = detail::check(cudaMemcpyAsync(dst.data(), src, dst.size() * sizeof(Lit),
+                                                    cudaMemcpyDeviceToHost, stream),
+                                    "download graph for analysis");
+        if (!status) cudaStreamSynchronize(stream);
+        return status;
+      };
+      if (auto status = copy(host.fanin0, graph.fanin0); !status) return status;
+      if (auto status = copy(host.fanin1, graph.fanin1); !status) return status;
+      if (auto status = copy(host.pos, graph.pos); !status) return status;
+      if (auto status = detail::check(cudaStreamSynchronize(stream), "download graph for analysis");
+          !status) return status;
+      out.host_revision_ = g.revision_;
+    }
+    aig::analyze(host, out.host_analysis_);
+    return upload_analysis(g, out.host_analysis_, out, stream);
+  }
   if (auto status = out.storage_.reserve(4 * n + 3); !status) return status;
   auto* data = out.storage_.data();
   using detail::blocks;
