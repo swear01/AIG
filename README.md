@@ -1,6 +1,6 @@
 # AIG Improve on GPU
 
-一個從多核 CPU 和 GPU 的工作方式出發設計的組合 AIG 最佳化引擎。第一個研究目標是在固定時間和深度上限下，藉由多輸出重合成找到更小的 AIG。時間預算由外部重複下達改寫指令達成，引擎本身每條指令只跑一輪，結果是確定的。
+一個從多核 CPU 和 GPU 的工作方式出發設計的組合 AIG 最佳化引擎。第一個研究目標是在固定時間和深度上限下，藉由多輸出重合成找到更小的 AIG。時間預算由外部重複下達改寫指令達成，引擎本身每條指令只跑一輪。
 
 首版提供 AIG → AIG 最佳化，讀寫 AIGER。AIG 和其他電路表示之間的轉換留到下一階段。
 
@@ -20,4 +20,4 @@ ctest --test-dir build --output-on-failure
 
 ## 使用
 
-`aig -f <script>` 跑批次腳本，遇到第一個錯誤就停並以非零狀態退出；`aig` 從 stdin 逐行讀指令（互動模式，錯誤後繼續，EOF 時曾失敗就非零退出）。每條指令結束時印一行 `ok` 或 `error: <訊息>`。目前 `read`／`rewrite`／`rewrite_pair`／`stats`／`write` 尚未接上圖，會回報 `error: not implemented`。
+`aig -f <script>` 跑批次腳本，遇到第一個錯誤就停並以非零狀態退出；`aig` 從 stdin 逐行讀指令（互動模式，錯誤後繼續，EOF 時曾失敗就非零退出）。每條指令結束時印一行 `ok` 或 `error: <訊息>`。`aig -t N` 設定 CPU 執行緒數上限，預設使用程序可用的所有 CPU。`aig -t 1` 跑單核 `rewrite`，也可與 `-f` 一起使用。

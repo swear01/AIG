@@ -6,6 +6,7 @@
 #include <random>
 #include <vector>
 
+#include "analysis/cpu_executor.hpp"
 #include "rewrite/select.hpp"
 
 using namespace aig;
@@ -59,6 +60,16 @@ void both(const std::vector<Candidate>& c, std::uint32_t n, const Vec& want, con
   EXPECT(rounds(c, n, nullptr, {.min_alive = 1000000, .min_winners = 1000}) == g, what);  // pure tail
 }
 
+bool conflict(const Candidate& a, const Candidate& b) {
+  auto hit = [](const auto& p, const auto& q, NodeId skip) {
+    for (NodeId v : p) {
+      if (v != skip && std::binary_search(q.begin(), q.end(), v)) return true;
+    }
+    return false;
+  };
+  return hit(a.own, b.own, ~0u) || hit(a.own, b.prot, a.root) || hit(b.own, a.prot, b.root);
+}
+
 }  // namespace
 
 int main() {
@@ -103,6 +114,41 @@ int main() {
     EXPECT(st2.rounds == 1 && st2.tail_alive > 0, "tail after a thin round");
   }
 
+  // Independent copies of a conflict chain, all with a commonly protected node.
+  {
+    constexpr std::uint32_t groups = 8192;
+    std::vector<Candidate> c;
+    c.reserve(4 * groups);
+    for (NodeId b = 0; b < 6 * groups; b += 6) {
+      c.push_back(make(b + 2, 3, {b + 1, b + 2}, {0}));
+      c.push_back(make(b + 3, 2, {b + 3}, {0, b + 1}));
+      c.push_back(make(b + 4, 2, {b + 4}, {0, b + 2}));
+      c.push_back(make(b + 5, 1, {b + 3, b + 5}, {0}));
+    }
+    CpuExecutor executor(4);
+    Selector selector;
+    Vec chosen;
+    SelectStats st;
+    selector.rounds(c, 6 * groups, chosen, {}, &st, &executor);
+    EXPECT(st.rounds >= 2 && st.selected == chosen.size(), "parallel selection recycles claims");
+    EXPECT(std::is_sorted(chosen.begin(), chosen.end()), "parallel selection outputs sorted indices");
+    EXPECT(std::binary_search(chosen.begin(), chosen.end(), 0u) &&
+               std::binary_search(chosen.begin(), chosen.end(), 2u),
+           "parallel selection permits protecting another winner's root");
+    for (std::uint32_t base = 0; base < c.size(); base += 4) {
+      for (std::uint32_t i = base; i < base + 4; ++i) {
+        const bool selected = std::binary_search(chosen.begin(), chosen.end(), i);
+        bool has_blocker = false;
+        for (std::uint32_t j = base; j < base + 4; ++j) {
+          if (i != j && std::binary_search(chosen.begin(), chosen.end(), j) && conflict(c[i], c[j])) {
+            has_blocker = true;
+          }
+        }
+        EXPECT(selected != has_blocker, "parallel selection is conflict-free and maximal");
+      }
+    }
+  }
+
   // Random sets: rounds == greedy for several threshold settings.
   {
     std::mt19937 rng(12345);
@@ -135,16 +181,7 @@ int main() {
       // Selected candidates are pairwise conflict-free.
       for (std::size_t a = 0; a < g.size(); ++a) {
         for (std::size_t b = a + 1; b < g.size(); ++b) {
-          const Candidate& x = c[g[a]];
-          const Candidate& y = c[g[b]];
-          auto hit = [](const std::vector<NodeId>& p, const std::vector<NodeId>& q, NodeId skip) {
-            for (NodeId v : p) {
-              if (v != skip && std::binary_search(q.begin(), q.end(), v)) return true;
-            }
-            return false;
-          };
-          EXPECT(!hit(x.own, y.own, ~0u) && !hit(x.own, y.prot, x.root) && !hit(y.own, x.prot, y.root),
-                 "selected pair conflicts");
+          EXPECT(!conflict(c[g[a]], c[g[b]]), "selected pair conflicts");
         }
       }
     }
