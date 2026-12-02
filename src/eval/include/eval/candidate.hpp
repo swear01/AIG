@@ -1,7 +1,7 @@
 // Candidate evaluation for `rewrite` (docs/architecture.md, 第一階段 子圖庫 /
-// Gain / 深度). For every AND root, every non-trivial 4-input cut is matched
-// against ABC's NPN subgraph library; the best positive-gain, depth-feasible
-// replacement per root is returned as a Candidate.
+// Gain / 深度). Each root uses the ABC NPN library and, in -z mode,
+// reuse-based product factoring. The best depth-feasible replacement per
+// root is returned as a Candidate.
 #pragma once
 
 #include <cstdint>
@@ -18,10 +18,10 @@ struct Candidate {
   NodeId root = 0;
   std::int32_t gain = 0;          // MFFC size - new nodes; > 0 unless zero_gain
   std::uint32_t new_level = 0;    // level of the new root from snapshot levels
-  std::uint8_t cut_slot = 0;      // index of the cut in CutSet::of(root)
-  std::uint16_t subgraph = 0;     // subgraph number within the NPN class
+  std::uint8_t cut_slot = 0;      // CutSet::of(root) index, or kProductFactoringSlot
+  std::uint16_t subgraph = 0;     // subgraph number for NPN candidates
   Replacement rep;                // roots = {root}
-  std::vector<NodeId> own;        // MFFC incl. root, ascending
+  std::vector<NodeId> own;        // deleted nodes incl. root, ascending
   std::vector<NodeId> prot;       // cut leaves + reused old nodes, ascending
 };
 

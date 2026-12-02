@@ -4,6 +4,7 @@
 #include <chrono>
 #include <memory>
 
+#include "eval/factor.hpp"
 #include "internal.cuh"
 #include "selection.cuh"
 
@@ -13,6 +14,10 @@ namespace {
 constexpr std::uint32_t kMffcCap = 48;
 constexpr std::uint32_t kMaxLocal = rwr::kMaxSubgraphNodes;
 constexpr NodeId kNone = 0xffffffffu;
+
+// GPU evaluation caps old IDs at 30 bits. The free slot bit tags
+// a match carrying two old literals instead of a cut and subgraph index.
+constexpr std::uint32_t kFactoredSlotBit = 1u << 31;
 using HashKey = unsigned long long;
 constexpr HashKey kEmpty = ~HashKey{0};
 
@@ -294,6 +299,17 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
       }
     }
   }
+  ProductFactoring factor;
+  if (min_gain == 0 && best.gain <= kProductFactoringGain &&
+      find_product_factoring(g.fanin0, g.fanin1, a.fanout, g.first_and, root,
+          [&](Lit x, Lit y) { return hash.find(x, y); }, factor)) {
+    const auto level = 1 + max(a.level[factor.common >> 1], a.level[factor.alternatives >> 1]);
+    if (std::uint64_t{level} + a.rev_level[root] <= limit &&
+        (best.gain < kProductFactoringGain || level < best.level)) {
+      best = {root, kProductFactoringGain, level,
+              kFactoredSlotBit | factor.common, factor.alternatives};
+    }
+  }
   if (best.level != 0xffffffffu) matches[atomicAdd(count, 1u)] = best;
 }
 
@@ -304,8 +320,26 @@ __global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView ha
   if (i >= *count) return;
   const auto best = matches[i];
   auto& out = result[i];
-  const auto cut = load_cut(cuts, lib, best.root, best.slot);
   out.replacement = {.match = best, .output = 0, .and_count = 0, .ands = {}};
+  if (best.slot & kFactoredSlotBit) {
+    const Lit common = best.slot & ~kFactoredSlotBit;
+    const Lit alternatives = best.sub;
+    out.replacement.match.slot = kProductFactoringSlot;
+    out.replacement.match.sub = 0;
+    out.own_count = 3;
+    out.own[0] = best.root;
+    out.own[1] = g.fanin0[best.root] >> 1;
+    out.own[2] = g.fanin1[best.root] >> 1;
+    out.prot_count = 2;
+    out.prot[0] = common >> 1;
+    out.prot[1] = alternatives >> 1;
+    out.replacement.and_count = 1;
+    out.replacement.ands[0] = common;
+    out.replacement.ands[1] = alternatives;
+    out.replacement.output = (g.node_count << 1) | 1u;
+    return;
+  }
+  const auto cut = load_cut(cuts, lib, best.root, best.slot);
   out.own_count = compute_mffc(g, a, best.root, cut, out.own);
   out.prot_count = cut.size;
   for (std::uint32_t k = 0; k < cut.size; ++k) out.prot[k] = cut.leaves[k];

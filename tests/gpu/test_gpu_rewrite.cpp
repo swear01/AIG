@@ -474,6 +474,16 @@ void zero_gain(gpu::RewriteEngine& engine) {
   CHECK(zero.commit.committed == 1 && zero.commit.gain_sum == 0);
 }
 
+void factor_shared_disjunction(gpu::RewriteEngine& engine) {
+  auto original = canonicalize(test::disjunction_with_shared_factors());
+  CHECK_OK(original);
+  if (!original) return;
+  gpu::RoundStats stats;
+  auto rewritten = check_round(engine, *original, depth(*original), &stats, true);
+  CHECK(rewritten && rewritten->num_ands() == 9);
+  CHECK(stats.device_bytes > 0 && stats.commit.gain_sum == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -488,6 +498,7 @@ int main() {
   reuse_later_node(engine);
   depth_limit(engine);
   zero_gain(engine);
+  factor_shared_disjunction(engine);
   deep_narrow(engine);
   deep_xor_reuses_existing_product(engine);
   stale_snapshot();

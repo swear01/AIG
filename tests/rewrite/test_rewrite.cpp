@@ -11,9 +11,30 @@
 
 using namespace aig;
 
+namespace {
+
+void factor_shared_disjunction(RewriteEngine& engine) {
+  auto original = canonicalize(test::disjunction_with_shared_factors());
+  CHECK_OK(original);
+  if (!original) return;
+  const auto bound = depth(*original);
+  RewriteStats stats;
+  auto rewritten = engine.round(*original, bound, &stats, true);
+  CHECK_OK(rewritten);
+  if (!rewritten) return;
+  CHECK(rewritten->num_ands() == 9 && stats.commit.gain_sum == 2);
+  CHECK(test::truth_tables(*rewritten) == test::truth_tables(*original));
+  CHECK(depth(*rewritten) <= bound);
+  auto again = canonicalize(*rewritten);
+  CHECK(again && *again == *rewritten);
+}
+
+}  // namespace
+
 int main() {
   std::mt19937_64 rng(2026);
   RewriteEngine engine;
+  factor_shared_disjunction(engine);
   std::uint64_t total_before = 0, total_after = 0, fallbacks = 0;
   for (int iter = 0; iter < 400; ++iter) {
     const std::uint32_t pis = 4 + rng() % 6;
