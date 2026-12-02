@@ -15,7 +15,9 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -72,6 +74,10 @@ class Canonicalizer {
   // check_canonical and running it again without replacements is identity.
   Result<Aig> run(const Aig& g, std::span<const Replacement> replacements = {});
 
+  // Rebuild from borrowed descriptions, for callers that select from a batch.
+  Result<Aig> run_selected(
+      const Aig& g, std::span<const std::reference_wrapper<const Replacement>> replacements);
+
   // After a successful run: literal in the result for every node of the
   // input graph, or kLitInvalid when the node did not survive cleanup.
   std::span<const Lit> old_to_new() const { return old_to_new_; }
@@ -83,11 +89,12 @@ class Canonicalizer {
   std::uint32_t dropped() const { return static_cast<std::uint32_t>(dropped_roots_.size()); }
 
  private:
-  Result<void> validate(const Aig& g, std::span<const Replacement> reps);
+  using Replacements = std::span<const std::reference_wrapper<const Replacement>>;
+  Result<void> validate(const Aig& g, Replacements reps);
   Lit hash_and(Lit a, Lit b);
   void hash_reset(std::size_t expected);
   Lit resolve(RepRef ref, std::span<const Lit> local) const;
-  void build_deps(const Aig& g, std::span<const Replacement> reps, NodeId start);
+  void build_deps(const Aig& g, Replacements reps, NodeId start);
 
   // Temporary graph in key order; IDs are compacted at the end.
   std::vector<Lit> tmp0_, tmp1_;
@@ -106,9 +113,9 @@ class Canonicalizer {
   std::vector<Frame> frames_;
   std::vector<NodeId> dropped_roots_;
   std::vector<Lit> local_lit_;          // flattened (rep, local) -> tmp lit
-  std::vector<std::uint64_t> table_keys_;
-  std::vector<Lit> table_vals_;
-  std::uint64_t table_mask_ = 0;
+  std::vector<std::uint32_t> table_;
+  std::size_t table_mask_ = 0;
+  NodeId first_and_ = 0;
   std::vector<NodeId> new_id_;
 };
 

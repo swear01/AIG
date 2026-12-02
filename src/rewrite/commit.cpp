@@ -27,16 +27,17 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
   const auto t0 = Clock::now();
   CommitStats local;
 
+  std::vector<std::reference_wrapper<const Replacement>> reps;
   auto run = [&](std::span<const std::uint32_t> ids) -> Result<Aig> {
-    std::vector<Replacement> reps;
+    reps.clear();
     reps.reserve(ids.size());
     std::int64_t gain = 0;
     for (std::uint32_t i : ids) {
-      reps.push_back(cands[i].rep);
+      reps.emplace_back(cands[i].rep);
       gain += cands[i].gain;
     }
     const auto t = Clock::now();
-    auto r = canon.run(g, reps);
+    auto r = canon.run_selected(g, reps);
     local.canon_ns += ns_since(t);
     if (!r) return r;
     // A winner with a root dropped for a dependency cycle realises no gain;

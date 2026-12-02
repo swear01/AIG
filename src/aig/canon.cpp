@@ -12,7 +12,6 @@ namespace {
 
 constexpr std::uint32_t kNone = std::numeric_limits<std::uint32_t>::max();
 constexpr Lit kInProgress = 0xfffffffeu;  // old_map_ marker, never a valid literal
-constexpr std::uint64_t kEmptyKey = std::numeric_limits<std::uint64_t>::max();
 
 Error rep_error(std::string message) {
   return Error{ErrorCode::kInvalidReplacement, std::move(message)};
@@ -20,18 +19,17 @@ Error rep_error(std::string message) {
 
 }  // namespace
 
-Result<void> Canonicalizer::validate(const Aig& g,
-                                     std::span<const Replacement> reps) {
+Result<void> Canonicalizer::validate(const Aig& g, Replacements reps) {
   const NodeId n = g.num_nodes();
   root_of_.assign(n, kNone);
-  root_out_.assign(n, 0);
+  root_out_.resize(n);
   local_base_.assign(reps.size() + 1, 0);
   rep_fast_.assign(reps.size(), 0);
   // RepRef packs its index in 30 bits.
   constexpr std::uint64_t kMaxRepIndex = 0x3fffffffu;
   std::uint64_t total_local = 0;
   for (std::size_t r = 0; r < reps.size(); ++r) {
-    total_local += reps[r].ands.size();
+    total_local += reps[r].get().ands.size();
     if (total_local > kMaxRepIndex) break;
     local_base_[r + 1] = static_cast<std::uint32_t>(total_local);
   }
@@ -99,8 +97,7 @@ void Canonicalizer::hash_reset(std::size_t expected) {
   // At least twice the insertions (expected bounds them), so the table never
   // exceeds half load. expected <= 2^31 keeps bit_ceil in range on 64-bit.
   const std::size_t cap = std::bit_ceil(std::max<std::size_t>(16, expected * 2));
-  table_keys_.assign(cap, kEmptyKey);
-  table_vals_.resize(cap);
+  table_.assign(cap, 0);
   table_mask_ = cap - 1;
 }
 
@@ -111,18 +108,25 @@ Lit Canonicalizer::hash_and(Lit a, Lit b) {
   if (a == b) return a;
   if (lit_id(a) == lit_id(b)) return kLitFalse;
   const std::uint64_t key = (std::uint64_t{a} << 32) | b;
-  std::uint64_t slot = (key * 0x9E3779B97F4A7C15ull) >> 20;
-  for (;; ++slot) {
-    slot &= table_mask_;
-    if (table_keys_[slot] == key) return table_vals_[slot];
-    if (table_keys_[slot] == kEmptyKey) break;
+  std::uint64_t hash = (key ^ (key >> 33)) * 0xff51afd7ed558ccdULL;
+  hash ^= hash >> 33;
+  // A nonzero AND index fits under the slot mask. Store the hash tag in
+  // the unused bits, and check both fanins before accepting a tag match.
+  const auto index_mask = static_cast<std::uint32_t>(table_mask_);
+  const std::uint32_t tag = static_cast<std::uint32_t>(hash >> 32) & ~index_mask;
+  std::size_t slot = hash & table_mask_;
+  while (const std::uint32_t entry = table_[slot]) {
+    if ((entry & ~index_mask) == tag) {
+      const NodeId id = first_and_ + (entry & index_mask) - 1;
+      if (tmp0_[id] == a && tmp1_[id] == b) return make_lit(id);
+    }
+    slot = (slot + 1) & table_mask_;
   }
-  const Lit lit = make_lit(static_cast<NodeId>(tmp0_.size()));
+  const NodeId id = static_cast<NodeId>(tmp0_.size());
   tmp0_.push_back(a);
   tmp1_.push_back(b);
-  table_keys_[slot] = key;
-  table_vals_[slot] = lit;
-  return lit;
+  table_[slot] = tag | (id - first_and_ + 1);
+  return make_lit(id);
 }
 
 Lit Canonicalizer::resolve(RepRef ref, std::span<const Lit> local) const {
@@ -136,7 +140,7 @@ Lit Canonicalizer::resolve(RepRef ref, std::span<const Lit> local) const {
 // replacements (A reuses a node that needs B's new output, B reuses one that
 // needs A's) is broken by dropping a replaced root on the cycle: it keeps
 // its old structure.
-void Canonicalizer::build_deps(const Aig& g, std::span<const Replacement> reps, NodeId start) {
+void Canonicalizer::build_deps(const Aig& g, Replacements reps, NodeId start) {
   auto& st = frames_;
   st.clear();
   st.push_back({start, 0, false, false});
@@ -186,7 +190,7 @@ void Canonicalizer::build_deps(const Aig& g, std::span<const Replacement> reps, 
           st[top].expanded = true;
           old_map_[id] = kInProgress;
           if (r != kNone) {
-            ok = want(reps[r].outputs[root_out_[id]], r);
+            ok = want(reps[r].get().outputs[root_out_[id]], r);
           } else {
             ok = want(RepRef::old_lit(g.fanin0[id]), 0);
             ok = ok && want(RepRef::old_lit(g.fanin1[id]), 0);
@@ -233,13 +237,21 @@ void Canonicalizer::build_deps(const Aig& g, std::span<const Replacement> reps, 
 }
 
 Result<Aig> Canonicalizer::run(const Aig& g, std::span<const Replacement> reps) {
+  std::vector<std::reference_wrapper<const Replacement>> refs;
+  refs.reserve(reps.size());
+  for (const auto& rep : reps) refs.emplace_back(rep);
+  return run_selected(g, refs);
+}
+
+Result<Aig> Canonicalizer::run_selected(const Aig& g, Replacements reps) {
   dropped_roots_.clear();
   if (auto ok = check_topological(g); !ok) return std::unexpected(ok.error());
   if (auto ok = validate(g, reps); !ok) return std::unexpected(ok.error());
 
   const NodeId n = g.num_nodes();
-  const std::size_t pis_end = std::size_t{g.num_pis} + 1;
+  const NodeId pis_end = g.first_and();
 
+  first_and_ = pis_end;
   tmp0_.assign(pis_end, 0);
   tmp1_.assign(pis_end, 0);
   tmp0_.reserve(std::size_t{n} + local_base_.back());
@@ -273,26 +285,30 @@ Result<Aig> Canonicalizer::run(const Aig& g, std::span<const Replacement> reps) 
     }
   }
 
-  // Mark from the POs, then number the live ANDs in key order.
+  // Mark from the POs using the ID buffer, then number the live ANDs.
   const auto tmp_n = static_cast<NodeId>(tmp0_.size());
   new_id_.assign(tmp_n, kNone);
-  for (NodeId id = 0; id < pis_end; ++id) new_id_[id] = id;
-  std::vector<char> live(tmp_n, 0);
   auto tmp_of = [&](Lit old) {
     return lit_not_cond(old_map_[lit_id(old)], lit_is_complement(old));
   };
-  for (Lit po : g.pos) live[lit_id(tmp_of(po))] = 1;
+  for (Lit po : g.pos) new_id_[lit_id(tmp_of(po))] = 0;
+  std::size_t live_nodes = pis_end;
   for (NodeId t = tmp_n; t-- > pis_end;) {
-    if (!live[t]) continue;
-    live[lit_id(tmp0_[t])] = 1;
-    live[lit_id(tmp1_[t])] = 1;
+    if (new_id_[t] == kNone) continue;
+    new_id_[lit_id(tmp0_[t])] = 0;
+    new_id_[lit_id(tmp1_[t])] = 0;
+    ++live_nodes;
   }
   Aig out = Aig::with_inputs(g.num_pis);
+  out.fanin0.reserve(live_nodes);
+  out.fanin1.reserve(live_nodes);
+  for (NodeId id = 0; id < pis_end; ++id) new_id_[id] = id;
   auto remap = [&](Lit t) { return make_lit(new_id_[lit_id(t)], lit_is_complement(t)); };
-  for (NodeId t = static_cast<NodeId>(pis_end); t < tmp_n; ++t) {
-    if (!live[t]) continue;
+  for (NodeId t = pis_end; t < tmp_n; ++t) {
+    if (new_id_[t] == kNone) continue;
     new_id_[t] = out.num_nodes();
-    out.add_and(remap(tmp0_[t]), remap(tmp1_[t]));
+    out.fanin0.push_back(remap(tmp0_[t]));
+    out.fanin1.push_back(remap(tmp1_[t]));
   }
   out.pos.reserve(g.pos.size());
   for (Lit po : g.pos) out.add_po(remap(tmp_of(po)));

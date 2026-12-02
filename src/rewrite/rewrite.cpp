@@ -29,7 +29,7 @@ Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteS
   }
   enumerate_cuts(g, analysis_, cuts_, cpu_, layers_);
   local.cuts_ns = lap(t);
-  evaluate(g, analysis_, cuts_, max_depth, cands_, local.eval);
+  evaluate(g, analysis_, cuts_, max_depth, cands_, local.eval, cpu_);
   local.eval_ns = lap(t);
   local.candidates = static_cast<std::uint32_t>(cands_.size());
   selector_.rounds(cands_, g.num_nodes(), chosen_, {}, &local.select, &cpu_);
