@@ -17,8 +17,9 @@ namespace {
 using namespace aig;
 
 Result<Aig> check_round(gpu::RewriteEngine& engine, const Aig& graph,
-                        std::uint32_t max_depth, gpu::RoundStats* stats = nullptr) {
-  auto rewritten = engine.round(graph, max_depth, stats);
+                        std::uint32_t max_depth, gpu::RoundStats* stats = nullptr,
+                        bool allow_zero_gain = false) {
+  auto rewritten = engine.round(graph, max_depth, stats, allow_zero_gain);
   CHECK_OK(rewritten);
   if (!rewritten) return rewritten;
 
@@ -426,7 +427,12 @@ void deep_narrow(gpu::RewriteEngine& engine) {
   graph.add_po(tail);
   auto canonical = canonicalize(graph);
   CHECK_OK(canonical);
-  if (canonical) (void)check_round(engine, *canonical, 1030);
+  if (!canonical) return;
+  const auto bound = depth(*canonical);
+  CHECK(bound >= 1024);
+  (void)check_round(engine, *canonical, bound);
+  // Small deep graphs use seeded cut enumeration when zero gain is allowed.
+  (void)check_round(engine, *canonical, bound, nullptr, true);
 }
 
 void deep_xor_reuses_existing_product(gpu::RewriteEngine& engine) {
