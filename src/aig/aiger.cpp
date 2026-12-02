@@ -1,0 +1,467 @@
+#include "aig/aiger.hpp"
+
+#include <algorithm>
+#include <array>
+#include <format>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <optional>
+#include <queue>
+#include <utility>
+#include <vector>
+
+#include "aig/canon.hpp"
+
+namespace aig {
+
+namespace {
+
+using u64 = std::uint64_t;
+
+// Counts in the header are rejected above this value before any arithmetic,
+// so the small sums and products below cannot overflow 64 bits.
+constexpr u64 kHeaderNumberMax = u64{1} << 62;
+
+Error format_error(std::string message) {
+  return Error{ErrorCode::kFormat, std::move(message)};
+}
+Error limit_error(std::string message) {
+  return Error{ErrorCode::kLimit, std::move(message)};
+}
+
+class Cursor {
+ public:
+  explicit Cursor(std::string_view data) : data_(data) {}
+
+  std::size_t remaining() const { return data_.size() - pos_; }
+
+  bool consume(char c) {
+    if (pos_ < data_.size() && data_[pos_] == c) {
+      ++pos_;
+      return true;
+    }
+    return false;
+  }
+  bool consume(std::string_view s) {
+    if (data_.substr(pos_).starts_with(s)) {
+      pos_ += s.size();
+      return true;
+    }
+    return false;
+  }
+  std::optional<unsigned char> next_byte() {
+    if (pos_ >= data_.size()) return std::nullopt;
+    return static_cast<unsigned char>(data_[pos_++]);
+  }
+
+  // Decimal number without sign; at least one digit.
+  Result<u64> number(std::string_view what) {
+    const std::size_t start = pos_;
+    u64 value = 0;
+    while (pos_ < data_.size() && data_[pos_] >= '0' && data_[pos_] <= '9') {
+      const u64 digit = static_cast<u64>(data_[pos_] - '0');
+      if (value > (kHeaderNumberMax - digit) / 10) {
+        return std::unexpected(
+            limit_error(std::format("{} at byte {} is too large", what, start)));
+      }
+      value = value * 10 + digit;
+      ++pos_;
+    }
+    if (pos_ == start) {
+      return std::unexpected(
+          format_error(std::format("expected {} at byte {}", what, start)));
+    }
+    return value;
+  }
+
+  Result<void> expect(char c, std::string_view what) {
+    if (consume(c)) return {};
+    return std::unexpected(
+        format_error(std::format("expected {} at byte {}", what, pos_)));
+  }
+
+ private:
+  std::string_view data_;
+  std::size_t pos_ = 0;
+};
+
+struct Header {
+  bool binary = false;
+  u64 m = 0, i = 0, l = 0, o = 0, a = 0;
+  std::array<u64, 4> bcjf{};  // absent fields read as 0
+};
+
+Result<Header> parse_header(Cursor& cur) {
+  Header h;
+  if (cur.consume("aig ")) {
+    h.binary = true;
+  } else if (!cur.consume("aag ")) {
+    return std::unexpected(format_error("missing 'aig' or 'aag' header"));
+  }
+  std::array<u64*, 5> fields{&h.m, &h.i, &h.l, &h.o, &h.a};
+  constexpr std::array<std::string_view, 5> names{"M", "I", "L", "O", "A"};
+  for (std::size_t k = 0; k < fields.size(); ++k) {
+    if (k > 0) {
+      if (auto ok = cur.expect(' ', "a space in the header"); !ok) {
+        return std::unexpected(ok.error());
+      }
+    }
+    auto v = cur.number(names[k]);
+    if (!v) return std::unexpected(v.error());
+    *fields[k] = *v;
+  }
+  constexpr std::array<std::string_view, 4> extra{"B", "C", "J", "F"};
+  for (std::size_t k = 0; k < extra.size() && cur.consume(' '); ++k) {
+    auto v = cur.number(extra[k]);
+    if (!v) return std::unexpected(v.error());
+    h.bcjf[k] = *v;
+  }
+  if (auto ok = cur.expect('\n', "end of header line"); !ok) {
+    return std::unexpected(ok.error());
+  }
+  if (h.l != 0) {
+    return std::unexpected(Error{ErrorCode::kUnsupported,
+                                 "latches are not supported (L must be 0)"});
+  }
+  for (std::size_t k = 0; k < extra.size(); ++k) {
+    if (h.bcjf[k] != 0) {
+      return std::unexpected(
+          Error{ErrorCode::kUnsupported,
+                std::format("AIGER 1.9 field {} must be 0", extra[k])});
+    }
+  }
+  return h;
+}
+
+Result<void> check_limits(const Header& h, const Cursor& cur,
+                          const ReadOptions& options) {
+  if (h.m >= kMaxNodeId) {
+    return std::unexpected(limit_error("maximum variable index M too large"));
+  }
+  const u64 nodes = 1 + h.i + h.a;
+  if (nodes > options.max_nodes || nodes > kMaxNodeId) {
+    return std::unexpected(limit_error(std::format(
+        "{} nodes exceed the limit of {}", nodes,
+        std::min<u64>(options.max_nodes, kMaxNodeId))));
+  }
+  // Every record needs at least this many bytes, so a short file cannot make
+  // us allocate memory for counts it does not contain.
+  const u64 min_bytes = h.binary
+                             ? 2 * h.o + 2 * h.a
+                             : 2 * h.i + 2 * h.o + 6 * h.a;
+  if (min_bytes > cur.remaining()) {
+    return std::unexpected(
+        format_error("file is shorter than the counts in its header"));
+  }
+  if (h.binary && h.m != h.i + h.l + h.a) {
+    return std::unexpected(format_error("binary header requires M = I + L + A"));
+  }
+  if (!h.binary && h.i + h.a > h.m) {
+    return std::unexpected(format_error("I + A exceeds M"));
+  }
+  return {};
+}
+
+Result<Lit> literal_line(Cursor& cur, u64 max_lit, std::string_view what) {
+  auto v = cur.number(what);
+  if (!v) return std::unexpected(v.error());
+  if (*v > max_lit) {
+    return std::unexpected(format_error(
+        std::format("{} literal {} exceeds 2M+1 = {}", what, *v, max_lit)));
+  }
+  if (auto ok = cur.expect('\n', "end of line"); !ok) {
+    return std::unexpected(ok.error());
+  }
+  return static_cast<Lit>(*v);
+}
+
+Result<u64> read_varint(Cursor& cur) {
+  u64 value = 0;
+  for (unsigned shift = 0;; shift += 7) {
+    auto byte = cur.next_byte();
+    if (!byte) {
+      return std::unexpected(format_error("binary AND section is truncated"));
+    }
+    value |= u64{static_cast<unsigned>(*byte & 0x7fu)} << shift;
+    if ((*byte & 0x80u) == 0) break;
+    if (shift >= 28) {
+      return std::unexpected(format_error("binary delta does not fit 32 bits"));
+    }
+  }
+  if (value > 0xffffffffu) {
+    return std::unexpected(format_error("binary delta does not fit 32 bits"));
+  }
+  return value;
+}
+
+Result<Aig> parse_binary(Cursor& cur, const Header& h) {
+  const u64 max_lit = 2 * h.m + 1;
+  Aig g = Aig::with_inputs(static_cast<std::uint32_t>(h.i));
+  g.pos.reserve(h.o);
+  for (u64 k = 0; k < h.o; ++k) {
+    auto lit = literal_line(cur, max_lit, "output");
+    if (!lit) return std::unexpected(lit.error());
+    g.pos.push_back(*lit);
+  }
+  g.fanin0.reserve(1 + h.i + h.a);
+  g.fanin1.reserve(1 + h.i + h.a);
+  for (u64 k = 0; k < h.a; ++k) {
+    const u64 lhs = 2 * (h.i + 1 + k);
+    auto d0 = read_varint(cur);
+    if (!d0) return std::unexpected(d0.error());
+    auto d1 = read_varint(cur);
+    if (!d1) return std::unexpected(d1.error());
+    if (*d0 == 0 || *d0 > lhs) {
+      return std::unexpected(format_error(
+          std::format("AND {} has an invalid first delta {}", lhs, *d0)));
+    }
+    const u64 rhs0 = lhs - *d0;
+    if (*d1 > rhs0) {
+      return std::unexpected(format_error(
+          std::format("AND {} has an invalid second delta {}", lhs, *d1)));
+    }
+    const u64 rhs1 = rhs0 - *d1;
+    // Smaller literal first, so a canonical file parses back unchanged.
+    g.add_and(static_cast<Lit>(rhs1), static_cast<Lit>(rhs0));
+  }
+  return g;
+}
+
+Result<Aig> parse_ascii(Cursor& cur, const Header& h) {
+  const u64 max_lit = 2 * h.m + 1;
+  const auto ni = static_cast<std::uint32_t>(h.i);
+  const auto na = static_cast<std::uint32_t>(h.a);
+
+  std::vector<Lit> inputs(ni);
+  for (std::uint32_t k = 0; k < ni; ++k) {
+    auto lit = literal_line(cur, max_lit, "input");
+    if (!lit) return std::unexpected(lit.error());
+    if (lit_is_complement(*lit) || lit_id(*lit) == 0) {
+      return std::unexpected(
+          format_error(std::format("input literal {} is invalid", *lit)));
+    }
+    inputs[k] = *lit;
+  }
+  std::vector<Lit> outputs(h.o);
+  for (u64 k = 0; k < h.o; ++k) {
+    auto lit = literal_line(cur, max_lit, "output");
+    if (!lit) return std::unexpected(lit.error());
+    outputs[k] = *lit;
+  }
+  std::vector<std::array<Lit, 3>> ands(na);  // lhs, rhs0, rhs1
+  for (std::uint32_t k = 0; k < na; ++k) {
+    for (int f = 0; f < 3; ++f) {
+      if (f > 0) {
+        if (auto ok = cur.expect(' ', "a space in an AND line"); !ok) {
+          return std::unexpected(ok.error());
+        }
+      }
+      auto v = cur.number("AND literal");
+      if (!v) return std::unexpected(v.error());
+      if (*v > max_lit) {
+        return std::unexpected(format_error(
+            std::format("AND literal {} exceeds 2M+1 = {}", *v, max_lit)));
+      }
+      ands[k][f] = static_cast<Lit>(*v);
+    }
+    if (auto ok = cur.expect('\n', "end of AND line"); !ok) {
+      return std::unexpected(ok.error());
+    }
+    if (lit_is_complement(ands[k][0]) || lit_id(ands[k][0]) == 0) {
+      return std::unexpected(format_error(
+          std::format("AND left-hand side {} is invalid", ands[k][0])));
+    }
+  }
+  // Symbols and comments that follow are ignored.
+
+  // Slots: inputs are 0..I-1, ANDs are I..I+A-1. Map file variables to slots
+  // with a sorted table so memory stays proportional to the file size.
+  constexpr std::uint32_t kConstSlot = 0xffffffffu;
+  std::vector<std::pair<std::uint32_t, std::uint32_t>> defs;
+  defs.reserve(std::size_t{ni} + na);
+  for (std::uint32_t k = 0; k < ni; ++k) defs.emplace_back(lit_id(inputs[k]), k);
+  for (std::uint32_t k = 0; k < na; ++k) {
+    defs.emplace_back(lit_id(ands[k][0]), ni + k);
+  }
+  std::ranges::sort(defs);
+  for (std::size_t k = 1; k < defs.size(); ++k) {
+    if (defs[k].first == defs[k - 1].first) {
+      return std::unexpected(format_error(
+          std::format("variable {} is defined twice", defs[k].first)));
+    }
+  }
+  auto slot_of = [&](Lit lit) -> Result<std::uint32_t> {
+    const NodeId var = lit_id(lit);
+    if (var == 0) return kConstSlot;
+    auto it = std::ranges::lower_bound(defs, var, {},
+                                       &std::pair<std::uint32_t, std::uint32_t>::first);
+    if (it == defs.end() || it->first != var) {
+      return std::unexpected(
+          format_error(std::format("variable {} is used but not defined", var)));
+    }
+    return it->second;
+  };
+
+  // Fanin slots of every AND (kConstSlot for the constant).
+  std::vector<std::array<std::uint32_t, 2>> fanin_slot(na);
+  bool line_topological = true;
+  for (std::uint32_t k = 0; k < na; ++k) {
+    for (int f = 0; f < 2; ++f) {
+      auto s = slot_of(ands[k][1 + f]);
+      if (!s) return std::unexpected(s.error());
+      fanin_slot[k][f] = *s;
+      if (*s != kConstSlot && *s >= ni && *s - ni >= k) line_topological = false;
+    }
+  }
+  for (Lit lit : outputs) {
+    if (auto s = slot_of(lit); !s) return std::unexpected(s.error());
+  }
+
+  // Order of AND lines in the result.
+  std::vector<std::uint32_t> order;
+  order.reserve(na);
+  if (line_topological) {
+    for (std::uint32_t k = 0; k < na; ++k) order.push_back(k);
+  } else {
+    // Kahn's algorithm; ready ANDs leave in order of their file variable.
+    std::vector<std::uint32_t> pending(na, 0);
+    std::vector<std::uint32_t> fanout_start(std::size_t{na} + 1, 0);
+    for (std::uint32_t k = 0; k < na; ++k) {
+      for (std::uint32_t s : fanin_slot[k]) {
+        if (s != kConstSlot && s >= ni) {
+          ++pending[k];
+          ++fanout_start[s - ni + 1];
+        }
+      }
+    }
+    for (std::uint32_t k = 0; k < na; ++k) fanout_start[k + 1] += fanout_start[k];
+    std::vector<std::uint32_t> fanouts(fanout_start[na]);
+    std::vector<std::uint32_t> fill(fanout_start.begin(), fanout_start.end() - 1);
+    for (std::uint32_t k = 0; k < na; ++k) {
+      for (std::uint32_t s : fanin_slot[k]) {
+        if (s != kConstSlot && s >= ni) fanouts[fill[s - ni]++] = k;
+      }
+    }
+    using Item = std::pair<NodeId, std::uint32_t>;  // file variable, AND index
+    std::priority_queue<Item, std::vector<Item>, std::greater<>> ready;
+    for (std::uint32_t k = 0; k < na; ++k) {
+      if (pending[k] == 0) ready.emplace(lit_id(ands[k][0]), k);
+    }
+    while (!ready.empty()) {
+      const std::uint32_t k = ready.top().second;
+      ready.pop();
+      order.push_back(k);
+      for (std::uint32_t e = fanout_start[k]; e < fanout_start[k + 1]; ++e) {
+        const std::uint32_t f = fanouts[e];
+        if (--pending[f] == 0) ready.emplace(lit_id(ands[f][0]), f);
+      }
+    }
+    if (order.size() != na) {
+      return std::unexpected(format_error("AND definitions form a cycle"));
+    }
+  }
+
+  // Slot -> node ID in the result.
+  std::vector<NodeId> node_of(std::size_t{ni} + na);
+  for (std::uint32_t k = 0; k < ni; ++k) node_of[k] = k + 1;
+  for (std::uint32_t pos = 0; pos < na; ++pos) node_of[ni + order[pos]] = ni + 1 + pos;
+  auto map_lit = [&](Lit lit) -> Lit {
+    const NodeId var = lit_id(lit);
+    if (var == 0) return lit;
+    auto it = std::ranges::lower_bound(defs, var, {},
+                                       &std::pair<std::uint32_t, std::uint32_t>::first);
+    return make_lit(node_of[it->second], lit_is_complement(lit));
+  };
+
+  Aig g = Aig::with_inputs(ni);
+  g.fanin0.reserve(std::size_t{ni} + 1 + na);
+  g.fanin1.reserve(std::size_t{ni} + 1 + na);
+  for (std::uint32_t k : order) g.add_and(map_lit(ands[k][1]), map_lit(ands[k][2]));
+  g.pos.reserve(outputs.size());
+  for (Lit lit : outputs) g.add_po(map_lit(lit));
+  return g;
+}
+
+void put_varint(std::string& out, std::uint32_t x) {
+  while (x & ~0x7fu) {
+    out.push_back(static_cast<char>((x & 0x7fu) | 0x80u));
+    x >>= 7;
+  }
+  out.push_back(static_cast<char>(x));
+}
+
+}  // namespace
+
+Result<Aig> parse_aiger(std::string_view data, const ReadOptions& options) {
+  Cursor cur(data);
+  auto header = parse_header(cur);
+  if (!header) return std::unexpected(header.error());
+  if (auto ok = check_limits(*header, cur, options); !ok) {
+    return std::unexpected(ok.error());
+  }
+  return header->binary ? parse_binary(cur, *header) : parse_ascii(cur, *header);
+}
+
+Result<Aig> read_aiger(std::string_view data, const ReadOptions& options) {
+  auto raw = parse_aiger(data, options);
+  if (!raw) return raw;
+  return canonicalize(*raw);
+}
+
+Result<Aig> read_aiger_file(const std::filesystem::path& path,
+                            const ReadOptions& options) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return std::unexpected(
+        Error{ErrorCode::kIo, std::format("cannot open '{}'", path.string())});
+  }
+  auto io_error = [&] {
+    return std::unexpected(
+        Error{ErrorCode::kIo, std::format("cannot read '{}'", path.string())});
+  };
+  in.seekg(0, std::ios::end);
+  const std::streamoff size = in.tellg();
+  if (size < 0) return io_error();
+  in.seekg(0, std::ios::beg);
+  std::string data(static_cast<std::size_t>(size), '\0');
+  if (!in.read(data.data(), size)) return io_error();
+  return read_aiger(data, options);
+}
+
+Result<std::string> write_aiger(const Aig& g) {
+  if (auto ok = check_topological(g); !ok) return std::unexpected(ok.error());
+  std::string out = std::format("aig {} {} 0 {} {}\n", g.num_nodes() - 1,
+                                g.num_pis, g.num_pos(), g.num_ands());
+  for (Lit po : g.pos) {
+    out += std::to_string(po);
+    out.push_back('\n');
+  }
+  for (NodeId id = g.first_and(); id < g.num_nodes(); ++id) {
+    const Lit lhs = make_lit(id);
+    const Lit hi = std::max(g.fanin0[id], g.fanin1[id]);
+    const Lit lo = std::min(g.fanin0[id], g.fanin1[id]);
+    put_varint(out, lhs - hi);
+    put_varint(out, hi - lo);
+  }
+  return out;
+}
+
+Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
+  auto bytes = write_aiger(g);
+  if (!bytes) return std::unexpected(bytes.error());
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) {
+    return std::unexpected(
+        Error{ErrorCode::kIo, std::format("cannot open '{}'", path.string())});
+  }
+  out.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
+  out.close();
+  if (!out) {
+    return std::unexpected(
+        Error{ErrorCode::kIo, std::format("cannot write '{}'", path.string())});
+  }
+  return {};
+}
+
+}  // namespace aig
