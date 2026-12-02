@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <limits>
 
 #include <cub/device/device_scan.cuh>
 
@@ -15,6 +16,8 @@ using Atomic = cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device>;
 constexpr Lit kWaiting = kLitInvalid;
 constexpr Lit kParked = kLitInvalid - 1;
 constexpr unsigned kBuildPasses = 8;
+constexpr std::uint32_t kDeepCommit = 1024;
+constexpr std::uint32_t kBudgetRejected = 2;
 
 struct State {
   CommitResult result;
@@ -22,6 +25,16 @@ struct State {
   std::uint32_t next_tile[kBuildPasses];
   std::uint32_t depth_tile, live_tile;
   std::uint32_t parked[kBuildPasses];
+  std::uint32_t edge_tail, ready_read, ready_write, active;
+};
+
+struct Ready {
+  std::uint32_t* heads;
+  std::uint32_t* dependencies;
+  NodeId* tasks;
+  NodeId* users;
+  std::uint32_t* links;
+  std::uint32_t ands;
 };
 
 struct Build {
@@ -30,7 +43,7 @@ struct Build {
   SelectedView selected;
   State* state;
   Lit* mapping;
-  std::uint32_t* retry_level, *parked_at;
+  std::uint32_t* required, *parked_at;
   NodeId* parent;
   NodeId* component_head, *next_member;
   std::uint32_t* next_edge;
@@ -59,7 +72,6 @@ __global__ void initialize(Build b) {
   if (!*b.selected.count) return;
   if (i < b.graph.node_count) {
     b.mapping[i] = kWaiting;
-    b.retry_level[i] = kWaiting;
     b.parked_at[i] = 0;
     b.next_edge[i] = kWaiting;
     b.parent[i] = i;
@@ -76,46 +88,103 @@ __device__ const ReplacementRecord* replacement(Build b, NodeId root) {
   return index ? b.selected.records + index - 1 : nullptr;
 }
 
-// This matches the snapshot-order retry: forward references use their original
-// level, and earlier roots use the updated level after accepting or dropping them.
-struct Filter {
+template <class Visit>
+__device__ void budget_inputs(Build b, NodeId root, const ReplacementRecord* rep, Visit visit) {
+  visit(b.graph.fanin0[root] >> 1);
+  visit(b.graph.fanin1[root] >> 1);
+  if (rep) {
+    for (unsigned e = 0; e < 2 * rep->and_count; ++e) visit(rep->ands[e] >> 1);
+    visit(rep->output >> 1);
+  }
+}
+
+__global__ void initialize_budget(Build b) {
+  const auto root = b.graph.first_and + thread_index();
+  if (!*b.selected.count || root >= b.graph.node_count) return;
+  const auto dist = b.analysis.rev_level[root] - 1;
+  const auto cap = b.bound >= dist ? min(b.bound - dist, b.capacity) : 0;
+  b.required[root] = max(b.analysis.level[root], cap);
+  // These arrays are available until cycle recovery and compaction.
+  b.next_member[root] = 0;
+  b.dense[root] = 0;
+}
+
+__global__ void count_budget_dependencies(Build b) {
+  const auto root = b.graph.first_and + thread_index();
+  if (!*b.selected.count || root >= b.graph.node_count) return;
+  budget_inputs(b, root, replacement(b, root), [&](NodeId id) {
+    if (id >= b.graph.first_and && id < root) atomicAdd(b.next_member + id, 1u);
+  });
+}
+
+// Process reverse old-ID order only where required by original or replacement
+// edges. Conservatively reserve the original edges in case a cycle drops a root.
+struct DepthBudget {
   Build b;
 
-  __device__ std::uint32_t level(NodeId id) const {
-    if (id < b.graph.first_and) return 0;
-    const auto value = Atomic(b.retry_level[id]).load(cuda::memory_order_acquire);
-    return value == kWaiting ? value : value & 0x7fffffffu;
-  }
-
   __device__ bool operator()(NodeId root) const {
-    const auto a = level(b.graph.fanin0[root] >> 1), c = level(b.graph.fanin1[root] >> 1);
-    if (a == kWaiting || c == kWaiting) return false;
-    auto next = 1 + max(a, c);
-    if (const auto* rep = replacement(b, root)) {
+    if (Atomic(b.next_member[root]).load(cuda::memory_order_acquire)) return false;
+    const auto* rep = replacement(b, root);
+    bool ready = true;
+    budget_inputs(b, root, rep, [&](NodeId id) {
+      if (id > root && id < b.graph.node_count &&
+          !Atomic(b.dense[id]).load(cuda::memory_order_acquire)) ready = false;
+    });
+    if (!ready) return false;
+
+    const auto limit = b.required[root];
+    const auto constrain = [&](NodeId id, std::uint32_t cap) {
+      if (id >= b.graph.first_and && id < root) atomicMin(b.required + id, cap);
+    };
+    const auto left = b.graph.fanin0[root] >> 1, right = b.graph.fanin1[root] >> 1;
+    constrain(left, limit ? limit - 1 : 0);
+    constrain(right, limit ? limit - 1 : 0);
+    bool keep = true;
+    if (rep) {
       std::uint32_t local[rwr::kMaxSubgraphNodes]{};
       const auto level_of = [&](Lit lit) {
         const NodeId id = lit >> 1;
         if (id >= b.graph.node_count) return local[id - b.graph.node_count];
-        return id < root ? level(id) : b.analysis.level[id];
+        return id < root ? b.analysis.level[id] : b.required[id];
       };
       for (std::uint32_t i = 0; i < rep->and_count; ++i) {
-        const auto left = level_of(rep->ands[2 * i]), right = level_of(rep->ands[2 * i + 1]);
-        if (left == kWaiting || right == kWaiting) return false;
-        local[i] = 1 + max(left, right);
+        local[i] = 1 + max(level_of(rep->ands[2 * i]), level_of(rep->ands[2 * i + 1]));
       }
-      const auto alt = level_of(rep->output);
-      if (alt == kWaiting) return false;
-      if (std::uint64_t{alt} + b.analysis.rev_level[root] <= std::uint64_t{b.bound} + 1)
-        next = alt | 0x80000000u;
+      keep = level_of(rep->output) <= limit;
+      if (keep) {
+        // Fit already proves every reachable higher-ID input fits its cap.
+        for (unsigned i = 0; i < rep->and_count; ++i) local[i] = kWaiting;
+        const auto require = [&](Lit lit, std::uint32_t cap) {
+          const auto id = lit >> 1;
+          if (id < b.graph.node_count) {
+            constrain(id, cap);
+          } else {
+            auto& need = local[id - b.graph.node_count];
+            need = min(need, cap);
+          }
+        };
+        require(rep->output, limit);
+        for (unsigned i = rep->and_count; i-- > 0;) {
+          if (local[i] == kWaiting) continue;
+          const auto cap = local[i] ? local[i] - 1 : 0;
+          require(rep->ands[2 * i], cap);
+          require(rep->ands[2 * i + 1], cap);
+        }
+      }
     }
-    Atomic(b.retry_level[root]).store(next, cuda::memory_order_release);
+    budget_inputs(b, root, rep, [&](NodeId id) {
+      if (id >= b.graph.first_and && id < root) {
+        Atomic(b.next_member[id]).fetch_sub(1, cuda::memory_order_acq_rel);
+      }
+    });
+    Atomic(b.dense[root]).store(keep ? 1u : kBudgetRejected, cuda::memory_order_release);
     return true;
   }
 };
 
-__global__ void filter_depth(Build b) {
-  if (*b.selected.count) tile_traverse<false>(b.graph.node_count, b.graph.first_and,
-                                               &b.state->depth_tile, Filter{b});
+__global__ void assign_budget(Build b) {
+  if (*b.selected.count) tile_traverse<true>(b.graph.node_count, b.graph.first_and,
+                                              &b.state->depth_tile, DepthBudget{b});
 }
 
 // The first claimant publishes its immutable fanin pair and level. Its ID was
@@ -158,9 +227,11 @@ struct Rebuild {
   DepthRetry retry;
   unsigned pass;
 
+  template <bool Ready>
   __device__ Lit resolve(Lit lit, NodeId root) const {
     const auto id = lit >> 1;
     if (id < b.graph.first_and) return lit;
+    if constexpr (Ready) return b.mapping[id] ^ (lit & 1u);
     const auto value = Atomic(b.mapping[id]).load(cuda::memory_order_acquire);
     if (value != kWaiting) return value ^ (lit & 1u);
     if (id >= root || Atomic(b.parked_at[id]).load(cuda::memory_order_acquire) == pass + 1)
@@ -177,58 +248,70 @@ struct Rebuild {
   __device__ const ReplacementRecord* chosen(NodeId root) const {
     const auto* rep = replacement(b, root);
     if (!rep || Atomic(b.parked_at[root]).load(cuda::memory_order_relaxed) == kWaiting) return nullptr;
-    if (retry == DepthRetry::selective && b.retry_level[root] < 0x80000000u) return nullptr;
+    if (retry == DepthRetry::budget && b.dense[root] == kBudgetRejected) return nullptr;
     if (retry == DepthRetry::non_deepening && rep->match.level > b.analysis.level[root]) return nullptr;
     return rep;
   }
 
-  __device__ bool operator()(NodeId root) const {
+  template <bool Ready = false>
+  __device__ bool build(NodeId root) const {
     auto output = Atomic(b.mapping[root]);
-    if (pass && output.load(cuda::memory_order_relaxed) != kWaiting) return true;
+    if (!Ready && pass && output.load(cuda::memory_order_relaxed) != kWaiting) return true;
 
     const auto* rep = chosen(root);
-    Lit left[rwr::kMaxSubgraphNodes], right[rwr::kMaxSubgraphNodes];
     Lit out;
     if (rep) {
-      // Resolve external operands before interning any local AND. A blocked
-      // root can be retried without consuming slots or polluting the hash.
-      const auto external = [&](Lit lit) {
-        return (lit >> 1) < b.graph.node_count ? resolve(lit, root) : lit;
-      };
-      for (std::uint32_t i = 0; i < rep->and_count; ++i) {
-        left[i] = external(rep->ands[2 * i]);
-        right[i] = external(rep->ands[2 * i + 1]);
-        if (left[i] == kParked || right[i] == kParked) return park(root);
-        if (left[i] == kWaiting || right[i] == kWaiting) return false;
-      }
-      out = external(rep->output);
-      if (out == kParked) return park(root);
-      if (out == kWaiting) return false;
-      // Raw local operands use the old node count as their base. Resolved
-      // external operands can have equally large IDs, so test the raw operand.
       Lit local[rwr::kMaxSubgraphNodes]{};
       const auto local_or = [&](Lit raw, Lit mapped) {
         const auto id = raw >> 1;
         return id < b.graph.node_count ? mapped : local[id - b.graph.node_count] ^ (raw & 1u);
       };
-      for (std::uint32_t i = 0; i < rep->and_count; ++i) {
-        local[i] = intern(b, local_or(rep->ands[2 * i], left[i]),
-                          local_or(rep->ands[2 * i + 1], right[i]));
+      if constexpr (Ready) {
+        const auto operand = [&](Lit raw) {
+          return local_or(raw, (raw >> 1) < b.graph.node_count ? resolve<true>(raw, root) : raw);
+        };
+        for (std::uint32_t i = 0; i < rep->and_count; ++i) {
+          local[i] = intern(b, operand(rep->ands[2 * i]), operand(rep->ands[2 * i + 1]));
+        }
+        out = operand(rep->output);
+      } else {
+        Lit left[rwr::kMaxSubgraphNodes], right[rwr::kMaxSubgraphNodes];
+        // Check every external operand before a blocked root can intern anything.
+        const auto external = [&](Lit lit) {
+          return (lit >> 1) < b.graph.node_count ? resolve<false>(lit, root) : lit;
+        };
+        for (std::uint32_t i = 0; i < rep->and_count; ++i) {
+          left[i] = external(rep->ands[2 * i]);
+          right[i] = external(rep->ands[2 * i + 1]);
+          if (left[i] == kParked || right[i] == kParked) return park(root);
+          if (left[i] == kWaiting || right[i] == kWaiting) return false;
+        }
+        out = external(rep->output);
+        if (out == kParked) return park(root);
+        if (out == kWaiting) return false;
+        for (std::uint32_t i = 0; i < rep->and_count; ++i) {
+          local[i] = intern(b, local_or(rep->ands[2 * i], left[i]),
+                            local_or(rep->ands[2 * i + 1], right[i]));
+        }
+        out = local_or(rep->output, out);
       }
-      out = local_or(rep->output, out);
       atomicAdd(&b.state->result.committed, 1u);
       cuda::atomic_ref<std::int64_t, cuda::thread_scope_device>(b.state->result.gain)
           .fetch_add(rep->match.gain, cuda::memory_order_relaxed);
     } else {
-      const auto a = resolve(b.graph.fanin0[root], root);
-      const auto c = resolve(b.graph.fanin1[root], root);
-      if (a == kParked || c == kParked) return park(root);
-      if (a == kWaiting || c == kWaiting) return false;
+      const auto a = resolve<Ready>(b.graph.fanin0[root], root);
+      const auto c = resolve<Ready>(b.graph.fanin1[root], root);
+      if constexpr (!Ready) {
+        if (a == kParked || c == kParked) return park(root);
+        if (a == kWaiting || c == kWaiting) return false;
+      }
       out = intern(b, a, c);
     }
     output.store(out, cuda::memory_order_release);
     return true;
   }
+
+  __device__ bool operator()(NodeId root) const { return build(root); }
 };
 
 __global__ void rebuild(Build b, DepthRetry retry, unsigned pass) {
@@ -239,6 +322,92 @@ __global__ void rebuild(Build b, DepthRetry retry, unsigned pass) {
   }
   tile_traverse<false>(b.graph.node_count, b.graph.first_and, b.state->next_tile + pass,
                        Rebuild{b, retry, pass});
+}
+
+__device__ void enqueue(State& state, Ready ready, NodeId node) {
+  const auto slot = atomicAdd(&state.ready_write, 1u);
+  Atomic(ready.tasks[slot]).store(node, cuda::memory_order_release);
+}
+
+// Build fanout lists only for edges that the ordered passes could not resolve.
+__global__ void prepare_ready(Build b, Ready ready, DepthRetry retry) {
+  const auto i = thread_index();
+  const auto root = b.graph.first_and + i;
+  if (!b.state->parked[kBuildPasses - 1] || i >= ready.ands || b.mapping[root] != kWaiting)
+    return;
+  std::uint32_t count = 0;
+  const auto link = [&](Lit lit, std::uint32_t edge) {
+    const auto id = lit >> 1;
+    if (id < b.graph.first_and || id >= b.graph.node_count || b.mapping[id] != kWaiting) return;
+    ready.links[edge] = atomicExch(ready.heads + id, edge + 1);
+    ++count;
+  };
+  const auto* rep = Rebuild{b, retry, kBuildPasses - 1}.chosen(root);
+  if (rep) {
+    const auto width = 2 * rep->and_count + 1;
+    const auto begin = atomicAdd(&b.state->edge_tail, width);
+    // Disjoint selected MFFCs bound the total number of local ANDs by ands.
+    if (begin + width > 3 * ready.ands) {
+      atomicExch(&b.state->result.overflow, 1u);
+      return;
+    }
+    for (unsigned e = 0; e < width; ++e) {
+      const auto edge = 2 * ready.ands + begin + e;
+      ready.users[begin + e] = root;
+      link(e + 1 == width ? rep->output : rep->ands[e], edge);
+    }
+  } else {
+    link(b.graph.fanin0[root], 2 * i);
+    link(b.graph.fanin1[root], 2 * i + 1);
+  }
+  // A sole unresolved predecessor can transfer directly without an RMW.
+  ready.dependencies[root] = count == 1 ? kWaiting : count;
+  if (count == 0) {
+    atomicAdd(&b.state->active, 1u);
+    enqueue(*b.state, ready, root);
+  }
+}
+
+__global__ void finish_ready(Build b, Ready ready, DepthRetry retry) {
+  if (!b.state->parked[kBuildPasses - 1] ||
+      Atomic(b.state->result.overflow).load(cuda::memory_order_relaxed)) return;
+  const Rebuild step{b, retry, kBuildPasses - 1};
+  auto active = Atomic(b.state->active);  // Queued and running tasks.
+  auto ticket = kWaiting;
+  NodeId root = 0;
+  for (;;) {
+    if (root == 0) {
+      if (!active.load(cuda::memory_order_relaxed)) return;
+      if (ticket == kWaiting) ticket = atomicAdd(&b.state->ready_read, 1u);
+      if (ticket >= ready.ands) return;
+      root = Atomic(ready.tasks[ticket]).load(cuda::memory_order_acquire);
+    }
+    if (__all_sync(__activemask(), root == 0)) __nanosleep(256);
+    if (root == 0) continue;
+    ticket = kWaiting;
+    NodeId next = 0;
+    // The counter decrements and task publication carry all fanin mappings.
+    step.build<true>(root);
+    for (auto e = ready.heads[root]; e;) {
+      const auto edge = e - 1;
+      const auto user = edge < 2 * ready.ands ? b.graph.first_and + edge / 2
+                                              : ready.users[edge - 2 * ready.ands];
+      auto deps = Atomic(ready.dependencies[user]);
+      if (deps.load(cuda::memory_order_relaxed) == kWaiting ||
+          deps.fetch_sub(1, cuda::memory_order_acq_rel) == 1) {
+        // Keep one ready successor on this worker, especially on narrow chains.
+        if (!next) {
+          next = user;
+        } else {
+          active.fetch_add(1, cuda::memory_order_relaxed);
+          enqueue(*b.state, ready, user);
+        }
+      }
+      e = ready.links[edge];
+    }
+    if (!next) active.fetch_sub(1, cuda::memory_order_acq_rel);
+    root = next;
+  }
 }
 
 // Only unresolved edges participate. Include the original fanins of chosen
@@ -383,6 +552,38 @@ __global__ void mark_live(Build b) {
   }
 }
 
+// A node outside every PO cone eventually loses all fanout in the rebuilt DAG.
+// Peel just those nodes and use dense as an intrusive stack until the scan.
+__global__ void peel_dead(Build b) {
+  const auto seed = b.graph.first_and + thread_index();
+  if (!*b.selected.count || b.state->result.unresolved || b.state->result.depth > b.bound ||
+      seed >= b.state->allocated || b.first[seed] == kLitInvalid || b.live[seed] ||
+      atomicCAS(b.pending + seed, 0u, kWaiting) != 0u) return;
+
+  NodeId stack = 0;
+  for (NodeId node = seed;;) {
+    const auto remove_use = [&](NodeId id) {
+      if (id < b.graph.first_and || b.live[id]) return;
+      if (atomicSub(b.pending + id, 1u) == 1u && atomicCAS(b.pending + id, 0u, kWaiting) == 0u) {
+        b.dense[id] = stack;
+        stack = id;
+      }
+    };
+    remove_use(b.first[node] >> 1);
+    remove_use(b.second[node] >> 1);
+    if (!stack) return;
+    node = stack;
+    stack = b.dense[node];
+  }
+}
+
+__global__ void flag_retained(Build b) {
+  const auto node = b.graph.first_and + thread_index();
+  if (!*b.selected.count || b.state->result.unresolved || b.state->result.depth > b.bound ||
+      node >= b.state->allocated) return;
+  b.live[node] = b.first[node] != kLitInvalid && b.pending[node] != kWaiting;
+}
+
 __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
   if (!*b.selected.count || b.state->result.unresolved || b.state->result.depth > b.bound) return;
   const auto i = thread_index();
@@ -408,15 +609,20 @@ __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
 
 }  // namespace
 
-Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint32_t max_depth,
-                     DepthRetry retry, WordBuffer& scratch, WordBuffer& scan, WordBuffer& output,
-                     AigView& view, CommitResult& result) {
+Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint32_t old_depth,
+                     std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
+                     WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result) {
   if (!selected.candidate_count || !selected.count ||
       (g.node_count > g.first_and && (!selected.records || !selected.winner_by_root))) {
     return std::unexpected("GPU commit requires a device selection");
   }
   // A local AND costs one unit of MFFC, and selected MFFCs are disjoint.
-  const NodeId capacity = g.node_count + (g.node_count - g.first_and);
+  const auto ands = g.node_count - g.first_and;
+  const bool deep = old_depth >= kDeepCommit;
+  if (deep && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
+    return std::unexpected("GPU commit exceeds dependency index capacity");
+  }
+  const NodeId capacity = g.node_count + ands;
   const auto hash_size = std::bit_ceil(2 * std::size_t{capacity - g.first_and} + 1);
   constexpr std::size_t state_words = sizeof(State) / sizeof(std::uint32_t);
   static_assert(sizeof(State) % sizeof(std::uint32_t) == 0);
@@ -426,8 +632,8 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     return status;
   auto* state = reinterpret_cast<State*>(scratch.data());
   auto* mapping = scratch.data() + state_words;
-  auto* retry_level = mapping + g.node_count;
-  auto* parked_at = retry_level + g.node_count;
+  auto* required = mapping + g.node_count;
+  auto* parked_at = required + g.node_count;
   auto* parent = parked_at + g.node_count;
   auto* component_head = parent + g.node_count;
   auto* next_member = component_head + g.node_count;
@@ -439,7 +645,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   auto* live = pending + capacity;
   auto* dense = live + capacity;
   auto* hash = dense + capacity;
-  Build b{g, a, selected, state, mapping, retry_level, parked_at, parent,
+  Build b{g, a, selected, state, mapping, required, parked_at, parent,
           component_head, next_member, next_edge,
           first, second, level, pending, live, dense,
           hash, hash_size - 1, capacity, max_depth};
@@ -450,18 +656,47 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   if (auto status = check(cudaMemsetAsync(live, 0, capacity * sizeof(*live)), "clear live flags");
       !status) return status;
   initialize<<<blocks(capacity), kBlockSize>>>(b);
-  if (retry == DepthRetry::selective) filter_depth<<<tiles, kBlockSize>>>(b);
+  if (retry == DepthRetry::budget && ands) {
+    initialize_budget<<<blocks(ands), kBlockSize>>>(b);
+    count_budget_dependencies<<<blocks(ands), kBlockSize>>>(b);
+    assign_budget<<<tiles, kBlockSize>>>(b);
+  }
   for (unsigned pass = 0; pass < kBuildPasses; ++pass) {
     rebuild<<<tiles, kBlockSize>>>(b, retry, pass);
   }
-  if (const auto ands = g.node_count - g.first_and; ands) {
+  if (deep && ands) {
+    const auto ready_words = 2 * std::size_t{g.node_count} + 9 * std::size_t{ands};
+    if (auto status = scan.reserve(ready_words); !status) return status;
+    auto* heads = scan.data();
+    auto* tasks = heads + g.node_count;
+    auto* dependencies = tasks + ands;
+    auto* users = dependencies + g.node_count;
+    auto* links = users + 3 * std::size_t{ands};
+    if (auto status = check(cudaMemsetAsync(heads, 0, (std::size_t{g.node_count} + ands) *
+                                                    sizeof(*heads)), "clear GPU ready queue");
+        !status) return status;
+    Ready ready{heads, dependencies, tasks, users, links, ands};
+    prepare_ready<<<blocks(ands), kBlockSize>>>(b, ready, retry);
+    // Narrow graphs have little ready work and benefit from fewer polling lanes.
+    if (ands / old_depth < 64) {
+      finish_ready<<<std::min(tiles, 64u), 1>>>(b, ready, retry);
+    } else {
+      finish_ready<<<std::min(tiles, 32u), 32>>>(b, ready, retry);
+    }
+  }
+  if (ands) {
     group_unresolved<<<blocks(ands), kBlockSize>>>(b, retry);
     list_unresolved<<<blocks(ands), kBlockSize>>>(b);
     finish_unresolved<<<blocks(ands), kBlockSize>>>(b, retry);
   }
   prepare_compact<<<1, 1>>>(b);
   if (g.po_count) mark_outputs<<<blocks(g.po_count), kBlockSize>>>(b);
-  mark_live<<<tile_blocks(capacity - g.first_and), kBlockSize>>>(b);
+  if (deep && ands) {
+    peel_dead<<<blocks(capacity - g.first_and), kBlockSize>>>(b);
+    flag_retained<<<blocks(capacity - g.first_and), kBlockSize>>>(b);
+  } else {
+    mark_live<<<tile_blocks(capacity - g.first_and), kBlockSize>>>(b);
+  }
   std::size_t bytes = 0;
   if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, live, dense, capacity),
                           "size GPU compaction"); !status) return status;
