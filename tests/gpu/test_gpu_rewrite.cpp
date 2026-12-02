@@ -109,6 +109,34 @@ void stale_snapshot() {
   CHECK(!eval.run(*graph, analysis, cuts, 1, candidates));
   CHECK(gpu::enumerate_cuts(*graph, analysis, cuts));
   CHECK(eval.run(*graph, analysis, cuts, 1, candidates));
+  gpu::SelectionStats selection;
+  CHECK(eval.run_selected(*graph, analysis, cuts, 1, candidates, selection));
+  CHECK(candidates.empty() && selection.candidates == 0);
+}
+
+void small_graph_fallback() {
+  gpu::RewriteEngine engine;
+  Aig graph = Aig::with_inputs(2);
+  graph.add_po(graph.add_and(graph.pi_lit(0), graph.pi_lit(1)));
+  gpu::RoundStats stats;
+  CHECK_OK(check_round(engine, graph, 1, &stats));
+  CHECK(stats.device_bytes == 0 && stats.upload_ns == 0);
+}
+
+void overlapping_owners(gpu::RewriteEngine& engine) {
+  Aig graph = Aig::with_inputs(2);
+  const Lit a = graph.pi_lit(0), b = graph.pi_lit(1);
+  const Lit p = graph.add_and(a, b), q = graph.add_and(a, lit_not(b));
+  const Lit not_a = graph.add_and(lit_not(p), lit_not(q));
+  graph.add_po(graph.add_and(a, not_a));
+  auto canonical = canonicalize(graph);
+  CHECK_OK(canonical);
+  if (!canonical) return;
+
+  gpu::RoundStats stats;
+  auto result = check_round(engine, *canonical, depth(*canonical), &stats);
+  CHECK(result && result->num_ands() == 0);
+  CHECK(stats.candidates >= 2 && stats.select.selected == 1);
 }
 
 void deep_narrow(gpu::RewriteEngine& engine) {
@@ -143,8 +171,10 @@ void zero_gain(gpu::RewriteEngine& engine) {
 }  // namespace
 
 int main() {
-  gpu::RewriteEngine engine(1);
+  gpu::RewriteEngine engine(1, 0);
+  small_graph_fallback();
   small_cuts(engine);
+  overlapping_owners(engine);
   reuse_later_node(engine);
   depth_limit(engine);
   zero_gain(engine);

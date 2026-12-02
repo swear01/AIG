@@ -175,6 +175,34 @@ Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
   return {};
 }
 
+Status upload_analysis(const DeviceAig& g, const Analysis& analysis, DeviceAnalysis& out,
+                       cudaStream_t stream) {
+  const auto n = std::size_t{g.view().node_count};
+  if (!n || analysis.fanout.size() != n || analysis.level.size() != n ||
+      analysis.rev_level.size() != n || analysis.depth != g.depth()) {
+    return std::unexpected("host analysis does not match the uploaded graph");
+  }
+  out.view_ = {};
+  if (auto status = out.storage_.reserve(3 * n + 1); !status) return status;
+  auto* data = out.storage_.data();
+  const auto copy = [&](std::uint32_t* dst, std::span<const std::uint32_t> src) {
+    auto status = detail::check(cudaMemcpyAsync(dst, src.data(), src.size_bytes(),
+                                                cudaMemcpyHostToDevice, stream),
+                                "upload host analysis");
+    if (!status) cudaStreamSynchronize(stream);
+    return status;
+  };
+  if (auto status = copy(data, analysis.fanout); !status) return status;
+  if (auto status = copy(data + n, analysis.level); !status) return status;
+  if (auto status = copy(data + 2 * n, analysis.rev_level); !status) return status;
+  if (auto status = copy(data + 3 * n, std::span{&analysis.depth, 1}); !status) return status;
+  if (auto status = detail::check(cudaStreamSynchronize(stream), "upload host analysis"); !status)
+    return status;
+  out.view_ = {data, data + n, data + 2 * n, data + 3 * n, g.view().node_count};
+  out.revision_ = g.revision_;
+  return {};
+}
+
 Status download(const DeviceAnalysis& a, Analysis& out, cudaStream_t stream) {
   const auto view = a.view();
   const std::size_t n = view.node_count;

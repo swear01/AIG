@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -23,6 +24,14 @@ struct CommitStats {
   std::uint64_t total_ns = 0;        // whole commit()
 };
 
+struct SnapshotLevels {
+  std::span<const std::uint32_t> forward;
+  std::span<const std::uint32_t> reverse;
+};
+
+// A device backend can defer readback until commit needs a depth retry.
+using ReadSnapshotLevels = std::function<Result<SnapshotLevels>()>;
+
 // `winners` are indices into `cands`, ascending. `old_levels` are the
 // snapshot levels the candidates were evaluated against. On error the input
 // graph is untouched (it is const) and the caller keeps its snapshot.
@@ -31,6 +40,7 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
                    std::span<const std::uint32_t> winners,
                    std::span<const std::uint32_t> old_levels, std::uint32_t max_depth,
                    CommitStats* stats = nullptr,
-                   std::span<const std::uint32_t> rev_levels = {});
+                   std::span<const std::uint32_t> rev_levels = {},
+                   const ReadSnapshotLevels& read_levels = {});
 
 }  // namespace aig

@@ -206,6 +206,62 @@ __global__ void enumerate_level(AigView g, const std::uint32_t* fanout, CutArray
   if (i < node_count) enumerate_node(g, fanout, cuts, nodes[i]);
 }
 
+// A warp merges four rows of fanin cut pairs in parallel. Its first lane
+// applies the dominance and replacement rules in pair order.
+constexpr unsigned kCutLanes = 32;
+constexpr unsigned kRowsPerWarp = kCutLanes / kMaxCutsPerNode;
+static_assert(kCutLanes % kMaxCutsPerNode == 0);
+static_assert(detail::kBlockSize % kCutLanes == 0);
+__global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                               const NodeId* nodes, std::uint32_t node_count) {
+  __shared__ LocalCut scratch[detail::kBlockSize];
+  const auto i = blockIdx.x * (blockDim.x / kCutLanes) + threadIdx.x / kCutLanes;
+  if (i >= node_count) return;
+  const auto base = threadIdx.x & ~31u;
+  const auto lane = threadIdx.x & 31u;
+  const auto pair_col = lane % kMaxCutsPerNode;
+  const auto pair_row = lane / kMaxCutsPerNode;
+  constexpr unsigned mask = 0xffffffffu;
+  const NodeId node = nodes[i];
+  const Lit l0 = g.fanin0[node], l1 = g.fanin1[node];
+  const NodeId left = l0 >> 1, right = l1 >> 1;
+  const unsigned inv0 = l0 & 1u ? 0xFFFFu : 0;
+  const unsigned inv1 = l1 & 1u ? 0xFFFFu : 0;
+  const unsigned left_count = cuts.count[left], right_count = cuts.count[right];
+  const LocalCut b = pair_col < right_count ? cuts.load(right, pair_col) : LocalCut{};
+  LocalCut stored[kMaxCutsPerNode - 1];
+  unsigned count = 0;
+  bool constant = false;
+  for (unsigned p = 0; p < left_count; p += kRowsPerWarp) {
+    LocalCut candidate;
+    const bool valid = pair_col < right_count && p + pair_row < left_count &&
+                       merge(cuts.load(left, p + pair_row), b, inv0, inv1, fanout, candidate);
+    if (valid) scratch[threadIdx.x] = candidate;
+    const unsigned valid_pairs = __ballot_sync(mask, valid);
+    __syncwarp(mask);
+    if (lane == 0) {
+      for (unsigned pairs = valid_pairs; pairs; pairs &= pairs - 1) {
+        const unsigned index = __ffs(static_cast<int>(pairs)) - 1;
+        const LocalCut c = scratch[base + index];
+        if (size_of(c.meta) == 0) {
+          stored[0] = c;
+          count = 1;
+          constant = true;
+          break;
+        }
+        save_cut(stored, count, c);
+      }
+    }
+    if (__shfl_sync(mask, static_cast<int>(constant), 0, kCutLanes)) break;
+    __syncwarp(mask);
+  }
+  if (lane == 0) {
+    cuts.store(node, 0, trivial(node));
+    for (unsigned slot = 0; slot < count; ++slot) cuts.store(node, slot + 1, stored[slot]);
+    cuts.count[node] = count + 1;
+  }
+}
+
 // Consecutive layers that fit in one block only need a block-wide barrier.
 __global__ void enumerate_narrow(AigView g, const std::uint32_t* fanout, CutArrays cuts,
                                  const NodeId* nodes, const std::uint32_t* begin,
@@ -222,7 +278,7 @@ __global__ void enumerate_narrow(AigView g, const std::uint32_t* fanout, CutArra
 bool DeviceAig::prefer_host_cuts() const {
   // Long runs of narrow layers leave most GPU lanes idle through dependent merges.
   constexpr std::size_t kMinDeepLevels = 1024;
-  constexpr std::size_t kMaxAverageWidth = 16;
+  constexpr std::size_t kMaxAverageWidth = 32;
   if (!view_.node_count || level_begin_.size() <= kMinDeepLevels) return false;
   const auto levels = level_begin_.size() - 1;
   return view_.node_count - view_.first_and <= levels * kMaxAverageWidth;
@@ -252,7 +308,11 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
       while (end + 1 < begin.size() && end - first < detail::kMaxNarrowLevels &&
              begin[end + 1] - begin[end] <= kBlockSize) ++end;
     }
-    if (end == first + 1) {
+    if (count >= 1024) {
+      constexpr auto nodes_per_block = kBlockSize / kCutLanes;
+      enumerate_wide<<<(count + nodes_per_block - 1) / nodes_per_block, kBlockSize, 0, stream>>>(
+          graph, a.view().fanout, cuts, g.and_by_level_ + begin[first], count);
+    } else if (end == first + 1) {
       enumerate_level<<<blocks(count), kBlockSize, 0, stream>>>(
           graph, a.view().fanout, cuts, g.and_by_level_ + begin[first], count);
     } else {

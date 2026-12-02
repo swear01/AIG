@@ -23,7 +23,8 @@ Error invalid(std::string msg) { return Error{ErrorCode::kInvalidGraph, std::mov
 Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate> cands,
                    std::span<const std::uint32_t> winners,
                    std::span<const std::uint32_t> old_levels, std::uint32_t max_depth,
-                   CommitStats* stats, std::span<const std::uint32_t> rev_levels) {
+                   CommitStats* stats, std::span<const std::uint32_t> rev_levels,
+                   const ReadSnapshotLevels& read_levels) {
   const auto t0 = Clock::now();
   CommitStats local;
 
@@ -69,7 +70,14 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
   };
 
   auto result = run(winners);
-  if (result && depth(*result) > max_depth && rev_levels.size() >= g.num_nodes()) {
+  bool too_deep = result && depth(*result) > max_depth;
+  if (too_deep && read_levels) {
+    auto levels = read_levels();
+    if (!levels) return std::unexpected(levels.error());
+    old_levels = levels->forward;
+    rev_levels = levels->reverse;
+  }
+  if (too_deep && rev_levels.size() >= g.num_nodes()) {
     // Drop only the winners whose actual new level (leaves and reused nodes
     // at their levels after the earlier winners) exceeds the root's required
     // level, then rebuild. Costs one linear pass; the blanket fallback below
@@ -99,8 +107,9 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
     }
     local.depth_fallback = true;
     result = run(kept);
+    too_deep = result && depth(*result) > max_depth;
   }
-  if (result && depth(*result) > max_depth) {
+  if (too_deep) {
     std::vector<std::uint32_t> kept;
     for (std::uint32_t i : winners) {
       if (cands[i].new_level <= old_levels[cands[i].root]) kept.push_back(i);

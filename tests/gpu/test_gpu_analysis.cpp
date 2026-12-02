@@ -182,6 +182,15 @@ Aig mixed_layers() {
   return g;
 }
 
+Aig wide_cuts() {
+  Aig g = Aig::with_inputs(4);
+  const Lit a = g.pi_lit(0), b = g.pi_lit(1), c = g.pi_lit(2), d = g.pi_lit(3);
+  const Lit ab = g.add_and(a, b);
+  const Lit right[] = {ab, g.add_and(a, lit_not(b)), g.add_and(c, d), g.add_and(a, c)};
+  for (unsigned i = 0; i < 1027; ++i) g.add_po(g.add_and(ab, right[i % 4]));
+  return g;
+}
+
 Aig deep_layers() {
   Aig g = reductions();
   Lit chain = g.pos[0];
@@ -261,6 +270,7 @@ int main() {
       break;
     }
     check(mixed_layers());
+    check(wide_cuts());
     if (check_gpu(gpu::upload(tree, graph, stream), "replace GPU graph")) {
       CHECK(!gpu::enumerate_cuts(graph, analysis, cuts, stream));
       CHECK(!graph.prefer_host_cuts());
