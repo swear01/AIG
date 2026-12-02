@@ -6,8 +6,12 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
+#include <utility>
+
+#include "aig/aig.hpp"
 
 namespace aig::cli {
 
@@ -44,10 +48,18 @@ class Engine {
   virtual Result<> finish() = 0;
 };
 
-// Placeholder until the aig_core graph is wired in: every graph command
-// reports "not implemented"; finish() succeeds because nothing is pending.
-class StubEngine final : public Engine {
+// Engine over a real AIG. The rewrite pass is injected so the CLI does not
+// depend on the rewrite pipeline; without one, `rewrite` reports an error.
+// Phase 1 has no work queue: every rewrite runs immediately, `run` and
+// `finish` have nothing to do.
+class GraphEngine final : public Engine {
  public:
+  // One rewrite round over a snapshot with the resolved depth bound D.
+  using RewriteFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth)>;
+
+  GraphEngine() = default;
+  explicit GraphEngine(RewriteFn rewrite_fn) : rewrite_fn_(std::move(rewrite_fn)) {}
+
   Result<> read(const std::filesystem::path& input) override;
   Result<> rewrite(const RewriteOptions& options) override;
   Result<> rewrite_pair(const RewritePairOptions& options) override;
@@ -55,6 +67,11 @@ class StubEngine final : public Engine {
   Result<Stats> stats() override;
   Result<> write(const std::filesystem::path& output) override;
   Result<> finish() override;
+
+ private:
+  RewriteFn rewrite_fn_;
+  std::optional<Aig> graph_;
+  std::uint32_t read_depth_ = 0;  // depth right after the last read
 };
 
 }  // namespace aig::cli
