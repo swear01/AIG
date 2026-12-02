@@ -38,6 +38,8 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
     auto next = rewrite_fn_(in, bound);
     if (!next) return std::unexpected(next.error());
     if (auto ok = check_topological(*next); !ok) return std::unexpected(ok.error().message);
+    // A later round never replaces a better graph with a larger one.
+    if (work && next->num_ands() > in.num_ands()) break;
     const bool progress = next->num_ands() < in.num_ands();
     work = std::move(*next);
     if (!progress) break;
