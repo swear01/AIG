@@ -219,6 +219,15 @@ __global__ void enumerate_narrow(AigView g, const std::uint32_t* fanout, CutArra
 
 }  // namespace
 
+bool DeviceAig::prefer_host_cuts() const {
+  // Long runs of narrow layers leave most GPU lanes idle through dependent merges.
+  constexpr std::size_t kMinDeepLevels = 1024;
+  constexpr std::size_t kMaxAverageWidth = 16;
+  if (!view_.node_count || level_begin_.size() <= kMinDeepLevels) return false;
+  const auto levels = level_begin_.size() - 1;
+  return view_.node_count - view_.first_and <= levels * kMaxAverageWidth;
+}
+
 Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
                       cudaStream_t stream) {
   const auto graph = g.view();
@@ -254,6 +263,52 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
     first = end;
   }
   out.view_ = {cuts.leaves, cuts.metadata, cuts.count, cuts.n};
+  out.graph_ = &g;
+  out.revision_ = g.revision_;
+  return {};
+}
+
+Status upload_cuts(const DeviceAig& g, const CutSet& cuts, DeviceCutSet& out,
+                   cudaStream_t stream) {
+  const auto graph = g.view();
+  const std::size_t n = graph.node_count;
+  if (n == 0 || cuts.begin.size() != n + 1 || cuts.begin.front() != 0 ||
+      cuts.begin.back() != cuts.cuts.size()) {
+    return std::unexpected("host cuts do not match the uploaded graph size");
+  }
+
+  out.staging_.resize(kCutPlanes * n);
+  auto* metadata = out.staging_.data() + kLeafPlanes * n;
+  auto* counts = metadata + kMaxCutsPerNode * n;
+  for (NodeId node = 0; node < graph.node_count; ++node) {
+    const auto first = cuts.begin[node], end = cuts.begin[node + 1];
+    if (end <= first || end - first > kMaxCutsPerNode || end > cuts.cuts.size()) {
+      return std::unexpected("invalid host cut offsets");
+    }
+    counts[node] = end - first;
+    for (std::size_t slot = 0; slot < counts[node]; ++slot) {
+      const auto& cut = cuts.cuts[first + slot];
+      if (cut.size > kMaxCutLeaves || cut.value > 1001) {
+        return std::unexpected("invalid host cut metadata");
+      }
+      metadata[slot * n + node] = pack(cut.size, cut.value, cut.truth);
+      for (std::size_t i = 0; i < kMaxCutLeaves; ++i) {
+        if (cut.leaves[i] > node) return std::unexpected("invalid host cut leaf");
+        out.staging_[(slot * kMaxCutLeaves + i) * n + node] = cut.leaves[i];
+      }
+    }
+  }
+
+  out.view_ = {};
+  if (auto status = out.storage_.reserve(out.staging_.size()); !status) return status;
+  auto* data = out.storage_.data();
+  if (auto status = detail::copy_and_wait(data, out.staging_.data(),
+          out.staging_.size() * sizeof(*data), cudaMemcpyHostToDevice, stream); !status) {
+    return status;
+  }
+  out.view_ = {data, data + kLeafPlanes * n, data + (kCutPlanes - 1) * n, graph.node_count};
+  out.graph_ = &g;
+  out.revision_ = g.revision_;
   return {};
 }
 

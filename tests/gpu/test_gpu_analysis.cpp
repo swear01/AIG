@@ -182,6 +182,16 @@ Aig mixed_layers() {
   return g;
 }
 
+Aig deep_layers() {
+  Aig g = reductions();
+  Lit chain = g.pos[0];
+  for (unsigned i = 0; i < 1200; ++i) {
+    chain = g.add_and(lit_not(chain), g.pi_lit(i % 2));
+  }
+  g.add_po(chain);
+  return g;
+}
+
 bool check_snapshot(const Aig& g, gpu::DeviceAig& graph, gpu::DeviceAnalysis& analysis,
                     gpu::DeviceCutSet& cuts, Analysis& host_analysis, CutSet& host_cuts,
                     cudaStream_t stream, bool read_once_tree = false) {
@@ -253,8 +263,25 @@ int main() {
     check(mixed_layers());
     if (check_gpu(gpu::upload(tree, graph, stream), "replace GPU graph")) {
       CHECK(!gpu::enumerate_cuts(graph, analysis, cuts, stream));
+      CHECK(!graph.prefer_host_cuts());
     }
     check(Aig::with_inputs(0));  // shrink all reused buffers
+
+    CutSet host_input;
+    auto check_host_upload = [&](const Aig& g, bool prefer_host) {
+      if (!check_gpu(gpu::upload(g, graph, stream), "upload graph for host cuts")) return;
+      CHECK(graph.prefer_host_cuts() == prefer_host);
+      Analysis reference;
+      analyze(g, reference);
+      enumerate_cuts(g, reference, host_input);
+      if (!check_gpu(gpu::upload_cuts(graph, host_input, cuts, stream), "upload host cuts") ||
+          !check_gpu(gpu::download(cuts, host_cuts, stream), "download host cuts")) return;
+      validate_cuts(g, reference, host_cuts, false);
+    };
+    check_host_upload(deep_layers(), true);
+    check_host_upload(Aig::with_inputs(0), false);  // shrink reused upload staging
+    host_input.begin.back() = 0;
+    CHECK(!gpu::upload_cuts(graph, host_input, cuts, stream));
   }
   CHECK(cudaStreamDestroy(stream) == cudaSuccess);
   return test::finish("test_gpu_analysis");
