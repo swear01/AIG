@@ -23,7 +23,7 @@ Error invalid(std::string msg) { return Error{ErrorCode::kInvalidGraph, std::mov
 Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate> cands,
                    std::span<const std::uint32_t> winners,
                    std::span<const std::uint32_t> old_levels, std::uint32_t max_depth,
-                   CommitStats* stats) {
+                   CommitStats* stats, std::span<const std::uint32_t> rev_levels) {
   const auto t0 = Clock::now();
   CommitStats local;
 
@@ -68,6 +68,37 @@ Result<Aig> commit(Canonicalizer& canon, const Aig& g, std::span<const Candidate
   };
 
   auto result = run(winners);
+  if (result && depth(*result) > max_depth && !rev_levels.empty()) {
+    // Drop only the winners whose actual new level (leaves and reused nodes
+    // at their levels after the earlier winners) exceeds the root's required
+    // level, then rebuild. Costs one linear pass; the blanket fallback below
+    // stays as the guarantee.
+    const std::uint32_t n = g.num_nodes();
+    std::vector<std::int32_t> win_of(n, -1);
+    for (std::uint32_t i : winners) win_of[cands[i].root] = static_cast<std::int32_t>(i);
+    std::vector<std::uint32_t> lv(old_levels.begin(), old_levels.end());
+    std::vector<std::uint32_t> loc;
+    std::vector<std::uint32_t> kept;
+    for (NodeId id = g.first_and(); id < n; ++id) {
+      const std::uint32_t natural =
+          1 + std::max(lv[lit_id(g.fanin0[id])], lv[lit_id(g.fanin1[id])]);
+      lv[id] = natural;
+      if (win_of[id] < 0) continue;
+      const Candidate& c = cands[static_cast<std::uint32_t>(win_of[id])];
+      loc.assign(c.rep.ands.size(), 0);
+      auto level_of = [&](RepRef r) { return r.is_local() ? loc[r.index()] : lv[r.index()]; };
+      for (std::size_t k = 0; k < c.rep.ands.size(); ++k)
+        loc[k] = 1 + std::max(level_of(c.rep.ands[k][0]), level_of(c.rep.ands[k][1]));
+      const std::uint32_t out = level_of(c.rep.outputs[0]);
+      if (static_cast<std::int64_t>(out) + rev_levels[id] <=
+          static_cast<std::int64_t>(max_depth) + 1) {
+        lv[id] = out;
+        kept.push_back(static_cast<std::uint32_t>(win_of[id]));
+      }
+    }
+    local.depth_fallback = true;
+    result = run(kept);
+  }
   if (result && depth(*result) > max_depth) {
     std::vector<std::uint32_t> kept;
     for (std::uint32_t i : winners) {
