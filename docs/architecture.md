@@ -8,7 +8,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 ## 首版指令
 
-對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。`-t N` 或 `--threads N` 設定 CPU 執行緒數上限，N 為正整數，省略時用程序可用的所有 CPU。`--backend gpu` 在 CUDA 建置中啟用 GPU 版 `rewrite`，預設使用 CPU。GPU 版仍用 CPU 選擇與提交候選，執行緒上限照常生效。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
+對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。`-t N` 或 `--threads N` 設定 CPU 執行緒數上限，N 為正整數，省略時用程序可用的所有 CPU。`--backend gpu` 在 CUDA 建置中啟用 GPU 版 `rewrite`，預設使用 CPU。每輪少於 1,024 個 AND 時直接走 CPU；深窄圖的分析和 cut 列舉也使用 CPU 執行緒上限。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
 
 命令迴圈約百行，自行撰寫：讀一行、切 token、查指令表，再交給該指令的 CLI11 `CLI::App` 解析參數。CLI11 固定在 v2.7.2，只用 header。 [CLI11](https://github.com/CLIUtils/CLI11)
 
@@ -94,7 +94,7 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 | 提交 | 每個勝出候選的根改接新子圖的輸出 literal，接著依「規範順序」整批重建。評估階段產生的單一候選不會成環（見 Gain），但整批提交時跨候選可能成環（見「規範順序」，規範化器本身對任意替換描述都會偵測並丟根）：遇到環就丟掉環上一個勝出者（單根候選即整個候選），不重跑；`CommitStats::dropped` 記錄被丟掉的根數，深度檢查與回退照舊。重用的舊節點若是另一個勝出候選的根，照「替換描述」的規則改指：A 換成既有的 U、B 重用 A 建 `A&d` 時，提交結果是 `U&d`，不重建 A 的舊結構。 |
 
 第一階段目前將單一 cut 的 MFFC 上限固定為 48。Cut 排程與選擇收尾門檻可依速度、記憶體和輸出品質的量測調整。
-GPU 評估以同一份裝置快照查 NPN 子圖庫、計算 MFFC 與 gain，並用裝置端結構雜湊查重用。每個根至多傳回一個候選，主機沿用既有的選擇與提交。
+GPU 評估以同一份裝置快照查 NPN 子圖庫、計算 MFFC 與 gain，並用裝置端結構雜湊查重用。每個根最多產生一個候選。裝置依 gain 與根 ID 做三次 claim/win，排除與之前勝出者衝突的候選。每次互相保護的節點可共用，寫入 own 的節點則照衝突規則決定歸屬。只有勝出者的替換回傳主機，沿用主機正規化、丟成環根與深度回退。已超過深度上限而需要重試時才回讀裝置層數。下一輪上傳提交後的圖並重用裝置緩衝區。
 
 CPU 先沿拓撲順序計算 fanout 和正向層數。若最寬層至少有 128 個 AND，且至少一半 AND 位於寬度超過 64 的層，分析會建立分層排程供 cut 列舉。反向層數只在已建立排程、且最寬層至少有 4,096 個 AND 時改用分層掃描。同一排程內，寬度超過 64 的層可平行列舉 cut，寬度至少 4,096 的層可平行更新反向層數。
 
@@ -162,7 +162,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 - **CPU-only 建置**固定採用 **GCC 16.2** 和 C++23。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/)
 - **CUDA 建置**採用 GCC 16.2 + CUDA Toolkit 13.5。athena 上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在 CPU 和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 
-`-DAIG_ENABLE_CUDA=ON` 建置 `aig_gpu` 與裝置回讀測試。上傳時主機依拓撲層安排 AND，裝置計算 fanout、正反向層數及 cut。裝置列舉時連續窄層共用一個 block 並在層間同步，寬層分開 launch。深度至少 1024 層且平均每層不超過 16 個 AND 時，由 CPU 列舉 cut，再上傳給 GPU 評估。圖、分析與 cut 留在裝置上供後續 kernel 使用，cut 測試回讀後逐一檢查葉子、真值表、支配過濾及容量。
+`-DAIG_ENABLE_CUDA=ON` 建置 `aig_gpu` 與裝置回讀測試。上傳時主機依拓撲層安排 AND，裝置計算 fanout、正反向層數及 cut。裝置列舉時連續窄層共用一個 block 並在層間同步，寬層分開 launch。至少 1,024 個 AND 的層用一個 warp 處理一個根，平行合併 fanin cut 對，再依序做支配過濾。圖至少 1,024 個 AND 層且平均每層不超過 32 個 AND 時，由 CPU 分析並列舉 cut，再將兩者上傳給 GPU 評估。圖、分析與 cut 留在裝置上供同輪後續 kernel 使用，cut 測試回讀後逐一檢查葉子、真值表、支配過濾及容量。
 
 效能比較先驗 CEC 等價、深度上限及規範化冪等，再對照 AND 數與深度。分開量 kernel 的裝置執行時間和包含 host 工作的端到端時間，並記錄 GCC、CUDA Toolkit、driver、GPU 架構、CPU 執行緒上限與程序可用的 CPU 數。各輪也記錄候選數及成功提交數，用來調整融合排程與資料搬運。
 

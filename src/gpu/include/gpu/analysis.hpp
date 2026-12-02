@@ -79,6 +79,8 @@ class DeviceAig {
  private:
   friend Status upload(const Aig&, DeviceAig&, cudaStream_t);
   friend Status analyze(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
+  friend Status upload_analysis(const DeviceAig&, const Analysis&, DeviceAnalysis&,
+                                cudaStream_t);
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
   friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
@@ -101,6 +103,8 @@ class DeviceAnalysis {
 
  private:
   friend Status analyze(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
+  friend Status upload_analysis(const DeviceAig&, const Analysis&, DeviceAnalysis&,
+                                cudaStream_t);
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
 
@@ -136,6 +140,10 @@ Status upload(const Aig& g, DeviceAig& out, cudaStream_t stream = nullptr);
 Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nullptr);
 Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
                       cudaStream_t stream = nullptr);
+
+// Uploads host analysis for the same graph snapshot and waits for the copies.
+Status upload_analysis(const DeviceAig& g, const Analysis& analysis, DeviceAnalysis& out,
+                       cudaStream_t stream = nullptr);
 
 // Uploads host-enumerated cuts of the same graph snapshot and waits for the copy.
 Status upload_cuts(const DeviceAig& g, const CutSet& cuts, DeviceCutSet& out,
