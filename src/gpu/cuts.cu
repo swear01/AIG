@@ -2,6 +2,7 @@
 #include "tiles.cuh"
 
 #include <limits>
+#include <utility>
 
 namespace aig::gpu {
 namespace {
@@ -394,7 +395,7 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
 }
 
 Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
-                          cudaStream_t stream, bool seeded_bottom_up) {
+                          cudaStream_t stream, CutSeedPeriod seeds) {
   const auto graph = g.view();
   const std::size_t n = graph.node_count;
   if (!n || !a.view().node_count || a.revision_ != g.revision_) {
@@ -412,16 +413,30 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
                                                                         next_tile);
   if (auto status = detail::check(cudaGetLastError(), "init_resident_cuts"); !status) return status;
   if (const auto ands = graph.node_count - graph.first_and; ands) {
-    if (seeded_bottom_up) {
-      enumerate_top_down<4><<<blocks(ands), kBlockSize, 0, stream>>>(
+    if (seeds == CutSeedPeriod::one || (seeds == CutSeedPeriod::none && g.depth() >= 1024)) {
+      enumerate_top_down<1><<<blocks(ands), kBlockSize, 0, stream>>>(
           graph, a.view().fanout, cuts, a.view().level);
+    } else if (seeds != CutSeedPeriod::none) {
+      switch (seeds) {
+        case CutSeedPeriod::four:
+          enumerate_top_down<4><<<blocks(ands), kBlockSize, 0, stream>>>(
+              graph, a.view().fanout, cuts, a.view().level);
+          break;
+        case CutSeedPeriod::five:
+          enumerate_top_down<5><<<blocks(ands), kBlockSize, 0, stream>>>(
+              graph, a.view().fanout, cuts, a.view().level);
+          break;
+        case CutSeedPeriod::sixteen:
+          enumerate_top_down<16><<<blocks(ands), kBlockSize, 0, stream>>>(
+              graph, a.view().fanout, cuts, a.view().level);
+          break;
+        case CutSeedPeriod::one:
+        case CutSeedPeriod::none: std::unreachable();
+      }
       if (auto status = detail::check(cudaGetLastError(), "seed resident cuts"); !status)
         return status;
       enumerate_seeded_tiles<<<detail::tile_blocks(ands), kBlockSize, 0, stream>>>(
           graph, a.view().fanout, cuts, next_tile);
-    } else if (g.depth() >= 1024) {
-      enumerate_top_down<1><<<blocks(ands), kBlockSize, 0, stream>>>(
-          graph, a.view().fanout, cuts, a.view().level);
     } else {
       enumerate_tiles<<<detail::tile_blocks(ands), kBlockSize, 0, stream>>>(
           graph, a.view().fanout, cuts, next_tile);

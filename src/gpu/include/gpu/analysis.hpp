@@ -62,6 +62,8 @@ class WordBuffer {
 
 }  // namespace detail
 
+enum class CutSeedPeriod { none, one, four, five, sixteen };
+
 class DeviceAnalysis;
 class DeviceCutSet;
 class CandidateEvaluator;
@@ -87,7 +89,7 @@ class DeviceAig {
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
   friend Status enumerate_resident(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
-                                   cudaStream_t, bool);
+                                   cudaStream_t, CutSeedPeriod);
   friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
   friend class CandidateEvaluator;
@@ -119,7 +121,7 @@ class DeviceAnalysis {
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
   friend Status enumerate_resident(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
-                                   cudaStream_t, bool);
+                                   cudaStream_t, CutSeedPeriod);
 
   friend class CandidateEvaluator;
   friend class RewriteEngine;
@@ -141,7 +143,7 @@ class DeviceCutSet {
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
   friend Status enumerate_resident(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
-                                   cudaStream_t, bool);
+                                   cudaStream_t, CutSeedPeriod);
   friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
   friend class CandidateEvaluator;
@@ -163,10 +165,10 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
 
 // Traverse the resident graph in topological ID order without a level schedule.
 Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nullptr);
-// seeded_bottom_up publishes independent cuts at periodic
-// levels before merging the remaining nodes in topological ID order.
+// Seeded enumeration publishes independent cuts on periodic levels before
+// merging the remaining nodes in topological ID order.
 Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
-                          cudaStream_t stream = nullptr, bool seeded_bottom_up = false);
+                          cudaStream_t stream = nullptr, CutSeedPeriod seeds = CutSeedPeriod::none);
 
 // Build a level schedule for a canonical resident graph. Only the per-level
 // offsets are read back, so scheduled cut kernels can launch from the host.

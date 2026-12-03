@@ -8,7 +8,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 ## 首版指令
 
-對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。`-t N` 或 `--threads N` 設定 CPU 執行緒數上限，N 為正整數，省略時用程序可用的所有 CPU。`--backend gpu` 在 CUDA 建置中啟用 GPU 版 `rewrite`，預設使用 CPU。GPU 後端對少於 1,024 個 AND 的主機快照改用 CPU 單核。少於 4,096 個 AND、深度介於 128 和 1,023 層、平均每層最多 16 個 AND 的快照也走這條路徑。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
+對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。`-t N` 或 `--threads N` 設定 CPU 執行緒數上限，N 為正整數，省略時用程序可用的所有 CPU。`--backend gpu` 在 CUDA 建置中啟用 GPU 版 `rewrite`，預設使用 CPU。GPU 後端對少於 1,024 個 AND 的主機快照改用 CPU 單核。少於 4,096 個 AND、深度介於 128 和 1,023 層、平均每層最多 16 個 AND 的快照也走這條路徑。其中有至少 1,024 個 AND 的快照執行單輪正增益改寫時，在 GPU 獨立列舉各根的 cut，完成後將快照回讀至主機供下一條指令分派。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
 
 命令迴圈約百行，自行撰寫：讀一行、切 token、查指令表，再交給該指令的 CLI11 `CLI::App` 解析參數。CLI11 固定在 v2.7.2，只用 header。 [CLI11](https://github.com/CLIUtils/CLI11)
 
@@ -172,7 +172,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 - **CPU-only 建置**固定採用 **GCC 16.2** 和 C++23。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/)
 - **CUDA 建置**採用 GCC 16.2 + CUDA Toolkit 13.5。athena 上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在 CPU 和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 
-`-DAIG_ENABLE_CUDA=ON` 建置 `aig_gpu` 與裝置回讀測試。窄深圖沿拓撲序在主機計算 fanout 和正反向層數，再上傳分析結果。分析沿用上一輪重編號的快照，首次執行或分塊提交之後批次回讀 fanin 與 PO。其餘圖依拓撲編號在裝置分析。少於 1,024 層、至少 8,192 個 AND 的圖可在裝置依層分組，以各層的邊界索引安排 kernel。下述種子分派優先於分層列舉。深度至多 32 層且至少 1,024 個 AND 的圖也用分層方式。至少 16 個 AND 的層用一個 warp 處理一個根，平行合併 fanin cut 對。更窄的相鄰層合併到同一個 block。較小的淺圖以依賴就緒的區塊列舉。深度至少 1,024 層時，可由根的真值表向 fanin 獨立展開，每次替換一個邊界葉子，每個根最多搜尋 32 個結構 cut。窄深圖的 `rewrite -z` 在 AND 少於 65,536 且平均每層至少 8 個 AND 時，只在每第四層用這個獨立搜尋建立起始 cut。`rewrite -z --rounds 0` 在每輪深度介於 128 和 1,023 層、平均每層少於 32 個 AND，且有 4,096 至 8,191 個 AND 時也採用這個方式。較大的圖在有 8,192 至 65,535 個 AND、深度介於 320 和 1,023 層、平均每層少於 80 個 AND 時也採用。其餘節點由 warp 按拓撲編號領取，兩個 fanin 的 cut 都就緒就由葉向根合併，全圖無須逐層同步。兩種搜尋都套用 support 最小化、支配過濾、4 葉與 8 cut 上限。Cut 測試回讀後檢查葉子、真值表、支配過濾及容量。
+`-DAIG_ENABLE_CUDA=ON` 建置 `aig_gpu` 與裝置回讀測試。窄深圖沿拓撲序在主機計算 fanout 和正反向層數，再上傳分析結果。分析沿用上一輪重編號的快照，首次執行或分塊提交之後批次回讀 fanin 與 PO。其餘圖依拓撲編號在裝置分析。少於 1,024 層、至少 8,192 個 AND 的圖可在裝置依層分組，以各層的邊界索引安排 kernel。下述種子分派優先於分層列舉。深度至多 32 層且至少 1,024 個 AND 的圖也用分層方式。至少 16 個 AND 的層用一個 warp 處理一個根，平行合併 fanin cut 對。更窄的相鄰層合併到同一個 block。較小的淺圖以依賴就緒的區塊列舉。深度至少 1,024 層時，可由根的真值表向 fanin 獨立展開，每次替換一個邊界葉子，每個根最多搜尋 32 個結構 cut。窄深圖的 `rewrite -z` 在 AND 少於 65,536 且平均每層至少 8 個 AND 時，只在每第四層用這個獨立搜尋建立起始 cut。`rewrite -z --rounds 0` 在每輪深度介於 128 和 1,023 層、平均每層少於 32 個 AND，且有 4,096 至 8,191 個 AND 時也採用這個方式。同樣大小與深度的圖在單輪正增益改寫時每五層建立起始 cut。`rewrite -z --rounds 0` 有 8,192 至 65,535 個 AND、深度介於 128 和 1,023 層、平均每層少於 80 個 AND 時也播種。深度低於 320 層時改為每 16 層，讓更多根沿用由葉向根合併的 cut。其餘節點由 warp 按拓撲編號領取，兩個 fanin 的 cut 都就緒就由葉向根合併，全圖無須逐層同步。兩種搜尋都套用 support 最小化、支配過濾、4 葉與 8 cut 上限。Cut 測試回讀後檢查葉子、真值表、支配過濾及容量。
 
 效能比較先驗 CEC 等價、深度上限及規範化冪等，再對照 AND 數與深度。分開量 kernel 的裝置執行時間和包含 host 工作的端到端時間，並記錄 GCC、CUDA Toolkit、driver、GPU 架構、CPU 執行緒上限與程序可用的 CPU 數。各輪也記錄候選數及成功提交數，用來調整融合排程與資料搬運。
 

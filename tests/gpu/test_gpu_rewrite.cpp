@@ -396,7 +396,16 @@ void narrow_graph_fallback() {
 
   gpu::RewriteEngine automatic;
   gpu::RoundStats stats;
+  CHECK_OK(check_round(automatic, *input, bound, &stats, true));
+  CHECK(stats.device_bytes == 0);
   CHECK_OK(check_round(automatic, *input, bound, &stats));
+  CHECK(stats.device_bytes > 0);
+  std::vector<gpu::RoundStats> rounds;
+  CHECK_OK(automatic.rewrite(nullptr, bound, 0, true, &rounds));
+  CHECK(!rounds.empty() && rounds.front().device_bytes == 0);
+
+  gpu::RewriteEngine cpu_only(1, 2048);
+  CHECK_OK(check_round(cpu_only, *input, bound, &stats));
   CHECK(stats.device_bytes == 0);
 
   gpu::RewriteEngine forced(1, 0);
@@ -458,12 +467,13 @@ void deep_narrow(gpu::RewriteEngine& engine) {
   (void)check_round(engine, *canonical, bound, nullptr, true);
 }
 
-void medium_seeded_convergence(gpu::RewriteEngine& engine) {
+void seeded_medium_rewrite(gpu::RewriteEngine& engine, unsigned chain_length,
+                           unsigned rounds, bool zero_gain) {
   Aig graph = Aig::with_inputs(8);
   for (unsigned i = 0; i < graph.num_pis; ++i) {
     for (unsigned j = i + 1; j < graph.num_pis; ++j) {
       Lit root = graph.add_and(graph.pi_lit(i), graph.pi_lit(j));
-      for (unsigned level = 0; level < 340; ++level) {
+      for (unsigned level = 0; level < chain_length; ++level) {
         root = graph.add_and(lit_not(root), graph.pi_lit(level % graph.num_pis));
       }
       graph.add_po(root);
@@ -474,8 +484,8 @@ void medium_seeded_convergence(gpu::RewriteEngine& engine) {
   CHECK_OK(original);
   if (!original) return;
   const auto bound = depth(*original);
-  CHECK(original->num_ands() >= 8192 && bound >= 320);
-  auto result = engine.rewrite(&*original, bound, 0, true);
+  CHECK(original->num_ands() == graph.num_ands() && bound == chain_length + 1);
+  auto result = engine.rewrite(&*original, bound, rounds, zero_gain);
   CHECK_OK(result);
   if (!result) return;
   CHECK(result->ands < original->num_ands() && result->depth <= bound);
@@ -610,7 +620,9 @@ int main() {
   zero_gain(engine);
   zero_gain_ties_share_a_product(engine);
   factor_shared_disjunction(engine);
-  medium_seeded_convergence(engine);
+  seeded_medium_rewrite(engine, 340, 0, true);
+  seeded_medium_rewrite(engine, 300, 0, true);
+  seeded_medium_rewrite(engine, 190, 1, false);
   deep_narrow(engine);
   deep_budget_keeps_chain_rewrites(engine);
   deep_xor_reuses_existing_product(engine);
