@@ -1,0 +1,3 @@
+add_library(aig_refactor refactor.cpp)
+target_include_directories(aig_refactor PUBLIC include)
+target_link_libraries(aig_refactor PUBLIC aig_rewrite PRIVATE aig_warnings)

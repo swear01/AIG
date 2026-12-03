@@ -20,6 +20,11 @@ endif()
 
 if(TARGET aig)
   # aig_test_process is defined in tests/cec.
+  aig_add_test(refactor_test cli/refactor_test.cpp)
+  target_compile_definitions(refactor_test PRIVATE AIG_EXECUTABLE="$<TARGET_FILE:aig>")
+  target_link_libraries(refactor_test PRIVATE aig_core aig_test_process)
+  set_tests_properties(refactor_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
   aig_add_test(aig_binary_test cli/aig_binary_test.cpp)
   target_compile_definitions(aig_binary_test PRIVATE AIG_EXECUTABLE="$<TARGET_FILE:aig>"
     AIG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/aiger")

@@ -1,0 +1,35 @@
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "aig/aig.hpp"
+#include "aig/canon.hpp"
+#include "analysis/analysis.hpp"
+#include "analysis/cpu_executor.hpp"
+#include "eval/struct_hash.hpp"
+#include "refactor/options.hpp"
+#include "rewrite/select.hpp"
+
+namespace aig {
+
+class RefactorEngine {
+ public:
+  explicit RefactorEngine(std::uint32_t threads = 1) : cpu_(threads) {}
+
+  // The snapshot must be canonical. max_depth is the resolved global bound.
+  Result<Aig> round(const Aig& g, std::uint32_t max_depth,
+                    unsigned max_leaves = kRefactorDefaultLeaves, bool zero_gain = false);
+
+ private:
+  CpuExecutor cpu_;
+  CpuLayers layers_;
+  Analysis analysis_;
+  StructHash hash_;
+  Selector selector_;
+  Canonicalizer canon_;
+  std::vector<Candidate> candidates_;
+  std::vector<std::uint32_t> chosen_;
+};
+
+}  // namespace aig

@@ -14,6 +14,7 @@
 
 #include "aig/aig.hpp"
 #include "analysis/cpu_executor.hpp"
+#include "refactor/options.hpp"
 
 namespace aig::cli {
 
@@ -29,6 +30,13 @@ struct RewriteOptions {
 struct BalanceOptions {
   std::optional<std::uint32_t> max_depth;
   bool prefer_sharing = false;
+};
+
+struct RefactorOptions {
+  std::optional<std::uint32_t> max_depth;
+  unsigned max_leaves = kRefactorDefaultLeaves;
+  bool zero_gain = false;
+  bool allow_deeper = false;
 };
 
 struct RewritePairOptions {
@@ -50,6 +58,9 @@ class Engine {
   virtual Result<> read(const std::filesystem::path& input) = 0;
   virtual Result<> rewrite(const RewriteOptions& options) = 0;
   virtual Result<> balance(const BalanceOptions& options) = 0;
+  virtual Result<> refactor(const RefactorOptions&) {
+    return std::unexpected(std::string("refactor is not available"));
+  }
   virtual Result<> rewrite_pair(const RewritePairOptions& options) = 0;
   virtual Result<> run() = 0;
   virtual Result<Stats> stats() = 0;
@@ -67,6 +78,9 @@ class GraphEngine final : public Engine {
   // One rewrite round over a snapshot with the resolved depth bound D. The
   // result must be a topological Aig; the engine checks it before adopting it.
   using RewriteFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth, bool zero_gain)>;
+
+  using RefactorFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth,
+                                              unsigned max_leaves, bool zero_gain)>;
 
   struct RewriteSummary {
     std::uint32_t ands;
@@ -86,12 +100,15 @@ class GraphEngine final : public Engine {
   void set_threads(std::uint32_t threads) { threads_ = threads; }
 
   GraphEngine() = default;
-  explicit GraphEngine(RewriteFn rewrite_fn) : rewrite_fn_(std::move(rewrite_fn)) {}
-  explicit GraphEngine(ResidentBackend resident) : resident_(std::move(resident)) {}
+  explicit GraphEngine(RewriteFn rewrite_fn, RefactorFn refactor_fn = {})
+      : rewrite_fn_(std::move(rewrite_fn)), refactor_fn_(std::move(refactor_fn)) {}
+  explicit GraphEngine(ResidentBackend resident, RefactorFn refactor_fn = {})
+      : refactor_fn_(std::move(refactor_fn)), resident_(std::move(resident)) {}
 
   Result<> read(const std::filesystem::path& input) override;
   Result<> rewrite(const RewriteOptions& options) override;
   Result<> balance(const BalanceOptions& options) override;
+  Result<> refactor(const RefactorOptions& options) override;
   Result<> rewrite_pair(const RewritePairOptions& options) override;
   Result<> run() override;
   Result<Stats> stats() override;
@@ -102,6 +119,7 @@ class GraphEngine final : public Engine {
   bool has_graph() const { return graph_ || resident_stats_; }
 
   RewriteFn rewrite_fn_;
+  RefactorFn refactor_fn_;
   ResidentBackend resident_;
   // Exactly one is set when a host or resident snapshot is authoritative.
   std::optional<Aig> graph_;
