@@ -259,14 +259,13 @@ __device__ Trial instantiate(AigView g, AnalysisView a, HashView hash, LibraryVi
 
 __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                LibraryView lib, std::uint32_t max_depth, std::int32_t min_gain,
-                               bool narrow_deep, std::uint32_t* count, Match* matches) {
+                               bool narrow_deep, bool preserve_zero_gain_levels, bool prefer_later_ties,
+                               std::uint32_t* count,
+                               Match* matches) {
   const auto i = detail::thread_index();
   if (i >= g.node_count - g.first_and || *a.depth > max_depth) return;
   const auto root = g.first_and + i;
   if (a.fanout[root] == 0) return;
-  // Reserving level slack on large narrow graphs avoids costly depth repair.
-  const bool preserve_zero_gain_levels = narrow_deep && g.node_count - g.first_and >= 65'536;
-
   Match best{root, min_gain, 0xffffffffu, 0, 0};
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
   NodeId own[kMffcCap];
@@ -294,7 +293,9 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
         continue;
       const auto gain = static_cast<std::int32_t>(nown) - trial.cost;
       if (gain == 0 && preserve_zero_gain_levels && trial.level > a.level[root]) continue;
-      if (gain > best.gain || (gain == best.gain && trial.level < best.level)) {
+      const bool better_level = trial.level < best.level ||
+                                (prefer_later_ties && trial.level == best.level);
+      if (gain > best.gain || (gain == best.gain && better_level)) {
         best = {root, gain, trial.level, slot, s};
       }
     }
@@ -533,8 +534,14 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   using detail::kBlockSize;
   build_hash<<<blocks(n), kBlockSize, 0, stream>>>(g, hash);
   if (auto status = detail::check(cudaGetLastError(), "build_hash"); !status) return status;
+  const bool narrow = detail::narrow_deep(g, graph.depth());
+  const bool preserve_zero_gain_levels = narrow &&
+      (n >= 65'536 || detail::narrow_deep(g, graph.depth(), detail::kVeryNarrowWidth));
+  // Later matches expose more sharing across rounds on shallow scheduled cuts.
+  const bool prefer_later_ties = allow_zero_gain && n >= 8192 && graph.depth() <= 128;
   evaluate_roots<<<blocks(n), kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(), hash, lib,
-      max_depth, allow_zero_gain ? 0 : 1, detail::narrow_deep(g, graph.depth()), count, matches);
+      max_depth, allow_zero_gain ? 0 : 1, narrow, preserve_zero_gain_levels, prefer_later_ties,
+      count, matches);
   if (auto status = detail::check(cudaGetLastError(), "evaluate_roots"); !status) return status;
 
   // Resident scratch is sized for one match per AND so the GPU can keep running.

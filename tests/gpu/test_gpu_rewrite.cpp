@@ -454,8 +454,62 @@ void deep_narrow(gpu::RewriteEngine& engine) {
   const auto bound = depth(*canonical);
   CHECK(bound >= 1024);
   (void)check_round(engine, *canonical, bound);
-  // Small deep graphs use seeded cut enumeration when zero gain is allowed.
+  // Very narrow graphs use top-down cuts in both gain modes.
   (void)check_round(engine, *canonical, bound, nullptr, true);
+}
+
+void medium_seeded_convergence(gpu::RewriteEngine& engine) {
+  Aig graph = Aig::with_inputs(8);
+  for (unsigned i = 0; i < graph.num_pis; ++i) {
+    for (unsigned j = i + 1; j < graph.num_pis; ++j) {
+      Lit root = graph.add_and(graph.pi_lit(i), graph.pi_lit(j));
+      for (unsigned level = 0; level < 340; ++level) {
+        root = graph.add_and(lit_not(root), graph.pi_lit(level % graph.num_pis));
+      }
+      graph.add_po(root);
+    }
+  }
+
+  auto original = canonicalize(graph);
+  CHECK_OK(original);
+  if (!original) return;
+  const auto bound = depth(*original);
+  CHECK(original->num_ands() >= 8192 && bound >= 320);
+  auto result = engine.rewrite(&*original, bound, 0, true);
+  CHECK_OK(result);
+  if (!result) return;
+  CHECK(result->ands < original->num_ands() && result->depth <= bound);
+  auto rewritten = engine.download();
+  CHECK_OK(rewritten);
+  if (!rewritten) return;
+  CHECK_OK(check_canonical(*rewritten));
+  CHECK(test::truth_tables(*rewritten) == test::truth_tables(*original));
+}
+
+void deep_budget_keeps_chain_rewrites(gpu::RewriteEngine& engine) {
+  Aig graph = Aig::with_inputs(5);
+  Lit a = graph.pi_lit(0);
+  const Lit b = graph.pi_lit(1), d = graph.pi_lit(3), e = graph.pi_lit(4);
+  Lit carry = graph.add_and(graph.add_and(graph.pi_lit(2), d), e);
+  constexpr unsigned kStages = 1100;
+  for (unsigned stage = 0; stage < kStages; ++stage) {
+    const Lit root = graph.add_and(graph.add_and(a, b), carry);
+    // Reusing this product saves an AND and can add a level on the carry path.
+    graph.add_po(graph.add_and(b, carry));
+    a = lit_not(graph.add_and(a, stage % 2 ? e : d));
+    carry = lit_not(root);
+  }
+  graph.add_po(carry);
+  auto original = canonicalize(graph);
+  CHECK_OK(original);
+  if (!original) return;
+
+  gpu::RoundStats stats;
+  auto rewritten = check_round(engine, *original, depth(*original) + 30, &stats);
+  // Each carry stage can save one gate. Joint timing should leave most of them eligible.
+  constexpr auto kMinRetainedGain = 9 * kStages / 10;
+  CHECK(rewritten && rewritten->num_ands() <= original->num_ands() - kMinRetainedGain);
+  CHECK(stats.commit.depth_retries > 0 && stats.commit.gain_sum >= kMinRetainedGain);
 }
 
 void deep_xor_reuses_existing_product(gpu::RewriteEngine& engine) {
@@ -478,6 +532,38 @@ void deep_xor_reuses_existing_product(gpu::RewriteEngine& engine) {
   const auto root = lit_id(result->pos[0]);
   CHECK(lit_id(result->fanin0[root]) == lit_id(result->pos[1]) ||
         lit_id(result->fanin1[root]) == lit_id(result->pos[1]));
+}
+
+void zero_gain_ties_share_a_product(gpu::RewriteEngine& engine) {
+  constexpr std::uint32_t kScheduledAnds = 8192;
+  Aig graph = Aig::with_inputs(133);
+  const auto a = graph.pi_lit(0), b = graph.pi_lit(1);
+  const auto c = graph.pi_lit(2), d = graph.pi_lit(3);
+  graph.add_po(graph.add_and(graph.add_and(a, c), d));
+  graph.add_po(graph.add_and(graph.add_and(b, c), d));
+  // Test the first eligible graph size using distinct two-leaf functions.
+  for (unsigned i = 4; i < graph.num_pis && graph.num_ands() < kScheduledAnds; ++i) {
+    for (unsigned j = i + 1; j < graph.num_pis && graph.num_ands() < kScheduledAnds; ++j) {
+      graph.add_po(graph.add_and(graph.pi_lit(i), graph.pi_lit(j)));
+    }
+  }
+
+  auto original = canonicalize(graph);
+  CHECK_OK(original);
+  if (!original) return;
+  CHECK(original->num_ands() == kScheduledAnds);
+  auto rewritten = engine.round(*original, 2, nullptr, true);
+  CHECK_OK(rewritten);
+  if (!rewritten) return;
+
+  // Both zero-gain alternatives build c & d, which strash can share.
+  CHECK(rewritten->num_ands() + 1 == original->num_ands());
+  CHECK(depth(*rewritten) == 2);
+  CHECK_OK(check_canonical(*rewritten));
+  std::mt19937_64 rng(26);
+  std::vector<std::uint64_t> patterns(graph.num_pis);
+  for (auto& pi : patterns) pi = rng();
+  CHECK(test::simulate(*rewritten, patterns) == test::simulate(*original, patterns));
 }
 
 void zero_gain(gpu::RewriteEngine& engine) {
@@ -522,8 +608,11 @@ int main() {
   reuse_later_node(engine);
   depth_limit(engine);
   zero_gain(engine);
+  zero_gain_ties_share_a_product(engine);
   factor_shared_disjunction(engine);
+  medium_seeded_convergence(engine);
   deep_narrow(engine);
+  deep_budget_keeps_chain_rewrites(engine);
   deep_xor_reuses_existing_product(engine);
   stale_snapshot();
 
