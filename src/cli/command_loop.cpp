@@ -58,6 +58,17 @@ Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::
   return engine.rewrite(options);
 }
 
+Result<> cmd_balance(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("Rebalance AND trees", "balance");
+  BalanceOptions options;
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  app.add_flag("-l", options.prefer_sharing, "Allow sharing across levels within the global depth limit");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  return engine.balance(options);
+}
+
 Result<> cmd_rewrite_pair(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
   CLI::App app("One round of two-output joint rewriting", "rewrite_pair");
   RewritePairOptions options;
@@ -101,6 +112,7 @@ Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::os
 
 const Command kCommands[] = {
     {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
+    {"balance", cmd_balance}, {"b", cmd_balance},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
 };
 

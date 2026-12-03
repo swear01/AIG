@@ -28,6 +28,7 @@ struct FakeEngine final : aig::cli::Engine {
                     (o.rounds == 1 ? "" : " r" + std::to_string(o.rounds)) + (o.zero_gain ? " z" : ""));
     return {};
   }
+  Result<> balance(const aig::cli::BalanceOptions&) override { return {}; }
   Result<> rewrite_pair(const aig::cli::RewritePairOptions& o) override {
     calls.push_back("rewrite_pair " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
                     (o.max_candidates ? std::to_string(*o.max_candidates) : "-"));
