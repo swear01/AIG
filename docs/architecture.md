@@ -2,7 +2,7 @@
 
 ## 範圍與研究問題
 
-首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一階段已完成單輸出 `rewrite` 的 CPU 單核、多核與 GPU 路徑。接著加入三個單輸出指令 `balance`、`refactor`、`resub`，以完整 resyn2 類腳本檢驗在同一深度上限下能否達到 ABC 的 AND 品質、暖跑至少快於單執行緒 ABC 10 倍，並快於 CULS-fast 的對應腳本。ABC 也提供全圖等價驗證。第二階段的 `rewrite_pair` 暫緩，研究目標仍是在相同時間與深度限制下，藉由聯合搜尋兩個輸出的接法減少更多 AND。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
+首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一階段已完成單輸出 `rewrite` 的 CPU 單核、多核與 GPU 路徑。接著加入三個單輸出指令 `balance`、`refactor`、`resub`，用 `resyn2` 驗收 `balance`、`rewrite`、`refactor`，另用 `resyn2rs` 驗收含 `resub` 的腳本。以完整腳本檢驗在同一深度上限下能否達到 ABC 的 AND 品質、取得單執行緒 ABC 的 10× 暖跑加速，並快於 CULS-fast 的對應腳本。ABC 也提供全圖等價驗證。第二階段的 `rewrite_pair` 暫緩，研究目標仍是在相同時間與深度限制下，藉由聯合搜尋兩個輸出的接法減少更多 AND。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
 
 CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，作為效能 baseline。聯合重合成本身已有先例，本專案要驗證的是有界候選搜尋能否在 GPU 上以低成本擴展，且收益能留到完整電路。 [CULS-fast PR #79](https://github.com/swear01/CULS-fast/pull/79) · [Boolean Rewriting Strikes Back](https://people.eecs.berkeley.edu/~alanmi/publications/2022/aspdac22_rwr.pdf) · [eSLIM](https://doi.org/10.4230/LIPICS.SAT.2024.23)
 
@@ -202,14 +202,14 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 | 腳本 | 本專案 | ABC 單執行緒 | CULS-fast |
 | --- | --- | --- | --- |
-| `resyn2` | `balance → rewrite → refactor → balance → rewrite → rewrite -z → balance → refactor -z → rewrite -z → balance`。各指令照列出的順序執行一次。 | 先用 `source` 載入固定版本的 `abc.rc`，讀圖並 `strash`，再計時執行 `resyn2`。 | `gpuls -c "read X; abcs resyn2; write Y"` 的同序列流程。另量原生 `resyn2`，記錄額外 pass、提早停止與參數差異。 |
-| `resyn2rs` | 依 ABC `resyn2rs` 的展開插入 `resub`，保留各次的 `-K 6/8/10/12` 與 `-N 2`。 | 同一份 `abc.rc` 的 `resyn2rs`。 | 同版本的 `abcs resyn2rs`，另量原生 `resyn2rs`。 |
+| `resyn2` | `balance → rewrite → refactor → balance → rewrite → rewrite -z → balance → refactor -z → rewrite -z → balance`。各指令照列出的順序執行一次。 | 先用 `source` 載入固定版本的 `abc.rc`，讀圖並 `strash`，再計時執行 `resyn2`。 | 預設版 `abcs compress2`，保層版 `abcs resyn2`。 |
+| `resyn2rs` | 依 ABC `resyn2rs` 的展開插入 `resub`，保留各次的 `-K 6/8/10/12` 與 `-N 2`。 | 同一份 `abc.rc` 的 `resyn2rs`。 | 預設版 `abcs compress2rs`，保層版 `abcs resyn2rs`。 |
 
-固定 CULS-fast 對照版本及其 heap 設定，記錄 `abcs` 展開後的各旗標。CULS-fast 的 `rw/rf/rs -l` 會限制根層數，ABC 的同名旗標會關閉各自的保層。這些開關都無法設定共用的絕對 D。 [ABC `abc.rc`](https://github.com/berkeley-abc/abc/blob/master/abc.rc)
+固定 CULS-fast 對照版本及其 heap 設定，記錄 `abcs` 展開後的各旗標。兩組基準皆使用 `abcs` 的指定 pass 序列。CULS-fast 的 `rw/rf/rs -l` 會限制根層數，ABC 的同名旗標會關閉各自的保層。這些開關都無法設定共用的絕對 D。 [ABC `abc.rc`](https://github.com/berkeley-abc/abc/blob/master/abc.rc)
 
 每張圖量 CPU 單核、多核與 GPU 設定，記錄 CPU affinity、執行緒數及 GPU。GPU 欄含實際觸發的 CPU 後備。各工具同機、同樣本重新讀入起點，暖機後量整條最佳化序列的牆鐘時間，包含指令分派、同步、搬運與提交。讀圖、初始 `strash`、統計、寫檔及 CEC 另計。暖跑沿用同一程序，整批送入指令並等待完成。CULS-fast 可用 PTY，在腳本後下 `time`，只把它的輸出當作完成標記，牆鐘由外部計時。另記首次執行時間與 CUDA 初始化。至少取三個暖樣本，報最快值、中位數與範圍。用最快暖跑的輸出與時間配對判定，接近門檻或樣本波動大時交錯複測。保存各 pass 的 AND、深度、實際後端及時間，記錄峰值顯存。
 
-逐圖計算達標數。AIG 每個 pass 都須守住 D，且輸出通過位置式 `cec -n`、無環及 `canon` 冪等。AIG 最終 AND 數須不高於同樣守住 D 的 ABC 輸出，速度須達 10× ABC，且快於 CULS-fast 的同序列腳本。基準輸出超過 D 時標為「異限」，保留深度與時間，ABC 異限格不計入同上限的品質達標數。另報最終深度差與原生 CULS-fast 的速度比。規範化輸入小於 1,000 AND 的暫定速度門檻為不慢於 ABC，品質與 CULS-fast 的門檻相同，並同時報告嚴格 10× 的達標數。1,000 AND 指的是驗收分組，GPU 分派另外量測。
+逐圖計算達標數。AIG 每個 pass 都須守住 D，且輸出通過位置式 `cec -n`、無環及 `canon` 冪等。AIG 最終 AND 數須不高於最終深度 ≤ D 的 ABC 輸出，速度須達 10× ABC，且快於 CULS-fast 預設與保層兩版的同序列腳本。基準以腳本的最終深度判定異限，另記各 pass 的深度。以 hyp×2 的 ABC `resyn2` 為例，輸入 24,801 層，途中 `rewrite -z` 升至 24,803 層，最終為 24,794 層，可作為同上限的品質對照。基準的最終深度超過 D 時標為「異限」，保留深度與時間。ABC 異限格不計入同上限的品質達標數。另報兩版 CULS-fast 的速度比與各基準的最終深度差。規範化輸入小於 1,000 AND 的暫定速度門檻為不慢於 ABC，品質與 CULS-fast 的門檻相同，並同時報告嚴格 10× 的達標數。1,000 AND 指的是驗收分組，GPU 分派另外量測。
 
 ### 實作與驗收順序
 
@@ -218,10 +218,10 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 | 步驟 | 接入門檻 |
 | --- | --- |
 | `balance` | 8 個 PI 組成的偏斜 AND 鏈降至 3 層且最多 7 個 AND。共享和反相邊界的 fixture 通過 CEC。用 `balance → rewrite` 驗證快照銜接。 |
-| `refactor` | 可因式分解的 fixture 確實減少 AND，並測零增益接受條件。跑完整 `resyn2`，依上節記錄品質與兩個速度對照。 |
+| `refactor` | 可因式分解的 fixture 確實減少 AND，並測零增益接受條件。跑完整 `resyn2`，依上節記錄品質與各基準的速度對照。 |
 | `resub` | 以 0／1／2 個新增 AND 的 fixture 驗證 divisor 重用、節點預算及等價性。跑完整 `resyn2rs` 並用 `resyn2` 回歸。 |
 
-小圖暫定門檻是否定案、原生 CULS-fast 是否也作為硬門檻，以及 `resyn2rs` 是否須與 `resyn2` 同時達到完整腳本目標，留待確認。
+小圖暫定門檻是否定案，以及 `resyn2rs` 是否須與 `resyn2` 同時達到完整腳本目標，留待確認。
 
 ### 暫緩的多輸出研究
 
