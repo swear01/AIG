@@ -46,8 +46,8 @@ __device__ bool expand_leaf(AigView g, const LocalCut& parent, unsigned slot, Lo
     return positive ^ (lit & 1u ? 0xffffu : 0u);
   };
   const unsigned pick = leaf_truth(a, x) & leaf_truth(b, y);
-  cut.meta = pack(n, 0, (stretch(lo, size - 1, positions) & ~pick) |
-                         (stretch(hi, size - 1, positions) & pick));
+  cut.meta = pack(n, 0, (stretch(lo, positions) & ~pick) |
+                         (stretch(hi, positions) & pick));
   return true;
 }
 

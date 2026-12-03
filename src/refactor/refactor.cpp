@@ -64,8 +64,8 @@ void evaluate(const View& view, const StructHash& hash, NodeId first, NodeId las
 Result<Aig> RefactorEngine::round(const Aig& g, std::uint32_t max_depth,
                                  unsigned max_leaves, bool zero_gain) {
   auto result = batch(g, max_depth, max_leaves, zero_gain, {});
-  if (zero_gain || !result || !small_frontier(g.num_ands(), analysis_.depth) ||
-      result->num_ands() == g.num_ands()) return result;
+  if (zero_gain || !result || result->num_ands() == g.num_ands() ||
+      !small_frontier(g.num_ands(), analysis_.depth)) return result;
 
   Aig prior;
   const Aig* previous = &g;
@@ -87,6 +87,9 @@ Result<Aig> RefactorEngine::batch(const Aig& g, std::uint32_t max_depth, unsigne
   if (max_leaves < kRefactorMinLeaves || max_leaves > kRefactorMaxLeaves) {
     return std::unexpected(Error{ErrorCode::kLimit, "invalid refactor cut size"});
   }
+  auto& cached = no_candidates_[zero_gain];
+  if (active.empty() && cached && cached->max_depth == max_depth && cached->max_leaves == max_leaves &&
+      cached->graph == g) return g;
   const bool small = g.num_ands() < 4096;
   if (small) analyze(g, analysis_);
   else analyze(g, analysis_, cpu_, layers_);
@@ -133,7 +136,12 @@ Result<Aig> RefactorEngine::batch(const Aig& g, std::uint32_t max_depth, unsigne
     }
   }
 
-  if (candidates_.empty()) return g;
+  if (candidates_.empty()) {
+    if (active.empty() && g.num_nodes() <= 4096) {
+      cached = NoCandidates{g, max_depth, max_leaves};
+    }
+    return g;
+  }
   selector_.rounds(candidates_, end, chosen_, {.prefer_smaller_footprint = zero_gain},
                    nullptr, &cpu_);
   return commit(canon_, g, candidates_, chosen_, analysis_.level, max_depth, nullptr,

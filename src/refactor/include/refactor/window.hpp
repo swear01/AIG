@@ -100,24 +100,26 @@ struct Window {
 };
 
 struct Cone {
-  unsigned order[kMaxWindow];
-  unsigned variable[kMaxWindow];
-  unsigned left[kMaxWindow], right[kMaxWindow];
+  std::uint8_t order[kMaxWindow];
+  // Each byte holds the fanin slot and complement bit, like an AIG literal.
+  std::uint16_t fanins[kMaxWindow];
   unsigned n_internal = 0;
 
   AIG_RF_HD Cone(const View& g, const Window& w) {
-    for (unsigned i = 0; i < w.n_nodes; ++i) variable[i] = kMaxLeaves;
-    for (unsigned i = 0; i < w.n_leaves; ++i) variable[w.leaves[i]] = i;
+    std::uint64_t leaves = 0;
+    for (unsigned i = 0; i < w.n_leaves; ++i) leaves |= std::uint64_t{1} << w.leaves[i];
     for (unsigned i = 0; i < w.n_nodes; ++i) {
-      if (variable[i] != kMaxLeaves) continue;
+      if ((leaves >> i) & 1u) continue;
       unsigned pos = n_internal++;
       while (pos > 0 && w.nodes[i] < w.nodes[order[pos - 1]]) {
         order[pos] = order[pos - 1];
         --pos;
       }
       order[pos] = i;
-      left[i] = w.find(g.fanin0[w.nodes[i]] >> 1);
-      right[i] = w.find(g.fanin1[w.nodes[i]] >> 1);
+      const Lit a = g.fanin0[w.nodes[i]], b = g.fanin1[w.nodes[i]];
+      const auto left = (w.find(a >> 1) << 1) | (a & 1u);
+      const auto right = (w.find(b >> 1) << 1) | (b & 1u);
+      fanins[i] = left | (right << 8);
     }
   }
 
@@ -132,12 +134,15 @@ struct Cone {
       const NodeId id = w.nodes[slot];
       if (slot != 0 && incoming[slot] != g.fanout[id]) continue;
       out.own[out.n_own++] = id;
-      if (left[slot] < w.n_nodes) ++incoming[left[slot]];
-      if (right[slot] < w.n_nodes) ++incoming[right[slot]];
+      const unsigned pair = fanins[slot];
+      const auto left = (pair >> 1) & 0x7f;
+      const auto right = pair >> 9;
+      if (left < w.n_nodes) ++incoming[left];
+      if (right < w.n_nodes) ++incoming[right];
     }
   }
 
-  AIG_RF_HD void truth(const View& g, const Window& w, std::uint64_t* result) const {
+  AIG_RF_HD void truth(const Window& w, std::uint64_t* result) const {
     constexpr std::uint64_t patterns[] = {
         0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL, 0xf0f0f0f0f0f0f0f0ULL,
         0xff00ff00ff00ff00ULL, 0xffff0000ffff0000ULL, 0xffffffff00000000ULL,
@@ -152,9 +157,9 @@ struct Cone {
       }
       for (unsigned i = 0; i < n_internal; ++i) {
         const unsigned slot = order[i];
-        const NodeId id = w.nodes[slot];
-        const auto a = value[left[slot]] ^ (std::uint64_t{0} - (g.fanin0[id] & 1u));
-        const auto b = value[right[slot]] ^ (std::uint64_t{0} - (g.fanin1[id] & 1u));
+        const unsigned pair = fanins[slot];
+        const auto a = value[(pair >> 1) & 0x7f] ^ (std::uint64_t{0} - (pair & 1u));
+        const auto b = value[pair >> 9] ^ (std::uint64_t{0} - ((pair >> 8) & 1u));
         value[slot] = a & b;
       }
       result[word] = value[0];
@@ -284,10 +289,13 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
   if (budget > max_local) budget = max_local;
 
   std::uint64_t truth[kMaxWords];
-  cone.truth(g, window, truth);
+  cone.truth(window, truth);
+  const unsigned affine = window.n_leaves > 3 ? sop::affine_support(truth, window.n_leaves) : 0;
+  sop::Word base[kMaxWords];
+  const auto* reduced = affine_base(truth, window.n_leaves, affine, base);
   for (unsigned polarity = 0; polarity < 2; ++polarity) {
     Builder builder(g, window, lookup, trial, budget);
-    const Lit output = factor_truth(truth, window.n_leaves, polarity != 0, builder);
+    const Lit output = factor_truth(reduced, window.n_leaves, affine, polarity != 0, builder);
     if (output == kLitInvalid) continue;
     const auto level = builder.level(output);
     if (std::uint64_t{level} + g.rev_level[root] > std::uint64_t{max_depth} + 1) continue;

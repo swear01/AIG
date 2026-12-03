@@ -498,27 +498,27 @@ AIG_REFACTOR_HD Lit combine_affine(Builder& builder, Lit base, unsigned support)
 }
 }  // namespace sop
 
-// Rebuild the same truth function from an ISOP of either polarity.
-template <class Builder>
-AIG_REFACTOR_HD Lit factor_truth(const std::uint64_t* truth, unsigned leaves, bool complement,
-                               Builder& builder) {
-  if (leaves > kMaxLeaves) return kLitInvalid;
-  sop::Cover cover;
-  const unsigned affine = leaves > 3 ? sop::affine_support(truth, leaves) : 0;
-  sop::Word base[kMaxWords];
-  if (affine) {
-    const unsigned words = leaves <= 6 ? 1 : 1u << (leaves - 6);
-    for (unsigned i = 0; i < words; ++i) {
-      auto word = truth[i & ~(affine >> 6)];
-      for (unsigned vars = affine & 63u; vars; vars &= vars - 1) {
-        const auto var = sop::first_bit(vars);
-        word &= sop::low_mask(var);
-        word |= word << (1u << var);
-      }
-      base[i] = word;
+// Strip affine variables once, then factor both polarities of the reduced table.
+AIG_REFACTOR_HD inline const sop::Word* affine_base(const sop::Word* truth, unsigned leaves,
+                                                  unsigned affine, sop::Word* base) {
+  if (!affine) return truth;
+  const unsigned words = leaves <= 6 ? 1 : 1u << (leaves - 6);
+  for (unsigned i = 0; i < words; ++i) {
+    auto word = truth[i & ~(affine >> 6)];
+    for (unsigned vars = affine & 63u; vars; vars &= vars - 1) {
+      const auto var = sop::first_bit(vars);
+      word &= sop::low_mask(var);
+      word |= word << (1u << var);
     }
-    truth = base;
+    base[i] = word;
   }
+  return base;
+}
+
+template <class Builder>
+AIG_REFACTOR_HD Lit factor_truth(const sop::Word* truth, unsigned leaves, unsigned affine,
+                               bool complement, Builder& builder) {
+  sop::Cover cover;
   sop::isop(truth, leaves, complement, cover);
   if (cover.overflow()) return kLitInvalid;
   sop::sort_cubes(cover.cubes, cover.size);

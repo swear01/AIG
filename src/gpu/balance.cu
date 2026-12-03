@@ -10,7 +10,7 @@ namespace aig::gpu {
 Result<Snapshot> RewriteEngine::balance(const Aig* input, std::uint32_t max_depth,
                                         bool prefer_sharing) {
   auto next = balance_impl(input, max_depth, prefer_sharing);
-  if (!next) cudaStreamSynchronize(nullptr);
+  if (!next) discard_device_analysis();
   return next;
 }
 
@@ -35,16 +35,15 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
   if (max_depth < old_depth) return invalid("max depth is below the current depth");
 
   const auto on_cpu = [&]() -> Result<Snapshot> {
-    std::optional<Aig> downloaded;
-    if (!host) {
-      auto copy = download();
-      if (!copy) return std::unexpected(copy.error());
-      downloaded = std::move(*copy);
+    const Aig* source = host;
+    if (!source) {
+      auto snapshot = download_current();
+      if (!snapshot) return std::unexpected(snapshot.error());
+      source = *snapshot;
     }
-    auto balanced = aig::balance(host ? *host : *downloaded, max_depth, prefer_sharing,
-                                 balance_cpu_);
+    auto balanced = aig::balance(*source, max_depth, prefer_sharing, balance_cpu_);
     if (!balanced) return std::unexpected(balanced.error());
-    if (downloaded && *balanced == *downloaded) return Snapshot{ands, old_depth};
+    if (!host && *balanced == *source) return Snapshot{ands, old_depth};
     host_depth_ = depth(*balanced);
     host_ = std::move(*balanced);
     published_ = -1;
@@ -70,7 +69,7 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
   for (unsigned round = 0; round < 2; ++round) {
     auto& graph = graphs_[current];
     if (graph.view().node_count == graph.view().first_and) break;
-    if (auto status = analyze_resident(graph, analysis_); !status) return backend_error(status);
+    if (auto status = analyze_current(graph); !status) return backend_error(status);
 
     SelectedView selection;
     detail::BalanceSelectionStats selected;

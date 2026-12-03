@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -36,6 +38,12 @@ class RefactorEngine {
   Canonicalizer canon_;
   std::vector<Candidate> candidates_;
   std::vector<std::uint32_t> chosen_;
+  struct NoCandidates {
+    Aig graph;
+    std::uint32_t max_depth;
+    unsigned max_leaves;
+  };
+  std::array<std::optional<NoCandidates>, 2> no_candidates_;
 };
 
 }  // namespace aig

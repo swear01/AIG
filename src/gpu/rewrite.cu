@@ -77,6 +77,29 @@ Snapshot snapshot(const DeviceAig& g) {
 
 }  // namespace
 
+Status RewriteEngine::analyze_current(const DeviceAig& graph) {
+  if (analysis_.revision_ == graph.revision_ && analysis_.view().node_count) return {};
+  return analyze_resident(graph, analysis_);
+}
+
+void RewriteEngine::discard_device_analysis() {
+  cudaStreamSynchronize(nullptr);
+  analysis_.revision_ = 0;
+  cut_revision_ = 0;
+  evaluator_.hash_revision_ = 0;
+}
+
+Result<const Aig*> RewriteEngine::download_current() {
+  const auto& graph = graphs_[published_];
+  if (analysis_.host_revision_ != graph.revision_) {
+    auto host = read_graph(graph);
+    if (!host) return std::unexpected(host.error());
+    analysis_.host_graph_ = std::move(*host);
+    analysis_.host_revision_ = graph.revision_;
+  }
+  return &analysis_.host_graph_;
+}
+
 Result<Aig> RewriteEngine::download() const {
   if (published_ >= 0) {
     const auto& graph = graphs_[published_];
@@ -113,7 +136,7 @@ Result<Snapshot> RewriteEngine::rewrite(const Aig* input, std::uint32_t max_dept
                                        std::uint32_t rounds, bool allow_zero_gain,
                                        std::vector<RoundStats>* profile) {
   auto result = rewrite_impl(input, max_depth, rounds, allow_zero_gain, profile);
-  if (!result) cudaStreamSynchronize(nullptr);
+  if (!result) discard_device_analysis();
   return result;
 }
 
@@ -134,16 +157,14 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
   const bool small_refactor = !min_gpu_ands_ &&
       (shape.ands < 2048 || (shape.ands < 4096 && shape.depth > 32));
   if (small || small_refactor) {
-    std::optional<Aig> downloaded;
     if (!host) {
-      auto result = download();
-      if (!result) return std::unexpected(result.error());
-      downloaded = std::move(*result);
-      host = &*downloaded;
+      auto snapshot = download_current();
+      if (!snapshot) return std::unexpected(snapshot.error());
+      host = *snapshot;
     }
     auto next = refactor_cpu_.round(*host, max_depth, max_leaves, allow_zero_gain);
     if (!next) return std::unexpected(next.error());
-    if (downloaded && *next == *downloaded) return shape;
+    if (current >= 0 && *next == *host) return shape;
     host_depth_ = depth(*next);
     host_ = std::move(*next);
     published_ = -1;
@@ -151,7 +172,7 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
   }
 
   auto result = rewrite_impl(input, max_depth, 1, allow_zero_gain, nullptr, max_leaves);
-  if (!result) cudaStreamSynchronize(nullptr);
+  if (!result) discard_device_analysis();
   return result;
 }
 
@@ -166,7 +187,7 @@ Result<Snapshot> RewriteEngine::resub(const Aig* input, std::uint32_t max_depth,
   auto result = rewrite_impl(input, max_depth, 1, options.zero_gain, stats ? &profile : nullptr,
                              std::nullopt, &options);
   if (stats) *stats = profile.empty() ? RoundStats{} : profile.front();
-  if (!result) cudaStreamSynchronize(nullptr);
+  if (!result) discard_device_analysis();
   return result;
 }
 
@@ -213,12 +234,11 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   const bool use_cpu = !refactor_leaves && (ands < min_gpu_ands ||
       (resub_options && resub_options->max_leaves > 8) ||
       (rewrite_cuts && ((narrow && !independent_cuts) || medium_rewrite)));
-  std::optional<Aig> downloaded;
+  const Aig* downloaded = nullptr;
   if (use_cpu && current >= 0) {
-    auto next = download();
-    if (!next) return std::unexpected(next.error());
-    downloaded = std::move(*next);
-    host = &*downloaded;
+    auto snapshot = download_current();
+    if (!snapshot) return std::unexpected(snapshot.error());
+    downloaded = host = *snapshot;
     current = -1;
   }
   constexpr unsigned kNarrowBatches = 5;
@@ -266,7 +286,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const auto previous = snapshot(graph);
     if (batch == 0) round_start_ands = previous.ands;
     auto phase = Clock::now();
-    if (auto status = analyze_resident(graph, analysis_); !status) return backend_error(status);
+    if (auto status = analyze_current(graph); !status) return backend_error(status);
     if (profile) {
       if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU analysis"); !status)
         return backend_error(status);

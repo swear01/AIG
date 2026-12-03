@@ -174,6 +174,11 @@ struct Trees {
     executor.for_each(graph.first_and(), graph.num_nodes(), 4096, [&](NodeId root) {
       auto segment = at(root);
       if (segment.empty()) return;
+      if (segment.size() == 2) {
+        segment[0] = graph.fanin0[root];
+        segment[1] = graph.fanin1[root];
+        return;
+      }
       // The unvisited DFS stack and final leaves share the slice.
       auto stack = segment.end();
       auto out = segment.begin();
@@ -221,6 +226,10 @@ Result<Aig> rebuild(const Aig& graph, Trees& trees, std::uint32_t bound, bool pr
   const auto push = [&](NodeId root) {
     // Contradictions collapse before visiting dependencies.
     auto leaves = trees.at(root);
+    if (leaves.size() == 2 && lit_id(leaves[0]) != lit_id(leaves[1])) {
+      stack.push_back({root, 0, 2});
+      return;
+    }
     std::uint32_t count = 0;
     for (Lit leaf : leaves) {
       const auto id = lit_id(leaf);
@@ -249,9 +258,13 @@ Result<Aig> rebuild(const Aig& graph, Trees& trees, std::uint32_t bound, bool pr
         const auto leaf = lit_id(leaves[frame.next++]);
         if (mapped[leaf] == kLitInvalid) push(leaf);
       } else {
-        work.clear();
-        for (Lit leaf : leaves) work.push_back(remap(leaf));
-        mapped[frame.root] = build_tree(work, builder, prefer_sharing);
+        if (leaves.size() == 2) {
+          mapped[frame.root] = builder.add(remap(leaves[0]), remap(leaves[1]));
+        } else {
+          work.clear();
+          for (Lit leaf : leaves) work.push_back(remap(leaf));
+          mapped[frame.root] = build_tree(work, builder, prefer_sharing);
+        }
         stack.pop_back();
       }
     }

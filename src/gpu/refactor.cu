@@ -72,7 +72,11 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   }
 
   detail::HashView hash;
-  if (auto status = detail::prepare_hash(g, hash_, hash, stream); !status) return status;
+  const bool reuse_hash = hash_revision_ == graph.revision_;
+  hash_revision_ = 0;
+  if (auto status = detail::prepare_hash(g, hash_, hash, stream, reuse_hash); !status)
+    return status;
+  hash_revision_ = graph.revision_;
   constexpr auto candidate_words = sizeof(RefactorCandidate) / sizeof(std::uint32_t);
   if (auto status = results_.reserve(std::size_t{ands} * candidate_words); !status) return status;
   auto* candidates = reinterpret_cast<RefactorCandidate*>(results_.data());
