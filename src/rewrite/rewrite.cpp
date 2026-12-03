@@ -6,6 +6,7 @@ namespace aig {
 
 namespace {
 using Clock = std::chrono::steady_clock;
+constexpr std::uint32_t kShallowPriorityMaxAnds = 4096;
 std::uint64_t lap(Clock::time_point& t) {
   const auto now = Clock::now();
   const auto d = static_cast<std::uint64_t>(
@@ -33,9 +34,11 @@ Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteS
   evaluate(g, analysis_, cuts_, max_depth, cands_, local.eval, cpu_, zero_gain);
   local.eval_ns = lap(t);
   local.candidates = static_cast<std::uint32_t>(cands_.size());
-  // A zero-gain batch can expose sharing for following passes.
+  // Reordering large zero-gain batches can extend rewrite -z convergence.
+  const bool favor_shallow =
+      zero_gain && g.num_ands() <= kShallowPriorityMaxAnds && local.eval.total_gain == 0;
   const SelectOptions selection{.prefer_smaller_footprint = zero_gain,
-                                .prefer_shallower_roots = zero_gain && local.eval.total_gain == 0};
+                                .prefer_shallower_roots = favor_shallow};
   selector_.rounds(cands_, g.num_nodes(), chosen_, selection, &local.select, &cpu_);
   local.select_ns = lap(t);
   auto result = commit(canon_, g, cands_, chosen_, analysis_.level, max_depth, &local.commit,
