@@ -17,6 +17,17 @@
 #include "gpu/rewrite.hpp"
 #endif
 
+namespace {
+
+aig::ResubSearchOptions resub_search_options(const aig::cli::ResubOptions& options) {
+  return {.max_leaves = options.max_leaves,
+          .max_new_nodes = options.max_new_nodes,
+          .zero_gain = options.zero_gain,
+          .preserve_levels = options.preserve_levels};
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
   CLI::App app("AIG optimizer", "aig");
   std::string script;
@@ -47,26 +58,24 @@ int main(int argc, char** argv) {
     if (!r) return std::unexpected(r.error().message);
     return std::move(*r);
   };
-  aig::ResubEngine resub(threads);
-  const auto cpu_resub = [&](const aig::Aig& g, std::uint32_t max_depth,
-                             const aig::cli::ResubOptions& options)
-      -> aig::cli::Result<aig::Aig> {
-    auto r = resub.round(g, max_depth, {
-        .max_leaves = options.max_leaves, .max_new_nodes = options.max_new_nodes,
-        .zero_gain = options.zero_gain, .preserve_levels = options.preserve_levels});
-    if (!r) return std::unexpected(r.error().message);
-    return std::move(*r);
-  };
+  std::optional<aig::ResubEngine> resub;
   GraphEngine engine;
   if (backend == "cpu") {
     cpu.emplace(threads);
     refactor.emplace(threads);
+    resub.emplace(threads);
     engine = GraphEngine([&](const aig::Aig& g, std::uint32_t max_depth, bool zero_gain)
                              -> aig::cli::Result<aig::Aig> {
       auto r = cpu->round(g, max_depth, nullptr, zero_gain);
       if (!r) return std::unexpected(r.error().message);
       return std::move(*r);
     }, refactor_round);
+    engine.set_resub([&](const aig::Aig& g, std::uint32_t max_depth, const aig::cli::ResubOptions& options)
+               -> aig::cli::Result<aig::Aig> {
+      auto r = resub->round(g, max_depth, resub_search_options(options));
+      if (!r) return std::unexpected(r.error().message);
+      return std::move(*r);
+    });
   }
 #ifdef AIG_ENABLE_CUDA
   else {
@@ -96,11 +105,16 @@ int main(int argc, char** argv) {
           if (!r) return std::unexpected(r.error().message);
           return GraphEngine::RewriteSummary{r->ands, r->depth};
         },
+        .resub = [&](const aig::Aig* g, std::uint32_t max_depth, const aig::cli::ResubOptions& options)
+            -> aig::cli::Result<GraphEngine::RewriteSummary> {
+          auto r = gpu->resub(g, max_depth, resub_search_options(options));
+          if (!r) return std::unexpected(r.error().message);
+          return GraphEngine::RewriteSummary{r->ands, r->depth};
+        },
     });
   }
 #endif
   engine.set_threads(threads);
-  engine.set_resub(cpu_resub);
   if (file_option->count() > 0) {
     std::ifstream file(script);
     if (!file) {

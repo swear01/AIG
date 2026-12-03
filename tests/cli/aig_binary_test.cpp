@@ -148,6 +148,14 @@ void gpu_snapshot_commands() {
               "ok\nok\n" + tiny_stats,
           "GPU balance publishes a snapshot for rewrite and balances a small CPU graph");
   expect_eq(balanced.exit_code.value_or(-1), 0, "GPU balance commands exit");
+
+  auto resub = aig_run({"--backend", "gpu", "-t", "1"},
+                      "read \"" + input.string() + "\"\nresub -N 0\nstats\n"
+                      "resub -K 12\nstats\nrewrite\nstats\n");
+  expect_eq(resub.out, std::string("ok\nok\n") + rewritten_stats + "ok\n" + rewritten_stats +
+                           "ok\n" + rewritten_stats,
+            "resub device commit, CPU fallback and subsequent rewrite use the latest snapshot");
+  expect_eq(resub.exit_code.value_or(-1), 0, "GPU resub pipeline exit");
 }
 #endif
 

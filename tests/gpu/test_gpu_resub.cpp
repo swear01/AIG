@@ -1,0 +1,93 @@
+#include "aig/canon.hpp"
+#include "gpu/rewrite.hpp"
+#include "test_util.hpp"
+
+namespace {
+
+using namespace aig;
+
+void check_snapshot(gpu::RewriteEngine& engine, const Aig& input, std::uint32_t bound,
+                    std::uint32_t ands) {
+  auto result = engine.download();
+  CHECK_OK(result);
+  if (!result) return;
+  CHECK(depth(*result) <= bound);
+  CHECK(result->num_ands() == ands);
+  CHECK_OK(check_canonical(*result));
+  CHECK(test::truth_tables(*result) == test::truth_tables(input));
+  const auto again = canonicalize(*result);
+  CHECK(again && *again == *result);
+}
+
+void resident_snapshot() {
+  Aig input = Aig::with_inputs(3);
+  const auto a = input.pi_lit(0), b = input.pi_lit(1), c = input.pi_lit(2);
+  const auto ab = input.add_and(a, b), ac = input.add_and(a, c);
+  input.add_po(input.add_and(ab, ac));
+  // A later divisor supplies a pre-existing middle gate for the replacement.
+  input.add_po(input.add_and(b, c));
+  auto graph = canonicalize(input);
+  CHECK_OK(graph);
+  if (!graph) return;
+
+  gpu::RewriteEngine engine(1, 0);
+  const auto bound = depth(*graph);
+  gpu::RoundStats stats;
+  const auto resubbed = engine.resub(&*graph, bound, {}, &stats);
+  CHECK(resubbed && resubbed->ands == 2 && resubbed->depth <= bound);
+  CHECK(stats.commit.gain_sum == 2);
+
+  // Reusing the device snapshot must survive a rejected command and work with
+  // both GPU rewrite and a larger-window resub that dispatches to the host.
+  CHECK_ERR(engine.resub(nullptr, bound - 1, {}), ErrorCode::kInvalidGraph);
+  CHECK_OK(engine.rewrite(nullptr, bound, 1, false));
+  CHECK_OK(engine.resub(nullptr, bound, {.max_leaves = 10}));
+  check_snapshot(engine, input, bound, 2);
+}
+
+void two_new_ands() {
+  // (a & c) | (!a & b & c) = (a | b) & c. The four input ANDs
+  // are replaced by two local ANDs, with the output using both.
+  Aig input = Aig::with_inputs(3);
+  const auto a = input.pi_lit(0), b = input.pi_lit(1), c = input.pi_lit(2);
+  const auto left = input.add_and(a, c);
+  const auto right = input.add_and(input.add_and(lit_not(a), b), c);
+  input.add_po(lit_not(input.add_and(lit_not(left), lit_not(right))));
+  auto graph = canonicalize(input);
+  CHECK_OK(graph);
+  if (!graph) return;
+
+  gpu::RewriteEngine engine(1, 0);
+  const auto bound = depth(*graph);
+  const auto result = engine.resub(&*graph, bound, {.max_new_nodes = 2});
+  CHECK(result && result->ands == 2);
+  check_snapshot(engine, input, bound, 2);
+}
+
+void eight_leaf_window() {
+  Aig input = Aig::with_inputs(8);
+  Lit base = input.pi_lit(0);
+  for (std::uint32_t i = 1; i < 7; ++i) base = input.add_and(base, input.pi_lit(i));
+  const auto x = input.pi_lit(7);
+  const auto a = input.add_and(base, x), b = input.add_and(base, lit_not(x));
+  input.add_po(base);
+  input.add_po(lit_not(input.add_and(lit_not(a), lit_not(b))));
+  auto graph = canonicalize(input);
+  CHECK_OK(graph);
+  if (!graph) return;
+
+  gpu::RewriteEngine engine(1, 0);
+  const auto bound = depth(*graph);
+  const auto result = engine.resub(&*graph, bound, {.max_new_nodes = 0});
+  CHECK(result && result->ands == 6);
+  check_snapshot(engine, input, bound, 6);
+}
+
+}  // namespace
+
+int main() {
+  resident_snapshot();
+  two_new_ands();
+  eight_leaf_window();
+  return aig::test::finish("test_gpu_resub");
+}
