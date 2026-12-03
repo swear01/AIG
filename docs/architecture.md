@@ -20,13 +20,13 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `rewrite` | `[--max-depth N] [--rounds N] [-z]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 ABC 的 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
 | `balance`（規劃） | `[-l] [--max-depth N]` | 以 ABC `balance` 為對照，重平衡 AND 樹。 |
 | `refactor`（規劃） | `[-N N] [-l] [-z] [--max-depth N]` | 以 ABC `refactor` 為對照，將局部 cone 重新因式分解。 |
-| `resub`（規劃） | `[-K K] [-N N] [-l] [--max-depth N]` | 以 ABC `resub` 為對照，用現有訊號合成替換。 |
+| `resub`（規劃） | `[-K K] [-N N] [-l] [-z] [--max-depth N]` | 以 ABC `resub` 為對照，用現有訊號合成替換。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
 | `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
 
-三列規劃指令的短旗標以 ABC 為參考。ABC 的 `balance -l` 關閉預設的層數最小化，`refactor -l` 與 `resub -l` 關閉預設的保層，`refactor -z` 允許零增益，`refactor -N`、`resub -K` 分別設定切割的葉子數上限，`resub -N` 設定最多新增的節點數。各指令的小節會定義本專案的預設值、範圍和旗標語意。所有支援的模式都受 `--max-depth` 約束。 [ABC balance 與 refactor](https://github.com/berkeley-abc/abc/blob/master/src/base/abcc/abcRewrite.c) · [ABC resub](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcResub.c)
+三列規劃指令的短旗標以 ABC 為參考。ABC 的 `balance -l` 關閉預設的層數最小化，`refactor -l` 與 `resub -l` 關閉預設的保層，`refactor -z` 與 `resub -z` 允許零增益，`refactor -N`、`resub -K` 分別設定切割的葉子數上限，`resub -N` 設定最多新增的節點數。各指令的小節會定義本專案的預設值、範圍和旗標語意。所有支援的模式都受 `--max-depth` 約束。 [ABC balance 與 refactor](https://github.com/berkeley-abc/abc/blob/master/src/base/abcc/abcRewrite.c) · [ABC resub](https://github.com/berkeley-abc/abc/blob/master/src/base/abcc/abcResub.c)
 
 每條改寫指令預設執行一輪：在一份快照上評估、選擇、提交一次。`rewrite --rounds N` 在同一條指令內最多連做 N 輪（每輪以上一輪的結果為快照，深度上限不變），某一輪沒有減少 AND 就提前停止；`--rounds 0` 表示做到沒有減少為止（每輪 AND 數嚴格遞減，必然終止）。實測（EPFL）：單輪一次整批選擇會丟掉衝突者，重複到收斂能大幅減少 AND 數（priority 891→400，ABC `strash; rewrite` 單遍為 845），每輪耗時與單輪相同，收斂通常在 3 到 12 輪。
 
