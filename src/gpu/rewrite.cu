@@ -179,8 +179,9 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   const auto min_gpu_ands = min_gpu_ands_.value_or(kMinGpuAnds);
   const auto ands = current >= 0 ? snapshot(graphs_[current]).ands : host->num_ands();
   // Small narrow cones underfill the GPU while waiting for dependent cuts.
+  const auto width_limit = rounds == 1 && allow_zero_gain ? 24u : 16u;
   const bool narrow = !min_gpu_ands_ && ands < 4096 && old_depth >= 128 &&
-                      old_depth < 1024 && ands <= 16 * old_depth;
+                      old_depth < 1024 && ands <= width_limit * old_depth;
   const bool rewrite_cuts = !refactor_leaves && !resub_options;
   const bool independent_cuts = rewrite_cuts && narrow && ands >= kMinGpuAnds &&
                                 rounds == 1 && !allow_zero_gain;
