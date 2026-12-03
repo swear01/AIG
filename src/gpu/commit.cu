@@ -19,7 +19,7 @@ constexpr Lit kParked = kLitInvalid - 1;
 constexpr unsigned kBuildPasses = 8;
 constexpr std::uint32_t kDeepCommit = 1024;
 constexpr std::uint32_t kLargeCommit = 500'000;
-constexpr std::uint32_t kForwardSeedWidth = 4'096;
+constexpr std::uint32_t kForwardSeedWidth = 65'536;
 constexpr std::uint32_t kBudgetRejected = 2;
 
 struct State {
@@ -804,7 +804,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   }
   if (ands) {
     group_unresolved<<<blocks(ands), kBlockSize>>>(b, retry);
-    if (split_cycles && ands >= old_depth * kForwardSeedWidth) {
+    if (split_cycles && ands >= std::uint64_t{old_depth} * kForwardSeedWidth) {
       list_unresolved<true><<<blocks(ands), kBlockSize>>>(b, retry);
     } else {
       list_unresolved<false><<<blocks(ands), kBlockSize>>>(b, retry);
