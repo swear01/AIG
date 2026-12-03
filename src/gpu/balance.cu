@@ -69,8 +69,9 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
   for (unsigned round = 0; round < 2; ++round) {
     auto& graph = graphs_[current];
     const auto g = graph.view();
-    if (g.node_count == g.first_and) break;
-    bool use_ordered = g.node_count - g.first_and >= kOrderedBalanceAnds;
+    const auto graph_ands = g.node_count - g.first_and;
+    if (!graph_ands) break;
+    bool use_ordered = graph_ands >= kOrderedBalanceAnds;
     SelectedView selection;
     AnalysisView timing;
     detail::BalanceView ordered;
@@ -122,7 +123,14 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       analysis_.host_revision_ = next.revision_;
     }
     current = slot;
-    if (use_ordered) break;
+    if (use_ordered) {
+      // Revisit sharing once on midsize graphs with enough levels for more
+      // shared pairs to become visible after the first rebuild.
+      const bool revisit = !prefer_sharing && graph_ands >= kOrderedBalanceAnds &&
+                           graph_ands < 2 * kOrderedBalanceAnds &&
+                           graph.depth() >= 128 && graph.depth() < 1024;
+      if (!revisit) break;
+    }
   }
 
   published_ = current;
