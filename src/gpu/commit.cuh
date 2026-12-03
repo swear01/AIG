@@ -22,6 +22,7 @@ enum class DepthRetry { none, prune, budget, non_deepening };
 Status commit_device(AigView graph, AnalysisView analysis, SelectedView selection,
                      std::uint32_t old_depth, std::uint32_t max_depth, DepthRetry retry,
                      WordBuffer& scratch, WordBuffer& scan, WordBuffer& output, AigView& view,
-                     CommitResult& result, HostCommit* host = nullptr);
+                     CommitResult& result, HostCommit* host = nullptr,
+                     bool prefer_parallel = false);
 
 }  // namespace aig::gpu::detail

@@ -2,7 +2,9 @@
 // commit, exactly once on a single snapshot.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "aig/aig.hpp"
@@ -44,6 +46,9 @@ class RewriteEngine {
   std::vector<std::uint32_t> chosen_;
   Selector selector_;
   Canonicalizer canon_;
+  // Candidate-free results for the last small graph, keyed by gain mode and bound.
+  Aig unchanged_;
+  std::array<std::optional<std::uint32_t>, 2> unchanged_bounds_;
 };
 
 }  // namespace aig

@@ -65,7 +65,8 @@ Result<Aig> RefactorEngine::round(const Aig& g, std::uint32_t max_depth,
   if (max_leaves < kRefactorMinLeaves || max_leaves > kRefactorMaxLeaves) {
     return std::unexpected(Error{ErrorCode::kLimit, "invalid refactor cut size"});
   }
-  analyze(g, analysis_, cpu_, layers_);
+  if (g.num_ands() < 4096) analyze(g, analysis_);
+  else analyze(g, analysis_, cpu_, layers_);
   if (max_depth < analysis_.depth) {
     return std::unexpected(Error{ErrorCode::kInvalidGraph, "max depth is below the current depth"});
   }
@@ -76,8 +77,8 @@ Result<Aig> RefactorEngine::round(const Aig& g, std::uint32_t max_depth,
                   analysis_.level.data(), analysis_.rev_level.data(), g.first_and(), end};
   candidates_.clear();
 
-  constexpr unsigned kRootsPerWorker = 512;
-  const auto team = std::min(cpu_.threads(), 1 + (g.num_ands() - 1) / kRootsPerWorker);
+  const auto roots_per_worker = g.num_ands() < 4096 ? 128u : 512u;
+  const auto team = std::min(cpu_.threads(), 1 + (g.num_ands() - 1) / roots_per_worker);
   if (team <= 1) {
     evaluate(view, hash_, g.first_and(), end, max_leaves, max_depth, zero_gain, candidates_);
   } else {
@@ -109,6 +110,7 @@ Result<Aig> RefactorEngine::round(const Aig& g, std::uint32_t max_depth,
     }
   }
 
+  if (candidates_.empty()) return g;
   selector_.rounds(candidates_, end, chosen_, {.prefer_smaller_footprint = zero_gain},
                    nullptr, &cpu_);
   return commit(canon_, g, candidates_, chosen_, analysis_.level, max_depth, nullptr,

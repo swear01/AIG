@@ -18,6 +18,8 @@ std::uint64_t lap(Clock::time_point& t) {
 
 Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteStats* stats,
                                 bool zero_gain) {
+  const auto same_snapshot = unchanged_ == g;
+  if (!stats && same_snapshot && unchanged_bounds_[zero_gain] == max_depth) return g;
   RewriteStats local;
   const auto start = Clock::now();
   auto t = start;
@@ -34,6 +36,18 @@ Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteS
   evaluate(g, analysis_, cuts_, max_depth, cands_, local.eval, cpu_, zero_gain);
   local.eval_ns = lap(t);
   local.candidates = static_cast<std::uint32_t>(cands_.size());
+  if (cands_.empty()) {
+    if (!stats && g.num_nodes() <= 4096) {
+      if (!same_snapshot) {
+        unchanged_ = g;
+        unchanged_bounds_ = {};
+      }
+      unchanged_bounds_[zero_gain] = max_depth;
+    }
+    local.total_ns = local.analyze_ns + local.cuts_ns + local.eval_ns;
+    if (stats) *stats = local;
+    return g;
+  }
   // Reordering large zero-gain batches can extend rewrite -z convergence.
   const bool favor_shallow =
       zero_gain && g.num_ands() <= kShallowPriorityMaxAnds && local.eval.total_gain == 0;

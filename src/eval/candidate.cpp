@@ -16,7 +16,6 @@ namespace aig {
 namespace {
 
 constexpr std::uint32_t kMffcCap = 48;
-constexpr std::uint32_t kRootsPerWorker = 1024;
 constexpr std::size_t kCandidateBatch = 16;
 constexpr std::size_t kMaxLocal = rwr::kMaxSubgraphNodes;
 constexpr NodeId kNone = 0xffffffffu;
@@ -398,7 +397,8 @@ void evaluate_impl(const Aig& g, const Analysis& a, const CutSet& cuts,
 
   StructHash hash;
   hash.build(g);
-  const auto team = cpu ? std::min(cpu->threads(), 1 + (roots - 1) / kRootsPerWorker) : 1u;
+  const auto roots_per_worker = roots < 4096 ? 256u : 1024u;
+  const auto team = cpu ? std::min(cpu->threads(), 1 + (roots - 1) / roots_per_worker) : 1u;
   if (team == 1) {
     st = Evaluator(g, a, cuts, max_depth, hash, zero_gain ? 0 : 1).run(g.first_and(), end, out);
     return;
