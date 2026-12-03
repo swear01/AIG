@@ -90,9 +90,12 @@ int main() {
   auto later = make(7, 0, {5, 7}, {2});
   earlier.new_level = 2;
   later.new_level = 3;
-  EXPECT(rounds({earlier, later}, 8, nullptr,
-                {.min_alive = 1, .min_winners = 0, .prefer_shallower_roots = true}) == Vec{0},
+  const SelectOptions shallow{.min_alive = 1, .min_winners = 0, .prefer_shallower_roots = true};
+  EXPECT(rounds({earlier, later}, 8, nullptr, shallow) == Vec{0},
          "zero-gain priority keeps the shallower replacement");
+  later.new_level = earlier.new_level;
+  EXPECT(rounds({earlier, later}, 8, nullptr, shallow) == Vec{1},
+         "zero-gain priority favors later roots at the same level");
 
   // B's prot contains A's non-root own node: conflict, A (higher gain) wins.
   both({make(6, 3, {5, 6}, {1}), make(7, 1, {7}, {5, 2})}, 8, {0}, "prot hits own non-root");
