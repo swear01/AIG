@@ -5,3 +5,7 @@ target_link_libraries(test_gpu_analysis PRIVATE aig_gpu)
 aig_add_test(test_gpu_rewrite test_gpu_rewrite.cpp)
 target_include_directories(test_gpu_rewrite PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_gpu_rewrite PRIVATE aig_gpu aig_rwr)
+
+aig_add_test(test_gpu_resub test_gpu_resub.cpp)
+target_include_directories(test_gpu_resub PRIVATE ../aig)
+target_link_libraries(test_gpu_resub PRIVATE aig_gpu)

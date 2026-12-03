@@ -32,6 +32,13 @@ Result<std::uint32_t> GraphEngine::depth_bound(std::optional<std::uint32_t> requ
   return *requested;
 }
 
+void GraphEngine::publish_resident(RewriteSummary summary) {
+  if (graph_) resident_stats_ = Stats{.pis = graph_->num_pis, .pos = graph_->num_pos()};
+  resident_stats_->ands = summary.ands;
+  resident_stats_->depth = summary.depth;
+  graph_.reset();
+}
+
 Result<> GraphEngine::rewrite(const RewriteOptions& options) {
   if (!has_graph()) return no_graph();
   if (!rewrite_fn_ && !resident_.rewrite)
@@ -42,11 +49,7 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
     auto next = resident_.rewrite(graph_ ? &*graph_ : nullptr, *bound, options.rounds,
                                   options.zero_gain);
     if (!next) return std::unexpected(next.error());
-    if (graph_)
-      resident_stats_ = Stats{.pis = graph_->num_pis, .pos = graph_->num_pos()};
-    resident_stats_->ands = next->ands;
-    resident_stats_->depth = next->depth;
-    graph_.reset();
+    publish_resident(*next);
     return {};
   }
   // Each round starts from the previous result; the old snapshot stays on
@@ -75,9 +78,15 @@ Result<> GraphEngine::rewrite_pair(const RewritePairOptions&) {
 
 Result<> GraphEngine::resub(const ResubOptions& options) {
   if (!has_graph()) return no_graph();
-  if (!resub_fn_) return std::unexpected("resub is not available");
+  if (!resub_fn_ && !resident_.resub) return std::unexpected("resub is not available");
   auto bound = depth_bound(options.max_depth);
   if (!bound) return std::unexpected(bound.error());
+  if (resident_.resub) {
+    auto next = resident_.resub(graph_ ? &*graph_ : nullptr, *bound, options);
+    if (!next) return std::unexpected(next.error());
+    publish_resident(*next);
+    return {};
+  }
 
   std::optional<Aig> downloaded;
   if (resident_stats_) {

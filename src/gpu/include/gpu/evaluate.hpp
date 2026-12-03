@@ -2,6 +2,7 @@
 
 #include "eval/candidate.hpp"
 #include "gpu/analysis.hpp"
+#include "resub/search.hpp"
 
 namespace aig::gpu {
 
@@ -40,19 +41,25 @@ class CandidateEvaluator {
   Status run_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
                     const DeviceCutSet& cuts, std::uint32_t max_depth,
                     bool allow_zero_gain = false, cudaStream_t stream = nullptr);
+  Status run_resub_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
+                          std::uint32_t max_depth, const ResubSearchOptions& options,
+                          cudaStream_t stream = nullptr);
   SelectedView selected_view() const { return selected_view_; }
 
   std::size_t bytes() const {
     return library_.bytes() + hash_.bytes() + matches_.bytes() + results_.bytes() +
-           claims_.bytes() + selected_.bytes();
+           claims_.bytes() + selected_.bytes() + resub_fanouts_.bytes() + resub_scan_.bytes();
   }
 
  private:
   Status run_impl(const DeviceAig& graph, const DeviceAnalysis& analysis,
                   const DeviceCutSet& cuts, std::uint32_t max_depth, std::vector<Candidate>* out,
                   SelectionStats* selection, bool allow_zero_gain, cudaStream_t stream);
+  Status select_device(std::uint32_t nodes, std::uint32_t size,
+                       std::vector<Candidate>* out, SelectionStats* stats, cudaStream_t stream);
 
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
+  detail::WordBuffer resub_fanouts_, resub_scan_;
   std::uint32_t library_graphs_ = 0;
   SelectedView selected_view_;
 };

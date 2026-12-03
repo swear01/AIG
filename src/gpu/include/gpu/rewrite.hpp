@@ -5,6 +5,7 @@
 
 #include "analysis/cpu_executor.hpp"
 #include "gpu/evaluate.hpp"
+#include "resub/resub.hpp"
 #include "rewrite/rewrite.hpp"
 
 namespace aig::gpu {
@@ -46,6 +47,7 @@ class RewriteEngine {
   explicit RewriteEngine(std::uint32_t threads = 1,
                          std::optional<std::uint32_t> min_gpu_ands = std::nullopt)
       : cpu_(min_gpu_ands.value_or(kMinGpuAnds) <= kMinGpuAnds ? 1 : threads),
+        cpu_resub_(threads),
         min_gpu_ands_(min_gpu_ands) {}
 
   // Passing a canonical input starts a new graph. A null input continues the
@@ -54,6 +56,8 @@ class RewriteEngine {
                            bool allow_zero_gain, std::vector<RoundStats>* profile = nullptr);
   // Uses the same canonical input and transactional snapshot contract.
   Result<Snapshot> balance(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
+  Result<Snapshot> resub(const Aig* input, std::uint32_t max_depth,
+                         const ResubSearchOptions& options, RoundStats* stats = nullptr);
   Result<Aig> download() const;
   void reset() { published_ = -1; host_.reset(); }
 
@@ -63,7 +67,8 @@ class RewriteEngine {
  private:
   Result<Snapshot> rewrite_impl(const Aig* input, std::uint32_t max_depth,
                                 std::uint32_t rounds, bool allow_zero_gain,
-                                std::vector<RoundStats>* profile);
+                                std::vector<RoundStats>* profile,
+                                const ResubSearchOptions* resub_options = nullptr);
 
   Result<Snapshot> balance_impl(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
 
@@ -78,6 +83,7 @@ class RewriteEngine {
   CpuExecutor balance_cpu_{1};
   detail::HostCommit host_commit_;
   aig::RewriteEngine cpu_;
+  aig::ResubEngine cpu_resub_;
   static constexpr std::uint32_t kMinGpuAnds = 1024;
   std::optional<std::uint32_t> min_gpu_ands_;
 };

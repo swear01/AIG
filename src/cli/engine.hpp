@@ -108,6 +108,8 @@ class GraphEngine final : public Engine {
     std::function<void()> reset;
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                         bool prefer_sharing)> balance{};
+    std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
+                                         const ResubOptions&)> resub{};
   };
 
   void set_threads(std::uint32_t threads) { threads_ = threads; }
@@ -133,6 +135,7 @@ class GraphEngine final : public Engine {
  private:
   bool has_graph() const { return graph_ || resident_stats_; }
   Result<std::uint32_t> depth_bound(std::optional<std::uint32_t> requested) const;
+  void publish_resident(RewriteSummary summary);
 
   RewriteFn rewrite_fn_;
   RefactorFn refactor_fn_;

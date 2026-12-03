@@ -1,11 +1,14 @@
 #pragma once
 
 #include "aig/aig.hpp"
+#include "analysis/analysis.hpp"
 #include "rwr/rwr.hpp"
 
 namespace aig::gpu {
 
 inline constexpr std::uint32_t kSelectionWaves = 3;
+inline constexpr std::uint32_t kMffcCap = 48;
+inline constexpr std::uint32_t kMaxProtected = kMaxCutLeaves + rwr::kMaxSubgraphNodes;
 
 struct Match {
   NodeId root;
@@ -24,5 +27,13 @@ struct ReplacementRecord {
   Lit ands[2 * rwr::kMaxSubgraphNodes];
 };
 static_assert(sizeof(ReplacementRecord) % sizeof(std::uint32_t) == 0);
+
+struct PackedCandidate {
+  ReplacementRecord replacement;
+  std::uint32_t own_count, prot_count;
+  NodeId own[kMffcCap];
+  NodeId prot[kMaxProtected];
+};
+static_assert(sizeof(PackedCandidate) % sizeof(std::uint32_t) == 0);
 
 }  // namespace aig::gpu
