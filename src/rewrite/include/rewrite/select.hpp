@@ -1,7 +1,6 @@
 // Candidate selection (docs/architecture.md, 第一階段 選擇).
 //
-// Total order: gain descending, optionally smaller own/prot sets first,
-// then root ID ascending (roots are unique).
+// Candidates are ordered by gain, then by the caller's preferred tie-break.
 // Two candidates conflict when their own sets intersect, or when one's own
 // set minus its root intersects the other's prot set. Greedy and claim/win
 // selection both return compatible candidate indices in ascending order.
@@ -24,6 +23,8 @@ struct SelectOptions {
   std::uint32_t min_winners = 16;
   // Among equal gains, prefer a smaller own.size() + prot.size().
   bool prefer_smaller_footprint = false;
+  // Prefer shallower replacement roots, then later roots, on an area plateau.
+  bool prefer_shallower_roots = false;
 };
 
 struct SelectStats {
@@ -44,7 +45,7 @@ class Selector {
               SelectStats* stats = nullptr, CpuExecutor* executor = nullptr);
 
  private:
-  void order(std::span<const Candidate> cands, bool prefer_smaller_footprint);
+  void order(std::span<const Candidate> cands, const SelectOptions& opt);
   bool conflicts(const Candidate& c) const;
   void mark(const Candidate& c, bool parallel = false);
   void greedy_tail(std::span<const Candidate> cands, std::span<const std::uint32_t> alive,
