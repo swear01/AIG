@@ -188,11 +188,12 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   const bool use_cpu = !refactor_leaves && (ands < min_gpu_ands ||
       (resub_options && resub_options->max_leaves > 8) ||
       (rewrite_cuts && ((narrow && !independent_cuts) || medium_rewrite)));
+  std::optional<Aig> downloaded;
   if (use_cpu && current >= 0) {
     auto next = download();
     if (!next) return std::unexpected(next.error());
-    work = std::move(*next);
-    host = &*work;
+    downloaded = std::move(*next);
+    host = &*downloaded;
     current = -1;
   }
   for (std::uint32_t round = 0; rounds == 0 || round < rounds; ++round) {
@@ -372,6 +373,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     if (summary.ands >= previous.ands) break;
   }
 
+  if (downloaded && work && *work == *downloaded) return snapshot(graphs_[published_]);
   if (current >= 0) {
     published_ = current;
     host_.reset();

@@ -37,7 +37,7 @@ Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RewriteS
   local.eval_ns = lap(t);
   local.candidates = static_cast<std::uint32_t>(cands_.size());
   if (cands_.empty()) {
-    if (!stats && g.num_nodes() <= 4096) {
+    if (g.num_nodes() <= 4096) {
       if (!same_snapshot) {
         unchanged_ = g;
         unchanged_bounds_ = {};
