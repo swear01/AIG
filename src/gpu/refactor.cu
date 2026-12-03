@@ -18,7 +18,8 @@ static_assert(sizeof(RefactorCandidate) % sizeof(std::uint32_t) == 0);
 constexpr unsigned kLocalAndCapacity = std::extent_v<decltype(ReplacementRecord::ands)> / 2;
 
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
-                                       std::uint32_t max_depth, bool zero_gain, unsigned first_cut_leaves,
+                                       std::uint32_t max_depth, bool zero_gain,
+                                       unsigned first_cut_leaves,
                                        std::uint32_t* count, RefactorCandidate* candidates) {
   const auto index = detail::thread_index();
   if (index >= graph.num_nodes - graph.first_and) return;
@@ -82,7 +83,8 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   auto* candidates = reinterpret_cast<RefactorCandidate*>(results_.data());
   const View view{g.fanin0, g.fanin1, a.fanout, a.level, a.rev_level, g.first_and, g.node_count};
   // The smaller first cut exposes more factoring opportunities in wide, shallow graphs.
-  const unsigned first_cut_leaves = graph.depth() <= 32 && ands >= 8192 ? 5 : 6;
+  const unsigned first_cut_leaves =
+      graph.depth() <= 32 && ands >= 8192 ? 5 : kRefactorFirstCutLeaves;
   evaluate_refactor_roots<<<detail::blocks(ands), detail::kBlockSize, 0, stream>>>(
       view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, count, candidates);
   if (auto status = detail::check(cudaGetLastError(), "evaluate_refactor_roots"); !status)

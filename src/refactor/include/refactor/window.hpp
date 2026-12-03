@@ -326,7 +326,8 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
 template<class Lookup>
 AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
                              std::uint32_t max_depth, bool zero_gain, unsigned max_local,
-                             Lookup lookup, Packed& out, unsigned first_cut_leaves = 6) {
+                             Lookup lookup, Packed& out,
+                             unsigned first_cut_leaves = kRefactorFirstCutLeaves) {
   if (g.fanout[root] == 0) return false;
   Window window;
   window.start(g, root);

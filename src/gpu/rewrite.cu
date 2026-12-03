@@ -250,6 +250,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   constexpr unsigned kNarrowBatches = 5;
   constexpr std::uint8_t kNarrowHops = 8;
   const bool revisit = rewrite_cuts && allow_zero_gain && narrow_frontier(ands, old_depth);
+  const bool revisit_refactor = refactor_leaves && !allow_zero_gain &&
+      ands >= 262144 && old_depth >= 128 && old_depth < 320;
   unsigned batch = 0;
   std::uint32_t round_start_ands = ands;
   std::span<const std::uint8_t> active;
@@ -305,8 +307,9 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       if (auto status = evaluator_.run_resub_device(graph, analysis_, max_depth, *resub_options);
           !status) return backend_error(status);
     } else if (refactor_leaves) {
+      const unsigned leaves = batch == 0 ? *refactor_leaves : std::min(*refactor_leaves, kRefactorFirstCutLeaves);
       if (auto status = evaluator_.run_refactor_device(graph, analysis_, max_depth,
-              *refactor_leaves, allow_zero_gain); !status) return backend_error(status);
+              leaves, allow_zero_gain); !status) return backend_error(status);
     } else {
       constexpr std::uint32_t kMaxSeededAnds = 65536;
       const bool small_seeded = small_narrow(previous);
@@ -480,7 +483,10 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.total_ns = ns_since(start);
       add_batch(total, stats);
     }
-    if (!active.empty()) {
+    // A large first reduction exposes new roots for a short-cut refactor batch.
+    const bool retry_refactor = revisit_refactor && batch == 0 && accepted && shrank &&
+        16ull * (previous.ands - summary.ands) >= previous.ands;
+    if (!active.empty() || retry_refactor) {
       ++batch;
       continue;
     }
