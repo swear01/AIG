@@ -54,7 +54,11 @@ Snapshot snapshot(const DeviceAig& g) {
 }  // namespace
 
 Result<Aig> RewriteEngine::download() const {
-  if (published_ >= 0) return read_graph(graphs_[published_]);
+  if (published_ >= 0) {
+    const auto& graph = graphs_[published_];
+    if (analysis_.host_revision_ == graph.revision_) return analysis_.host_graph_;
+    return read_graph(graph);
+  }
   if (host_) return *host_;
   return invalid("GPU rewrite has no snapshot");
 }
@@ -97,20 +101,25 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
   const int current = input ? -1 : published_;
   const Aig* host = input ? input : (host_ ? &*host_ : nullptr);
   if (current < 0 && !host) return invalid("GPU refactor has no snapshot");
-  const auto ands = current < 0 ? host->num_ands() : snapshot(graphs_[current]).ands;
-  if (ands < min_gpu_ands_.value_or(kMinGpuAnds)) {
+  if (input) {
+    if (auto valid = check_topological(*input); !valid) return std::unexpected(valid.error());
+  }
+  const auto shape = current >= 0 ? snapshot(graphs_[current])
+      : Snapshot{host->num_ands(), input ? depth(*input) : host_depth_};
+  const bool small = shape.ands < min_gpu_ands_.value_or(kMinGpuAnds);
+  const bool small_refactor = !min_gpu_ands_ &&
+      (shape.ands < 2048 || (shape.ands < 4096 && shape.depth > 32));
+  if (small || small_refactor) {
     std::optional<Aig> downloaded;
     if (!host) {
-      auto result = read_graph(graphs_[current]);
+      auto result = download();
       if (!result) return std::unexpected(result.error());
       downloaded = std::move(*result);
       host = &*downloaded;
     }
-    if (auto valid = check_topological(*host); !valid) return std::unexpected(valid.error());
-    // Small snapshots use one CPU worker, as in rewrite.
-    if (!refactor_cpu_) refactor_cpu_.emplace(1);
-    auto next = refactor_cpu_->round(*host, max_depth, max_leaves, allow_zero_gain);
+    auto next = refactor_cpu_.round(*host, max_depth, max_leaves, allow_zero_gain);
     if (!next) return std::unexpected(next.error());
+    if (downloaded && *next == *downloaded) return shape;
     host_depth_ = depth(*next);
     host_ = std::move(*next);
     published_ = -1;
@@ -168,26 +177,26 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   if (max_depth < old_depth) return invalid("max depth is below the current depth");
 
   const auto min_gpu_ands = min_gpu_ands_.value_or(kMinGpuAnds);
-  const bool wide_resub = resub_options && resub_options->max_leaves > 8;
-  if (resub_options && current >= 0 &&
-      (wide_resub || snapshot(graphs_[current]).ands < min_gpu_ands)) {
-    auto next = read_graph(graphs_[current]);
-    if (!next) return std::unexpected(next.error());
-    work = std::move(*next);
-    host = &*work;
-    current = -1;
-  }
-  const auto ands = current < 0 ? host->num_ands() : 0;
+  const auto ands = current >= 0 ? snapshot(graphs_[current]).ands : host->num_ands();
   // Small narrow cones underfill the GPU while waiting for dependent cuts.
+  const auto width_limit = rounds == 1 && allow_zero_gain ? 24u : 16u;
   const bool narrow = !min_gpu_ands_ && ands < 4096 && old_depth >= 128 &&
-                      old_depth < 1024 && ands <= 16 * old_depth;
+                      old_depth < 1024 && ands <= width_limit * old_depth;
   const bool rewrite_cuts = !refactor_leaves && !resub_options;
   const bool independent_cuts = rewrite_cuts && narrow && ands >= kMinGpuAnds &&
                                 rounds == 1 && !allow_zero_gain;
-  const bool use_cpu = !refactor_leaves && current < 0 &&
-                       (wide_resub || ands < min_gpu_ands ||
-                        (rewrite_cuts && narrow && !independent_cuts));
-
+  const bool medium_rewrite = rounds == 1 && medium_cpu({ands, old_depth});
+  const bool use_cpu = !refactor_leaves && (ands < min_gpu_ands ||
+      (resub_options && resub_options->max_leaves > 8) ||
+      (rewrite_cuts && ((narrow && !independent_cuts) || medium_rewrite)));
+  std::optional<Aig> downloaded;
+  if (use_cpu && current >= 0) {
+    auto next = download();
+    if (!next) return std::unexpected(next.error());
+    downloaded = std::move(*next);
+    host = &*downloaded;
+    current = -1;
+  }
   for (std::uint32_t round = 0; rounds == 0 || round < rounds; ++round) {
     const auto start = Clock::now();
     RoundStats stats;
@@ -256,14 +265,24 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         seeds = CutSeedPeriod::five;
       }
       // Very shallow graphs can use wide layers without paying many launches.
+      const bool medium_narrow = !min_gpu_ands_ && previous.depth >= 128 &&
+          previous.depth < 320 && previous.ands < previous.depth * 80;
       const bool layered = seeds == CutSeedPeriod::none && previous.depth < 1024 &&
-          (previous.ands >= 8192 || (previous.depth <= 32 && previous.ands >= kMinGpuAnds));
-      if (layered) {
-        if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
-        if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
-      } else {
-        if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeds); !status)
-          return backend_error(status);
+          (previous.ands >= 8192 ||
+           (previous.depth <= 32 && previous.ands >= kMinGpuAnds) ||
+           (allow_zero_gain && previous.ands >= 4096 && medium_narrow));
+      if (cut_revision_ != graph.revision_ || cut_seeds_ != seeds || cut_layered_ != layered) {
+        cut_revision_ = 0;
+        if (layered) {
+          if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
+          if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
+        } else {
+          if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeds); !status)
+            return backend_error(status);
+        }
+        cut_revision_ = graph.revision_;
+        cut_seeds_ = seeds;
+        cut_layered_ = layered;
       }
       if (profile) {
         if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU cuts"); !status)
@@ -283,6 +302,23 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const int next_slot = free_slot();
     auto& next = graphs_[next_slot];
     const auto commit_start = Clock::now();
+    // For these medium shapes, the device DFS on a large unresolved component
+    // can cost more than ordering the parallel commit on the host.
+    const bool medium_component = previous.ands >= 16384 && previous.ands < 20480 &&
+        previous.depth >= 128 && previous.depth < 320;
+    const bool shallow_zero_gain = allow_zero_gain && previous.ands >= 32768 &&
+        previous.ands < 65536 && previous.depth < 128;
+    const bool parallel_commit = !min_gpu_ands_ && rewrite_cuts &&
+        (medium_component || shallow_zero_gain);
+    if (parallel_commit) {
+      if (analysis_.host_revision_ != graph.revision_) {
+        auto copy = read_graph(graph);
+        if (!copy) return std::unexpected(copy.error());
+        analysis_.host_graph_ = std::move(*copy);
+        analysis_.host_revision_ = graph.revision_;
+      }
+      aig::analyze(analysis_.host_graph_, analysis_.host_analysis_);
+    }
     host_commit_.graph = &analysis_.host_graph_;
     host_commit_.timing = &analysis_.host_analysis_;
     AigView view;
@@ -302,7 +338,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.commit.depth_fallback = retry == DepthRetry::non_deepening;
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
               evaluator_.selected_view(), previous.depth, max_depth, retry, commit_scratch_,
-              scan_scratch_, next.storage_, view, result, &host_commit_); !status) return backend_error(status);
+              scan_scratch_, next.storage_, view, result, &host_commit_, parallel_commit); !status)
+        return backend_error(status);
       if (result.unresolved || result.depth <= max_depth) break;
     }
 
@@ -337,13 +374,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     if (summary.ands >= previous.ands) break;
   }
 
-  if (independent_cuts) {
-    // Later commands can dispatch this small snapshot to the CPU fallback.
-    auto next = read_graph(graphs_[current]);
-    if (!next) return std::unexpected(next.error());
-    work = std::move(*next);
-    current = -1;
-  }
+  if (downloaded && work && *work == *downloaded) return snapshot(graphs_[published_]);
   if (current >= 0) {
     published_ = current;
     host_.reset();

@@ -221,17 +221,13 @@ constexpr unsigned kCutLanes = 32;
 constexpr unsigned kRowsPerWarp = kCutLanes / kMaxCutsPerNode;
 static_assert(kCutLanes % kMaxCutsPerNode == 0);
 static_assert(detail::kBlockSize % kCutLanes == 0);
-__global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays cuts,
-                               const NodeId* nodes, std::uint32_t node_count) {
-  __shared__ LocalCut scratch[detail::kBlockSize];
-  const auto i = blockIdx.x * (blockDim.x / kCutLanes) + threadIdx.x / kCutLanes;
-  if (i >= node_count) return;
+__device__ void enumerate_warp(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                               NodeId node, LocalCut* scratch) {
   const auto base = threadIdx.x & ~31u;
   const auto lane = threadIdx.x & 31u;
   const auto pair_col = lane % kMaxCutsPerNode;
   const auto pair_row = lane / kMaxCutsPerNode;
   constexpr unsigned mask = 0xffffffffu;
-  const NodeId node = nodes[i];
   const Lit l0 = g.fanin0[node], l1 = g.fanin1[node];
   const NodeId left = l0 >> 1, right = l1 >> 1;
   const unsigned inv0 = l0 & 1u ? 0xFFFFu : 0;
@@ -271,13 +267,23 @@ __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays
   }
 }
 
+__global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                               const NodeId* nodes, std::uint32_t node_count) {
+  __shared__ LocalCut scratch[detail::kBlockSize];
+  const auto i = blockIdx.x * (blockDim.x / kCutLanes) + threadIdx.x / kCutLanes;
+  if (i < node_count) enumerate_warp(g, fanout, cuts, nodes[i], scratch);
+}
+
 // Consecutive layers that fit in one block only need a block-wide barrier.
 __global__ void enumerate_narrow(AigView g, const std::uint32_t* fanout, CutArrays cuts,
                                  const NodeId* nodes, const std::uint32_t* begin,
                                  std::uint32_t level_count) {
+  __shared__ LocalCut scratch[detail::kBlockSize];
   for (std::uint32_t level = 0; level < level_count; ++level) {
-    const auto i = begin[level] + threadIdx.x;
-    if (i < begin[level + 1]) enumerate_node(g, fanout, cuts, nodes[i]);
+    for (auto i = begin[level] + threadIdx.x / kCutLanes; i < begin[level + 1];
+         i += blockDim.x / kCutLanes) {
+      enumerate_warp(g, fanout, cuts, nodes[i], scratch);
+    }
     __syncthreads();
   }
 }

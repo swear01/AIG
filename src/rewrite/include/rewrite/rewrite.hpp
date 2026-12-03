@@ -2,7 +2,9 @@
 // commit, exactly once on a single snapshot.
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "aig/aig.hpp"
@@ -44,6 +46,11 @@ class RewriteEngine {
   std::vector<std::uint32_t> chosen_;
   Selector selector_;
   Canonicalizer canon_;
+  struct NoCandidates {
+    Aig graph;
+    // Bounds for which evaluation found no candidates, indexed by gain mode.
+    std::array<std::optional<std::uint32_t>, 2> bounds;
+  } no_candidates_;
 };
 
 }  // namespace aig

@@ -637,7 +637,8 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
 
 Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint32_t old_depth,
                      std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
-                     WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result, HostCommit* host) {
+                     WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result,
+                     HostCommit* host, bool prefer_parallel) {
   if (!selected.candidate_count || !selected.count ||
       (g.node_count > g.first_and && (!selected.records || !selected.winner_by_root))) {
     return std::unexpected("GPU commit requires a device selection");
@@ -677,7 +678,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
           hash, hash_size - 1, capacity, max_depth};
   const auto tiles = tile_blocks(g.node_count - g.first_and);
   const bool narrow = narrow_deep(g, old_depth);
-  const bool use_parallel = host && narrow;
+  const bool use_parallel = host && (narrow || prefer_parallel);
   if (retry == DepthRetry::prune && (!host || host->pruned.size() != g.node_count))
     return std::unexpected("GPU pruning requires a mask for the current graph");
   if (host) host->has_ordered = false;
@@ -693,7 +694,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
                               host->pruned.size() * sizeof(std::uint32_t),
                               cudaMemcpyHostToDevice), "upload depth repair");
     if (retry != DepthRetry::budget || !ands) return {};
-    if (narrow && host && host->graph && host->timing) {
+    if (use_parallel && host->graph && host->timing) {
       if (host->rejected.empty()) {
         if (auto status = assign_host_budget(b, *host, *host->graph, *host->timing); !status)
           return status;

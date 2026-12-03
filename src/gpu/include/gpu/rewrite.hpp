@@ -47,7 +47,8 @@ class RewriteEngine {
  public:
   explicit RewriteEngine(std::uint32_t threads = 1,
                          std::optional<std::uint32_t> min_gpu_ands = std::nullopt)
-      : cpu_(min_gpu_ands.value_or(kMinGpuAnds) <= kMinGpuAnds ? 1 : threads),
+      : cpu_(threads),
+        refactor_cpu_(threads),
         cpu_resub_(threads),
         min_gpu_ands_(min_gpu_ands) {}
 
@@ -76,18 +77,26 @@ class RewriteEngine {
 
   Result<Snapshot> balance_impl(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
 
+  bool medium_cpu(Snapshot shape) const {
+    return !min_gpu_ands_ && shape.ands >= 20480 && shape.ands < 32768 &&
+           shape.depth >= 128 && shape.depth < 320;
+  }
+
   std::array<DeviceAig, 3> graphs_;
   int published_ = -1;
   std::optional<Aig> host_;
   std::uint32_t host_depth_ = 0;
   DeviceAnalysis analysis_;
   DeviceCutSet cuts_;
+  std::uint64_t cut_revision_ = 0;
+  CutSeedPeriod cut_seeds_ = CutSeedPeriod::none;
+  bool cut_layered_ = false;
   CandidateEvaluator evaluator_;
   detail::WordBuffer commit_scratch_, scan_scratch_, balance_scratch_;
   CpuExecutor balance_cpu_{1};
   detail::HostCommit host_commit_;
   aig::RewriteEngine cpu_;
-  std::optional<aig::RefactorEngine> refactor_cpu_;
+  aig::RefactorEngine refactor_cpu_;
   aig::ResubEngine cpu_resub_;
   static constexpr std::uint32_t kMinGpuAnds = 1024;
   std::optional<std::uint32_t> min_gpu_ands_;

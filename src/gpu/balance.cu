@@ -44,13 +44,15 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     auto balanced = aig::balance(host ? *host : *downloaded, max_depth, prefer_sharing,
                                  balance_cpu_);
     if (!balanced) return std::unexpected(balanced.error());
+    if (downloaded && *balanced == *downloaded) return Snapshot{ands, old_depth};
     host_depth_ = depth(*balanced);
     host_ = std::move(*balanced);
     published_ = -1;
     return Snapshot{host_->num_ands(), host_depth_};
   };
   constexpr std::uint32_t kMinBalanceGpuAnds = 8192;
-  if (ands < min_gpu_ands_.value_or(kMinBalanceGpuAnds)) return on_cpu();
+  if (ands < min_gpu_ands_.value_or(kMinBalanceGpuAnds) || medium_cpu({ands, old_depth}))
+    return on_cpu();
 
   const auto free_slot = [&] {
     for (int slot = 0; slot < static_cast<int>(graphs_.size()); ++slot) {
