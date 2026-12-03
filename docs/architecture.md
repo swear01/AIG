@@ -20,7 +20,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `rewrite` | `[--max-depth N] [--rounds N] [-z]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 ABC 的 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。預設正增益，最多 10 葉。 |
-| `resub`（規劃） | `[-K K] [-N N] [-l] [-z] [--max-depth N]` | 以 ABC `resub` 為對照，用現有訊號合成替換。 |
+| `resub` | `[-K K] [-N N] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
@@ -156,6 +156,16 @@ CUDA 後端在少於 8,192 個 AND 或遇到超過 17 葉的 AND 樹時，以 CP
 若變數的兩個 cofactor 互補，先把該變數提為 XOR，再對剩餘函數的兩個相位求 ISOP。每相位最多 256 個 cube。提取共同 literal 與相同的代數商，最後和 XOR 一起組成 AIG。超出搜尋預算的相位捨棄。 [ABC Kit](https://github.com/berkeley-abc/abc/tree/master/src/bool/kit)
 
 Gain 是 cut 內的 MFFC 大小減去替換需要的相異新 AND。MFFC 的 fanout 包含 PO 引用。替換只重用 MFFC 外且 ID 小於根的舊節點，讓整批替換維持拓撲方向。各根依 gain 與新層數選一個候選，再用共用規則選擇和提交。ABC 逐根立即更新圖，本指令讓每個 CPU 執行緒在同一份唯讀快照上獨立處理不同的根，因此同一輪可以並行。CUDA 建置目前由 CPU 執行 `refactor`，必要時回讀裝置快照，成功後發布主機結果。
+
+### `resub`
+
+`resub [-K K] [-N N] [-l] [-z] [--max-depth D]` 在當前快照搜尋並提交一輪單根替換。`-K` 是 cut 的葉數上限（4–12，預設 8），`-N` 是新增 AND 上限（0–2，預設 1）。預設只接受正增益，`-z` 也接受零增益。候選和提交皆遵守全圖上限 D。`-l` 另外要求替換後的根層數不高於快照上的原根。ABC 的 `-l` 會關閉預設的保層，本指令採用 CULS-fast 的旗標方向。 [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L808-L821)
+
+從根往 fanin 展開 cut，優先展開新增葉子較少的節點，讓重匯合分支落在同一個 window。求出 cut 內可回收的 MFFC。Divisor 來自 cut 葉子、MFFC 外的共享節點，以及 fanin 都能由 cut 葉子表示的鄰近 AND。每個 window 最多展開 48 個 AND。少於 65,536 個 AND 的圖最多收集 96 個 divisor，掃描單列 fanout 時跳過超過 256 個使用者的訊號。較大的圖採 64 個 divisor 和 32 個使用者的上限，降低搜尋成本。
+
+列舉常數或現成 literal、兩個 divisor 組成的單一 AND／OR，以及三個 divisor 組成的兩層 AND／OR。以 cut 葉子的完整真值表驗證，位元寬度隨實際葉數增加。正反相皆納入比對，OR 以反相的 AND 表示。兩層式先用外層 divisor 的有效列限制內層真值，再配對符合的 divisor。Gain 是可回收 MFFC 扣除新增 AND；由其他候選保留的引用經共用衝突規則檢查。ABC 可使用更多葉子、三個新增節點與 observability don't-care，並逐根更新圖。本實作限制搜尋範圍，讓每個根讀同一快照獨立評估。
+
+CPU 把根分批交給常駐執行緒，重用選擇和提交器。此版本在 GPU 模式中使用 CPU，必要時回讀裝置快照，提交後由主機保存最新版本。CUDA 接入時會以根為單位平行化 divisor 收集與真值表搜尋，沿用裝置上的選擇、提交與快照。
 
 ## 第二階段：`rewrite_pair`
 

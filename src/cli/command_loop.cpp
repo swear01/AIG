@@ -83,6 +83,22 @@ Result<> cmd_refactor(Engine& engine, const std::vector<std::string>& args, std:
   return engine.refactor(options);
 }
 
+Result<> cmd_resub(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("One round of Boolean resubstitution", "resub");
+  ResubOptions options;
+  app.add_option("-K", options.max_leaves, "Maximum cut leaves (4 to 12, default 8)")
+      ->check(CLI::Range(4, 12));
+  app.add_option("-N", options.max_new_nodes, "Maximum added ANDs (0 to 2, default 1)")
+      ->check(CLI::Range(0, 2));
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  app.add_flag("-z,--zero-gain", options.zero_gain, "Also accept replacements with zero AND gain");
+  app.add_flag("-l", options.preserve_levels, "Also forbid increasing the level of any replaced root");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  return engine.resub(options);
+}
+
 Result<> cmd_rewrite_pair(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
   CLI::App app("One round of two-output joint rewriting", "rewrite_pair");
   RewritePairOptions options;
@@ -128,6 +144,7 @@ const Command kCommands[] = {
     {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
+    {"resub", cmd_resub},
 };
 
 // The marker must stay on one line.

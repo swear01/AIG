@@ -21,22 +21,25 @@ Result<> GraphEngine::read(const std::filesystem::path& input) {
   return {};
 }
 
+Result<std::uint32_t> GraphEngine::depth_bound(std::optional<std::uint32_t> requested) const {
+  const auto current = resident_stats_ ? static_cast<std::uint32_t>(resident_stats_->depth)
+                      : host_depth_ ? *host_depth_ : depth(*graph_);
+  if (!requested) return std::max(read_depth_, current);
+  if (*requested < current) {
+    return std::unexpected("--max-depth " + std::to_string(*requested) +
+                           " is below the current depth " + std::to_string(current));
+  }
+  return *requested;
+}
+
 Result<> GraphEngine::rewrite(const RewriteOptions& options) {
   if (!has_graph()) return no_graph();
   if (!rewrite_fn_ && !resident_.rewrite)
     return std::unexpected(std::string("rewrite is not available"));
-  const auto current = resident_stats_ ? static_cast<std::uint32_t>(resident_stats_->depth)
-                                       : host_depth_ ? *host_depth_ : depth(*graph_);
-  std::uint32_t bound = std::max(read_depth_, current);
-  if (options.max_depth) {
-    if (*options.max_depth < current) {
-      return std::unexpected("--max-depth " + std::to_string(*options.max_depth) +
-                             " is below the current depth " + std::to_string(current));
-    }
-    bound = *options.max_depth;
-  }
+  auto bound = depth_bound(options.max_depth);
+  if (!bound) return std::unexpected(bound.error());
   if (resident_.rewrite) {
-    auto next = resident_.rewrite(graph_ ? &*graph_ : nullptr, bound, options.rounds,
+    auto next = resident_.rewrite(graph_ ? &*graph_ : nullptr, *bound, options.rounds,
                                   options.zero_gain);
     if (!next) return std::unexpected(next.error());
     if (graph_)
@@ -51,7 +54,7 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
   std::optional<Aig> work;
   for (std::uint32_t round = 0; options.rounds == 0 || round < options.rounds; ++round) {
     const Aig& in = work ? *work : *graph_;
-    auto next = rewrite_fn_(in, bound, options.zero_gain);
+    auto next = rewrite_fn_(in, *bound, options.zero_gain);
     if (!next) return std::unexpected(next.error());
     if (auto ok = check_topological(*next); !ok) return std::unexpected(ok.error().message);
     // A later round never replaces a better graph with a larger one.
@@ -68,6 +71,30 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
 Result<> GraphEngine::rewrite_pair(const RewritePairOptions&) {
   if (!has_graph()) return no_graph();
   return std::unexpected(std::string("rewrite_pair is not implemented"));
+}
+
+Result<> GraphEngine::resub(const ResubOptions& options) {
+  if (!has_graph()) return no_graph();
+  if (!resub_fn_) return std::unexpected("resub is not available");
+  auto bound = depth_bound(options.max_depth);
+  if (!bound) return std::unexpected(bound.error());
+
+  std::optional<Aig> downloaded;
+  if (resident_stats_) {
+    if (!resident_.download) return std::unexpected("resident download is not available");
+    auto snapshot = resident_.download();
+    if (!snapshot) return std::unexpected(snapshot.error());
+    downloaded.emplace(std::move(*snapshot));
+  }
+  auto next = resub_fn_(downloaded ? *downloaded : *graph_, *bound, options);
+  if (!next) return std::unexpected(next.error());
+  if (auto ok = check_topological(*next); !ok) return std::unexpected(ok.error().message);
+  host_depth_.reset();
+  if (resident_.rewrite) host_depth_ = depth(*next);
+  if (resident_stats_ && resident_.reset) resident_.reset();
+  resident_stats_.reset();
+  graph_ = std::move(*next);
+  return {};
 }
 
 Result<> GraphEngine::run() {
