@@ -18,6 +18,8 @@ constexpr Lit kWaiting = kLitInvalid;
 constexpr Lit kParked = kLitInvalid - 1;
 constexpr unsigned kBuildPasses = 8;
 constexpr std::uint32_t kDeepCommit = 1024;
+constexpr std::uint32_t kLargeCommit = 500'000;
+constexpr std::uint32_t kForwardSeedWidth = 4'096;
 constexpr std::uint32_t kBudgetRejected = 2;
 
 struct State {
@@ -448,22 +450,39 @@ __global__ void group_unresolved(Build b, DepthRetry retry) {
   }
 }
 
-__global__ void list_unresolved(Build b) {
+template <bool ForwardSeeds>
+__global__ void list_unresolved(Build b, DepthRetry retry) {
   const auto node = b.graph.first_and + thread_index();
   if (!b.state->parked[kBuildPasses - 1] || node >= b.graph.node_count ||
       b.mapping[node] != kWaiting) return;
+  if constexpr (ForwardSeeds) {
+    // Every cycle has an edge that goes forward in old topological order.
+    const auto* rep = Rebuild{b, retry, kBuildPasses - 1}.chosen(node);
+    if (!rep) return;
+    const auto forward = [&](Lit lit) {
+      const auto id = lit >> 1;
+      return id >= node && id < b.graph.node_count && b.mapping[id] == kWaiting;
+    };
+    bool seed = forward(rep->output);
+    for (unsigned edge = 0; !seed && edge < 2 * rep->and_count; ++edge)
+      seed = forward(rep->ands[edge]);
+    if (!seed) return;
+  }
   const auto component = component_of(b.parent, node);
   b.next_member[node] = atomicExch(b.component_head + component, node);
 }
 
-// Each remaining component resolves independently in dependency order.
-// The DFS rewinds to the last chosen root on a cycle and restores its fanins.
+// The DFS rewinds to a chosen root on each cycle and restores its fanins.
+// For large batches, mark completed visits and leave rebuilding to the queue.
+template <bool RebuildNodes>
 __global__ void finish_unresolved(Build b, DepthRetry retry) {
+  constexpr auto completed = kWaiting - 1;
   const auto component = b.graph.first_and + thread_index();
   if (!b.state->parked[kBuildPasses - 1] || component >= b.graph.node_count) return;
   const Rebuild step{b, retry, kBuildPasses - 1};
   for (NodeId root = b.component_head[component]; root; root = b.next_member[root]) {
-    if (b.mapping[root] != kWaiting) continue;
+    if (b.mapping[root] != kWaiting || (!RebuildNodes && b.next_edge[root] == completed))
+      continue;
     b.parent[root] = 0;
     b.next_edge[root] = 0;
     for (NodeId node = root; node;) {
@@ -471,11 +490,13 @@ __global__ void finish_unresolved(Build b, DepthRetry retry) {
       const auto edge_count = rep ? 2 * rep->and_count + 1 : 2;
       auto& next = b.next_edge[node];
       if (next == edge_count) {
-        if (!step(node) || b.mapping[node] == kWaiting) {
-          atomicAdd(&b.state->result.unresolved, 1u);
-          return;
+        if constexpr (RebuildNodes) {
+          if (!step(node) || b.mapping[node] == kWaiting) {
+            atomicAdd(&b.state->result.unresolved, 1u);
+            return;
+          }
         }
-        next = kWaiting;
+        next = RebuildNodes ? kWaiting : completed;
         node = b.parent[node];
         continue;
       }
@@ -483,8 +504,8 @@ __global__ void finish_unresolved(Build b, DepthRetry retry) {
       const Lit lit = rep ? (edge + 1 == edge_count ? rep->output : rep->ands[edge]) :
                             (edge ? b.graph.fanin1[node] : b.graph.fanin0[node]);
       const NodeId child = lit >> 1;
-      if (child < b.graph.first_and || child >= b.graph.node_count || b.mapping[child] != kWaiting)
-        continue;
+      if (child < b.graph.first_and || child >= b.graph.node_count || b.mapping[child] != kWaiting ||
+          (!RebuildNodes && b.next_edge[child] == completed)) continue;
       if (b.next_edge[child] == kWaiting) {
         b.parent[child] = node;
         b.next_edge[child] = 0;
@@ -507,6 +528,26 @@ __global__ void finish_unresolved(Build b, DepthRetry retry) {
       atomicAdd(&b.state->result.dropped, 1u);
     }
   }
+}
+
+// Restored fanins change the waiting edges. Reuse the buffers for the new DAG.
+__global__ void reset_ready(Build b, Ready ready) {
+  const auto i = thread_index();
+  if (!b.state->result.dropped || b.state->result.unresolved) {
+    if (i == 0) b.state->parked[kBuildPasses - 1] = 0;
+    return;
+  }
+  if (i == 0) {
+    b.state->edge_tail = b.state->ready_read = b.state->ready_write = b.state->active = 0;
+  }
+  if (i < b.graph.node_count) ready.heads[i] = 0;
+  if (i < ready.ands) ready.tasks[i] = 0;
+}
+
+__global__ void validate_ready(Build b) {
+  const auto root = b.graph.first_and + thread_index();
+  if (b.state->result.dropped && root < b.graph.node_count && b.mapping[root] == kWaiting)
+    atomicExch(&b.state->result.unresolved, 1u);
 }
 
 __global__ void prepare_compact(Build b) {
@@ -664,7 +705,9 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   // A local AND costs one unit of MFFC, and selected MFFCs are disjoint.
   const auto ands = g.node_count - g.first_and;
   const bool deep = old_depth >= kDeepCommit;
-  if (deep && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
+  const bool split_cycles = !deep && ands >= kLargeCommit;
+  const bool use_ready = deep || split_cycles;
+  if (use_ready && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
     return std::unexpected("GPU commit exceeds dependency index capacity");
   }
   const NodeId capacity = g.node_count + ands;
@@ -735,7 +778,17 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   for (unsigned pass = 0; pass < kBuildPasses; ++pass) {
     rebuild<<<tiles, kBlockSize>>>(b, retry, pass);
   }
-  if (deep && ands) {
+  Ready ready{};
+  const auto drain_ready = [&] {
+    prepare_ready<<<blocks(ands), kBlockSize>>>(b, ready, retry);
+    // Narrow graphs have little ready work and benefit from fewer polling lanes.
+    if (narrow) {
+      finish_ready<<<std::min(tiles, 64u), 1>>>(b, ready, retry);
+    } else {
+      finish_ready<<<std::min(tiles, 32u), 32>>>(b, ready, retry);
+    }
+  };
+  if (use_ready && ands) {
     const auto ready_words = 2 * std::size_t{g.node_count} + 9 * std::size_t{ands};
     if (auto status = scan.reserve(ready_words); !status) return status;
     auto* heads = scan.data();
@@ -746,19 +799,24 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     if (auto status = check(cudaMemsetAsync(heads, 0, (std::size_t{g.node_count} + ands) *
                                                     sizeof(*heads)), "clear GPU ready queue");
         !status) return status;
-    Ready ready{heads, dependencies, tasks, users, links, ands};
-    prepare_ready<<<blocks(ands), kBlockSize>>>(b, ready, retry);
-    // Narrow graphs have little ready work and benefit from fewer polling lanes.
-    if (ands / old_depth < 64) {
-      finish_ready<<<std::min(tiles, 64u), 1>>>(b, ready, retry);
-    } else {
-      finish_ready<<<std::min(tiles, 32u), 32>>>(b, ready, retry);
-    }
+    ready = {heads, dependencies, tasks, users, links, ands};
+    drain_ready();
   }
   if (ands) {
     group_unresolved<<<blocks(ands), kBlockSize>>>(b, retry);
-    list_unresolved<<<blocks(ands), kBlockSize>>>(b);
-    finish_unresolved<<<blocks(ands), kBlockSize>>>(b, retry);
+    if (split_cycles && ands >= old_depth * kForwardSeedWidth) {
+      list_unresolved<true><<<blocks(ands), kBlockSize>>>(b, retry);
+    } else {
+      list_unresolved<false><<<blocks(ands), kBlockSize>>>(b, retry);
+    }
+    if (split_cycles) {
+      finish_unresolved<false><<<blocks(ands), kBlockSize>>>(b, retry);
+      reset_ready<<<blocks(g.node_count), kBlockSize>>>(b, ready);
+      drain_ready();
+      validate_ready<<<blocks(ands), kBlockSize>>>(b);
+    } else {
+      finish_unresolved<true><<<blocks(ands), kBlockSize>>>(b, retry);
+    }
   }
   prepare_compact<<<1, 1>>>(b);
   if (g.po_count) mark_outputs<<<blocks(g.po_count), kBlockSize>>>(b);

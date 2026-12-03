@@ -254,6 +254,28 @@ void device_commit_policy() {
   graph.add_po(cf);
   graph.add_po(ep);
 
+  {
+    // A shallow fork waits on the two alias chains and a shared cyclic predecessor.
+    auto wide = graph;
+    auto mixed = aliases;
+    const auto cycle_left = wide.add_and(wide.add_and(a, b), c);
+    const auto cycle_right = wide.add_and(a, wide.add_and(b, c));
+    const auto via_right = wide.add_and(a, cycle_right);
+    const auto via_left = wide.add_and(b, cycle_left);
+    mixed.push_back({{lit_id(cycle_left), 0, 3, 0, 0}, via_right, 0, {}});
+    mixed.push_back({{lit_id(cycle_right), 0, 3, 0, 0}, via_left, 0, {}});
+    const auto fork_left = wide.add_and(via_right, lhs);
+    const auto fork_right = wide.add_and(via_right, rhs);
+    wide.add_po(wide.add_and(fork_left, fork_right));
+    while (wide.num_ands() < 500'000) wide.add_and(kLitFalse, f);
+    const auto bound = depth(wide) + 1;
+    const auto [wide_result, wide_rebuilt] = run(wide, mixed, bound, DepthRetry::none);
+    CHECK(wide_result.unresolved == 0 && wide_result.dropped == 1);
+    CHECK(wide_result.committed == mixed.size() - 1 && wide_result.depth <= bound);
+    const auto canonical = canonicalize(wide_rebuilt);
+    CHECK(canonical && *canonical == wide_rebuilt);
+  }
+
   add_deep_tail(f);
   const auto [resolved, reduced] = run(graph, aliases, depth(graph), DepthRetry::none);
   CHECK(resolved.unresolved == 0 && resolved.dropped == 0 && resolved.committed == aliases.size());
