@@ -374,9 +374,11 @@ done:
 }
 
 void enumerate_cuts_impl(const Aig& g, const Analysis& a, CutSet& out,
-                         CpuExecutor* executor, const CpuLayers* layers) {
+                         CpuExecutor* executor, const CpuLayers* layers,
+                         std::span<const std::uint8_t> required) {
   const std::uint32_t n = g.num_nodes();
   assert(a.fanout.size() == n && a.level.size() == n);
+  assert(required.empty() || required.size() == n);
   // Fixed 8-slot stride while building, compacted in place afterwards.
   std::vector<std::uint8_t> counts(n, 0);
   out.cuts.resize(std::size_t{n} * kStride);
@@ -394,16 +396,19 @@ void enumerate_cuts_impl(const Aig& g, const Analysis& a, CutSet& out,
     cuts[std::size_t{id} * kStride] = t;
     counts[id] = 1;
   }
+  const auto build = [&](NodeId id) {
+    if (required.empty() || required[id]) build_node(g, a, id, cuts, counts.data());
+  };
   if (layers && !layers->begin.empty()) {
     assert(executor && layers->nodes.size() == g.num_ands());
     for (std::size_t level = 1; level + 1 < layers->begin.size(); ++level) {
       executor->for_each(layers->begin[level], layers->begin[level + 1], kCutGrain,
                          [&](std::uint32_t i) {
-                           build_node(g, a, layers->nodes[i], cuts, counts.data());
+                           build(layers->nodes[i]);
                          });
     }
   } else {
-    for (NodeId id = g.first_and(); id < n; ++id) build_node(g, a, id, cuts, counts.data());
+    for (NodeId id = g.first_and(); id < n; ++id) build(id);
   }
 
   out.begin.assign(n + 1, 0);
@@ -435,12 +440,13 @@ void analyze(const Aig& g, Analysis& out, CpuExecutor& executor, CpuLayers& laye
 }
 
 void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out) {
-  enumerate_cuts_impl(g, a, out, nullptr, nullptr);
+  enumerate_cuts_impl(g, a, out, nullptr, nullptr, {});
 }
 
 void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out,
-                    CpuExecutor& executor, const CpuLayers& layers) {
-  enumerate_cuts_impl(g, a, out, &executor, &layers);
+                    CpuExecutor& executor, const CpuLayers& layers,
+                    std::span<const std::uint8_t> required) {
+  enumerate_cuts_impl(g, a, out, &executor, &layers, required);
 }
 
 }  // namespace aig

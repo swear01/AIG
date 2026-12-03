@@ -13,6 +13,31 @@ using namespace aig;
 
 namespace {
 
+void revisit_after_commit(RewriteEngine& engine) {
+  auto original = Aig::with_inputs(6);
+  const auto a = original.pi_lit(0), b = original.pi_lit(2);
+  const auto c = original.pi_lit(3), d = original.pi_lit(4);
+  const auto neither = original.add_and(lit_not(b), lit_not(c));
+  const auto choice = original.add_and(lit_not(a), lit_not(neither));
+  const auto shared = original.add_and(d, choice);
+  const auto x = original.add_and(lit_not(a), shared);
+  const auto y = original.add_and(d, x);
+  original.pos = {x, y};
+
+  const auto bound = depth(original) + 1;
+  RewriteStats stats;
+  auto result = engine.round(original, bound, &stats, true);
+  CHECK_OK(result);
+  if (!result) return;
+  // The first snapshot can remove only one redundant AND.
+  CHECK(result->num_ands() == 3);
+  CHECK(stats.eval.roots > original.num_ands());
+  CHECK(test::truth_tables(*result) == test::truth_tables(original));
+  CHECK(depth(*result) <= bound);
+  auto canon = canonicalize(*result);
+  CHECK(canon && *canon == *result);
+}
+
 void factor_shared_disjunction(RewriteEngine& engine) {
   auto original = canonicalize(test::disjunction_with_shared_factors());
   CHECK_OK(original);
@@ -43,6 +68,7 @@ int main() {
   std::mt19937_64 rng(2026);
   RewriteEngine engine;
   factor_shared_disjunction(engine);
+  revisit_after_commit(engine);
   std::uint64_t total_before = 0, total_after = 0, fallbacks = 0;
   for (int iter = 0; iter < 400; ++iter) {
     const std::uint32_t pis = 4 + rng() % 6;

@@ -31,6 +31,13 @@ struct SelectStats {
   std::uint32_t rounds = 0;         // claim/win rounds executed
   std::uint32_t tail_alive = 0;     // candidates handed to the greedy tail
   std::uint32_t selected = 0;
+
+  SelectStats& operator+=(const SelectStats& other) {
+    rounds += other.rounds;
+    tail_alive += other.tail_alive;
+    selected += other.selected;
+    return *this;
+  }
 };
 
 // Reusable buffers; sized lazily to the node count.

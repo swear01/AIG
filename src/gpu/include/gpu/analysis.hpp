@@ -89,7 +89,7 @@ class DeviceAig {
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
   friend Status enumerate_resident(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
-                                   cudaStream_t, CutSeedPeriod);
+                                   cudaStream_t, CutSeedPeriod, const std::uint8_t*);
   friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
   friend class CandidateEvaluator;
@@ -121,7 +121,7 @@ class DeviceAnalysis {
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
   friend Status enumerate_resident(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
-                                   cudaStream_t, CutSeedPeriod);
+                                   cudaStream_t, CutSeedPeriod, const std::uint8_t*);
 
   friend class CandidateEvaluator;
   friend class RewriteEngine;
@@ -143,7 +143,7 @@ class DeviceCutSet {
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
                                cudaStream_t);
   friend Status enumerate_resident(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
-                                   cudaStream_t, CutSeedPeriod);
+                                   cudaStream_t, CutSeedPeriod, const std::uint8_t*);
   friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
   friend class CandidateEvaluator;
@@ -166,9 +166,12 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
 // Traverse the resident graph in topological ID order without a level schedule.
 Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nullptr);
 // Seeded enumeration publishes independent cuts on periodic levels before
-// merging the remaining nodes in topological ID order.
+// merging the remaining nodes in topological ID order. A device mask with
+// one byte per node may restrict four-layer seeded enumeration. Include all
+// non-seed fanins needed by requested roots, stopping at seed nodes.
 Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
-                          cudaStream_t stream = nullptr, CutSeedPeriod seeds = CutSeedPeriod::none);
+                          cudaStream_t stream = nullptr, CutSeedPeriod seeds = CutSeedPeriod::none,
+                          const std::uint8_t* required = nullptr);
 
 // Build a level schedule for a canonical resident graph. Only the per-level
 // offsets are read back, so scheduled cut kernels can launch from the host.

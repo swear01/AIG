@@ -217,11 +217,11 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
                                LibraryView lib, std::uint32_t max_depth, std::int32_t min_gain,
                                bool narrow_deep, bool preserve_zero_gain_levels, bool prefer_later_ties,
                                std::uint32_t* count,
-                               Match* matches) {
+                               Match* matches, const std::uint8_t* active) {
   const auto i = detail::thread_index();
   if (i >= g.node_count - g.first_and || *a.depth > max_depth) return;
   const auto root = g.first_and + i;
-  if (a.fanout[root] == 0) return;
+  if ((active && !active[root]) || a.fanout[root] == 0) return;
   Match best{root, min_gain, 0xffffffffu, 0, 0};
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
   NodeId own[kMffcCap];
@@ -369,14 +369,16 @@ Status CandidateEvaluator::run_selected(const DeviceAig& graph, const DeviceAnal
 
 Status CandidateEvaluator::run_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
                                       const DeviceCutSet& cuts, std::uint32_t max_depth,
-                                      bool allow_zero_gain, cudaStream_t stream) {
-  return run_impl(graph, analysis, cuts, max_depth, nullptr, nullptr, allow_zero_gain, stream);
+                                      bool allow_zero_gain, cudaStream_t stream,
+                                      const std::uint8_t* active) {
+  return run_impl(graph, analysis, cuts, max_depth, nullptr, nullptr, allow_zero_gain, stream, active);
 }
 
 Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis& analysis,
                                     const DeviceCutSet& cuts, std::uint32_t max_depth,
                                     std::vector<Candidate>* out, SelectionStats* selection,
-                                    bool allow_zero_gain, cudaStream_t stream) {
+                                    bool allow_zero_gain, cudaStream_t stream,
+                                    const std::uint8_t* active) {
   selected_view_ = {};
   const auto g = graph.view();
   if (!g.node_count || analysis.revision_ != graph.revision_ ||
@@ -421,7 +423,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   const bool prefer_later_ties = allow_zero_gain && n >= 8192 && graph.depth() <= 128;
   evaluate_roots<<<blocks(n), kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(), hash, lib,
       max_depth, allow_zero_gain ? 0 : 1, narrow, preserve_zero_gain_levels, prefer_later_ties,
-      count, matches);
+      count, matches, active);
   if (auto status = detail::check(cudaGetLastError(), "evaluate_roots"); !status) return status;
 
   // Resident scratch is sized for one match per AND so the GPU can keep running.

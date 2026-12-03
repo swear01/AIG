@@ -82,9 +82,9 @@ __device__ bool same_cut(const LocalCut& a, const LocalCut& b) {
 
 template <unsigned Period>
 __global__ void enumerate_top_down(AigView g, const std::uint32_t* fanout, CutArrays cuts,
-                                   const std::uint32_t* level) {
+                                   const std::uint32_t* level, const std::uint8_t* required) {
   const auto node = g.first_and + detail::thread_index();
-  if (node >= g.node_count) return;
+  if (node >= g.node_count || (required && !required[node])) return;
   if constexpr (Period > 1) {
     if (level[node] % Period != 0) return;
   }

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "aig/aig.hpp"
@@ -43,6 +44,8 @@ struct EvalStats {
   std::uint64_t reused_nodes = 0;             // hits counted as free reuse
   std::uint64_t candidates = 0;
   std::uint64_t total_gain = 0;
+
+  EvalStats& operator+=(const EvalStats& other);
 };
 
 // Appends at most one candidate per root with gain > 0 (gain >= 0 if `zero_gain`), ordered by root ID.
@@ -55,6 +58,7 @@ void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
 // Large root ranges are evaluated in parallel using the supplied executor.
 void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
               std::uint32_t max_depth, std::vector<Candidate>& out,
-              EvalStats& st, CpuExecutor& cpu, bool zero_gain = false);
+              EvalStats& st, CpuExecutor& cpu, bool zero_gain = false,
+              std::span<const std::uint8_t> active = {});
 
 }  // namespace aig

@@ -288,10 +288,11 @@ __global__ void enumerate_narrow(AigView g, const std::uint32_t* fanout, CutArra
   }
 }
 
-__global__ void init_resident_cuts(CutArrays cuts, NodeId first_and, unsigned* next_tile) {
+__global__ void init_resident_cuts(CutArrays cuts, NodeId first_and, unsigned* next_tile,
+                                  const std::uint8_t* required) {
   const auto node = detail::thread_index();
   if (node >= cuts.n) return;
-  if (node < first_and) {
+  if (node < first_and || (required && !required[node])) {
     cuts.store(node, 0, trivial(node));
     cuts.count[node] = 1;
   } else {
@@ -401,12 +402,15 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
 }
 
 Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
-                          cudaStream_t stream, CutSeedPeriod seeds) {
+                          cudaStream_t stream, CutSeedPeriod seeds,
+                          const std::uint8_t* required) {
   const auto graph = g.view();
   const std::size_t n = graph.node_count;
   if (!n || !a.view().node_count || a.revision_ != g.revision_) {
     return std::unexpected("GPU cuts require analysis of the current graph");
   }
+  if (required && seeds != CutSeedPeriod::four)
+    return std::unexpected("GPU cut masks require a four-layer seed schedule");
   out.view_ = {};
   if (auto status = out.storage_.reserve(kCutPlanes * n + 1); !status) return status;
   auto* data = out.storage_.data();
@@ -416,25 +420,25 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
   using detail::blocks;
   using detail::kBlockSize;
   init_resident_cuts<<<blocks(graph.node_count), kBlockSize, 0, stream>>>(cuts, graph.first_and,
-                                                                        next_tile);
+                                                                        next_tile, required);
   if (auto status = detail::check(cudaGetLastError(), "init_resident_cuts"); !status) return status;
   if (const auto ands = graph.node_count - graph.first_and; ands) {
     if (seeds == CutSeedPeriod::one || (seeds == CutSeedPeriod::none && g.depth() >= 1024)) {
       enumerate_top_down<1><<<blocks(ands), kBlockSize, 0, stream>>>(
-          graph, a.view().fanout, cuts, a.view().level);
+          graph, a.view().fanout, cuts, a.view().level, nullptr);
     } else if (seeds != CutSeedPeriod::none) {
       switch (seeds) {
         case CutSeedPeriod::four:
           enumerate_top_down<4><<<blocks(ands), kBlockSize, 0, stream>>>(
-              graph, a.view().fanout, cuts, a.view().level);
+              graph, a.view().fanout, cuts, a.view().level, required);
           break;
         case CutSeedPeriod::five:
           enumerate_top_down<5><<<blocks(ands), kBlockSize, 0, stream>>>(
-              graph, a.view().fanout, cuts, a.view().level);
+              graph, a.view().fanout, cuts, a.view().level, nullptr);
           break;
         case CutSeedPeriod::sixteen:
           enumerate_top_down<16><<<blocks(ands), kBlockSize, 0, stream>>>(
-              graph, a.view().fanout, cuts, a.view().level);
+              graph, a.view().fanout, cuts, a.view().level, nullptr);
           break;
         case CutSeedPeriod::one:
         case CutSeedPeriod::none: std::unreachable();

@@ -109,7 +109,8 @@ void depth_limit(gpu::RewriteEngine& engine) {
 void device_commit_policy() {
   const auto run = [](const Aig& graph, std::span<const gpu::ReplacementRecord> records,
                       unsigned bound, gpu::detail::DepthRetry mode,
-                      std::string_view expected_error = {}, gpu::detail::HostCommit* host = nullptr) {
+                      std::string_view expected_error = {}, gpu::detail::HostCommit* host = nullptr,
+                      bool track_changes = false) {
     gpu::DeviceAig source;
     gpu::DeviceAnalysis analysis;
     gpu::detail::WordBuffer selected, scratch, scan, output;
@@ -137,7 +138,7 @@ void device_commit_policy() {
     gpu::AigView view;
     auto status = gpu::detail::commit_device(source.view(), analysis.view(),
         {data, data + 1, replacements, data + 2}, source.depth(), bound, mode, scratch, scan, output,
-        view, result, host);
+        view, result, host, false, track_changes);
     if (!expected_error.empty()) {
       CHECK(!status && status.error() == expected_error);
       return std::pair{result, Aig{}};
@@ -272,12 +273,21 @@ void device_commit_policy() {
       {{lit_id(right), 0, 1, 0, 0}, make_lit(graph.num_nodes()), 1, {c, lit_not(a)}},
   }};
   gpu::detail::HostCommit host;
-  const auto [merged, normalized] = run(graph, merge, depth(graph), DepthRetry::none, {}, &host);
+  const auto [merged, normalized] = run(graph, merge, depth(graph), DepthRetry::none, {}, &host, true);
   CHECK(merged.unresolved == 0 && merged.dropped == 0 && merged.committed == merge.size());
   CHECK(!host.order.empty() && normalized.num_ands() == 1031);
   CHECK(normalized.num_pos() == graph.num_pos() && normalized.pos[0] == lit_not(normalized.pos[1]) &&
         normalized.pos[2] == kLitFalse && normalized.pos[3] == lit_not(a) &&
         normalized.pos[4] == normalized.pos[0]);
+  CHECK(host.old_to_new.size() == graph.num_nodes());
+  if (host.old_to_new.size() == graph.num_nodes() && normalized.num_pos() == graph.num_pos()) {
+    CHECK(host.old_to_new[lit_id(not_a)] == lit_not(a));
+    CHECK(host.old_to_new[lit_id(left)] == normalized.pos[0]);
+    CHECK(host.old_to_new[lit_id(right)] == normalized.pos[0]);
+    CHECK(host.old_to_new[lit_id(contradiction)] == kLitFalse);
+    CHECK(host.old_to_new[lit_id(positive)] == kLitInvalid);
+    CHECK(host.old_to_new[lit_id(negative)] == kLitInvalid);
+  }
   const auto again = canonicalize(normalized);
   CHECK(again && *again == normalized);
 
