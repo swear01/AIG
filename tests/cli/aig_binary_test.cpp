@@ -83,6 +83,19 @@ void cpu_balance_commands() {
                 std::equal(std::istreambuf_iterator<char>(output), {},
                            std::istreambuf_iterator<char>(reimport), {}),
             true, "balanced AIG is canonical after reimport");
+
+  // Sharing the first PO (a & d) in the second (a & b & d)
+  // saves one AND and adds a level because d arrives at level 2.
+  write_script("aig_binary_test_balance_slack.aag",
+               "aag 10 5 0 2 5\n2\n4\n6\n8\n10\n16\n20\n"
+               "12 2 4\n14 6 12\n16 8 14\n18 8 10\n20 14 18\n");
+  auto sharing = aig_run({"-t", "1"},
+                         "read aig_binary_test_balance_slack.aag\nbalance -l\nstats\n"
+                         "read aig_binary_test_balance_slack.aag\nbalance -l --max-depth 4\nstats\n");
+  expect_eq(sharing.out, "ok\nok\nands=5 depth=3 pis=5 pos=2\nok\n"
+                         "ok\nok\nands=4 depth=4 pis=5 pos=2\nok\n",
+            "balance -l uses extra depth only within the bound");
+  expect_eq(sharing.exit_code.value_or(-1), 0, "balance -l exit");
 }
 
 #ifdef AIG_BINARY_TEST_CUDA
