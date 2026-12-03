@@ -15,6 +15,16 @@ Result<> GraphEngine::balance(const BalanceOptions& options) {
                            " is below the current depth " + std::to_string(current));
   }
 
+  if (resident_.balance) {
+    auto result = resident_.balance(graph_ ? &*graph_ : nullptr, bound, options.prefer_sharing);
+    if (!result) return std::unexpected(result.error());
+    if (graph_)
+      resident_stats_ = Stats{.pis = graph_->num_pis, .pos = graph_->num_pos()};
+    resident_stats_->ands = result->ands;
+    resident_stats_->depth = result->depth;
+    graph_.reset();
+    return {};
+  }
   std::optional<Aig> downloaded;
   if (resident_stats_) {
     if (!resident_.download) return std::unexpected("resident download is not available");

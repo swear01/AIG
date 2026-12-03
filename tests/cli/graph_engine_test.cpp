@@ -198,6 +198,12 @@ int main() {
     EXPECT(resident.rewrite({}).has_value() && uploads == 2 && device && device->num_ands() == 1,
            "rewrite uses second input");
 
+    EXPECT(resident.balance({}).has_value() && !device && downloads == 2 && resets == 2,
+           "balance without a device callback commits a downloaded graph on CPU");
+    EXPECT(resident.stats() && resident.stats()->ands == 1 &&
+               resident.rewrite({}).has_value() && uploads == 3,
+           "rewrite uploads the CPU balance result");
+
     GraphEngine stats_only(GraphEngine::ResidentBackend{
         .rewrite = [](const Aig* in, std::uint32_t, std::uint32_t, bool)
             -> cli::Result<GraphEngine::RewriteSummary> {

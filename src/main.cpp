@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
   app.add_option("-t,--threads", threads, "Maximum CPU threads (default: all available)")
       ->check(CLI::PositiveNumber);
   std::string backend = "cpu";
-  app.add_option("--backend", backend, "Rewrite backend (cpu or gpu)")
+  app.add_option("--backend", backend, "Optimization backend (cpu or gpu)")
       ->check(CLI::IsMember({"cpu", "gpu"}));
   CLI11_PARSE(app, argc, argv);
 
@@ -63,6 +63,12 @@ int main(int argc, char** argv) {
           return std::move(*r);
         },
         .reset = [&] { gpu->reset(); },
+        .balance = [&](const aig::Aig* g, std::uint32_t max_depth,
+                       bool prefer_sharing) -> aig::cli::Result<GraphEngine::RewriteSummary> {
+          auto r = gpu->balance(g, max_depth, prefer_sharing);
+          if (!r) return std::unexpected(r.error().message);
+          return GraphEngine::RewriteSummary{r->ands, r->depth};
+        },
     });
   }
 #endif
