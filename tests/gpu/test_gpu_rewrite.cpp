@@ -357,6 +357,59 @@ void resident_snapshot() {
   CHECK(result && *result == empty);
 }
 
+void resident_balance() {
+  gpu::RewriteEngine engine(1, 0);
+  Aig graph = Aig::with_inputs(70);
+  Lit long_tree = graph.pi_lit(0);
+  for (unsigned i = 1; i < 67; ++i) long_tree = graph.add_and(long_tree, graph.pi_lit(i));
+  const auto short_tree = graph.add_and(graph.add_and(graph.pi_lit(67), graph.pi_lit(68)),
+                                        graph.pi_lit(69));
+  graph.add_po(lit_not(long_tree));
+  graph.add_po(short_tree);
+  graph.add_po(graph.add_and(long_tree, lit_not(short_tree)));
+  const auto input = canonicalize(graph);
+  CHECK_OK(input);
+  if (!input) return;
+
+  const auto balanced = engine.balance(&*input, depth(*input), false);
+  CHECK(balanced && balanced->depth == 8 && balanced->ands == input->num_ands());
+  auto output = engine.download();
+  CHECK_OK(output);
+  if (!output) return;
+  CHECK_OK(check_canonical(*output));
+  const auto canonical = canonicalize(*output);
+  CHECK(canonical && *canonical == *output);
+  for (unsigned first : {0u, 64u}) {
+    std::vector<std::uint64_t> patterns(graph.num_pis, ~std::uint64_t{0});
+    for (unsigned i = first; i < graph.num_pis && i - first < 64; ++i)
+      patterns[i] ^= std::uint64_t{1} << (i - first);
+    CHECK(test::simulate(*input, patterns) == test::simulate(*output, patterns));
+  }
+
+  std::vector<gpu::RoundStats> rounds;
+  CHECK_OK(engine.rewrite(nullptr, depth(*input), 1, false, &rounds));
+  CHECK(rounds.size() == 1 && rounds.front().upload_ns == 0);
+}
+
+void resident_balance_tight_bound() {
+  gpu::RewriteEngine engine(1, 0);
+  Aig graph = Aig::with_inputs(5);
+  const auto a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2);
+  const auto d = graph.pi_lit(3), e = graph.pi_lit(4);
+  const auto delayed = graph.add_and(graph.add_and(a, b), c);
+  graph.add_po(graph.add_and(delayed, d));
+  graph.add_po(graph.add_and(delayed, graph.add_and(d, e)));
+  const auto input = canonicalize(graph);
+  CHECK_OK(input);
+  if (!input) return;
+  const auto bound = depth(*input);
+  const auto balanced = engine.balance(&*input, bound, true);
+  CHECK(balanced && balanced->depth <= bound);
+  const auto output = engine.download();
+  CHECK(output && check_canonical(*output));
+  CHECK(output && test::truth_tables(*output) == test::truth_tables(*input));
+}
+
 void stale_snapshot() {
   Aig original = Aig::with_inputs(2);
   original.add_po(original.add_and(original.pi_lit(0), original.pi_lit(1)));
@@ -621,6 +674,8 @@ int main() {
   narrow_graph_fallback();
   short_snapshot_levels();
   resident_snapshot();
+  resident_balance();
+  resident_balance_tight_bound();
   device_commit_policy();
   noncanonical_input(engine);
   small_cuts(engine);

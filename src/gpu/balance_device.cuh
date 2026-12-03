@@ -217,7 +217,7 @@ __global__ void find_balance_candidates(BalanceGraph input, bool prefer_sharing,
 
 // The graph uses canonical fanin ordering and analysis from the same snapshot.
 // The quadratic work is bounded by one replacement record. Larger trees are
-// reported to the caller for CPU fallback.
+// reported to the caller for an ordered device rebuild.
 inline Status prepare_balance_candidates(AigView graph, AnalysisView analysis, bool prefer_sharing,
                                          WordBuffer& scratch, SelectedView& selected,
                                          BalanceSelectionStats& stats) {

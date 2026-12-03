@@ -98,6 +98,35 @@ void cpu_balance_commands() {
   expect_eq(sharing.exit_code.value_or(-1), 0, "balance -l exit");
 }
 
+void parallel_balance_commands() {
+  // Layer order spreads each tree across worker chunks. Inverted POs and
+  // fanins keep ANDs at the tree boundaries.
+  constexpr std::uint32_t cones = 8192, pis = 6 * cones, ands = 5 * cones;
+  constexpr std::uint32_t first_and = pis + 1;
+  {
+    std::ofstream fixture("aig_binary_test_parallel_balance.aag");
+    std::println(fixture, "aag {} {} 0 {} {}", pis + ands, pis, 2 * cones, ands);
+    for (std::uint32_t id = 1; id <= pis; ++id) std::println(fixture, "{}", 2 * id);
+    for (std::uint32_t c = 0; c < cones; ++c)
+      std::println(fixture, "{}\n{}", 2 * (first_and + c) + 1,
+                   2 * (first_and + 4 * cones + c));
+    for (std::uint32_t layer = 0; layer < 5; ++layer) {
+      for (std::uint32_t c = 0; c < cones; ++c) {
+        const auto id = first_and + layer * cones + c;
+        const auto a = layer == 0 ? 6 * c + 1 : id - cones;
+        const auto b = 6 * c + layer + 2;
+        std::println(fixture, "{} {} {}", 2 * id, 2 * a + (layer == 3), 2 * b);
+      }
+    }
+  }
+  auto r = aig_run({"-t", "16"},
+                   "read aig_binary_test_parallel_balance.aag\n"
+                   "balance --max-depth 5\nstats\n");
+  expect_eq(r.out, "ok\nok\nands=40960 depth=3 pis=49152 pos=16384\nok\n",
+            "parallel balance collects trees spanning chunks");
+  expect_eq(r.exit_code.value_or(-1), 0, "parallel balance exit");
+}
+
 #ifdef AIG_BINARY_TEST_CUDA
 void gpu_snapshot_commands() {
   // Disjoint (a & b) & (a & !b) cones exercise device rewrite and converge
@@ -233,6 +262,7 @@ int main() {
   }
 
   cpu_balance_commands();
+  parallel_balance_commands();
 
 #ifdef AIG_BINARY_TEST_CUDA
   gpu_snapshot_commands();
