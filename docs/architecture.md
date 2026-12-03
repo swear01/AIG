@@ -26,7 +26,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
 | `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
 
-三列規劃指令的短旗標以 ABC 為參考。ABC 的 `balance -l` 關閉預設的層數最小化，`refactor -l` 與 `resub -l` 關閉預設的保層，`refactor -z` 與 `resub -z` 允許零增益，`refactor -N`、`resub -K` 分別設定切割的葉子數上限，`resub -N` 設定最多新增的節點數。各指令的小節會定義本專案的預設值、範圍和旗標語意。所有支援的模式都受 `--max-depth` 約束。 [ABC balance 與 refactor](https://github.com/berkeley-abc/abc/blob/master/src/base/abcc/abcRewrite.c) · [ABC resub](https://github.com/berkeley-abc/abc/blob/master/src/base/abcc/abcResub.c)
+三列規劃指令的短旗標以 ABC 為參考。ABC 的 `balance -l` 關閉預設的層數最小化。ABC `refactor` 和 `resub` 預設使用 required level 過濾候選，加入 `-l` 會停用這項檢查。兩者的 `-z` 允許零增益。`refactor -N` 設定折疊 cone 的 support 上限。`resub -K` 設定單個 cut 的最大葉子數，`resub -N` 設定最多新增的節點數。各指令的小節會定義本專案的預設值、範圍和旗標語意。所有支援的模式都受 `--max-depth` 約束。 [ABC balance 與 refactor 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcRewrite.c) · [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L637) · [ABC resub 的 cut 與模擬](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abci/abcResub.c#L160-L163)
 
 每條改寫指令預設執行一輪：在一份快照上評估、選擇、提交一次。`rewrite --rounds N` 在同一條指令內最多連做 N 輪（每輪以上一輪的結果為快照，深度上限不變），某一輪沒有減少 AND 就提前停止；`--rounds 0` 表示做到沒有減少為止（每輪 AND 數嚴格遞減，必然終止）。實測（EPFL）：單輪一次整批選擇會丟掉衝突者，重複到收斂能大幅減少 AND 數（priority 891→400，ABC `strash; rewrite` 單遍為 845），每輪耗時與單輪相同，收斂通常在 3 到 12 輪。
 
@@ -198,18 +198,18 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 ### Resyn2 類腳本的驗收
 
-用相同的組合 AIGER 起點，沿用 B2／R 的 23 張測資（EPFL arithmetic、random_control 各 10 張，另加 hyp×2、sqrt×8、multiplier×16），保存輸入與執行檔版本及雜湊。對照以原輸入規範化後的深度 D 為準，AIG 的每個 pass 都明確傳入同一個 `--max-depth D`。
+用相同的 23 份組合 AIGER 起點。EPFL arithmetic、random_control 各 10 張，再加入 `hyp_x2`、`sqrt_x8`、`multiplier_x16` 三張圖。每張放大圖由檔名數字所示數量的獨立副本組成，各副本使用各自的 PI／PO，所以保留原圖的深度。保存輸入與執行檔版本及雜湊。對照以原輸入規範化後的深度 D 為準，AIG 的每個 pass 都明確傳入同一個 `--max-depth D`。 [EPFL 測資](https://github.com/lsils/benchmarks)
 
 | 腳本 | 本專案 | ABC 單執行緒 | CULS-fast |
 | --- | --- | --- | --- |
 | `resyn2` | `balance → rewrite → refactor → balance → rewrite → rewrite -z → balance → refactor -z → rewrite -z → balance`。各指令照列出的順序執行一次。 | 先用 `source` 載入固定版本的 `abc.rc`，讀圖並 `strash`，再計時執行 `resyn2`。 | 預設版 `abcs compress2`，保層版 `abcs resyn2`。 |
 | `resyn2rs` | 依 ABC `resyn2rs` 的展開插入 `resub`，保留各次的 `-K 6/8/10/12` 與 `-N 2`。 | 同一份 `abc.rc` 的 `resyn2rs`。 | 預設版 `abcs compress2rs`，保層版 `abcs resyn2rs`。 |
 
-固定 CULS-fast 對照版本及其 heap 設定，記錄 `abcs` 展開後的各旗標。兩組基準皆使用 `abcs` 的指定 pass 序列。CULS-fast 的 `rw/rf/rs -l` 會限制根層數，ABC 的同名旗標會關閉各自的保層。這些開關都無法設定共用的絕對 D。 [ABC `abc.rc`](https://github.com/berkeley-abc/abc/blob/master/abc.rc)
+固定 CULS-fast 對照版本及其 heap 設定，記錄 `abcs` 展開後的各旗標。CULS-fast 原生的 `rw/rf/rs -l` 開啟根層數限制。`abcs` 解析 ABC 腳本時，對未寫 `-l` 的 `rw/rf/rs` 加上 CULS-fast 的 `-l`，對寫了 `-l` 的則移除。這些開關都無法設定共用的絕對 D。 [ABC `abc.rc`](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/abc.rc) · [CULS-fast `abcs` 旗標轉譯](https://github.com/swear01/CULS-fast/blob/6e858eb5eecbe941674be18f550aaa70ff0c01df/src/command_manager.cpp#L313-L337)
 
 每張圖量 CPU 單核、多核與 GPU 設定，記錄 CPU affinity、執行緒數及 GPU。GPU 欄含實際觸發的 CPU 後備。各工具同機、同樣本重新讀入起點，暖機後量整條最佳化序列的牆鐘時間，包含指令分派、同步、搬運與提交。讀圖、初始 `strash`、統計、寫檔及 CEC 另計。暖跑沿用同一程序，整批送入指令並等待完成。CULS-fast 可用 PTY，在腳本後下 `time`，只把它的輸出當作完成標記，牆鐘由外部計時。另記首次執行時間與 CUDA 初始化。至少取三個暖樣本，報最快值、中位數與範圍。用最快暖跑的輸出與時間配對判定，接近門檻或樣本波動大時交錯複測。保存各 pass 的 AND、深度、實際後端及時間，記錄峰值顯存。
 
-逐圖計算達標數。AIG 每個 pass 都須守住 D，且輸出通過位置式 `cec -n`、無環及 `canon` 冪等。AIG 最終 AND 數須不高於最終深度 ≤ D 的 ABC 輸出，速度須達 10× ABC，且快於 CULS-fast 預設與保層兩版的同序列腳本。基準以腳本的最終深度判定異限，另記各 pass 的深度。以 hyp×2 的 ABC `resyn2` 為例，輸入 24,801 層，途中 `rewrite -z` 升至 24,803 層，最終為 24,794 層，可作為同上限的品質對照。基準的最終深度超過 D 時標為「異限」，保留深度與時間。ABC 異限格不計入同上限的品質達標數。另報兩版 CULS-fast 的速度比與各基準的最終深度差。規範化輸入小於 1,000 AND 的暫定速度門檻為不慢於 ABC，品質與 CULS-fast 的門檻相同，並同時報告嚴格 10× 的達標數。1,000 AND 指的是驗收分組，GPU 分派另外量測。
+逐圖計算達標數。AIG 每個 pass 都須守住 D，且輸出通過位置式 `cec -n`、無環及 `canon` 冪等。AIG 最終 AND 數須不高於最終深度 ≤ D 的 ABC 輸出，速度須達 10× ABC，且快於 CULS-fast 預設與保層兩版的同序列腳本。基準以腳本的最終深度判定異限，另記各 pass 的深度。以 `hyp_x2` 的 ABC `resyn2` 為例，輸入 24,801 層，途中 `rewrite -z` 升至 24,803 層，最終為 24,794 層，可作為同上限的品質對照。基準的最終深度超過 D 時標為「異限」，保留深度與時間。ABC 異限格不計入同上限的品質達標數。另報兩版 CULS-fast 的速度比與各基準的最終深度差。規範化輸入小於 1,000 AND 時，暫以 ABC 速度作為下限。小圖仍按同一個 ABC 品質門檻驗收，並須快於 CULS-fast 兩版。另報嚴格 10× ABC 的達標數。1,000 AND 指的是驗收分組，GPU 分派另外量測。
 
 ### 實作與驗收順序
 
