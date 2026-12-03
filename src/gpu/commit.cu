@@ -309,6 +309,20 @@ __device__ Lit balance_resolved(Build b, Lit* work, std::uint32_t count, bool pr
       partner = i;
       break;
     }
+    // A shared pair among the other minimum-level terms keeps the same
+    // arrival bound even when the first term has no reusable partner.
+    if (!prefer_sharing && combined == kLitInvalid && count >= 2 &&
+        level(a) == partner_level && level(work[count - 2]) == partner_level) {
+      const auto second = work[count - 1];
+      for (auto i = count - 1; i-- > 0;) {
+        if (level(work[i]) != partner_level) break;
+        combined = lookup(second, work[i]);
+        if (combined == kLitInvalid) continue;
+        work[count - 1] = a;
+        partner = i;
+        break;
+      }
+    }
     if (combined == kLitInvalid) combined = intern(b, a, work[partner]);
     work[partner] = work[--count];
     bool duplicate = false;
