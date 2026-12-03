@@ -214,8 +214,9 @@ bool check_snapshot(const Aig& g, gpu::DeviceAig& graph, gpu::DeviceAnalysis& an
       !check_gpu(analyze_on_device(graph, analysis, stream), "analyze")) return false;
   if (path == CutPath::device_schedule &&
       !check_gpu(gpu::prepare_schedule(graph, analysis, stream), "prepare schedule")) return false;
+  const auto seeds = path == CutPath::seeded ? gpu::CutSeedPeriod::four : gpu::CutSeedPeriod::none;
   const auto enumerated = path == CutPath::resident || path == CutPath::seeded
-      ? gpu::enumerate_resident(graph, analysis, cuts, stream, path == CutPath::seeded)
+      ? gpu::enumerate_resident(graph, analysis, cuts, stream, seeds)
       : gpu::enumerate_cuts(graph, analysis, cuts, stream);
   if (!check_gpu(enumerated, "enumerate_cuts") ||
       !check_gpu(gpu::download(analysis, host_analysis, stream), "download analysis") ||
