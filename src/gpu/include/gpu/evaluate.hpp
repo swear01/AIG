@@ -2,6 +2,7 @@
 
 #include "eval/candidate.hpp"
 #include "gpu/analysis.hpp"
+#include "resub/search.hpp"
 
 namespace aig::gpu {
 
@@ -20,8 +21,8 @@ struct SelectedView {
   const std::uint32_t* winner_by_root = nullptr;  // record index + 1, or zero
 };
 
-// Owns the uploaded NPN library and scratch shared by rewrite and refactor. Calls use a single
-// device, with the same stream as the analysis and cut enumeration.
+// Owns the uploaded NPN library and shared candidate and selection scratch.
+// Calls use a single device and the stream that produced their inputs.
 class CandidateEvaluator {
  public:
   // Replaces out on success with at most one candidate per AND.
@@ -43,11 +44,14 @@ class CandidateEvaluator {
   Status run_refactor_device(const DeviceAig& graph, const DeviceAnalysis& timing,
                              std::uint32_t max_depth, unsigned max_leaves, bool zero_gain,
                              cudaStream_t stream = nullptr);
+  Status run_resub_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
+                          std::uint32_t max_depth, const ResubSearchOptions& options,
+                          cudaStream_t stream = nullptr);
   SelectedView selected_view() const { return selected_view_; }
 
   std::size_t bytes() const {
     return library_.bytes() + hash_.bytes() + matches_.bytes() + results_.bytes() +
-           claims_.bytes() + selected_.bytes();
+           claims_.bytes() + selected_.bytes() + resub_fanouts_.bytes() + resub_scan_.bytes();
   }
 
  private:
@@ -56,6 +60,7 @@ class CandidateEvaluator {
                   SelectionStats* selection, bool allow_zero_gain, cudaStream_t stream);
 
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
+  detail::WordBuffer resub_fanouts_, resub_scan_;
   std::uint32_t library_graphs_ = 0;
   SelectedView selected_view_;
 };

@@ -122,10 +122,26 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
   return result;
 }
 
+Result<Snapshot> RewriteEngine::resub(const Aig* input, std::uint32_t max_depth,
+                                     const ResubSearchOptions& options, RoundStats* stats) {
+  if (options.max_leaves < 4 || options.max_leaves > 12 || options.max_new_nodes > 2) {
+    if (stats) *stats = {};
+    return std::unexpected(Error{ErrorCode::kUnsupported,
+                                 "resub requires 4 <= K <= 12 and 0 <= N <= 2"});
+  }
+  std::vector<RoundStats> profile;
+  auto result = rewrite_impl(input, max_depth, 1, options.zero_gain, stats ? &profile : nullptr,
+                             std::nullopt, &options);
+  if (stats) *stats = profile.empty() ? RoundStats{} : profile.front();
+  if (!result) cudaStreamSynchronize(nullptr);
+  return result;
+}
+
 Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max_depth,
                                             std::uint32_t rounds, bool allow_zero_gain,
                                             std::vector<RoundStats>* profile,
-                                            std::optional<unsigned> refactor_leaves) {
+                                            std::optional<unsigned> refactor_leaves,
+                                            const ResubSearchOptions* resub_options) {
   if (profile) profile->clear();
   int current = input ? -1 : published_;
   const Aig* host = input ? input : (host_ ? &*host_ : nullptr);
@@ -151,22 +167,34 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   }
   if (max_depth < old_depth) return invalid("max depth is below the current depth");
 
+  const auto min_gpu_ands = min_gpu_ands_.value_or(kMinGpuAnds);
+  const bool wide_resub = resub_options && resub_options->max_leaves > 8;
+  if (resub_options && current >= 0 &&
+      (wide_resub || snapshot(graphs_[current]).ands < min_gpu_ands)) {
+    auto next = read_graph(graphs_[current]);
+    if (!next) return std::unexpected(next.error());
+    work = std::move(*next);
+    host = &*work;
+    current = -1;
+  }
   const auto ands = current < 0 ? host->num_ands() : 0;
   // Small narrow cones underfill the GPU while waiting for dependent cuts.
   const bool narrow = !min_gpu_ands_ && ands < 4096 && old_depth >= 128 &&
                       old_depth < 1024 && ands <= 16 * old_depth;
-  const bool independent_cuts = !refactor_leaves && narrow && ands >= kMinGpuAnds &&
+  const bool rewrite_cuts = !refactor_leaves && !resub_options;
+  const bool independent_cuts = rewrite_cuts && narrow && ands >= kMinGpuAnds &&
                                 rounds == 1 && !allow_zero_gain;
   const bool use_cpu = !refactor_leaves && current < 0 &&
-                       (ands < min_gpu_ands_.value_or(kMinGpuAnds) ||
-                        (narrow && !independent_cuts));
+                       (wide_resub || ands < min_gpu_ands ||
+                        (rewrite_cuts && narrow && !independent_cuts));
 
   for (std::uint32_t round = 0; rounds == 0 || round < rounds; ++round) {
     const auto start = Clock::now();
     RoundStats stats;
     if (use_cpu) {
       RewriteStats c;
-      auto next = cpu_.round(*host, max_depth, profile ? &c : nullptr, allow_zero_gain);
+      auto next = resub_options ? cpu_resub_.round(*host, max_depth, *resub_options)
+                               : cpu_.round(*host, max_depth, profile ? &c : nullptr, allow_zero_gain);
       if (!next) return std::unexpected(next.error());
       if (profile) {
         stats.select = c.select;
@@ -205,7 +233,10 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     }
     const bool very_narrow = detail::narrow_deep(graph.view(), previous.depth,
                                                  detail::kVeryNarrowWidth);
-    if (refactor_leaves) {
+    if (resub_options) {
+      if (auto status = evaluator_.run_resub_device(graph, analysis_, max_depth, *resub_options);
+          !status) return backend_error(status);
+    } else if (refactor_leaves) {
       if (auto status = evaluator_.run_refactor_device(graph, analysis_, max_depth,
               *refactor_leaves, allow_zero_gain); !status) return backend_error(status);
     } else {

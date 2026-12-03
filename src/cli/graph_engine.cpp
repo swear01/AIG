@@ -78,9 +78,15 @@ Result<> GraphEngine::rewrite_pair(const RewritePairOptions&) {
 
 Result<> GraphEngine::resub(const ResubOptions& options) {
   if (!has_graph()) return no_graph();
-  if (!resub_fn_) return std::unexpected("resub is not available");
+  if (!resub_fn_ && !resident_.resub) return std::unexpected("resub is not available");
   auto bound = depth_bound(options.max_depth);
   if (!bound) return std::unexpected(bound.error());
+  if (resident_.resub) {
+    auto next = resident_.resub(graph_ ? &*graph_ : nullptr, *bound, options);
+    if (!next) return std::unexpected(next.error());
+    publish_resident(*next);
+    return {};
+  }
 
   std::optional<Aig> downloaded;
   if (resident_stats_) {

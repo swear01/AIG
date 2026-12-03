@@ -110,6 +110,8 @@ class GraphEngine final : public Engine {
     std::function<void()> reset;
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                         bool prefer_sharing)> balance{};
+    std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
+                                         const ResubOptions&)> resub{};
   };
 
   void set_threads(std::uint32_t threads) { threads_ = threads; }
