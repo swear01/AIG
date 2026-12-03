@@ -135,7 +135,7 @@ CPU 候選評估依根 ID 分塊，共用唯讀快照的結構雜湊。每個工
 
 深度上限沿用 [#41](https://github.com/swear01/AIG/pull/41) 與「首版指令」的定義。每條指令在開始時解析全圖上限 D，省略時取最近一次 `read` 和當下規範化圖深度的較大值。明確指定的 D 小於當下深度時回報錯誤，只對該指令有效。候選先依快照的 `required_level = D + 1 − 反向層數` 檢查新根，提交再重算實際 PO 深度。合併後超限時沿用「正確性與安全」的批次修復，優先保留符合上限的替換。發布失敗時保留最後一次成功提交的快照。
 
-部分 pass 在首批提交後依新舊編號對照找出新增 AND、結構或扇出改變的 AND，以及失去引用的舊邊界，再沿新圖扇出向前擴展。CPU 重建受影響根所需的 fanin cut，GPU 窄深圖的 fanin cut 重建止於每第四層的獨立種子。CPU 的 `rewrite -z` 與正增益 `refactor` 在少於 1,000 AND 且每層平均至多 32 個 AND 的圖最多重評兩批，扇出範圍四跳。深度至少 1,024、少於 65,536 AND 且 AND／深度的整數商為 8–32 時，`rewrite -z` 在 CPU 最多再做四批（四跳），GPU 最多再做五批（八跳）。追加批次沒有減少 AND 時停止，沿用上一批已通過驗證的快照。
+部分 pass 在首批提交後依新舊編號對照找出新增 AND、結構或扇出改變的 AND，以及失去引用的舊邊界，再沿新圖扇出向前擴展。CPU 重建受影響根所需的 fanin cut，GPU 窄深圖的 fanin cut 重建止於每第四層的獨立種子。CPU 的 `rewrite -z` 與正增益 `refactor` 在少於 1,000 AND 且每層平均至多 32 個 AND 的圖最多重評兩批，扇出範圍四跳。深度至少 1,024、少於 65,536 AND 且 AND／深度的整數商為 8–32 時，`rewrite -z` 在 CPU 最多再做四批（四跳），GPU 最多再做五批（八跳）。追加批次沒有減少 AND 時停止，沿用上一批已通過驗證的快照。 CUDA 正增益 `refactor` 也可追加一批。起始快照至少有 262,144 個 AND、深度介於 128 到 319 層，而且首批實際減少至少 1/16 的 AND 時，在裝置新快照再評估一次，葉數最多取指定上限和 6 的較小值。沿用同一深度上限，追加批次須進一步減少 AND。
 
 `--backend gpu` 在 CUDA 建置中也涵蓋這三個指令。相鄰 GPU pass 共用已提交的裝置快照，`stats` 讀提交摘要，`write` 取最新快照匯出。GPU 模式可依各指令的工作量、層寬、深度和傳輸成本分派 CPU 後備，門檻用量測決定。GPU → CPU 時只在主機缺少當前版本時回讀，並保留同版本供下個 CPU 後備步驟使用。CPU 改變圖後使舊裝置版本失效，下一個 GPU pass 需要時再上傳。若 CPU 後備指令的結果與已常駐的快照完全相同，直接繼續使用裝置版本。記錄各 pass 的實際後端與搬運成本，以便和全程 GPU 常駐的結果比較。
 
@@ -164,7 +164,7 @@ CUDA 後端依前述分派選用 CPU 單核重建，或在裝置上記錄各 AND
 
 `refactor [-N N] [-z] [-l] [--max-depth N]` 執行一個單根因式分解 pass。葉子數上限預設 10，可設為 2 到 12。預設只收正增益，`-z` 也收零增益。預設全圖深度不得超過本輪開始時的深度。與 ABC 一樣，`-l` 關閉這項額外的保層限制，仍受 `--max-depth` 與其省略時的全圖上限約束。 [ABC refactor](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcRefactor.c)
 
-每個根從兩個 fanin 開始擴張 cut，優先展開引入最少新葉子的 AND。遇到已收進 cut 的節點時共用它，沿 reconvergence 往回收。擴張以 48 個節點為上限，包含根與葉子。先評估最多 6 葉的 cut，再繼續擴張到指定上限。有新展開的 AND 才評估第二個 cut。依拓撲順序計算帶極性的真值表，7 到 12 葉時依序使用多個 64-bit word。 [ABC cut](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcReconv.c)
+每個根從兩個 fanin 開始擴張 cut，優先展開引入最少新葉子的 AND。遇到已收進 cut 的節點時共用它，沿 reconvergence 往回收。擴張以 48 個節點為上限，包含根與葉子。預設先評估最多 6 葉的 cut。CUDA 在深度至多 32 層、至少有 8,192 個 AND 的快照上先評估最多 5 葉，以保留較小 cut 的因式分解機會。接著繼續擴張到指定上限，有新展開的 AND 才評估第二個 cut。依拓撲順序計算帶極性的真值表，7 到 12 葉時依序使用多個 64-bit word。 [ABC cut](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcReconv.c)
 
 若變數的兩個 cofactor 互補，先把該變數提為 XOR，再對剩餘函數的兩個相位求 ISOP。每相位最多 256 個 cube。提取共同 literal 與相同的代數商，最後和 XOR 一起組成 AIG。超出搜尋預算的相位捨棄。 [ABC Kit](https://github.com/berkeley-abc/abc/tree/master/src/bool/kit)
 

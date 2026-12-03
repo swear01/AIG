@@ -19,6 +19,7 @@ constexpr unsigned kLocalAndCapacity = std::extent_v<decltype(ReplacementRecord:
 
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
                                        std::uint32_t max_depth, bool zero_gain,
+                                       unsigned first_cut_leaves,
                                        std::uint32_t* count, RefactorCandidate* candidates) {
   const auto index = detail::thread_index();
   if (index >= graph.num_nodes - graph.first_and) return;
@@ -26,7 +27,7 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
   Packed packed;
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
   if (!refactor_detail::evaluate_root(graph, root, max_leaves, max_depth, zero_gain,
-                                      kLocalAndCapacity, lookup, packed)) return;
+                                      kLocalAndCapacity, lookup, packed, first_cut_leaves)) return;
   if (packed.n_local > kLocalAndCapacity) return;
 
   auto& candidate = candidates[atomicAdd(count, 1u)];
@@ -81,8 +82,11 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   if (auto status = results_.reserve(std::size_t{ands} * candidate_words); !status) return status;
   auto* candidates = reinterpret_cast<RefactorCandidate*>(results_.data());
   const View view{g.fanin0, g.fanin1, a.fanout, a.level, a.rev_level, g.first_and, g.node_count};
+  // The smaller first cut exposes more factoring opportunities in wide, shallow graphs.
+  const unsigned first_cut_leaves =
+      graph.depth() <= 32 && ands >= 8192 ? 5 : kRefactorFirstCutLeaves;
   evaluate_refactor_roots<<<detail::blocks(ands), detail::kBlockSize, 0, stream>>>(
-      view, hash, max_leaves, max_depth, zero_gain, count, candidates);
+      view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, count, candidates);
   if (auto status = detail::check(cudaGetLastError(), "evaluate_refactor_roots"); !status)
     return status;
   return detail::choose_candidates(g.node_count, ands, candidates, count, selected, claims_,
