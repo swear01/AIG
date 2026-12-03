@@ -10,6 +10,7 @@
 
 #include "command_loop.hpp"
 #include "engine.hpp"
+#include "refactor/refactor.hpp"
 #include "rewrite/rewrite.hpp"
 #ifdef AIG_ENABLE_CUDA
 #include "gpu/rewrite.hpp"
@@ -37,6 +38,14 @@ int main(int argc, char** argv) {
   }
 #endif
   using aig::cli::GraphEngine;
+  aig::RefactorEngine refactor(backend == "cpu" ? threads : 1u);
+  const GraphEngine::RefactorFn refactor_round = [&](const aig::Aig& g, std::uint32_t max_depth,
+                                                     unsigned max_leaves, bool zero_gain)
+      -> aig::cli::Result<aig::Aig> {
+    auto r = refactor.round(g, max_depth, max_leaves, zero_gain);
+    if (!r) return std::unexpected(r.error().message);
+    return std::move(*r);
+  };
   GraphEngine engine;
   if (backend == "cpu") {
     cpu.emplace(threads);
@@ -45,7 +54,7 @@ int main(int argc, char** argv) {
       auto r = cpu->round(g, max_depth, nullptr, zero_gain);
       if (!r) return std::unexpected(r.error().message);
       return std::move(*r);
-    });
+    }, refactor_round);
   }
 #ifdef AIG_ENABLE_CUDA
   else {
@@ -69,7 +78,7 @@ int main(int argc, char** argv) {
           if (!r) return std::unexpected(r.error().message);
           return GraphEngine::RewriteSummary{r->ands, r->depth};
         },
-    });
+    }, refactor_round);
   }
 #endif
   engine.set_threads(threads);

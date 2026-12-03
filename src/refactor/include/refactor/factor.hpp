@@ -1,0 +1,532 @@
+#pragma once
+
+#include <cstdint>
+
+#include "aig/aig.hpp"
+#include "refactor/options.hpp"
+
+#ifdef __CUDACC__
+#define AIG_REFACTOR_HD __host__ __device__
+#else
+#define AIG_REFACTOR_HD
+#endif
+
+namespace aig::refactor_detail {
+
+inline constexpr unsigned kMaxLeaves = kRefactorMaxLeaves;
+inline constexpr unsigned kMaxWords = 1u << (kMaxLeaves - 6);
+
+namespace sop {
+
+using Word = std::uint64_t;
+using Cube = std::uint32_t;
+inline constexpr unsigned kMaxCubes = 256;
+
+struct Cover {
+  // Two bits per variable: 01 for a negated literal, 10 for a positive one.
+  Cube cubes[kMaxCubes];
+  unsigned size = 0;
+
+  AIG_REFACTOR_HD void push(Cube cube) {
+    if (size == kMaxCubes) {
+      ++size;
+    } else {
+      cubes[size++] = cube;
+    }
+  }
+
+  AIG_REFACTOR_HD bool overflow() const { return size > kMaxCubes; }
+};
+
+AIG_REFACTOR_HD inline unsigned first_bit(Cube bits) {
+#ifdef __CUDA_ARCH__
+  return static_cast<unsigned>(__ffs(static_cast<int>(bits))) - 1;
+#else
+  return static_cast<unsigned>(__builtin_ctz(bits));
+#endif
+}
+
+AIG_REFACTOR_HD inline Word low_mask(unsigned var) {
+  switch (var) {
+    case 0: return 0x5555555555555555ULL;
+    case 1: return 0x3333333333333333ULL;
+    case 2: return 0x0f0f0f0f0f0f0f0fULL;
+    case 3: return 0x00ff00ff00ff00ffULL;
+    case 4: return 0x0000ffff0000ffffULL;
+    default: return 0x00000000ffffffffULL;
+  }
+}
+
+// Morreale ISOP recurrence. Solve the two private cofactors before sharing
+// the uncovered remainder. Each saved frame decreases the support bound.
+AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube prefix,
+                                     Cover& cover) {
+  struct Frame {
+    Word on0, on1, dc0, dc1, r0, r1;
+    Cube prefix;
+    unsigned var;
+    unsigned next;
+  };
+  Frame frames[6];
+  unsigned pending = 0;
+  while (true) {
+    if (cover.overflow()) return 0;
+    while (on && allowed != ~Word{0} && vars > 0) {
+      const unsigned var = --vars;
+      const unsigned shift = 1u << var;
+      const Word mask = low_mask(var);
+      const Word on_lo = on & mask, on_hi = (on >> shift) & mask;
+      const Word dc_lo = allowed & mask, dc_hi = (allowed >> shift) & mask;
+      const Word on0 = on_lo | (on_lo << shift), on1 = on_hi | (on_hi << shift);
+      const Word dc0 = dc_lo | (dc_lo << shift), dc1 = dc_hi | (dc_hi << shift);
+      if (on0 == on1 && dc0 == dc1) {
+        on = on0;
+        allowed = dc0;
+        continue;
+      }
+      frames[pending++] = {on0, on1, dc0, dc1, 0, 0, prefix, var, 0};
+      prefix |= Cube{1} << (2 * var);
+      on = on0 & ~dc1;
+      allowed = dc0;
+    }
+
+    Word result = 0;
+    if (on) {
+      cover.push(prefix);
+      result = ~Word{0};
+    }
+    if (cover.overflow()) return 0;
+
+    while (pending) {
+      auto& frame = frames[pending - 1];
+      if (frame.next == 0) {
+        frame.r0 = result;
+        frame.next = 1;
+        vars = frame.var;
+        prefix = frame.prefix | (Cube{2} << (2 * frame.var));
+        on = frame.on1 & ~frame.dc0;
+        allowed = frame.dc1;
+        break;
+      }
+      if (frame.next == 1) {
+        frame.r1 = result;
+        frame.next = 2;
+        vars = frame.var;
+        prefix = frame.prefix;
+        on = (frame.on0 & ~frame.r0) | (frame.on1 & ~frame.r1);
+        allowed = frame.dc0 & frame.dc1;
+        break;
+      }
+      const Word mask = low_mask(frame.var);
+      result |= (frame.r0 & mask) | (frame.r1 & ~mask);
+      --pending;
+    }
+    if (!pending) return result;
+  }
+}
+
+AIG_REFACTOR_HD inline void isop_words(const Word* on, const Word* allowed, Word* result,
+                                      unsigned vars, Cube prefix, Cover& cover, Word* scratch) {
+  struct Request {
+    const Word* on;
+    const Word* allowed;
+    Word* result;
+    Word* scratch;
+    unsigned vars;
+    Cube prefix;
+  };
+  enum class Next : std::uint8_t { low, high, common, repeat };
+  struct Frame {
+    Request req;
+    Next returned;
+  };
+  Frame frames[kMaxLeaves - 6];
+  unsigned pending = 0;
+  Request req{on, allowed, result, scratch, vars, prefix};
+  while (true) {
+    if (cover.overflow()) return;
+    while (req.vars > 6) {
+      const unsigned half = 1u << (req.vars - 7);
+      Word present = 0, permitted = ~Word{0}, diff = 0;
+      for (unsigned i = 0; i < half; ++i) {
+        present |= req.on[i] | req.on[half + i];
+        permitted &= req.allowed[i] & req.allowed[half + i];
+        diff |= (req.on[i] ^ req.on[half + i]) | (req.allowed[i] ^ req.allowed[half + i]);
+      }
+      if (present == 0 || permitted == ~Word{0}) {
+        if (present) cover.push(req.prefix);
+        for (unsigned i = 0; i < 2 * half; ++i)
+          req.result[i] = present ? ~Word{0} : Word{0};
+        break;
+      }
+      if (diff == 0) {
+        frames[pending++] = {req, Next::repeat};
+        --req.vars;
+        continue;
+      }
+      frames[pending++] = {req, Next::low};
+      for (unsigned i = 0; i < half; ++i)
+        req.scratch[i] = req.on[i] & ~req.allowed[half + i];
+      req = {req.scratch, req.allowed, req.result, req.scratch + 3 * half, req.vars - 1,
+             req.prefix | (Cube{1} << (2 * (req.vars - 1)))};
+    }
+    if (req.vars <= 6) *req.result = isop_word(*req.on, *req.allowed, req.vars, req.prefix, cover);
+    if (cover.overflow()) return;
+
+    while (pending) {
+      auto& frame = frames[pending - 1];
+      const auto& parent = frame.req;
+      const unsigned half = 1u << (parent.vars - 7);
+      Word* child_on = parent.scratch;
+      Word* child_allowed = child_on + half;
+      Word* common = child_allowed + half;
+      Word* child_scratch = common + half;
+      switch (frame.returned) {
+        case Next::low:
+          for (unsigned i = 0; i < half; ++i) child_on[i] = parent.on[half + i] & ~parent.allowed[i];
+          req = {child_on, parent.allowed + half, parent.result + half, child_scratch,
+                 parent.vars - 1, parent.prefix | (Cube{2} << (2 * (parent.vars - 1)))};
+          frame.returned = Next::high;
+          break;
+        case Next::high:
+          for (unsigned i = 0; i < half; ++i) {
+            child_on[i] = (parent.on[i] & ~parent.result[i]) |
+                          (parent.on[half + i] & ~parent.result[half + i]);
+            child_allowed[i] = parent.allowed[i] & parent.allowed[half + i];
+          }
+          req = {child_on, child_allowed, common, child_scratch, parent.vars - 1, parent.prefix};
+          frame.returned = Next::common;
+          break;
+        case Next::common:
+          for (unsigned i = 0; i < half; ++i) {
+            parent.result[i] |= common[i];
+            parent.result[half + i] |= common[i];
+          }
+          --pending;
+          continue;
+        case Next::repeat:
+          for (unsigned i = 0; i < half; ++i) parent.result[half + i] = parent.result[i];
+          --pending;
+          continue;
+      }
+      break;
+    }
+    if (!pending) return;
+  }
+}
+
+AIG_REFACTOR_HD inline void isop(const Word* truth, unsigned vars, bool complement, Cover& cover) {
+  if (vars <= 6) {
+    const Word on = truth[0] ^ (complement ? ~Word{0} : Word{0});
+    isop_word(on, on, vars, 0, cover);
+    return;
+  }
+  Word inverse[kMaxWords], result[kMaxWords], scratch[3 * (kMaxWords - 1)];
+  if (complement) {
+    const unsigned words = 1u << (vars - 6);
+    for (unsigned i = 0; i < words; ++i) inverse[i] = ~truth[i];
+    truth = inverse;
+  }
+  isop_words(truth, truth, result, vars, 0, cover, scratch);
+}
+
+AIG_REFACTOR_HD inline void sort_cubes(Cube* cubes, unsigned size) {
+  for (unsigned i = 1; i < size; ++i) {
+    const Cube cube = cubes[i];
+    unsigned j = i;
+    while (j && cube < cubes[j - 1]) {
+      cubes[j] = cubes[j - 1];
+      --j;
+    }
+    cubes[j] = cube;
+  }
+}
+
+template <class Builder>
+class Factor {
+ public:
+  AIG_REFACTOR_HD explicit Factor(Builder& builder) : builder_(builder) {}
+
+  AIG_REFACTOR_HD Lit run(Cube* cubes, unsigned size) {
+    // Each descent removes at least one signed literal from its subcover.
+    // Keep these continuations in bounded scratch on the GPU.
+    struct Join {
+      Lit left;
+      unsigned offset;
+      unsigned remainder;
+      bool disjunction;
+    };
+    Join stack[2 * kMaxLeaves];
+    unsigned pending = 0;
+    unsigned first = 0;
+    while (true) {
+      Lit result;
+      if (size <= 1) {
+        result = size ? literals(cubes[first], false) : 0;
+      } else {
+        const auto split = partition(cubes + first, size);
+        if (split.factor == kLitInvalid) return kLitInvalid;
+        if (split.quotients) {
+          stack[pending++] = {split.factor, first + split.quotients,
+                              split.remainder, false};
+          size = split.quotients;
+          continue;
+        }
+        result = sum(cubes + first, size);
+      }
+      while (pending && result != kLitInvalid) {
+        const auto join = stack[--pending];
+        result = combine(join.left, result, join.disjunction);
+        if (join.remainder && result != kLitInvalid) {
+          stack[pending++] = {result, 0, 0, true};
+          first = join.offset;
+          size = join.remainder;
+          break;
+        }
+      }
+      // A top-level remainder stays pending until its final OR join.
+      if (!pending || result == kLitInvalid) return result;
+    }
+  }
+
+ private:
+  struct Split {
+    Lit factor;
+    unsigned quotients;
+    unsigned remainder;
+  };
+
+  AIG_REFACTOR_HD Split partition(Cube* cubes, unsigned size) {
+    Cube common = cubes[0];
+    for (unsigned i = 1; i < size; ++i) common &= cubes[i];
+    if (common) {
+      const Lit product = literals(common, false);
+      for (unsigned i = 0; i < size; ++i) cubes[i] ^= common;
+      return {product, size, 0};
+    }
+
+    Cube repeated = 0;
+    const Cube divisor = pick_divisor(cubes, size, repeated);
+    if (!divisor) return {0, 0, 0};
+
+    // Literals with the same quotient form one OR divisor. Comparing the
+    // sorted subcovers makes this exact, including for opposite polarities.
+    Cube group = divisor;
+    for (Cube rest = repeated & ~divisor; rest; rest &= rest - 1) {
+      const Cube term = rest & (Cube{0} - rest);
+      if (same_quotient(cubes, size, divisor, term)) group |= term;
+    }
+    const Lit factor = literals(group, true);
+    if (factor == kLitInvalid) return {kLitInvalid, 0, 0};
+
+    unsigned quotients = 0, remainder = 0;
+    for (unsigned i = 0; i < size; ++i) {
+      const Cube cube = cubes[i];
+      if (cube & divisor) cubes[quotients++] = cube ^ divisor;
+      if (!(cube & group)) scratch_[remainder++] = cube;
+    }
+    for (unsigned i = 0; i < remainder; ++i) cubes[quotients + i] = scratch_[i];
+    return {factor, quotients, remainder};
+  }
+
+  AIG_REFACTOR_HD Lit combine(Lit a, Lit b, bool disjunction) {
+    if (a == kLitInvalid || b == kLitInvalid) return kLitInvalid;
+    const Lit inv = static_cast<Lit>(disjunction);
+    const Lit result = builder_.and_lit(a ^ inv, b ^ inv);
+    return result == kLitInvalid ? result : result ^ inv;
+  }
+
+  AIG_REFACTOR_HD Lit literals(Cube bits, bool disjunction) {
+    if (!bits) return disjunction ? 0 : 1;
+    Lit items[2 * kMaxLeaves];
+    unsigned count = 0;
+    for (Cube rest = bits; rest; rest &= rest - 1) {
+      const unsigned i = first_bit(rest);
+      const Lit leaf = builder_.leaf(i / 2, (i & 1u) == 0);
+      if (leaf == kLitInvalid) return kLitInvalid;
+      items[count++] = leaf;
+    }
+    if constexpr (requires(Lit lit) { builder_.level(lit); }) {
+      while (count > 1) {
+        // Combine the two earliest arrivals. This minimizes the final level
+        // of a pure AND or OR tree without assuming equal leaf levels.
+        for (unsigned slot = 0; slot < 2; ++slot) {
+          unsigned best = slot;
+          for (unsigned i = slot + 1; i < count; ++i) {
+            if (builder_.level(items[i]) < builder_.level(items[best])) best = i;
+          }
+          const Lit item = items[slot];
+          items[slot] = items[best];
+          items[best] = item;
+        }
+        items[0] = combine(items[0], items[1], disjunction);
+        if (items[0] == kLitInvalid) return kLitInvalid;
+        items[1] = items[--count];
+      }
+    } else {
+      while (count > 1) {
+        const unsigned pairs = count / 2;
+        for (unsigned i = 0; i < pairs; ++i) {
+          items[i] = combine(items[2 * i], items[2 * i + 1], disjunction);
+          if (items[i] == kLitInvalid) return kLitInvalid;
+        }
+        if (count & 1u) items[pairs] = items[count - 1];
+        count -= pairs;
+      }
+    }
+    return items[0];
+  }
+
+  AIG_REFACTOR_HD Lit sum(const Cube* cubes, unsigned size) {
+    Lit partial[9];  // one slot per power of two through kMaxCubes (256)
+    static_assert(kMaxCubes <= 1u << 8);
+    for (unsigned i = 0; i < size; ++i) {
+      Lit product = literals(cubes[i], false);
+      unsigned slot = 0;
+      for (unsigned carry = i; (carry & 1u) && product != kLitInvalid; carry >>= 1)
+        product = combine(partial[slot++], product, true);
+      if (product == kLitInvalid) return product;
+      partial[slot] = product;
+    }
+    Lit result = 0;
+    for (unsigned remaining = size, slot = 0; remaining && result != kLitInvalid;
+         remaining >>= 1, ++slot) {
+      if (remaining & 1u) result = combine(partial[slot], result, true);
+    }
+    return result;
+  }
+
+  AIG_REFACTOR_HD static Cube pick_divisor(const Cube* cubes, unsigned size, Cube& repeated) {
+    unsigned frequencies[2 * kMaxLeaves]{};
+    for (unsigned i = 0; i < size; ++i) {
+      for (Cube bits = cubes[i]; bits; bits &= bits - 1) ++frequencies[first_bit(bits)];
+    }
+    unsigned best = 1;
+    for (unsigned i = 0; i < 2 * kMaxLeaves; ++i) {
+      if (frequencies[i] > best) {
+        best = frequencies[i];
+        repeated = 0;
+      }
+      if (best > 1 && frequencies[i] == best) repeated |= Cube{1} << i;
+    }
+    return repeated & (Cube{0} - repeated);
+  }
+
+  AIG_REFACTOR_HD static bool same_quotient(const Cube* cubes, unsigned size, Cube a, Cube b) {
+    unsigned i = 0, j = 0;
+    while (true) {
+      while (i < size && !(cubes[i] & a)) ++i;
+      while (j < size && !(cubes[j] & b)) ++j;
+      if (i == size || j == size) return i == j;
+      if ((cubes[i++] ^ a) != (cubes[j++] ^ b)) return false;
+    }
+  }
+
+  Builder& builder_;
+  Cube scratch_[kMaxCubes];
+};
+
+// Each variable with complementary cofactors contributes one XOR. Their
+// indicators are independent, so setting all of them to zero gives the
+// residual function before we build the XOR tree.
+AIG_REFACTOR_HD inline unsigned affine_support(const Word* truth, unsigned vars) {
+  const unsigned words = vars <= 6 ? 1 : 1u << (vars - 6);
+  unsigned support = 0;
+  for (unsigned var = 0; var < vars; ++var) {
+    bool inverses = true;
+    if (var < 6) {
+      const Word mask = low_mask(var);
+      const unsigned shift = 1u << var;
+      for (unsigned i = 0; i < words && inverses; ++i) {
+        inverses = ((truth[i] ^ (truth[i] >> shift)) & mask) == mask;
+      }
+    } else {
+      const unsigned half = 1u << (var - 6);
+      for (unsigned off = 0; off < words && inverses; off += 2 * half) {
+        for (unsigned i = off; i < off + half && inverses; ++i) {
+          inverses = (truth[i] ^ truth[i + half]) == ~Word{0};
+        }
+      }
+    }
+    if (inverses) support |= 1u << var;
+  }
+  return support;
+}
+
+template <class Builder>
+AIG_REFACTOR_HD Lit xor_lit(Builder& builder, Lit a, Lit b) {
+  if (a < 2 || b < 2) return a ^ b;
+  const Lit phase = (a ^ b) & 1u;
+  a ^= a & 1u;
+  b ^= b & 1u;
+  if (a == b) return phase;
+  const Lit lo = builder.and_lit(a, b ^ 1u);
+  if (lo == kLitInvalid) return kLitInvalid;
+  const Lit hi = builder.and_lit(a ^ 1u, b);
+  if (hi == kLitInvalid) return kLitInvalid;
+  const Lit result = builder.and_lit(lo ^ 1u, hi ^ 1u);
+  return result == kLitInvalid ? result : result ^ (phase ^ 1u);
+}
+
+template <class Builder>
+AIG_REFACTOR_HD Lit combine_affine(Builder& builder, Lit base, unsigned support) {
+  if (!support || base == kLitInvalid) return base;
+  Lit items[kMaxLeaves + 1];
+  unsigned count = 1;
+  items[0] = base;
+  for (unsigned bits = support; bits; bits &= bits - 1) {
+    const Lit leaf = builder.leaf(first_bit(bits), false);
+    if (leaf == kLitInvalid) return kLitInvalid;
+    items[count++] = leaf;
+  }
+  while (count > 1) {
+    if constexpr (requires(Lit lit) { builder.level(lit); }) {
+      for (unsigned slot = 0; slot < 2; ++slot) {
+        unsigned best = slot;
+        for (unsigned i = slot + 1; i < count; ++i)
+          if (builder.level(items[i]) < builder.level(items[best])) best = i;
+        const Lit temp = items[slot];
+        items[slot] = items[best];
+        items[best] = temp;
+      }
+    }
+    items[0] = xor_lit(builder, items[0], items[1]);
+    if (items[0] == kLitInvalid) return kLitInvalid;
+    items[1] = items[--count];
+  }
+  return items[0];
+}
+}  // namespace sop
+
+// Rebuild the same truth function from an ISOP of either polarity.
+template <class Builder>
+AIG_REFACTOR_HD Lit factor_truth(const std::uint64_t* truth, unsigned leaves, bool complement,
+                               Builder& builder) {
+  if (leaves > kMaxLeaves) return kLitInvalid;
+  sop::Cover cover;
+  const unsigned affine = leaves > 3 ? sop::affine_support(truth, leaves) : 0;
+  sop::Word base[kMaxWords];
+  if (affine) {
+    const unsigned words = leaves <= 6 ? 1 : 1u << (leaves - 6);
+    for (unsigned i = 0; i < words; ++i) {
+      auto word = truth[i & ~(affine >> 6)];
+      for (unsigned vars = affine & 63u; vars; vars &= vars - 1) {
+        const auto var = sop::first_bit(vars);
+        word &= sop::low_mask(var);
+        word |= word << (1u << var);
+      }
+      base[i] = word;
+    }
+    truth = base;
+  }
+  sop::isop(truth, leaves, complement, cover);
+  if (cover.overflow()) return kLitInvalid;
+  sop::sort_cubes(cover.cubes, cover.size);
+  const Lit lit = sop::Factor<Builder>(builder).run(cover.cubes, cover.size);
+  if (lit == kLitInvalid) return kLitInvalid;
+  return sop::combine_affine(builder, lit ^ static_cast<Lit>(complement), affine);
+}
+
+}  // namespace aig::refactor_detail
+
+#undef AIG_REFACTOR_HD

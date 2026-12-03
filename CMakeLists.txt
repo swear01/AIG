@@ -22,6 +22,7 @@ foreach(_aig_dir IN ITEMS
     src/eval
     src/rewrite
     src/balance
+    src/refactor
     src/cli)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_aig_dir}/CMakeLists.txt)
     add_subdirectory(${_aig_dir})
@@ -34,7 +35,7 @@ endif()
 
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp AND TARGET aig_cli)
   add_executable(aig src/main.cpp)
-  target_link_libraries(aig PRIVATE aig_cli aig_rewrite aig_warnings)
+  target_link_libraries(aig PRIVATE aig_cli aig_rewrite aig_refactor aig_warnings)
   if(AIG_ENABLE_CUDA)
     target_link_libraries(aig PRIVATE aig_gpu)
     target_compile_definitions(aig PRIVATE AIG_ENABLE_CUDA)

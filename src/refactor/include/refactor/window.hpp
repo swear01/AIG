@@ -1,0 +1,338 @@
+#pragma once
+
+#include <cstdint>
+
+#include "aig/aig.hpp"
+#include "refactor/factor.hpp"
+#include "refactor/options.hpp"
+
+#ifdef __CUDACC__
+#define AIG_RF_HD __host__ __device__
+#else
+#define AIG_RF_HD
+#endif
+
+namespace aig::refactor_detail {
+
+inline constexpr unsigned kMaxWindow = 48;
+static_assert(kMaxWindow <= 64);
+
+struct View {
+  const Lit* fanin0;
+  const Lit* fanin1;
+  const std::uint32_t* fanout;
+  const std::uint32_t* level;
+  const std::uint32_t* rev_level;
+  NodeId first_and;
+  NodeId num_nodes;
+};
+
+struct Packed {
+  NodeId root;
+  std::uint32_t gain;
+  std::uint32_t new_level;
+  unsigned n_own;
+  unsigned n_prot;
+  unsigned n_local;
+  NodeId own[kMaxWindow];
+  NodeId prot[kMaxWindow + kMaxLeaves];
+  Lit ands[kMaxWindow][2];
+  Lit output;
+};
+
+struct Window {
+  NodeId nodes[kMaxWindow];
+  unsigned leaves[kMaxLeaves];
+  unsigned missing[kMaxLeaves];
+  unsigned n_nodes = 0;
+  unsigned n_leaves = 0;
+
+  AIG_RF_HD unsigned find(NodeId id) const {
+    unsigned i = 0;
+    while (i < n_nodes && nodes[i] != id) ++i;
+    return i;
+  }
+
+  AIG_RF_HD void add_leaf(const View& g, NodeId id) {
+    if (id == 0 || find(id) < n_nodes) return;
+    for (unsigned i = 0; i < n_leaves; ++i) {
+      const NodeId leaf = nodes[leaves[i]];
+      missing[i] -= unsigned((g.fanin0[leaf] >> 1) == id)
+                  + unsigned((g.fanin1[leaf] >> 1) == id);
+    }
+    const NodeId a = g.fanin0[id] >> 1;
+    const NodeId b = g.fanin1[id] >> 1;
+    missing[n_leaves] = unsigned(a && find(a) == n_nodes) + unsigned(b && find(b) == n_nodes);
+    leaves[n_leaves++] = n_nodes;
+    nodes[n_nodes++] = id;
+  }
+
+  AIG_RF_HD void start(const View& g, NodeId root) {
+    nodes[n_nodes++] = root;
+    add_leaf(g, g.fanin0[root] >> 1);
+    add_leaf(g, g.fanin1[root] >> 1);
+  }
+
+  AIG_RF_HD void grow(const View& g, unsigned max_leaves) {
+    for (;;) {
+      unsigned best = n_leaves;
+      unsigned cost = 3;
+      NodeId best_id = 0;
+      for (unsigned i = 0; i < n_leaves; ++i) {
+        const NodeId id = nodes[leaves[i]];
+        if (id < g.first_and) continue;
+        const unsigned extra = missing[i];
+        if (extra == 2 && g.fanout[id] > 2) continue;
+        if (extra < cost || (extra == cost && g.level[id] > g.level[best_id])) {
+          cost = extra;
+          best = i;
+          best_id = id;
+        }
+      }
+      if (best == n_leaves || n_leaves - 1 + cost > max_leaves ||
+          n_nodes + cost > kMaxWindow) return;
+      leaves[best] = leaves[--n_leaves];
+      missing[best] = missing[n_leaves];
+      add_leaf(g, g.fanin0[best_id] >> 1);
+      add_leaf(g, g.fanin1[best_id] >> 1);
+    }
+  }
+};
+
+struct Cone {
+  unsigned order[kMaxWindow];
+  unsigned variable[kMaxWindow];
+  unsigned left[kMaxWindow], right[kMaxWindow];
+  unsigned n_internal = 0;
+
+  AIG_RF_HD Cone(const View& g, const Window& w) {
+    for (unsigned i = 0; i < w.n_nodes; ++i) variable[i] = kMaxLeaves;
+    for (unsigned i = 0; i < w.n_leaves; ++i) variable[w.leaves[i]] = i;
+    for (unsigned i = 0; i < w.n_nodes; ++i) {
+      if (variable[i] != kMaxLeaves) continue;
+      unsigned pos = n_internal++;
+      while (pos > 0 && w.nodes[i] < w.nodes[order[pos - 1]]) {
+        order[pos] = order[pos - 1];
+        --pos;
+      }
+      order[pos] = i;
+      left[i] = w.find(g.fanin0[w.nodes[i]] >> 1);
+      right[i] = w.find(g.fanin1[w.nodes[i]] >> 1);
+    }
+  }
+
+  AIG_RF_HD void own(const View& g, const Window& w, Packed& out) const {
+    std::uint8_t incoming[kMaxWindow];
+    for (unsigned i = 0; i < w.n_nodes; ++i) incoming[i] = 0;
+    out.n_own = 0;
+    // All references from the deleted portion are known when visiting a
+    // node, because its users come first in reverse topological order.
+    for (unsigned i = n_internal; i-- > 0;) {
+      const unsigned slot = order[i];
+      const NodeId id = w.nodes[slot];
+      if (slot != 0 && incoming[slot] != g.fanout[id]) continue;
+      out.own[out.n_own++] = id;
+      if (left[slot] < w.n_nodes) ++incoming[left[slot]];
+      if (right[slot] < w.n_nodes) ++incoming[right[slot]];
+    }
+  }
+
+  AIG_RF_HD void truth(const View& g, const Window& w, std::uint64_t* result) const {
+    constexpr std::uint64_t patterns[] = {
+        0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL, 0xf0f0f0f0f0f0f0f0ULL,
+        0xff00ff00ff00ff00ULL, 0xffff0000ffff0000ULL, 0xffffffff00000000ULL,
+    };
+    const unsigned words = w.n_leaves <= 6 ? 1 : 1u << (w.n_leaves - 6);
+    for (unsigned word = 0; word < words; ++word) {
+      std::uint64_t value[kMaxWindow + 1];
+      value[w.n_nodes] = 0;  // the constant is outside the window
+      for (unsigned var = 0; var < w.n_leaves; ++var) {
+        value[w.leaves[var]] = var < 6 ? patterns[var]
+            : std::uint64_t{0} - ((word >> (var - 6)) & 1u);
+      }
+      for (unsigned i = 0; i < n_internal; ++i) {
+        const unsigned slot = order[i];
+        const NodeId id = w.nodes[slot];
+        const auto a = value[left[slot]] ^ (std::uint64_t{0} - (g.fanin0[id] & 1u));
+        const auto b = value[right[slot]] ^ (std::uint64_t{0} - (g.fanin1[id] & 1u));
+        value[slot] = a & b;
+      }
+      result[word] = value[0];
+    }
+  }
+};
+
+template<class Lookup>
+class Builder {
+ public:
+  AIG_RF_HD Builder(const View& g, const Window& w, Lookup lookup, Packed& packed, unsigned budget)
+      : g_(g), w_(w), lookup_(lookup), packed_(packed), budget_(budget) {
+    packed_.n_local = 0;
+    packed_.n_prot = 0;
+  }
+
+  AIG_RF_HD Lit leaf(unsigned index, bool complement) const {
+    return (w_.nodes[w_.leaves[index]] << 1) | unsigned(complement);
+  }
+
+  AIG_RF_HD Lit and_lit(Lit a, Lit b) {
+    if (a == kLitInvalid || b == kLitInvalid) return kLitInvalid;
+    if (a > b) {
+      const Lit tmp = a;
+      a = b;
+      b = tmp;
+    }
+    if (a == 0 || (a ^ 1u) == b) return 0;
+    if (a == 1 || a == b) return b;
+    if ((b >> 1) < g_.num_nodes) {
+      const NodeId hit = lookup_(a, b);
+      if (hit == packed_.root) return kLitInvalid;
+      // Keeping old references below the root makes every batch acyclic.
+      if (hit < packed_.root && !owns(hit)) return hit << 1;
+    }
+    for (unsigned i = 0; i < packed_.n_local; ++i) {
+      if (packed_.ands[i][0] == a && packed_.ands[i][1] == b)
+        return (g_.num_nodes + i) << 1;
+    }
+    if (packed_.n_local == budget_) return kLitInvalid;
+    const unsigned i = packed_.n_local++;
+    packed_.ands[i][0] = a;
+    packed_.ands[i][1] = b;
+    const auto left_level = level(a), right_level = level(b);
+    levels_[i] = 1 + (left_level < right_level ? right_level : left_level);
+    return (g_.num_nodes + i) << 1;
+  }
+
+  AIG_RF_HD std::uint32_t level(Lit lit) const {
+    const NodeId id = lit >> 1;
+    return id < g_.num_nodes ? g_.level[id] : levels_[id - g_.num_nodes];
+  }
+
+  AIG_RF_HD void finish(Lit output) {
+    packed_.n_prot = 0;
+    for (unsigned i = 0; i < w_.n_leaves; ++i) {
+      const NodeId id = w_.nodes[w_.leaves[i]];
+      if (id >= g_.first_and) protect(id);
+    }
+    std::uint64_t live = 0;
+    mark(output, live);
+    for (unsigned i = packed_.n_local; i-- > 0;) {
+      if ((live >> i) & 1u) {
+        mark(packed_.ands[i][0], live);
+        mark(packed_.ands[i][1], live);
+      }
+    }
+    unsigned remap[kMaxWindow];
+    unsigned size = 0;
+    for (unsigned i = 0; i < packed_.n_local; ++i) {
+      if (((live >> i) & 1u) == 0) continue;
+      remap[i] = size;
+      packed_.ands[size][0] = translate(packed_.ands[i][0], remap);
+      packed_.ands[size][1] = translate(packed_.ands[i][1], remap);
+      ++size;
+    }
+    packed_.output = translate(output, remap);
+    packed_.n_local = size;
+  }
+
+ private:
+  AIG_RF_HD void mark(Lit lit, std::uint64_t& live) {
+    const NodeId id = lit >> 1;
+    if (id >= g_.num_nodes) live |= std::uint64_t{1} << (id - g_.num_nodes);
+    else if (id >= g_.first_and) protect(id);
+  }
+
+  AIG_RF_HD Lit translate(Lit lit, const unsigned* remap) const {
+    const NodeId id = lit >> 1;
+    return id < g_.num_nodes ? lit : ((g_.num_nodes + remap[id - g_.num_nodes]) << 1) | (lit & 1u);
+  }
+
+  AIG_RF_HD bool owns(NodeId id) const {
+    for (unsigned i = 0; i < packed_.n_own; ++i) {
+      if (packed_.own[i] == id) return true;
+    }
+    return false;
+  }
+
+  AIG_RF_HD void protect(NodeId id) {
+    for (unsigned i = 0; i < packed_.n_prot; ++i) {
+      if (packed_.prot[i] == id) return;
+    }
+    packed_.prot[packed_.n_prot++] = id;
+  }
+
+  const View& g_;
+  const Window& w_;
+  Lookup lookup_;
+  Packed& packed_;
+  unsigned budget_;
+  std::uint32_t levels_[kMaxWindow];
+};
+
+template<class Lookup>
+AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
+                               std::uint32_t max_depth, bool zero_gain, unsigned max_local,
+                               Lookup lookup, Packed& out, bool found) {
+  if (window.n_nodes <= 1 + window.n_leaves) return found;
+  const Cone cone(g, window);
+  Packed trial;
+  trial.root = root;
+  cone.own(g, window, trial);
+  const unsigned min_gain = found ? out.gain : unsigned(!zero_gain);
+  if (trial.n_own < min_gain) return found;
+  unsigned budget = trial.n_own - min_gain;
+  if (budget > max_local) budget = max_local;
+
+  std::uint64_t truth[kMaxWords];
+  cone.truth(g, window, truth);
+  for (unsigned polarity = 0; polarity < 2; ++polarity) {
+    Builder builder(g, window, lookup, trial, budget);
+    const Lit output = factor_truth(truth, window.n_leaves, polarity != 0, builder);
+    if (output == kLitInvalid) continue;
+    const auto level = builder.level(output);
+    if (std::uint64_t{level} + g.rev_level[root] > std::uint64_t{max_depth} + 1) continue;
+    builder.finish(output);
+    const unsigned gain = trial.n_own - trial.n_local;
+    if (found && gain < out.gain) continue;
+    if (found && gain == out.gain && level >= out.new_level) continue;
+    budget = trial.n_local;
+    out.root = root;
+    out.gain = gain;
+    out.new_level = level;
+    out.n_own = trial.n_own;
+    out.n_prot = trial.n_prot;
+    out.n_local = trial.n_local;
+    out.output = trial.output;
+    for (unsigned i = 0; i < out.n_own; ++i) out.own[i] = trial.own[i];
+    for (unsigned i = 0; i < out.n_prot; ++i) out.prot[i] = trial.prot[i];
+    for (unsigned i = 0; i < out.n_local; ++i) {
+      out.ands[i][0] = trial.ands[i][0];
+      out.ands[i][1] = trial.ands[i][1];
+    }
+    found = true;
+    if (budget == 0) break;
+  }
+  return found;
+}
+
+template<class Lookup>
+AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
+                             std::uint32_t max_depth, bool zero_gain, unsigned max_local,
+                             Lookup lookup, Packed& out) {
+  if (g.fanout[root] == 0) return false;
+  constexpr unsigned kShortCut = 6;
+  Window window;
+  window.start(g, root);
+  window.grow(g, max_leaves < kShortCut ? max_leaves : kShortCut);
+  const bool found = evaluate_window(g, window, root, max_depth, zero_gain, max_local,
+                                     lookup, out, false);
+  if (max_leaves <= kShortCut) return found;
+  const unsigned size = window.n_nodes - window.n_leaves;
+  window.grow(g, max_leaves);
+  if (window.n_nodes - window.n_leaves == size) return found;
+  return evaluate_window(g, window, root, max_depth, zero_gain, max_local, lookup, out, found);
+}
+
+}  // namespace aig::refactor_detail
+
+#undef AIG_RF_HD

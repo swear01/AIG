@@ -69,6 +69,20 @@ Result<> cmd_balance(Engine& engine, const std::vector<std::string>& args, std::
   return engine.balance(options);
 }
 
+Result<> cmd_refactor(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("Factor single-output cuts", "refactor");
+  RefactorOptions options;
+  app.add_option("-N", options.max_leaves, "Maximum cut leaves (default 10)")
+      ->check(CLI::Range(kRefactorMinLeaves, kRefactorMaxLeaves));
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  app.add_flag("-z", options.zero_gain, "Also accept replacements that remove no AND");
+  app.add_flag("-l", options.allow_deeper, "Allow depth growth within the global limit");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  return engine.refactor(options);
+}
+
 Result<> cmd_rewrite_pair(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
   CLI::App app("One round of two-output joint rewriting", "rewrite_pair");
   RewritePairOptions options;
@@ -112,7 +126,7 @@ Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::os
 
 const Command kCommands[] = {
     {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
-    {"balance", cmd_balance}, {"b", cmd_balance},
+    {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
 };
 
