@@ -164,7 +164,7 @@ CUDA 後端依前述分派選用 CPU 單核重建，或在裝置上記錄各 AND
 
 `refactor [-N N] [-z] [-l] [--max-depth N]` 執行一個單根因式分解 pass。葉子數上限預設 10，可設為 2 到 12。預設只收正增益，`-z` 也收零增益。預設全圖深度不得超過本輪開始時的深度。與 ABC 一樣，`-l` 關閉這項額外的保層限制，仍受 `--max-depth` 與其省略時的全圖上限約束。 [ABC refactor](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcRefactor.c)
 
-每個根從兩個 fanin 開始擴張 cut，優先展開引入最少新葉子的 AND。遇到已收進 cut 的節點時共用它，沿 reconvergence 往回收。擴張以 48 個節點為上限，包含根與葉子。先評估最多 6 葉的 cut，再繼續擴張到指定上限。有新展開的 AND 才評估第二個 cut。依拓撲順序計算帶極性的真值表，7 到 12 葉時依序使用多個 64-bit word。 [ABC cut](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcReconv.c)
+每個根從兩個 fanin 開始擴張 cut，優先展開引入最少新葉子的 AND。遇到已收進 cut 的節點時共用它，沿 reconvergence 往回收。擴張以 48 個節點為上限，包含根與葉子。預設先評估最多 6 葉的 cut。CUDA 在深度至多 32 層、至少有 8,192 個 AND 的快照上先評估最多 5 葉，以保留較小 cut 的因式分解機會。接著繼續擴張到指定上限，有新展開的 AND 才評估第二個 cut。依拓撲順序計算帶極性的真值表，7 到 12 葉時依序使用多個 64-bit word。 [ABC cut](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcReconv.c)
 
 若變數的兩個 cofactor 互補，先把該變數提為 XOR，再對剩餘函數的兩個相位求 ISOP。每相位最多 256 個 cube。提取共同 literal 與相同的代數商，最後和 XOR 一起組成 AIG。超出搜尋預算的相位捨棄。 [ABC Kit](https://github.com/berkeley-abc/abc/tree/master/src/bool/kit)
 

@@ -326,15 +326,14 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
 template<class Lookup>
 AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
                              std::uint32_t max_depth, bool zero_gain, unsigned max_local,
-                             Lookup lookup, Packed& out) {
+                             Lookup lookup, Packed& out, unsigned first_cut_leaves = 6) {
   if (g.fanout[root] == 0) return false;
-  constexpr unsigned kShortCut = 6;
   Window window;
   window.start(g, root);
-  window.grow(g, max_leaves < kShortCut ? max_leaves : kShortCut);
+  window.grow(g, max_leaves < first_cut_leaves ? max_leaves : first_cut_leaves);
   const bool found = evaluate_window(g, window, root, max_depth, zero_gain, max_local,
                                      lookup, out, false);
-  if (max_leaves <= kShortCut) return found;
+  if (max_leaves <= first_cut_leaves) return found;
   const unsigned size = window.n_nodes - window.n_leaves;
   window.grow(g, max_leaves);
   if (window.n_nodes - window.n_leaves == size) return found;
