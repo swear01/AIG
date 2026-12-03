@@ -25,11 +25,20 @@ Result<> GraphEngine::balance(const BalanceOptions& options) {
     graph_.reset();
     return {};
   }
-  if (!graph_) return std::unexpected("resident balance is not available");
+  std::optional<Aig> downloaded;
+  if (resident_stats_) {
+    if (!resident_.download) return std::unexpected("resident download is not available");
+    auto snapshot = resident_.download();
+    if (!snapshot) return std::unexpected(snapshot.error());
+    downloaded = std::move(*snapshot);
+  }
   if (!balance_executor_) balance_executor_ = std::make_unique<CpuExecutor>(threads_);
-  auto result = aig::balance(*graph_, bound, options.prefer_sharing, *balance_executor_);
+  auto result = aig::balance(downloaded ? *downloaded : *graph_, bound,
+                             options.prefer_sharing, *balance_executor_);
   if (!result) return std::unexpected(result.error().message);
   host_depth_ = depth(*result);
+  if (resident_stats_ && resident_.reset) resident_.reset();
+  resident_stats_.reset();
   graph_ = std::move(*result);
   return {};
 }

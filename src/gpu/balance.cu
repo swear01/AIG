@@ -64,7 +64,7 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       return backend_error(status);
   }
   // The first batch changes the leaf arrival times and available shared
-  // pairs. A second batch can use those changes without a host readback.
+  // pairs. A second batch uses the newly committed device snapshot.
   for (unsigned round = 0; round < 2; ++round) {
     auto& graph = graphs_[current];
     if (graph.view().node_count == graph.view().first_and) break;
