@@ -380,8 +380,10 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     AigView view;
     detail::CommitResult result;
     using detail::DepthRetry;
+    // analyze_resident prepares host timing for narrow deep snapshots.
     const bool track_changes = revisit && batch < kNarrowBatches &&
-                               narrow_frontier(previous.ands, previous.depth);
+                               narrow_frontier(previous.ands, previous.depth) &&
+                               analysis_.host_revision_ == graph.revision_;
     host_commit_.pruned.clear();
     host_commit_.rejected.clear();
     // On long chains, pruning every delaying root can discard most of the gain.
