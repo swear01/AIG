@@ -79,6 +79,8 @@ class GraphEngine final : public Engine {
                                          std::uint32_t rounds, bool zero_gain)> rewrite;
     std::function<Result<Aig>()> download;
     std::function<void()> reset;
+    std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
+                                        bool prefer_sharing)> balance{};
   };
 
   void set_threads(std::uint32_t threads) { threads_ = threads; }

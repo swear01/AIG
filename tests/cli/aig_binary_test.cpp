@@ -140,6 +140,14 @@ void gpu_snapshot_commands() {
   expect_eq(cpu.out, std::string("ok\n") + rewritten_stats + "ok\nok\n" + tiny_stats,
             "CPU backend starts independently and reads the device output");
   expect_eq(cpu.exit_code.value_or(-1), 0, "CPU backend exit");
+
+  auto balanced = aig_run({"--backend", "gpu", "-t", "1"},
+                        "read \"" + input.string() + "\"\nbalance\nstats\nrewrite\nstats\n"
+                        "read \"" + small + "\"\nb\nstats\n");
+  expect_eq(balanced.out, std::string("ok\nok\n") + rewritten_stats + "ok\n" + rewritten_stats +
+              "ok\nok\n" + tiny_stats,
+          "GPU balance publishes a snapshot for rewrite and balances a small CPU graph");
+  expect_eq(balanced.exit_code.value_or(-1), 0, "GPU balance commands exit");
 }
 #endif
 

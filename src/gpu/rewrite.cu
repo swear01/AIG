@@ -256,7 +256,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.select.selected = result.winners;
       stats.select.rounds = result.candidates ? kSelectionWaves : 0;
       stats.device_bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() +
-                           commit_scratch_.bytes() + scan_scratch_.bytes();
+                           commit_scratch_.bytes() + scan_scratch_.bytes() + balance_scratch_.bytes();
       for (const auto& slot : graphs_) stats.device_bytes += slot.bytes();
       stats.total_ns = ns_since(start);
       profile->push_back(stats);

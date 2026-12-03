@@ -3,6 +3,7 @@
 #include <array>
 #include <optional>
 
+#include "analysis/cpu_executor.hpp"
 #include "gpu/evaluate.hpp"
 #include "rewrite/rewrite.hpp"
 
@@ -51,6 +52,8 @@ class RewriteEngine {
   // last published snapshot. An error leaves that snapshot intact.
   Result<Snapshot> rewrite(const Aig* input, std::uint32_t max_depth, std::uint32_t rounds,
                            bool allow_zero_gain, std::vector<RoundStats>* profile = nullptr);
+  // Uses the same canonical input and transactional snapshot contract.
+  Result<Snapshot> balance(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
   Result<Aig> download() const;
   void reset() { published_ = -1; host_.reset(); }
 
@@ -62,6 +65,8 @@ class RewriteEngine {
                                 std::uint32_t rounds, bool allow_zero_gain,
                                 std::vector<RoundStats>* profile);
 
+  Result<Snapshot> balance_impl(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
+
   std::array<DeviceAig, 3> graphs_;
   int published_ = -1;
   std::optional<Aig> host_;
@@ -69,7 +74,8 @@ class RewriteEngine {
   DeviceAnalysis analysis_;
   DeviceCutSet cuts_;
   CandidateEvaluator evaluator_;
-  detail::WordBuffer commit_scratch_, scan_scratch_;
+  detail::WordBuffer commit_scratch_, scan_scratch_, balance_scratch_;
+  CpuExecutor balance_cpu_{1};
   detail::HostCommit host_commit_;
   aig::RewriteEngine cpu_;
   static constexpr std::uint32_t kMinGpuAnds = 1024;
