@@ -2,7 +2,7 @@
 
 ## 範圍與研究問題
 
-首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一階段已完成單輸出 `rewrite` 的 CPU 單核、多核與 GPU 路徑。接著加入三個單輸出指令 `balance`、`refactor`、`resub`，用 `resyn2` 驗收 `balance`、`rewrite`、`refactor`，另用 `resyn2rs` 驗收含 `resub` 的腳本。以完整腳本檢驗在同一深度上限下能否達到 ABC 的 AND 品質、取得單執行緒 ABC 的 10× 暖跑加速，並快於 CULS-fast 的對應腳本。ABC 也提供全圖等價驗證。第二階段的 `rewrite_pair` 暫緩，研究目標仍是在相同時間與深度限制下，藉由聯合搜尋兩個輸出的接法減少更多 AND。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
+首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一階段已完成單輸出 `rewrite` 的 CPU 單核、多核與 GPU 路徑。接著加入三個單輸出指令 `balance`、`refactor`、`resub`，用 `resyn2` 驗收 `balance`、`rewrite`、`refactor`。含 `resub` 的 `resyn2rs` 只報參考數字，不計入達標。以 `resyn2` 檢驗在同一深度上限下能否達到 ABC 的 AND 品質、在 1,000 AND 以上的圖取得單執行緒 ABC 的 10× 暖跑加速（更小的圖只須不慢於 ABC），並快於 CULS-fast 的對應腳本。ABC 也提供全圖等價驗證。第二階段的 `rewrite_pair` 暫緩，研究目標仍是在相同時間與深度限制下，藉由聯合搜尋兩個輸出的接法減少更多 AND。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
 
 CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，作為效能 baseline。聯合重合成本身已有先例，本專案要驗證的是有界候選搜尋能否在 GPU 上以低成本擴展，且收益能留到完整電路。 [CULS-fast PR #79](https://github.com/swear01/CULS-fast/pull/79) · [Boolean Rewriting Strikes Back](https://people.eecs.berkeley.edu/~alanmi/publications/2022/aspdac22_rwr.pdf) · [eSLIM](https://doi.org/10.4230/LIPICS.SAT.2024.23)
 
@@ -256,7 +256,7 @@ GPU `rewrite` 在 16,384–20,479 個 AND、深度 128–319 層時走平行提�
 
 每張圖量 CPU 單核、多核與 GPU 設定，記錄 CPU affinity、執行緒數及 GPU。GPU 欄含實際觸發的 CPU 後備。各工具同機、同樣本重新讀入起點，暖機後量整條最佳化序列的牆鐘時間，包含指令分派、同步、搬運與提交。讀圖、初始 `strash`、統計、寫檔及 CEC 另計。暖跑沿用同一程序，整批送入指令並等待完成。CULS-fast 可用 PTY，在腳本後下 `time`，只把它的輸出當作完成標記，牆鐘由外部計時。另記首次執行時間與 CUDA 初始化。至少取三個暖樣本，報最快值、中位數與範圍。用最快暖跑的輸出與時間配對判定，接近門檻或樣本波動大時交錯複測。保存各 pass 的 AND、深度、實際後端及時間，記錄峰值顯存。
 
-逐圖計算達標數。AIG 每個 pass 都須守住 D，且輸出通過位置式 `cec -n`、無環及 `canon` 冪等。AIG 最終 AND 數須不高於最終深度 ≤ D 的 ABC 輸出，速度須達 10× ABC，且快於 CULS-fast 預設與保層兩版的同序列腳本。基準以腳本的最終深度判定異限，另記各 pass 的深度。以 `hyp_x2` 的 ABC `resyn2` 為例，輸入 24,801 層，途中 `rewrite -z` 升至 24,803 層，最終為 24,794 層，可作為同上限的品質對照。基準的最終深度超過 D 時標為「異限」，保留深度與時間。ABC 異限格不計入同上限的品質達標數。另報兩版 CULS-fast 的速度比與各基準的最終深度差。規範化輸入小於 1,000 AND 時，暫以 ABC 速度作為下限。小圖仍按同一個 ABC 品質門檻驗收，並須快於 CULS-fast 兩版。另報嚴格 10× ABC 的達標數。1,000 AND 指的是驗收分組，GPU 分派另外量測。
+逐圖計算達標數。AIG 每個 pass 都須守住 D，且輸出通過位置式 `cec -n`、無環及 `canon` 冪等。AIG 最終 AND 數須不高於最終深度 ≤ D 的 ABC 輸出，規範化輸入至少 1,000 AND 時速度須達 10× ABC，且快於 CULS-fast 預設與保層兩版的同序列腳本。基準以腳本的最終深度判定異限，另記各 pass 的深度。以 `hyp_x2` 的 ABC `resyn2` 為例，輸入 24,801 層，途中 `rewrite -z` 升至 24,803 層，最終為 24,794 層，可作為同上限的品質對照。基準的最終深度超過 D 時標為「異限」，保留深度與時間。ABC 異限格不計入同上限的品質達標數。另報兩版 CULS-fast 的速度比與各基準的最終深度差。規範化輸入小於 1,000 AND 時，速度門檻改為不慢於 ABC。小圖仍按同一個 ABC 品質門檻驗收，並須快於 CULS-fast 兩版。另報嚴格 10× ABC 的達標數。1,000 AND 指的是驗收分組，GPU 分派另外量測。
 
 ### 實作與驗收順序
 
@@ -268,7 +268,7 @@ GPU `rewrite` 在 16,384–20,479 個 AND、深度 128–319 層時走平行提�
 | `refactor` | 可因式分解的 fixture 確實減少 AND，並測零增益接受條件。跑完整 `resyn2`，依上節記錄品質與各基準的速度對照。 |
 | `resub` | 以 0／1／2 個新增 AND 的 fixture 驗證 divisor 重用、節點預算及等價性。跑完整 `resyn2rs` 並用 `resyn2` 回歸。 |
 
-小圖暫定門檻是否定案，以及 `resyn2rs` 是否須與 `resyn2` 同時達到完整腳本目標，留待確認。
+小圖門檻已定案：小於 1,000 AND 的圖只須不慢於 ABC，10× ABC 只要求 1,000 AND 以上的圖。`resyn2rs` 只報參考數字，不計入完整腳本的達標數。
 
 ### 暫緩的多輸出研究
 
