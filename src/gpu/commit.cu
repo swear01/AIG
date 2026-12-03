@@ -546,7 +546,7 @@ __global__ void reset_ready(Build b, Ready ready) {
 
 __global__ void validate_ready(Build b) {
   const auto root = b.graph.first_and + thread_index();
-  if (b.state->result.dropped && root < b.graph.node_count && b.mapping[root] == kWaiting)
+  if (b.state->result.winners && root < b.graph.node_count && b.mapping[root] == kWaiting)
     atomicExch(&b.state->result.unresolved, 1u);
 }
 

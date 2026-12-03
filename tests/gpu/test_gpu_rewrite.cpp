@@ -268,12 +268,25 @@ void device_commit_policy() {
     const auto fork_right = wide.add_and(via_right, rhs);
     wide.add_po(wide.add_and(fork_left, fork_right));
     while (wide.num_ands() < 500'000) wide.add_and(kLitFalse, f);
-    const auto bound = depth(wide) + 1;
-    const auto [wide_result, wide_rebuilt] = run(wide, mixed, bound, DepthRetry::none);
-    CHECK(wide_result.unresolved == 0 && wide_result.dropped == 1);
-    CHECK(wide_result.committed == mixed.size() - 1 && wide_result.depth <= bound);
-    const auto canonical = canonicalize(wide_rebuilt);
-    CHECK(canonical && *canonical == wide_rebuilt);
+    const auto check_wide_cycle = [&](std::uint32_t original_depth) {
+      const auto bound = original_depth + 1;
+      const auto [wide_result, wide_rebuilt] = run(wide, mixed, bound, DepthRetry::none);
+      CHECK(wide_result.unresolved == 0 && wide_result.dropped == 1);
+      CHECK(wide_result.committed == mixed.size() - 1 && wide_result.depth <= bound);
+      const auto canonical = canonicalize(wide_rebuilt);
+      CHECK(canonical && *canonical == wide_rebuilt);
+    };
+    const auto shallow_depth = depth(wide);
+    CHECK(shallow_depth < 8);
+    check_wide_cycle(shallow_depth);
+
+    // A separate output moves the same waiting component below 65,536 ANDs per level.
+    Lit tail = f;
+    for (unsigned i = 0; i < 8; ++i) tail = lit_not(wide.add_and(tail, i % 2 ? a : b));
+    wide.add_po(tail);
+    const auto deeper_depth = depth(wide);
+    CHECK(wide.num_ands() == 500'008 && deeper_depth == 8);
+    check_wide_cycle(deeper_depth);
   }
 
   add_deep_tail(f);
