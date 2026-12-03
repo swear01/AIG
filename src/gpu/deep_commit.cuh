@@ -353,7 +353,8 @@ Status publish_parallel(AigView view, HostCommit& host, Lit* first, Lit* second,
 
 std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, HostCommit& host,
                                                 WordBuffer& scan, WordBuffer& output,
-                                                AigView& view, CommitResult& result) {
+                                                AigView& view, CommitResult& result,
+                                                bool track_changes) {
   const auto ands = b.graph.node_count - b.graph.first_and;
   const auto width = blocks(b.capacity - b.graph.first_and);
   auto* first = output.data();
@@ -417,7 +418,7 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Host
   if (b.graph.po_count) protect_parallel_outputs<<<blocks(b.graph.po_count), kBlockSize>>>(b);
   peel_dead<<<width, kBlockSize>>>(b);
   flag_retained<<<width, kBlockSize>>>(b);
-  if (auto status = compact_graph(b, scan, output, view, result); !status)
+  if (auto status = compact_graph(b, scan, output, view, result, track_changes); !status)
     return std::unexpected(status.error());
 
   const auto ordered = order_parallel(view, host, result.depth);
@@ -432,5 +433,23 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Host
   }
   if (auto status = publish_parallel(view, host, first, second, pos); !status)
     return std::unexpected(status.error());
+  if (track_changes && result.committed) {
+    auto& mapping = host.old_to_new;
+    mapping.resize(b.graph.node_count);
+    const auto first_and = b.graph.first_and;
+    // Compaction saved phase and liveness in the scratch levels; apply the
+    // additional host topological renumbering before exposing these literals.
+    if (auto status = copy_and_wait(mapping.data() + first_and, b.level + first_and,
+                                    std::size_t{ands} * sizeof(Lit),
+                                    cudaMemcpyDeviceToHost, nullptr); !status) {
+      mapping.clear();
+      return std::unexpected(status.error());
+    }
+    for (NodeId id = 0; id < first_and; ++id) mapping[id] = make_lit(id);
+    for (NodeId id = first_and; id < b.graph.node_count; ++id) {
+      auto& lit = mapping[id];
+      if (lit != kLitInvalid) lit = make_lit(host.order[lit_id(lit)], lit_is_complement(lit));
+    }
+  }
   return true;
 }

@@ -86,7 +86,9 @@ struct CutSet {
 // Reuses the buffers of `out`.
 void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out);
 // The layer schedule must also come from analyze() of the same snapshot.
+// A nonempty mask includes every required AND and its transitive AND fanins.
 void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out,
-                    CpuExecutor& executor, const CpuLayers& layers);
+                    CpuExecutor& executor, const CpuLayers& layers,
+                    std::span<const std::uint8_t> required = {});
 
 }  // namespace aig

@@ -107,14 +107,15 @@ class Evaluator {
       : g_(g), a_(a), cuts_(cuts), max_depth_(max_depth), min_gain_(min_gain), n_(g.num_nodes()), hash_(hash),
         refs_(n_) {}
 
-  EvalStats run(NodeId first, NodeId end, std::vector<Candidate>& out) {
+  EvalStats run(NodeId first, NodeId end, std::vector<Candidate>& out,
+                std::span<const std::uint8_t> active) {
     // Only the output candidates own vectors. Finish a batch of root searches
     // before allocating any of those vectors.
     std::array<Best, kCandidateBatch> pending;
     for (NodeId root = first; root < end;) {
       std::size_t count = 0;
       for (; root < end && count < pending.size(); ++root) {
-        if (a_.fanout[root] == 0) continue;
+        if ((!active.empty() && !active[root]) || a_.fanout[root] == 0) continue;
         eval_root(root);
         if (best_.valid) pending[count++] = best_;
       }
@@ -370,31 +371,15 @@ class Evaluator {
   Best best_;
 };
 
-void add_stats(EvalStats& total, const EvalStats& part) {
-  total.roots += part.roots;
-  total.cuts_seen += part.cuts_seen;
-  total.skipped_trivial_cut += part.skipped_trivial_cut;
-  total.skipped_fanout1_leaves += part.skipped_fanout1_leaves;
-  total.skipped_mffc_cap_small_cut += part.skipped_mffc_cap_small_cut;
-  total.skipped_mffc_cap += part.skipped_mffc_cap;
-  total.skipped_no_subgraph += part.skipped_no_subgraph;
-  total.subgraphs_tried += part.subgraphs_tried;
-  total.discarded_root_hit += part.discarded_root_hit;
-  total.rejected_gain += part.rejected_gain;
-  total.pruned_not_better += part.pruned_not_better;
-  total.rejected_depth += part.rejected_depth;
-  total.hash_lookups += part.hash_lookups;
-  total.reused_nodes += part.reused_nodes;
-  total.candidates += part.candidates;
-  total.total_gain += part.total_gain;
-}
 
 void evaluate_impl(const Aig& g, const Analysis& a, const CutSet& cuts,
                    std::uint32_t max_depth, std::vector<Candidate>& out,
-                   EvalStats& st, CpuExecutor* cpu, bool zero_gain) {
+                   EvalStats& st, CpuExecutor* cpu, bool zero_gain,
+                   std::span<const std::uint8_t> active) {
   out.clear();
   st = {};
   const NodeId end = g.num_nodes();
+  assert(active.empty() || active.size() == end);
   const std::uint32_t roots = g.num_ands();
   if (roots == 0 || end > kMaxNodeId - kMaxLocal - 1) return;  // virtual IDs must fit
 
@@ -403,7 +388,7 @@ void evaluate_impl(const Aig& g, const Analysis& a, const CutSet& cuts,
   const auto roots_per_worker = roots < kSmallGraphAnds ? kSmallRootsPerWorker : kRootsPerWorker;
   const auto team = cpu ? std::min(cpu->threads(), 1 + (roots - 1) / roots_per_worker) : 1u;
   if (team == 1) {
-    st = Evaluator(g, a, cuts, max_depth, hash, zero_gain ? 0 : 1).run(g.first_and(), end, out);
+    st = Evaluator(g, a, cuts, max_depth, hash, zero_gain ? 0 : 1).run(g.first_and(), end, out, active);
     return;
   }
 
@@ -420,14 +405,14 @@ void evaluate_impl(const Aig& g, const Analysis& a, const CutSet& cuts,
     const NodeId last = first + width + (worker < extra);
     auto& chunk = chunks[worker];
     try {
-      chunk.stats = Evaluator(g, a, cuts, max_depth, hash, zero_gain ? 0 : 1).run(first, last, chunk.candidates);
+      chunk.stats = Evaluator(g, a, cuts, max_depth, hash, zero_gain ? 0 : 1).run(first, last, chunk.candidates, active);
     } catch (...) {
       chunk.error = std::current_exception();
     }
   });
   for (const auto& chunk : chunks) {
     if (chunk.error) std::rethrow_exception(chunk.error);
-    add_stats(st, chunk.stats);
+    st += chunk.stats;
   }
   out.reserve(static_cast<std::size_t>(st.candidates));
   for (auto& chunk : chunks) {
@@ -438,16 +423,37 @@ void evaluate_impl(const Aig& g, const Analysis& a, const CutSet& cuts,
 
 }  // namespace
 
-void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
-              std::uint32_t max_depth, std::vector<Candidate>& out,
-              EvalStats& st, bool zero_gain) {
-  evaluate_impl(g, a, cuts, max_depth, out, st, nullptr, zero_gain);
+EvalStats& EvalStats::operator+=(const EvalStats& other) {
+  roots += other.roots;
+  cuts_seen += other.cuts_seen;
+  skipped_trivial_cut += other.skipped_trivial_cut;
+  skipped_fanout1_leaves += other.skipped_fanout1_leaves;
+  skipped_mffc_cap_small_cut += other.skipped_mffc_cap_small_cut;
+  skipped_mffc_cap += other.skipped_mffc_cap;
+  skipped_no_subgraph += other.skipped_no_subgraph;
+  subgraphs_tried += other.subgraphs_tried;
+  discarded_root_hit += other.discarded_root_hit;
+  rejected_gain += other.rejected_gain;
+  pruned_not_better += other.pruned_not_better;
+  rejected_depth += other.rejected_depth;
+  hash_lookups += other.hash_lookups;
+  reused_nodes += other.reused_nodes;
+  candidates += other.candidates;
+  total_gain += other.total_gain;
+  return *this;
 }
 
 void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
               std::uint32_t max_depth, std::vector<Candidate>& out,
-              EvalStats& st, CpuExecutor& cpu, bool zero_gain) {
-  evaluate_impl(g, a, cuts, max_depth, out, st, &cpu, zero_gain);
+              EvalStats& st, bool zero_gain) {
+  evaluate_impl(g, a, cuts, max_depth, out, st, nullptr, zero_gain, {});
+}
+
+void evaluate(const Aig& g, const Analysis& a, const CutSet& cuts,
+              std::uint32_t max_depth, std::vector<Candidate>& out,
+              EvalStats& st, CpuExecutor& cpu, bool zero_gain,
+              std::span<const std::uint8_t> active) {
+  evaluate_impl(g, a, cuts, max_depth, out, st, &cpu, zero_gain, active);
 }
 
 }  // namespace aig

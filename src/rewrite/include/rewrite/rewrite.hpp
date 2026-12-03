@@ -1,9 +1,9 @@
-// One `rewrite` round: analyze -> enumerate_cuts -> evaluate -> select ->
-// commit, exactly once on a single snapshot.
+// One `rewrite` pass with bounded follow-up batches for affected roots.
 #pragma once
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <optional>
 #include <vector>
 
@@ -12,6 +12,7 @@
 #include "analysis/analysis.hpp"
 #include "analysis/cpu_executor.hpp"
 #include "eval/candidate.hpp"
+#include "rewrite/affected.hpp"
 #include "rewrite/commit.hpp"
 #include "rewrite/select.hpp"
 
@@ -38,10 +39,15 @@ class RewriteEngine {
                      bool zero_gain = false);
 
  private:
+  Result<Aig> batch(const Aig& g, std::uint32_t max_depth, RewriteStats* stats,
+                    bool zero_gain, std::span<const std::uint8_t> active);
+
+  AffectedRoots affected_;
   CpuExecutor cpu_;
   CpuLayers layers_;
   Analysis analysis_;
   CutSet cuts_;
+  std::vector<std::uint8_t> cut_required_;
   std::vector<Candidate> cands_;
   std::vector<std::uint32_t> chosen_;
   Selector selector_;

@@ -1,5 +1,6 @@
 #include "gpu/rewrite.hpp"
 
+#include <algorithm>
 #include <chrono>
 
 #include "commit.cuh"
@@ -45,6 +46,29 @@ Result<Aig> read_graph(const DeviceAig& graph) {
   if (auto status = detail::check(cudaStreamSynchronize(nullptr), "read GPU graph"); !status)
     return backend_error(status);
   return out;
+}
+
+Status upload_mask(detail::WordBuffer& buffer, std::size_t word_offset,
+                   std::span<const std::uint8_t> mask) {
+  return detail::check(cudaMemcpy(buffer.data() + word_offset, mask.data(), mask.size_bytes(),
+                                  cudaMemcpyHostToDevice), "upload rewrite frontier");
+}
+
+std::size_t mask_words(std::size_t nodes) {
+  return (nodes + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t);
+}
+
+void add_batch(RoundStats& total, const RoundStats& batch) {
+  total.select += batch.select;
+  total.commit += batch.commit;
+  total.candidates += batch.candidates;
+  total.upload_ns += batch.upload_ns;
+  total.analyze_ns += batch.analyze_ns;
+  total.cuts_ns += batch.cuts_ns;
+  total.eval_ns += batch.eval_ns;
+  total.select_ns += batch.select_ns;
+  total.total_ns += batch.total_ns;
+  total.device_bytes = batch.device_bytes;
 }
 
 Snapshot snapshot(const DeviceAig& g) {
@@ -197,7 +221,14 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     host = &*downloaded;
     current = -1;
   }
-  for (std::uint32_t round = 0; rounds == 0 || round < rounds; ++round) {
+  constexpr unsigned kNarrowBatches = 5;
+  constexpr std::uint8_t kNarrowHops = 8;
+  const bool revisit = rewrite_cuts && allow_zero_gain && narrow_frontier(ands, old_depth);
+  unsigned batch = 0;
+  std::uint32_t round_start_ands = ands;
+  std::span<const std::uint8_t> active;
+  RoundStats total;
+  for (std::uint32_t round = 0; rounds == 0 || round < rounds;) {
     const auto start = Clock::now();
     RoundStats stats;
     if (use_cpu) {
@@ -221,6 +252,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       work = std::move(*next);
       host = &*work;
       if (!progress) break;
+      ++round;
       continue;
     }
 
@@ -232,6 +264,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     }
     auto& graph = graphs_[current];
     const auto previous = snapshot(graph);
+    if (batch == 0) round_start_ands = previous.ands;
     auto phase = Clock::now();
     if (auto status = analyze_resident(graph, analysis_); !status) return backend_error(status);
     if (profile) {
@@ -271,16 +304,36 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
           (previous.ands >= 8192 ||
            (previous.depth <= 32 && previous.ands >= kMinGpuAnds) ||
            (allow_zero_gain && previous.ands >= 4096 && medium_narrow));
-      if (cut_revision_ != graph.revision_ || cut_seeds_ != seeds || cut_layered_ != layered) {
+      if (!active.empty() || cut_revision_ != graph.revision_ ||
+          cut_seeds_ != seeds || cut_layered_ != layered) {
         cut_revision_ = 0;
         if (layered) {
           if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
           if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
         } else {
-          if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeds); !status)
+          const std::uint8_t* required = nullptr;
+          if (!active.empty()) {
+            const auto& host = analysis_.host_graph_;
+            const auto& level = analysis_.host_analysis_.level;
+            cut_required_.assign(active.begin(), active.end());
+            if (seeds == CutSeedPeriod::four) {
+              // Non-seed cuts depend on their fanin cuts up to the next seed.
+              for (NodeId id = host.num_nodes(); id-- > host.first_and();) {
+                if (!cut_required_[id] || level[id] % 4 == 0) continue;
+                cut_required_[lit_id(host.fanin0[id])] = 1;
+                cut_required_[lit_id(host.fanin1[id])] = 1;
+              }
+            }
+            const auto offset = mask_words(active.size());
+            if (auto status = upload_mask(frontier_device_, offset, cut_required_); !status)
+              return backend_error(status);
+            required = reinterpret_cast<const std::uint8_t*>(frontier_device_.data() + offset);
+          }
+          if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeds, required);
+              !status)
             return backend_error(status);
         }
-        cut_revision_ = graph.revision_;
+        cut_revision_ = active.empty() ? graph.revision_ : 0;
         cut_seeds_ = seeds;
         cut_layered_ = layered;
       }
@@ -290,7 +343,10 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         stats.cuts_ns = ns_since(phase);
         phase = Clock::now();
       }
-      if (auto status = evaluator_.run_device(graph, analysis_, cuts_, max_depth, allow_zero_gain);
+      const auto* roots = active.empty() ? nullptr
+          : reinterpret_cast<const std::uint8_t*>(frontier_device_.data());
+      if (auto status = evaluator_.run_device(graph, analysis_, cuts_, max_depth,
+                                               allow_zero_gain, nullptr, roots);
           !status) return backend_error(status);
     }
     if (profile) {
@@ -324,6 +380,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     AigView view;
     detail::CommitResult result;
     using detail::DepthRetry;
+    const bool track_changes = revisit && batch < kNarrowBatches &&
+                               narrow_frontier(previous.ands, previous.depth);
     host_commit_.pruned.clear();
     host_commit_.rejected.clear();
     // On long chains, pruning every delaying root can discard most of the gain.
@@ -338,7 +396,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.commit.depth_fallback = retry == DepthRetry::non_deepening;
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
               evaluator_.selected_view(), previous.depth, max_depth, retry, commit_scratch_,
-              scan_scratch_, next.storage_, view, result, &host_commit_, parallel_commit); !status)
+              scan_scratch_, next.storage_, view, result, &host_commit_, parallel_commit,
+              track_changes); !status)
         return backend_error(status);
       if (result.unresolved || result.depth <= max_depth) break;
     }
@@ -352,7 +411,24 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     stats.commit.depth_dropped = result.winners - result.committed - result.dropped;
     if (stats.commit.depth_fallback) stats.commit.depth_fallback_dropped = stats.commit.depth_dropped;
     stats.commit.gain_sum = result.gain;
-    if (result.winners && (!round || summary.ands <= previous.ands)) {
+    const bool shrank = summary.ands < previous.ands;
+    const bool accepted = result.winners &&
+                         (batch == 0 ? (!round || summary.ands <= previous.ands) : shrank);
+    active = {};
+    if (accepted && track_changes && narrow_frontier(summary.ands, summary.depth) &&
+        !host_commit_.old_to_new.empty()) {
+      active = affected_.update(analysis_.host_graph_, host_commit_.ordered,
+                                 host_commit_.old_to_new, analysis_.host_analysis_.fanout,
+                                 kNarrowHops);
+      if (std::ranges::none_of(active, [](auto mark) { return mark != 0; })) active = {};
+      if (!active.empty()) {
+        if (auto status = frontier_device_.reserve(2 * mask_words(active.size())); !status)
+          return backend_error(status);
+        if (auto status = upload_mask(frontier_device_, 0, active); !status)
+          return backend_error(status);
+      }
+    }
+    if (accepted) {
       next.set_resident(view, result.depth);
       if (host_commit_.has_ordered) {
         std::swap(analysis_.host_graph_, host_commit_.ordered);
@@ -361,17 +437,29 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       current = next_slot;
     }
     if (profile) {
+      if (!accepted) {
+        stats.commit.committed = 0;
+        stats.commit.gain_sum = 0;
+      }
       stats.commit.total_ns = stats.commit.canon_ns = ns_since(commit_start);
       stats.candidates = result.candidates;
       stats.select.selected = result.winners;
       stats.select.rounds = result.candidates ? kSelectionWaves : 0;
-      stats.device_bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() +
+      stats.device_bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() + frontier_device_.bytes() +
                            commit_scratch_.bytes() + scan_scratch_.bytes() + balance_scratch_.bytes();
       for (const auto& slot : graphs_) stats.device_bytes += slot.bytes();
       stats.total_ns = ns_since(start);
-      profile->push_back(stats);
+      add_batch(total, stats);
     }
-    if (summary.ands >= previous.ands) break;
+    if (!active.empty()) {
+      ++batch;
+      continue;
+    }
+    if (profile) profile->push_back(total);
+    if (snapshot(graphs_[current]).ands >= round_start_ands) break;
+    total = {};
+    batch = 0;
+    ++round;
   }
 
   if (downloaded && work && *work == *downloaded) return snapshot(graphs_[published_]);

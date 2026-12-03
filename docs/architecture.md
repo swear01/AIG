@@ -28,7 +28,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 這些指令的短旗標以 ABC 為參考。ABC 的 `balance -l` 關閉預設的層數最小化。ABC `refactor` 和 `resub` 預設使用 required level 過濾候選，加入 `-l` 會停用這項檢查。兩者的 `-z` 允許零增益。`refactor -N` 設定折疊 cone 的 support 上限。`resub -K` 設定單個 cut 的最大葉子數，`resub -N` 設定最多新增的節點數。各指令的小節會定義本專案的預設值、範圍和旗標語意。所有支援的模式都受 `--max-depth` 約束。 [ABC balance 與 refactor 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcRewrite.c) · [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L637) · [ABC resub 的 cut 與模擬](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abci/abcResub.c#L160-L163)
 
-每條改寫指令預設執行一輪：在一份快照上評估、選擇、提交一次。`rewrite --rounds N` 在同一條指令內最多連做 N 輪（每輪以上一輪的結果為快照，深度上限不變），某一輪沒有減少 AND 就提前停止；`--rounds 0` 表示做到沒有減少為止（每輪 AND 數嚴格遞減，必然終止）。實測（EPFL）：單輪一次整批選擇會丟掉衝突者，重複到收斂能大幅減少 AND 數（priority 891→400，ABC `strash; rewrite` 單遍為 845），每輪耗時與單輪相同，收斂通常在 3 到 12 輪。
+每條改寫指令預設執行一個 pass。各 pass 先在當前快照評估、選擇並提交一批候選，符合條件的 pass 會在同一指令內重評受影響的根（見「Resyn2 類腳本的共用框架」）。`rewrite --rounds N` 最多連做 N 個 pass，每個 pass 採用前一個的結果，深度上限固定。沒有減少 AND 時提前停止。`--rounds 0` 持續到第一個未減少 AND 的 pass。
 
 每條指令結束時在 stdout 輸出恰好一行結束標記：成功為 `ok`，失敗為 `error: <訊息>`，指令本身的輸出都在標記之前，印出標記後立即 flush stdout。`stats` 先輸出一行 `ands=<N> depth=<N> pis=<N> pos=<N>`。只有 stdin 是終端機時才在 stderr 印提示字元，管線讀取端只要讀到結束標記就知道指令完成。尚未載入圖時，`read` 以外的指令都回報錯誤。
 
@@ -87,7 +87,7 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 
 ## 第一階段：`rewrite`
 
-候選與 gain 照搬 ABC `rewrite`，平行選擇照搬 CULS-fast `rw`。ABC 逐節點立即套用，後面的節點看得到前面的修改；這裡一輪只看一份快照，所以結果不會和 ABC 逐位元相同，用 AND 數與深度對照。 [DAG-aware AIG rewriting](https://people.eecs.berkeley.edu/~alanmi/publications/2006/dac06_rwr.pdf) · [ABC `src/opt/rwr`](https://github.com/berkeley-abc/abc/tree/master/src/opt/rwr)
+候選與 gain 照搬 ABC `rewrite`，平行選擇照搬 CULS-fast `rw`。ABC 逐節點立即套用，後面的節點看得到前面的修改。本實作每批讀取同一份快照，提交後可再評估受影響的根。以 AND 數、深度和時間對照 ABC。 [DAG-aware AIG rewriting](https://people.eecs.berkeley.edu/~alanmi/publications/2006/dac06_rwr.pdf) · [ABC `src/opt/rwr`](https://github.com/berkeley-abc/abc/tree/master/src/opt/rwr)
 
 | 步驟 | 規則 |
 | --- | --- |
@@ -129,11 +129,13 @@ CPU 候選評估依根 ID 分塊，共用唯讀快照的結構雜湊。每個工
 
 ## Resyn2 類腳本的共用框架
 
-每個 pass 讀取當前已提交的快照。腳本依序執行，每行一條指令，該行的完成標記在提交或失敗處理後輸出。下一個 pass 可立即使用前一個 pass 創造的重用機會。跨指令沿用緩衝區及仍對應同一快照版本的分析。發布新快照時使舊分析失效，或更新後重標版本。
+每個 pass 讀取當前已提交的快照。批次重評沿用該 pass 的深度上限，只在整個 pass 成功後對 CLI 發布結果。腳本依序執行，每行一條指令，該行的完成標記在提交或失敗處理後輸出。下一個 pass 可立即使用前一個 pass 創造的重用機會。跨指令沿用緩衝區及仍對應同一快照版本的分析。發布新快照時使舊分析失效，或更新後重標版本。
 
 各指令產生單根替換，使用既有的快照版本、替換描述、衝突選擇和提交介面。用含 PO 引用的 fanout 計算可回收的 AND（`own`），把邊界和重用的舊節點列入保護集合（`prot`），並依「第一階段」的規則排除衝突。各指令定義自身的評分與接受條件。提交照同一套規範化規則處理極性、化簡、結構雜湊、活節點與拓撲；跨候選成環時丟棄造成環的替換。CPU 單核、多核和 GPU 可選擇各自的候選順序與批次策略，各後端的驗收輸出都須通過 CEC、無環、深度上限與 `canon` 冪等檢查。
 
 深度上限沿用 [#41](https://github.com/swear01/AIG/pull/41) 與「首版指令」的定義。每條指令在開始時解析全圖上限 D，省略時取最近一次 `read` 和當下規範化圖深度的較大值。明確指定的 D 小於當下深度時回報錯誤，只對該指令有效。候選先依快照的 `required_level = D + 1 − 反向層數` 檢查新根，提交再重算實際 PO 深度。合併後超限時沿用「正確性與安全」的批次修復，優先保留符合上限的替換。發布失敗時保留最後一次成功提交的快照。
+
+部分 pass 在首批提交後依新舊編號對照找出新增 AND、結構或扇出改變的 AND，以及失去引用的舊邊界，再沿新圖扇出向前擴展。CPU 重建受影響根所需的 fanin cut，GPU 窄深圖的 fanin cut 重建止於每第四層的獨立種子。CPU 的 `rewrite -z` 與正增益 `refactor` 在少於 1,000 AND 且每層平均至多 32 個 AND 的圖最多重評兩批，扇出範圍四跳。深度至少 1,024、少於 65,536 AND 且 AND／深度的整數商為 8–32 時，`rewrite -z` 在 CPU 最多再做四批（四跳），GPU 最多再做五批（八跳）。追加批次沒有減少 AND 時停止，沿用上一批已通過驗證的快照。
 
 `--backend gpu` 在 CUDA 建置中也涵蓋這三個指令。相鄰 GPU pass 共用已提交的裝置快照，`stats` 讀提交摘要，`write` 取最新快照匯出。GPU 模式可依各指令的工作量、層寬、深度和傳輸成本分派 CPU 後備，門檻用量測決定。GPU → CPU 時只在主機缺少當前版本時回讀。CPU 改變圖後使舊裝置版本失效，下一個 GPU pass 需要時再上傳。若 CPU 後備指令的結果與已常駐的快照完全相同，直接繼續使用裝置版本。記錄各 pass 的實際後端與搬運成本，以便和全程 GPU 常駐的結果比較。
 
@@ -160,13 +162,13 @@ CUDA 後端依前述分派選用 CPU 單核重建，或在裝置上標記共享�
 
 ### `refactor`
 
-`refactor [-N N] [-z] [-l] [--max-depth N]` 在一份快照上做一輪單根因式分解。葉子數上限預設 10，可設為 2 到 12。預設只收正增益，`-z` 也收零增益。預設全圖深度不得超過本輪開始時的深度。與 ABC 一樣，`-l` 關閉這項額外的保層限制，仍受 `--max-depth` 與其省略時的全圖上限約束。 [ABC refactor](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcRefactor.c)
+`refactor [-N N] [-z] [-l] [--max-depth N]` 執行一個單根因式分解 pass。葉子數上限預設 10，可設為 2 到 12。預設只收正增益，`-z` 也收零增益。預設全圖深度不得超過本輪開始時的深度。與 ABC 一樣，`-l` 關閉這項額外的保層限制，仍受 `--max-depth` 與其省略時的全圖上限約束。 [ABC refactor](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcRefactor.c)
 
 每個根從兩個 fanin 開始擴張 cut，優先展開引入最少新葉子的 AND。遇到已收進 cut 的節點時共用它，沿 reconvergence 往回收。擴張以 48 個節點為上限，包含根與葉子。先評估最多 6 葉的 cut，再繼續擴張到指定上限。有新展開的 AND 才評估第二個 cut。依拓撲順序計算帶極性的真值表，7 到 12 葉時依序使用多個 64-bit word。 [ABC cut](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcReconv.c)
 
 若變數的兩個 cofactor 互補，先把該變數提為 XOR，再對剩餘函數的兩個相位求 ISOP。每相位最多 256 個 cube。提取共同 literal 與相同的代數商，最後和 XOR 一起組成 AIG。超出搜尋預算的相位捨棄。 [ABC Kit](https://github.com/berkeley-abc/abc/tree/master/src/bool/kit)
 
-Gain 是 cut 內的 MFFC 大小減去替換需要的相異新 AND。MFFC 的 fanout 包含 PO 引用。替換只重用 MFFC 外且 ID 小於根的舊節點，讓整批替換維持拓撲方向。各根依 gain 與新層數選一個候選，再用共用規則選擇和提交。ABC 逐根立即更新圖，本指令讓每個 CPU 執行緒在同一份唯讀快照上獨立處理不同的根，因此同一輪可以並行。
+Gain 是 cut 內的 MFFC 大小減去替換需要的相異新 AND。MFFC 的 fanout 包含 PO 引用。替換只重用 MFFC 外且 ID 小於根的舊節點，讓整批替換維持拓撲方向。各根依 gain 與新層數選一個候選，再用共用規則選擇和提交。ABC 逐根立即更新圖。本指令在每批唯讀快照上並行評估不同的根，符合共用框架的正增益 pass 在提交後重評受影響的根。
 
 CUDA 以每個執行緒處理一個根，留在裝置上計算 cut、真值表、因式分解與 gain。勝出者沿用裝置選擇、提交與深度修復，供後續 GPU 指令直接讀取已發布的快照。裝置的替換描述每筆最多容納 16 個新 AND。依前述分派使用 CPU 時，只在缺少當前主機快照時回讀。
 

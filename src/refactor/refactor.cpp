@@ -40,13 +40,14 @@ Candidate materialize(const Packed& p, NodeId num_nodes) {
 
 void evaluate(const View& view, const StructHash& hash, NodeId first, NodeId last,
               unsigned max_leaves, std::uint32_t max_depth, bool zero_gain,
-              std::vector<Candidate>& candidates) {
+              std::vector<Candidate>& candidates, std::span<const std::uint8_t> active) {
   constexpr std::size_t kBatch = 16;
   std::array<Packed, kBatch> batch;
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
   while (first < last) {
     std::size_t count = 0;
     for (; first < last && count < batch.size(); ++first) {
+      if (!active.empty() && !active[first]) continue;
       if (refactor_detail::evaluate_root(view, first, max_leaves, max_depth, zero_gain,
                                         refactor_detail::kMaxWindow, lookup, batch[count])) {
         ++count;
@@ -62,6 +63,27 @@ void evaluate(const View& view, const StructHash& hash, NodeId first, NodeId las
 
 Result<Aig> RefactorEngine::round(const Aig& g, std::uint32_t max_depth,
                                  unsigned max_leaves, bool zero_gain) {
+  auto result = batch(g, max_depth, max_leaves, zero_gain, {});
+  if (zero_gain || !result || !small_frontier(g.num_ands(), analysis_.depth) ||
+      result->num_ands() == g.num_ands()) return result;
+
+  Aig prior;
+  const Aig* previous = &g;
+  for (unsigned i = 0; i < kSmallFrontierBatches; ++i) {
+    const auto active = affected_.update(*previous, *result, canon_.old_to_new(),
+                                         analysis_.fanout, kSmallFrontierHops);
+    auto next = batch(*result, max_depth, max_leaves, false, active);
+    if (!next) return next;
+    if (next->num_ands() >= result->num_ands()) break;
+    prior = std::move(*result);
+    previous = &prior;
+    result = std::move(next);
+  }
+  return result;
+}
+
+Result<Aig> RefactorEngine::batch(const Aig& g, std::uint32_t max_depth, unsigned max_leaves,
+                                  bool zero_gain, std::span<const std::uint8_t> active) {
   if (max_leaves < kRefactorMinLeaves || max_leaves > kRefactorMaxLeaves) {
     return std::unexpected(Error{ErrorCode::kLimit, "invalid refactor cut size"});
   }
@@ -81,7 +103,7 @@ Result<Aig> RefactorEngine::round(const Aig& g, std::uint32_t max_depth,
   const auto roots_per_worker = small ? 128u : 512u;
   const auto team = std::min(cpu_.threads(), 1 + (g.num_ands() - 1) / roots_per_worker);
   if (team <= 1) {
-    evaluate(view, hash_, g.first_and(), end, max_leaves, max_depth, zero_gain, candidates_);
+    evaluate(view, hash_, g.first_and(), end, max_leaves, max_depth, zero_gain, candidates_, active);
   } else {
     struct Chunk {
       std::vector<Candidate> candidates;
@@ -94,7 +116,7 @@ Result<Aig> RefactorEngine::round(const Aig& g, std::uint32_t max_depth,
       const NodeId first = g.first_and() + worker * width + std::min(worker, extra);
       try {
         evaluate(view, hash_, first, first + width + (worker < extra), max_leaves, max_depth,
-                 zero_gain, chunks[worker].candidates);
+                 zero_gain, chunks[worker].candidates, active);
       } catch (...) {
         chunks[worker].error = std::current_exception();
       }

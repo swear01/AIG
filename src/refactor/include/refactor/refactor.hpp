@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "aig/aig.hpp"
@@ -9,6 +10,7 @@
 #include "analysis/cpu_executor.hpp"
 #include "eval/struct_hash.hpp"
 #include "refactor/options.hpp"
+#include "rewrite/affected.hpp"
 #include "rewrite/select.hpp"
 
 namespace aig {
@@ -22,6 +24,10 @@ class RefactorEngine {
                     unsigned max_leaves = kRefactorDefaultLeaves, bool zero_gain = false);
 
  private:
+  Result<Aig> batch(const Aig& g, std::uint32_t max_depth, unsigned max_leaves,
+                    bool zero_gain, std::span<const std::uint8_t> active);
+
+  AffectedRoots affected_;
   CpuExecutor cpu_;
   CpuLayers layers_;
   Analysis analysis_;

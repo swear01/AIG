@@ -586,6 +586,7 @@ __global__ void flag_retained(Build b) {
   b.live[node] = b.first[node] != kLitInvalid && b.pending[node] != kWaiting;
 }
 
+template <bool RecordOldMapping>
 __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
   if (!*b.selected.count || b.state->result.unresolved || b.state->result.depth > b.bound) return;
   const auto i = thread_index();
@@ -603,6 +604,14 @@ __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
     second[id] = max(a, c);
   }
   if (i < b.graph.po_count) pos[i] = translate(output_lit(b, i));
+  if constexpr (RecordOldMapping) {
+    if (i >= b.graph.first_and && i < b.graph.node_count) {
+      const auto mapped = b.mapping[i];
+      const auto id = mapped >> 1;
+      b.level[i] = mapped != kLitInvalid && (id < b.graph.first_and || b.live[id])
+          ? translate(mapped) : kLitInvalid;
+    }
+  }
   if (i == 0) {
     const auto last = b.capacity - 1;
     b.state->result.nodes = b.graph.first_and + b.dense[last] + b.live[last];
@@ -610,7 +619,7 @@ __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
 }
 
 Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& view,
-                     CommitResult& result) {
+                     CommitResult& result, bool record_old_mapping = false) {
   std::size_t bytes = 0;
   if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, b.live, b.dense, b.capacity),
                           "size GPU compaction"); !status) return status;
@@ -622,7 +631,12 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
   auto* first = output.data();
   auto* second = first + b.capacity;
   auto* pos = second + b.capacity;
-  compact<<<blocks(std::max(b.capacity, b.graph.po_count)), kBlockSize>>>(b, first, second, pos);
+  const auto grid = blocks(std::max(b.capacity, b.graph.po_count));
+  if (record_old_mapping) {
+    compact<true><<<grid, kBlockSize>>>(b, first, second, pos);
+  } else {
+    compact<false><<<grid, kBlockSize>>>(b, first, second, pos);
+  }
   if (auto status = check(cudaGetLastError(), "GPU compact"); !status) return status;
   if (auto status = copy_and_wait(&result, &b.state->result, sizeof(result),
                                   cudaMemcpyDeviceToHost, nullptr); !status) return status;
@@ -638,7 +652,11 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
 Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint32_t old_depth,
                      std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
                      WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result,
-                     HostCommit* host, bool prefer_parallel) {
+                     HostCommit* host, bool prefer_parallel, bool track_changes) {
+  if (host) {
+    host->has_ordered = false;
+    host->old_to_new.clear();
+  }
   if (!selected.candidate_count || !selected.count ||
       (g.node_count > g.first_and && (!selected.records || !selected.winner_by_root))) {
     return std::unexpected("GPU commit requires a device selection");
@@ -681,7 +699,6 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   const bool use_parallel = host && (narrow || prefer_parallel);
   if (retry == DepthRetry::prune && (!host || host->pruned.size() != g.node_count))
     return std::unexpected("GPU pruning requires a mask for the current graph");
-  if (host) host->has_ordered = false;
   const auto prepare = [&](bool parallel) -> Status {
     if (auto status = check(cudaMemsetAsync(hash, 0, hash_size * sizeof(*hash)),
                             "clear commit hash"); !status) return status;
@@ -710,7 +727,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   };
   if (auto status = prepare(use_parallel); !status) return status;
   if (use_parallel) {
-    const auto done = parallel_commit(b, retry, *host, scan, output, view, result);
+    const auto done = parallel_commit(b, retry, *host, scan, output, view, result, track_changes);
     if (!done) return std::unexpected(done.error());
     if (*done) return {};
     if (auto status = prepare(false); !status) return status;

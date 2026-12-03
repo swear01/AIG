@@ -23,6 +23,19 @@ struct CommitStats {
   std::uint32_t depth_retries = 0;   // additional canonicalizations for the depth bound
   std::uint32_t depth_dropped = 0;   // winners excluded from the returned batch by depth repair
   std::uint32_t depth_fallback_dropped = 0;  // depth_dropped when the final fallback was used
+
+  CommitStats& operator+=(const CommitStats& other) {
+    committed += other.committed;
+    depth_fallback |= other.depth_fallback;
+    gain_sum += other.gain_sum;
+    dropped += other.dropped;
+    canon_ns += other.canon_ns;
+    total_ns += other.total_ns;
+    depth_retries += other.depth_retries;
+    depth_dropped += other.depth_dropped;
+    depth_fallback_dropped += other.depth_fallback_dropped;
+    return *this;
+  }
 };
 
 struct SnapshotLevels {

@@ -38,9 +38,11 @@ class CandidateEvaluator {
 
   // Enqueues evaluation and selection without reading intermediate results.
   // The view borrows evaluator storage until the next run or destruction.
+  // A device mask of one byte per node limits evaluation to marked roots.
   Status run_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
                     const DeviceCutSet& cuts, std::uint32_t max_depth,
-                    bool allow_zero_gain = false, cudaStream_t stream = nullptr);
+                    bool allow_zero_gain = false, cudaStream_t stream = nullptr,
+                    const std::uint8_t* active = nullptr);
   Status run_refactor_device(const DeviceAig& graph, const DeviceAnalysis& timing,
                              std::uint32_t max_depth, unsigned max_leaves, bool zero_gain,
                              cudaStream_t stream = nullptr);
@@ -57,7 +59,8 @@ class CandidateEvaluator {
  private:
   Status run_impl(const DeviceAig& graph, const DeviceAnalysis& analysis,
                   const DeviceCutSet& cuts, std::uint32_t max_depth, std::vector<Candidate>* out,
-                  SelectionStats* selection, bool allow_zero_gain, cudaStream_t stream);
+                  SelectionStats* selection, bool allow_zero_gain, cudaStream_t stream,
+                  const std::uint8_t* active = nullptr);
 
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
   detail::WordBuffer resub_fanouts_, resub_scan_;

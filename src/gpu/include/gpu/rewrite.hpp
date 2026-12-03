@@ -26,6 +26,7 @@ namespace detail {
 struct HostCommit {
   Aig ordered;
   bool has_ordered = false;
+  std::vector<Lit> old_to_new;  // final compact, ordered literals for the input graph
   std::vector<Lit> first, second, pos;
   std::vector<NodeId> order, stack;
   std::vector<std::uint32_t> level, required, rejected;
@@ -92,6 +93,9 @@ class RewriteEngine {
   CutSeedPeriod cut_seeds_ = CutSeedPeriod::none;
   bool cut_layered_ = false;
   CandidateEvaluator evaluator_;
+  AffectedRoots affected_;
+  detail::WordBuffer frontier_device_;
+  std::vector<std::uint8_t> cut_required_;
   detail::WordBuffer commit_scratch_, scan_scratch_, balance_scratch_;
   CpuExecutor balance_cpu_{1};
   detail::HostCommit host_commit_;
