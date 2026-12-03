@@ -19,11 +19,19 @@ struct CommitResult {
 
 enum class DepthRetry { none, prune, budget, non_deepening };
 
+struct BalanceView {
+  const Lit* parents = nullptr;
+  const std::uint32_t* offsets = nullptr;
+  const Lit* leaves = nullptr;
+  Lit* work = nullptr;
+  bool prefer_sharing = false;
+};
+
 Status commit_device(AigView graph, AnalysisView analysis, SelectedView selection,
                      std::uint32_t old_depth, std::uint32_t max_depth, DepthRetry retry,
                      WordBuffer& scratch, WordBuffer& scan, WordBuffer& output, AigView& view,
                      CommitResult& result, HostCommit* host = nullptr,
                      bool prefer_parallel = false,
-                     bool track_changes = false);
+                     bool track_changes = false, const BalanceView* balance = nullptr);
 
 }  // namespace aig::gpu::detail

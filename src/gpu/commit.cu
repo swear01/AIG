@@ -60,15 +60,17 @@ struct Build {
   std::uint32_t bound;
 };
 
-__global__ void initialize(Build b, bool parallel) {
+__global__ void initialize(Build b, bool parallel, std::uint32_t old_depth) {
   const auto i = thread_index();
   if (i == 0) {
     *b.state = {};
     b.state->allocated = parallel ? b.graph.node_count : b.graph.first_and;
-    b.state->result.candidates = *b.selected.candidate_count;
-    b.state->result.winners = *b.selected.count;
+    if (b.selected.candidate_count) {
+      b.state->result.candidates = *b.selected.candidate_count;
+      b.state->result.winners = *b.selected.count;
+    }
     b.state->result.nodes = b.graph.node_count;
-    b.state->result.depth = *b.analysis.depth;
+    b.state->result.depth = b.analysis.depth ? *b.analysis.depth : old_depth;
   }
   if (!*b.selected.count) return;
   if (i < b.graph.node_count) {
@@ -188,6 +190,14 @@ __global__ void assign_budget(Build b) {
                                               &b.state->depth_tile, DepthBudget{b});
 }
 
+__device__ std::size_t commit_slot(Lit a, Lit c, std::size_t mask) {
+  auto key = (static_cast<unsigned long long>(a) << 32) | c;
+  key ^= key >> 33;
+  key *= 0xff51afd7ed558ccdULL;
+  key ^= key >> 33;
+  return key & mask;
+}
+
 // The first claimant publishes its immutable fanin pair and level. Its ID was
 // assigned after its fanins, so any consumer also receives a topological ID.
 __device__ Lit intern(Build b, Lit x, Lit y) {
@@ -204,11 +214,7 @@ __device__ Lit intern(Build b, Lit x, Lit y) {
   b.first[node] = a;
   b.second[node] = c;
   b.level[node] = 1 + max(b.level[a >> 1], b.level[c >> 1]);
-  auto key = (static_cast<unsigned long long>(a) << 32) | c;
-  key ^= key >> 33;
-  key *= 0xff51afd7ed558ccdULL;
-  key ^= key >> 33;
-  for (auto slot = key & b.hash_mask;; slot = (slot + 1) & b.hash_mask) {
+  for (auto slot = commit_slot(a, c, b.hash_mask);; slot = (slot + 1) & b.hash_mask) {
     auto entry = Atomic(b.hash[slot]);
     auto owner = entry.load(cuda::memory_order_acquire);
     if (owner == 0 && entry.compare_exchange_strong(owner, node, cuda::memory_order_acq_rel)) {
@@ -221,6 +227,159 @@ __device__ Lit intern(Build b, Lit x, Lit y) {
       return owner << 1;
     }
   }
+}
+
+__device__ Lit balance_resolved(Build b, Lit* work, std::uint32_t count, bool prefer_sharing) {
+  const auto level = [&](Lit lit) { return b.level[lit >> 1]; };
+  const auto later = [&](Lit a, Lit c) {
+    const auto left = level(a), right = level(c);
+    return left == right ? a > c : left > right;
+  };
+  const auto deduplicate = [&] {
+    std::uint32_t unique = 0;
+    Lit previous = kLitInvalid;
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const Lit lit = work[i];
+      if (lit == kLitFalse || (lit ^ 1u) == previous) return 0u;
+      if (lit != kLitTrue && lit != previous) work[unique++] = lit;
+      previous = lit;
+    }
+    if (!unique) work[unique++] = kLitTrue;
+    return unique;
+  };
+  if (count > 64) {
+    const auto sift = [&](std::uint32_t size, std::uint32_t at, Lit lit) {
+      while (at < size / 2) {
+        auto child = 2 * at + 1;
+        if (child + 1 < size && later(work[child], work[child + 1])) ++child;
+        if (!later(lit, work[child])) break;
+        work[at] = work[child];
+        at = child;
+      }
+      work[at] = lit;
+    };
+    for (auto i = count / 2; i-- > 0;) sift(count, i, work[i]);
+    for (auto i = count; --i > 0;) {
+      const auto first = work[0];
+      sift(i, 0, work[i]);
+      work[i] = first;
+    }
+    count = deduplicate();
+    if (!count) return kLitFalse;
+    for (auto i = count / 2; i-- > 0;) sift(count, i, work[i]);
+    while (count > 1) {
+      const auto a = work[0];
+      --count;
+      sift(count, 0, work[count]);
+      sift(count, 0, intern(b, a, work[0]));
+    }
+    return work[0];
+  }
+  const auto lookup = [&](Lit x, Lit y) {
+    const Lit a = min(x, y), c = max(x, y);
+    if (a == 0 || (a ^ 1u) == c) return kLitFalse;
+    if (a == 1 || a == c) return c;
+    for (auto slot = commit_slot(a, c, b.hash_mask);; slot = (slot + 1) & b.hash_mask) {
+      const auto id = Atomic(b.hash[slot]).load(cuda::memory_order_acquire);
+      if (!id) return kLitInvalid;
+      if (b.first[id] == a && b.second[id] == c) return id << 1;
+    }
+  };
+
+  for (std::uint32_t i = 1; i < count; ++i) {
+    auto position = i;
+    const auto leaf = work[i];
+    while (position && later(leaf, work[position - 1])) {
+      work[position] = work[position - 1];
+      --position;
+    }
+    work[position] = leaf;
+  }
+  count = deduplicate();
+  if (!count) return kLitFalse;
+  while (count > 1) {
+    const Lit a = work[--count];
+    auto partner = count - 1;
+    const auto partner_level = level(work[partner]);
+    Lit combined = kLitInvalid;
+    for (auto i = count; i-- > 0;) {
+      if (!prefer_sharing && level(work[i]) != partner_level) break;
+      combined = lookup(a, work[i]);
+      if (combined == kLitInvalid) continue;
+      partner = i;
+      break;
+    }
+    // A shared pair among the other minimum-level terms keeps the same
+    // arrival bound even when the first term has no reusable partner.
+    if (!prefer_sharing && combined == kLitInvalid && count >= 2 &&
+        level(a) == partner_level && level(work[count - 2]) == partner_level) {
+      const auto second = work[count - 1];
+      for (auto i = count - 1; i-- > 0;) {
+        if (level(work[i]) != partner_level) break;
+        combined = lookup(second, work[i]);
+        if (combined == kLitInvalid) continue;
+        work[count - 1] = a;
+        partner = i;
+        break;
+      }
+    }
+    if (combined == kLitInvalid) combined = intern(b, a, work[partner]);
+    work[partner] = work[--count];
+    bool duplicate = false;
+    for (std::uint32_t i = 0; i < count; ++i) duplicate |= work[i] == combined;
+    if (duplicate) continue;
+
+    // Leave existing terms ahead of a newly formed term at the same level.
+    auto position = count;
+    while (position && level(work[position - 1]) < level(combined)) {
+      work[position] = work[position - 1];
+      --position;
+    }
+    work[position] = combined;
+    ++count;
+  }
+  return work[0];
+}
+
+// All dependencies of a tree root are older boundary nodes in the same graph.
+// Inlined nodes are private and do not contribute pairs to the rebuilt hash.
+struct RebuildBalance {
+  Build b;
+  BalanceView trees;
+
+  __device__ bool operator()(NodeId root) const {
+    if (const auto parent = trees.parents[root]; parent && parent != kLitInvalid) return true;
+    const auto resolve = [&](Lit lit) {
+      const auto id = lit >> 1;
+      if (id < b.graph.first_and) return lit;
+      const auto mapped = Atomic(b.mapping[id]).load(cuda::memory_order_acquire);
+      return mapped == kWaiting ? kWaiting : mapped ^ (lit & 1u);
+    };
+    const auto begin = trees.offsets[root];
+    const auto count = trees.offsets[root + 1] - begin;
+    Lit output;
+    if (!count) {
+      const auto left = resolve(b.graph.fanin0[root]), right = resolve(b.graph.fanin1[root]);
+      if (left == kWaiting || right == kWaiting) return false;
+      output = intern(b, left, right);
+    } else {
+      constexpr std::uint32_t kLocalLeaves = 17;
+      Lit short_tree[kLocalLeaves];
+      auto* work = count <= kLocalLeaves ? short_tree : trees.work + begin;
+      for (std::uint32_t i = 0; i < count; ++i) {
+        work[i] = resolve(trees.leaves[begin + i]);
+        if (work[i] == kWaiting) return false;
+      }
+      output = balance_resolved(b, work, count, trees.prefer_sharing);
+    }
+    Atomic(b.mapping[root]).store(output, cuda::memory_order_release);
+    return true;
+  }
+};
+
+__global__ void rebuild_balance(Build b, BalanceView trees) {
+  tile_traverse<false>(b.graph.node_count, b.graph.first_and, b.state->next_tile,
+                       RebuildBalance{b, trees});
 }
 
 struct Rebuild {
@@ -652,22 +811,27 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
 Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint32_t old_depth,
                      std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
                      WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result,
-                     HostCommit* host, bool prefer_parallel, bool track_changes) {
+                     HostCommit* host, bool prefer_parallel, bool track_changes,
+                     const BalanceView* balance) {
   if (host) {
     host->has_ordered = false;
     host->old_to_new.clear();
   }
-  if (!selected.candidate_count || !selected.count ||
-      (g.node_count > g.first_and && (!selected.records || !selected.winner_by_root))) {
+  if (!selected.count ||
+      (!balance && (!selected.candidate_count ||
+                    (g.node_count > g.first_and && (!selected.records || !selected.winner_by_root))))) {
     return std::unexpected("GPU commit requires a device selection");
   }
+  if (balance && (!balance->parents || !balance->offsets || !balance->leaves ||
+                  !balance->work || retry != DepthRetry::none || track_changes))
+    return std::unexpected("GPU balance requires complete trees and a full rebuild");
   // A local AND costs one unit of MFFC, and selected MFFCs are disjoint.
   const auto ands = g.node_count - g.first_and;
   const bool deep = old_depth >= kDeepCommit;
   if (deep && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
     return std::unexpected("GPU commit exceeds dependency index capacity");
   }
-  const NodeId capacity = g.node_count + ands;
+  const NodeId capacity = balance ? g.node_count : g.node_count + ands;
   const auto hash_size = std::bit_ceil(2 * std::size_t{capacity - g.first_and} + 1);
   constexpr std::size_t state_words = sizeof(State) / sizeof(std::uint32_t);
   static_assert(sizeof(State) % sizeof(std::uint32_t) == 0);
@@ -696,7 +860,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
           hash, hash_size - 1, capacity, max_depth};
   const auto tiles = tile_blocks(g.node_count - g.first_and);
   const bool narrow = narrow_deep(g, old_depth);
-  const bool use_parallel = host && (narrow || prefer_parallel);
+  const bool use_parallel = !balance && host && (narrow || prefer_parallel);
   if (retry == DepthRetry::prune && (!host || host->pruned.size() != g.node_count))
     return std::unexpected("GPU pruning requires a mask for the current graph");
   const auto prepare = [&](bool parallel) -> Status {
@@ -705,7 +869,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     // The legacy scan is unconditional, even when no winners were selected.
     if (auto status = check(cudaMemsetAsync(live, 0, capacity * sizeof(*live)),
                             "clear live flags"); !status) return status;
-    initialize<<<blocks(capacity), kBlockSize>>>(b, parallel);
+    initialize<<<blocks(capacity), kBlockSize>>>(b, parallel, old_depth);
     if (retry == DepthRetry::prune)
       return check(cudaMemcpy(b.dense, host->pruned.data(),
                               host->pruned.size() * sizeof(std::uint32_t),
@@ -731,6 +895,21 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     if (!done) return std::unexpected(done.error());
     if (*done) return {};
     if (auto status = prepare(false); !status) return status;
+  }
+  const auto finalize = [&] {
+    prepare_compact<<<1, 1>>>(b);
+    if (g.po_count) mark_outputs<<<blocks(g.po_count), kBlockSize>>>(b);
+    if (deep && ands) {
+      peel_dead<<<blocks(capacity - g.first_and), kBlockSize>>>(b);
+      flag_retained<<<blocks(capacity - g.first_and), kBlockSize>>>(b);
+    } else {
+      mark_live<<<tile_blocks(capacity - g.first_and), kBlockSize>>>(b);
+    }
+    return compact_graph(b, scan, output, view, result);
+  };
+  if (balance) {
+    rebuild_balance<<<tiles, kBlockSize>>>(b, *balance);
+    return finalize();
   }
   for (unsigned pass = 0; pass < kBuildPasses; ++pass) {
     rebuild<<<tiles, kBlockSize>>>(b, retry, pass);
@@ -760,15 +939,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     list_unresolved<<<blocks(ands), kBlockSize>>>(b);
     finish_unresolved<<<blocks(ands), kBlockSize>>>(b, retry);
   }
-  prepare_compact<<<1, 1>>>(b);
-  if (g.po_count) mark_outputs<<<blocks(g.po_count), kBlockSize>>>(b);
-  if (deep && ands) {
-    peel_dead<<<blocks(capacity - g.first_and), kBlockSize>>>(b);
-    flag_retained<<<blocks(capacity - g.first_and), kBlockSize>>>(b);
-  } else {
-    mark_live<<<tile_blocks(capacity - g.first_and), kBlockSize>>>(b);
-  }
-  return compact_graph(b, scan, output, view, result);
+  return finalize();
 }
 
 }  // namespace aig::gpu::detail

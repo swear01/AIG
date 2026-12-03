@@ -100,7 +100,7 @@ class RewriteEngine {
   AffectedRoots affected_;
   detail::WordBuffer frontier_device_;
   std::vector<std::uint8_t> cut_required_;
-  detail::WordBuffer commit_scratch_, scan_scratch_, balance_scratch_;
+  detail::WordBuffer commit_scratch_, scan_scratch_;
   CpuExecutor balance_cpu_{1};
   detail::HostCommit host_commit_;
   aig::RewriteEngine cpu_;

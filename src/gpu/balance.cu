@@ -2,6 +2,7 @@
 
 #include "balance/balance.hpp"
 #include "balance_device.cuh"
+#include "balance_ordered.cuh"
 #include "commit.cuh"
 #include "internal.cuh"
 
@@ -64,39 +65,72 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     if (auto status = upload_resident(*host, graphs_[current]); !status)
       return backend_error(status);
   }
-  // The first batch changes the leaf arrival times and available shared
-  // pairs. A second batch uses the newly committed device snapshot.
+  constexpr std::uint32_t kOrderedBalanceAnds = 1u << 19;
   for (unsigned round = 0; round < 2; ++round) {
     auto& graph = graphs_[current];
-    if (graph.view().node_count == graph.view().first_and) break;
-    if (auto status = analyze_current(graph); !status) return backend_error(status);
-
+    const auto g = graph.view();
+    const auto graph_ands = g.node_count - g.first_and;
+    if (!graph_ands) break;
+    bool use_ordered = graph_ands >= kOrderedBalanceAnds;
     SelectedView selection;
-    detail::BalanceSelectionStats selected;
-    if (auto status = detail::prepare_balance_candidates(graph.view(), analysis_.view(),
-              prefer_sharing, balance_scratch_, selection, selected); !status)
-      return backend_error(status);
-    if (selected.oversized) return on_cpu();
-    if (selected.winners == 0) break;
+    AnalysisView timing;
+    detail::BalanceView ordered;
+    detail::HostCommit* host_commit = nullptr;
+    evaluator_.selected_view_ = {};
+    if (!use_ordered) {
+      if (auto status = analyze_current(graph); !status) return backend_error(status);
+      timing = analysis_.view();
+      detail::BalanceSelectionStats selected;
+      if (auto status = detail::prepare_balance_candidates(g, timing, prefer_sharing,
+                evaluator_.selected_, selection, selected); !status) return backend_error(status);
+      use_ordered = selected.oversized != 0;
+      if (!use_ordered) {
+        if (!selected.winners) break;
+        host_commit_.graph = &analysis_.host_graph_;
+        host_commit_.timing = &analysis_.host_analysis_;
+        host_commit = &host_commit_;
+      }
+    }
+    if (use_ordered) {
+      std::uint32_t leaves = 0;
+      if (auto status = detail::prepare_balance(g, evaluator_.selected_, scan_scratch_, ordered,
+                                               leaves); !status) return backend_error(status);
+      if (!leaves) break;
+      // The leaf total signals a nonempty rebuild to shared compaction.
+      selection = {nullptr, ordered.offsets + g.node_count, nullptr, nullptr};
+      ordered.prefer_sharing = prefer_sharing;
+    }
 
     const auto slot = free_slot();
     auto& next = graphs_[slot];
-    host_commit_.graph = &analysis_.host_graph_;
-    host_commit_.timing = &analysis_.host_analysis_;
     AigView view;
     detail::CommitResult stats;
-    if (auto status = detail::commit_device(graph.view(), analysis_.view(), selection,
-              graph.depth(), max_depth, detail::DepthRetry::none, commit_scratch_,
-              scan_scratch_, next.storage_, view, stats, &host_commit_); !status)
-      return backend_error(status);
+    const auto rebuild = [&] {
+      return detail::commit_device(g, timing, selection, graph.depth(), max_depth,
+              detail::DepthRetry::none, commit_scratch_, scan_scratch_, next.storage_, view, stats,
+              host_commit, false, false, use_ordered ? &ordered : nullptr);
+    };
+    if (auto status = rebuild(); !status) return backend_error(status);
+    if (use_ordered && prefer_sharing && stats.depth > max_depth) {
+      ordered.prefer_sharing = false;
+      if (auto status = rebuild(); !status) return backend_error(status);
+    }
     if (stats.unresolved || stats.depth > max_depth)
       return invalid("GPU balance could not commit within --max-depth");
     next.set_resident(view, stats.depth);
-    if (host_commit_.has_ordered) {
-      std::swap(analysis_.host_graph_, host_commit_.ordered);
+    if (host_commit && host_commit->has_ordered) {
+      std::swap(analysis_.host_graph_, host_commit->ordered);
       analysis_.host_revision_ = next.revision_;
     }
     current = slot;
+    if (use_ordered) {
+      // Revisit sharing once on midsize graphs with enough levels for more
+      // shared pairs to become visible after the first rebuild.
+      const bool revisit = !prefer_sharing && graph_ands >= kOrderedBalanceAnds &&
+                           graph_ands < 2 * kOrderedBalanceAnds &&
+                           graph.depth() >= 128 && graph.depth() < 1024;
+      if (!revisit) break;
+    }
   }
 
   published_ = current;

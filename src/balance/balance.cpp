@@ -1,7 +1,9 @@
 #include "balance/balance.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <numeric>
 #include <span>
 #include <utility>
 #include <vector>
@@ -146,6 +148,10 @@ Lit build_tree(std::span<Lit> leaves, Builder& builder, bool prefer_sharing) {
 struct Trees {
   explicit Trees(const Aig& graph, CpuExecutor& executor)
       : offsets(std::size_t{graph.num_nodes()} + 1, 0) {
+    if (executor.threads() > 1 && graph.num_ands() >= 32'768) {
+      prepare_parallel(graph, executor);
+      return;
+    }
     std::vector<std::uint8_t> uses(graph.num_nodes(), 0);
     const auto use = [&](Lit lit) {
       auto& count = uses[lit_id(lit)];
@@ -172,27 +178,7 @@ struct Trees {
     }
     leaves.resize(offsets.back());
     executor.for_each(graph.first_and(), graph.num_nodes(), 4096, [&](NodeId root) {
-      auto segment = at(root);
-      if (segment.empty()) return;
-      if (segment.size() == 2) {
-        segment[0] = graph.fanin0[root];
-        segment[1] = graph.fanin1[root];
-        return;
-      }
-      // The unvisited DFS stack and final leaves share the slice.
-      auto stack = segment.end();
-      auto out = segment.begin();
-      *--stack = make_lit(root);
-      while (stack != segment.end()) {
-        const Lit lit = *stack++;
-        const NodeId id = lit_id(lit);
-        if (id == root || inline_and(lit)) {
-          *--stack = graph.fanin1[id];
-          *--stack = graph.fanin0[id];
-        } else {
-          *out++ = lit;
-        }
-      }
+      collect(graph, root, at(root), inline_and);
     });
   }
 
@@ -202,6 +188,112 @@ struct Trees {
 
   std::vector<std::uint32_t> offsets;
   std::vector<Lit> leaves;
+
+ private:
+  template <typename InlineAnd>
+  static void collect(const Aig& graph, NodeId root, std::span<Lit> segment,
+                      InlineAnd inline_and) {
+    if (segment.empty()) return;
+    if (segment.size() == 2) {
+      segment[0] = graph.fanin0[root];
+      segment[1] = graph.fanin1[root];
+      return;
+    }
+    // The unvisited DFS stack and final leaves share the slice.
+    auto stack = segment.end();
+    auto out = segment.begin();
+    *--stack = make_lit(root);
+    while (stack != segment.end()) {
+      const Lit lit = *stack++;
+      const NodeId id = lit_id(lit);
+      if (id == root || inline_and(lit)) {
+        *--stack = graph.fanin1[id];
+        *--stack = graph.fanin0[id];
+      } else {
+        *out++ = lit;
+      }
+    }
+  }
+
+  void prepare_parallel(const Aig& graph, CpuExecutor& executor) {
+    // A single regular use records the parent. Shared, complemented and PO
+    // uses stop expansion. Unused ANDs are also roots.
+    constexpr NodeId kBoundary = kLitInvalid;
+    const auto first = graph.first_and(), end = graph.num_nodes();
+    std::vector<NodeId> parent(end, 0);
+    const auto use = [&](Lit lit, NodeId user) {
+      const auto id = lit_id(lit);
+      if (id < first) return;
+      static_assert(std::atomic_ref<NodeId>::required_alignment <= alignof(NodeId));
+      const std::atomic_ref<NodeId> mark(parent[id]);
+      auto old = mark.load(std::memory_order_relaxed);
+      if (old == kBoundary) return;
+      if (lit_is_complement(lit) || old != 0 ||
+          !mark.compare_exchange_strong(old, user, std::memory_order_relaxed))
+        mark.store(kBoundary, std::memory_order_relaxed);
+    };
+    constexpr std::uint32_t kGrain = 4096;
+    executor.for_each(first, end, kGrain, [&](NodeId id) {
+      use(graph.fanin0[id], id);
+      use(graph.fanin1[id], id);
+    });
+    for (Lit output : graph.pos) parent[lit_id(output)] = kBoundary;
+
+    const auto inline_and = [&](Lit lit) {
+      const auto p = parent[lit_id(lit)];
+      return p != 0 && p != kBoundary;
+    };
+    const auto leaf_count = [&](NodeId root) {
+      const auto left = lit_id(graph.fanin0[root]), right = lit_id(graph.fanin1[root]);
+      if (parent[left] != root && parent[right] != root) return 2u;
+      // Parent links let each root size its tree without a temporary DFS stack.
+      std::uint32_t count = 1;
+      for (NodeId id = root, previous = root;;) {
+        const auto a = lit_id(graph.fanin0[id]), b = lit_id(graph.fanin1[id]);
+        if (previous != a && previous != b) {
+          ++count;
+          if (parent[a] == id) {
+            previous = std::exchange(id, a);
+            continue;
+          }
+        }
+        if (previous != b && parent[b] == id) {
+          previous = std::exchange(id, b);
+          continue;
+        }
+        if (id == root) return count;
+        previous = std::exchange(id, parent[id]);
+      }
+    };
+
+    const auto chunks = 1 + (graph.num_ands() - 1) / kGrain;
+    std::vector<std::uint32_t> bases(chunks + 1, 0);
+    executor.for_each(0, chunks, 1, [&](std::uint32_t chunk) {
+      const auto begin = first + chunk * kGrain;
+      const auto limit = std::min(begin + kGrain, end);
+      std::uint32_t sum = 0;
+      for (auto id = begin; id < limit; ++id) {
+        if (!inline_and(make_lit(id))) sum += leaf_count(id);
+        offsets[id + 1] = sum;
+      }
+      bases[chunk + 1] = sum;
+    });
+    std::partial_sum(bases.begin(), bases.end(), bases.begin());
+    leaves.resize(bases.back());
+    const auto storage = std::span(leaves);
+    executor.for_each(0, chunks, 1, [&](std::uint32_t chunk) {
+      const auto begin = first + chunk * kGrain;
+      const auto limit = std::min(begin + kGrain, end);
+      const auto base = bases[chunk];
+      auto start = base;
+      for (auto id = begin; id < limit; ++id) {
+        auto& next = offsets[id + 1];
+        next += base;
+        collect(graph, id, storage.subspan(start, next - start), inline_and);
+        start = next;
+      }
+    });
+  }
 };
 
 Result<Aig> rebuild(const Aig& graph, Trees& trees, std::uint32_t bound, bool prefer_sharing) {
