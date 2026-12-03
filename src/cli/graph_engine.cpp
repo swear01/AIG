@@ -39,11 +39,7 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
     auto next = resident_.rewrite(graph_ ? &*graph_ : nullptr, bound, options.rounds,
                                   options.zero_gain);
     if (!next) return std::unexpected(next.error());
-    if (graph_)
-      resident_stats_ = Stats{.pis = graph_->num_pis, .pos = graph_->num_pos()};
-    resident_stats_->ands = next->ands;
-    resident_stats_->depth = next->depth;
-    graph_.reset();
+    publish_resident(*next);
     return {};
   }
   // Each round starts from the previous result; the old snapshot stays on
@@ -63,6 +59,13 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
   host_depth_.reset();
   graph_ = std::move(*work);
   return {};
+}
+
+void GraphEngine::publish_resident(RewriteSummary summary) {
+  if (graph_) resident_stats_ = Stats{.pis = graph_->num_pis, .pos = graph_->num_pos()};
+  resident_stats_->ands = summary.ands;
+  resident_stats_->depth = summary.depth;
+  graph_.reset();
 }
 
 Result<> GraphEngine::rewrite_pair(const RewritePairOptions&) {

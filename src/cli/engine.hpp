@@ -91,6 +91,8 @@ class GraphEngine final : public Engine {
     // A null input continues the last committed snapshot.
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                          std::uint32_t rounds, bool zero_gain)> rewrite;
+    std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
+                                         unsigned max_leaves, bool zero_gain)> refactor{};
     std::function<Result<Aig>()> download;
     std::function<void()> reset;
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
@@ -116,6 +118,7 @@ class GraphEngine final : public Engine {
   Result<> finish() override;
 
  private:
+  void publish_resident(RewriteSummary summary);
   bool has_graph() const { return graph_ || resident_stats_; }
 
   RewriteFn rewrite_fn_;

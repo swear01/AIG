@@ -155,7 +155,9 @@ CUDA 後端在少於 8,192 個 AND 或遇到超過 17 葉的 AND 樹時，以 CP
 
 若變數的兩個 cofactor 互補，先把該變數提為 XOR，再對剩餘函數的兩個相位求 ISOP。每相位最多 256 個 cube。提取共同 literal 與相同的代數商，最後和 XOR 一起組成 AIG。超出搜尋預算的相位捨棄。 [ABC Kit](https://github.com/berkeley-abc/abc/tree/master/src/bool/kit)
 
-Gain 是 cut 內的 MFFC 大小減去替換需要的相異新 AND。MFFC 的 fanout 包含 PO 引用。替換只重用 MFFC 外且 ID 小於根的舊節點，讓整批替換維持拓撲方向。各根依 gain 與新層數選一個候選，再用共用規則選擇和提交。ABC 逐根立即更新圖，本指令讓每個 CPU 執行緒在同一份唯讀快照上獨立處理不同的根，因此同一輪可以並行。CUDA 建置目前由 CPU 執行 `refactor`，必要時回讀裝置快照，成功後發布主機結果。
+Gain 是 cut 內的 MFFC 大小減去替換需要的相異新 AND。MFFC 的 fanout 包含 PO 引用。替換只重用 MFFC 外且 ID 小於根的舊節點，讓整批替換維持拓撲方向。各根依 gain 與新層數選一個候選，再用共用規則選擇和提交。ABC 逐根立即更新圖，本指令讓每個 CPU 執行緒在同一份唯讀快照上獨立處理不同的根，因此同一輪可以並行。
+
+CUDA 以每個執行緒處理一個根，留在裝置上計算 cut、真值表、因式分解與 gain。勝出者沿用裝置選擇、提交與深度修復，供後續 GPU 指令直接讀取已發布的快照。裝置的替換描述每筆最多容納 16 個新 AND。少於 1,024 個 AND 時走 CPU 單核，只有當前圖僅在裝置上時才回讀，成功後以主機結果作為下一份快照。
 
 ## 第二階段：`rewrite_pair`
 

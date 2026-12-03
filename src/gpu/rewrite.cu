@@ -4,6 +4,7 @@
 
 #include "commit.cuh"
 #include "internal.cuh"
+#include "refactor/options.hpp"
 
 namespace aig::gpu {
 namespace {
@@ -88,9 +89,43 @@ Result<Snapshot> RewriteEngine::rewrite(const Aig* input, std::uint32_t max_dept
   return result;
 }
 
+Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_depth,
+                                          unsigned max_leaves, bool allow_zero_gain) {
+  if (max_leaves < kRefactorMinLeaves || max_leaves > kRefactorMaxLeaves)
+    return invalid("refactor cut size is outside the supported range");
+
+  const int current = input ? -1 : published_;
+  const Aig* host = input ? input : (host_ ? &*host_ : nullptr);
+  if (current < 0 && !host) return invalid("GPU refactor has no snapshot");
+  const auto ands = current < 0 ? host->num_ands() : snapshot(graphs_[current]).ands;
+  if (ands < min_gpu_ands_.value_or(kMinGpuAnds)) {
+    std::optional<Aig> downloaded;
+    if (!host) {
+      auto result = read_graph(graphs_[current]);
+      if (!result) return std::unexpected(result.error());
+      downloaded = std::move(*result);
+      host = &*downloaded;
+    }
+    if (auto valid = check_topological(*host); !valid) return std::unexpected(valid.error());
+    // Small snapshots use one CPU worker, as in rewrite.
+    if (!refactor_cpu_) refactor_cpu_.emplace(1);
+    auto next = refactor_cpu_->round(*host, max_depth, max_leaves, allow_zero_gain);
+    if (!next) return std::unexpected(next.error());
+    host_depth_ = depth(*next);
+    host_ = std::move(*next);
+    published_ = -1;
+    return Snapshot{host_->num_ands(), host_depth_};
+  }
+
+  auto result = rewrite_impl(input, max_depth, 1, allow_zero_gain, nullptr, max_leaves);
+  if (!result) cudaStreamSynchronize(nullptr);
+  return result;
+}
+
 Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max_depth,
                                             std::uint32_t rounds, bool allow_zero_gain,
-                                            std::vector<RoundStats>* profile) {
+                                            std::vector<RoundStats>* profile,
+                                            std::optional<unsigned> refactor_leaves) {
   if (profile) profile->clear();
   int current = input ? -1 : published_;
   const Aig* host = input ? input : (host_ ? &*host_ : nullptr);
@@ -120,9 +155,11 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   // Small narrow cones underfill the GPU while waiting for dependent cuts.
   const bool narrow = !min_gpu_ands_ && ands < 4096 && old_depth >= 128 &&
                       old_depth < 1024 && ands <= 16 * old_depth;
-  const bool independent_cuts = narrow && ands >= kMinGpuAnds && rounds == 1 && !allow_zero_gain;
-  const bool use_cpu = current < 0 && (ands < min_gpu_ands_.value_or(kMinGpuAnds) ||
-                                      (narrow && !independent_cuts));
+  const bool independent_cuts = !refactor_leaves && narrow && ands >= kMinGpuAnds &&
+                                rounds == 1 && !allow_zero_gain;
+  const bool use_cpu = !refactor_leaves && current < 0 &&
+                       (ands < min_gpu_ands_.value_or(kMinGpuAnds) ||
+                        (narrow && !independent_cuts));
 
   for (std::uint32_t round = 0; rounds == 0 || round < rounds; ++round) {
     const auto start = Clock::now();
@@ -168,39 +205,44 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     }
     const bool very_narrow = detail::narrow_deep(graph.view(), previous.depth,
                                                  detail::kVeryNarrowWidth);
-    constexpr std::uint32_t kMaxSeededAnds = 65536;
-    const bool small_seeded = previous.ands >= 4096 && previous.ands < 8192 &&
-        previous.depth >= 128 && previous.depth < 1024 && previous.ands < 32 * previous.depth;
-    const bool medium_seeded = previous.ands >= 8192 && previous.ands < kMaxSeededAnds &&
-        previous.depth >= 128 && previous.depth < 1024 && previous.ands < 80 * previous.depth;
-    const bool deep_seeded = previous.ands < kMaxSeededAnds && !very_narrow &&
-        detail::narrow_deep(graph.view(), previous.depth);
-    auto seeds = independent_cuts ? CutSeedPeriod::one : CutSeedPeriod::none;
-    if (allow_zero_gain && (deep_seeded || (rounds == 0 && small_seeded))) {
-      seeds = CutSeedPeriod::four;
-    } else if (allow_zero_gain && rounds == 0 && medium_seeded) {
-      seeds = previous.depth >= 320 ? CutSeedPeriod::four : CutSeedPeriod::sixteen;
-    } else if (!allow_zero_gain && rounds == 1 && small_seeded) {
-      seeds = CutSeedPeriod::five;
-    }
-    // Very shallow graphs can use wide layers without paying many launches.
-    const bool layered = seeds == CutSeedPeriod::none && previous.depth < 1024 &&
-        (previous.ands >= 8192 || (previous.depth <= 32 && previous.ands >= kMinGpuAnds));
-    if (layered) {
-      if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
-      if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
+    if (refactor_leaves) {
+      if (auto status = evaluator_.run_refactor_device(graph, analysis_, max_depth,
+              *refactor_leaves, allow_zero_gain); !status) return backend_error(status);
     } else {
-      if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeds); !status)
-        return backend_error(status);
+      constexpr std::uint32_t kMaxSeededAnds = 65536;
+      const bool small_seeded = previous.ands >= 4096 && previous.ands < 8192 &&
+          previous.depth >= 128 && previous.depth < 1024 && previous.ands < 32 * previous.depth;
+      const bool medium_seeded = previous.ands >= 8192 && previous.ands < kMaxSeededAnds &&
+          previous.depth >= 128 && previous.depth < 1024 && previous.ands < 80 * previous.depth;
+      const bool deep_seeded = previous.ands < kMaxSeededAnds && !very_narrow &&
+          detail::narrow_deep(graph.view(), previous.depth);
+      auto seeds = independent_cuts ? CutSeedPeriod::one : CutSeedPeriod::none;
+      if (allow_zero_gain && (deep_seeded || (rounds == 0 && small_seeded))) {
+        seeds = CutSeedPeriod::four;
+      } else if (allow_zero_gain && rounds == 0 && medium_seeded) {
+        seeds = previous.depth >= 320 ? CutSeedPeriod::four : CutSeedPeriod::sixteen;
+      } else if (!allow_zero_gain && rounds == 1 && small_seeded) {
+        seeds = CutSeedPeriod::five;
+      }
+      // Very shallow graphs can use wide layers without paying many launches.
+      const bool layered = seeds == CutSeedPeriod::none && previous.depth < 1024 &&
+          (previous.ands >= 8192 || (previous.depth <= 32 && previous.ands >= kMinGpuAnds));
+      if (layered) {
+        if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
+        if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
+      } else {
+        if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeds); !status)
+          return backend_error(status);
+      }
+      if (profile) {
+        if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU cuts"); !status)
+          return backend_error(status);
+        stats.cuts_ns = ns_since(phase);
+        phase = Clock::now();
+      }
+      if (auto status = evaluator_.run_device(graph, analysis_, cuts_, max_depth, allow_zero_gain);
+          !status) return backend_error(status);
     }
-    if (profile) {
-      if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU cuts"); !status)
-        return backend_error(status);
-      stats.cuts_ns = ns_since(phase);
-      phase = Clock::now();
-    }
-    if (auto status = evaluator_.run_device(graph, analysis_, cuts_, max_depth, allow_zero_gain);
-        !status) return backend_error(status);
     if (profile) {
       if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU evaluation and selection");
           !status) return backend_error(status);
