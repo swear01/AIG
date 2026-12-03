@@ -7,11 +7,13 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 
 #include "aig/aig.hpp"
+#include "analysis/cpu_executor.hpp"
 
 namespace aig::cli {
 
@@ -22,6 +24,11 @@ struct RewriteOptions {
   std::optional<std::uint32_t> max_depth;  // unset: max(depth at last read, current depth)
   std::uint32_t rounds = 1;  // rounds in one command; 0 = until a round removes no AND
   bool zero_gain = false;    // -z: also accept replacements that remove no AND (gain 0)
+};
+
+struct BalanceOptions {
+  std::optional<std::uint32_t> max_depth;
+  bool prefer_sharing = false;
 };
 
 struct RewritePairOptions {
@@ -42,6 +49,7 @@ class Engine {
 
   virtual Result<> read(const std::filesystem::path& input) = 0;
   virtual Result<> rewrite(const RewriteOptions& options) = 0;
+  virtual Result<> balance(const BalanceOptions& options) = 0;
   virtual Result<> rewrite_pair(const RewritePairOptions& options) = 0;
   virtual Result<> run() = 0;
   virtual Result<Stats> stats() = 0;
@@ -73,12 +81,15 @@ class GraphEngine final : public Engine {
     std::function<void()> reset;
   };
 
+  void set_threads(std::uint32_t threads) { threads_ = threads; }
+
   GraphEngine() = default;
   explicit GraphEngine(RewriteFn rewrite_fn) : rewrite_fn_(std::move(rewrite_fn)) {}
   explicit GraphEngine(ResidentBackend resident) : resident_(std::move(resident)) {}
 
   Result<> read(const std::filesystem::path& input) override;
   Result<> rewrite(const RewriteOptions& options) override;
+  Result<> balance(const BalanceOptions& options) override;
   Result<> rewrite_pair(const RewritePairOptions& options) override;
   Result<> run() override;
   Result<Stats> stats() override;
@@ -93,6 +104,9 @@ class GraphEngine final : public Engine {
   // Exactly one is set when a host or resident snapshot is authoritative.
   std::optional<Aig> graph_;
   std::optional<Stats> resident_stats_;
+  std::uint32_t threads_ = 0;
+  std::unique_ptr<CpuExecutor> balance_executor_;
+  std::optional<std::uint32_t> host_depth_;
   std::uint32_t read_depth_ = 0;  // depth right after the last read
 };
 

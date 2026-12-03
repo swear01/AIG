@@ -14,6 +14,7 @@ Result<> GraphEngine::read(const std::filesystem::path& input) {
   auto g = read_aiger_file(input);
   if (!g) return std::unexpected(g.error().message);
   read_depth_ = depth(*g);
+  host_depth_ = read_depth_;
   if (resident_stats_ && resident_.reset) resident_.reset();
   resident_stats_.reset();
   graph_ = std::move(*g);
@@ -25,7 +26,7 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
   if (!rewrite_fn_ && !resident_.rewrite)
     return std::unexpected(std::string("rewrite is not available"));
   const auto current = resident_stats_ ? static_cast<std::uint32_t>(resident_stats_->depth)
-                      : resident_.rewrite ? read_depth_ : depth(*graph_);
+                                       : host_depth_ ? *host_depth_ : depth(*graph_);
   std::uint32_t bound = std::max(read_depth_, current);
   if (options.max_depth) {
     if (*options.max_depth < current) {
@@ -59,6 +60,7 @@ Result<> GraphEngine::rewrite(const RewriteOptions& options) {
     work = std::move(*next);
     if (!progress) break;
   }
+  host_depth_.reset();
   graph_ = std::move(*work);
   return {};
 }
@@ -77,7 +79,7 @@ Result<Stats> GraphEngine::stats() {
   if (resident_stats_) return *resident_stats_;
   if (!graph_) return no_graph();
   return Stats{.ands = graph_->num_ands(),
-               .depth = depth(*graph_),
+               .depth = host_depth_ ? *host_depth_ : depth(*graph_),
                .pis = graph_->num_pis,
                .pos = graph_->num_pos()};
 }

@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
     });
   }
 #endif
+  engine.set_threads(threads);
   if (file_option->count() > 0) {
     std::ifstream file(script);
     if (!file) {

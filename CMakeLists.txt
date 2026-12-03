@@ -21,6 +21,7 @@ foreach(_aig_dir IN ITEMS
     src/analysis
     src/eval
     src/rewrite
+    src/balance
     src/cli)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_aig_dir}/CMakeLists.txt)
     add_subdirectory(${_aig_dir})

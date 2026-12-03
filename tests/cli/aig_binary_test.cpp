@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <print>
 #include <string>
 #include <vector>
@@ -42,6 +43,46 @@ std::filesystem::path write_script(const char* name, const std::string& text) {
     ++failures;
   }
   return path;
+}
+
+void cpu_balance_commands() {
+  // The eight-input chain shares its first AND with an inverted PO and with
+  // (shared & !d) & d. The chain itself is also exposed in both phases.
+  write_script("aig_binary_test_balance.aag",
+               "aag 17 8 0 5 9\n2\n4\n6\n8\n10\n12\n14\n16\n"
+               "30\n19\n34\n31\n1\n"
+               "18 2 4\n20 18 6\n22 20 8\n24 22 10\n26 24 12\n28 26 14\n30 28 16\n"
+               "32 18 9\n34 32 8\n");
+  auto r = aig_run({"-t", "1"},
+                   "read aig_binary_test_balance.aag\n"
+                   "balance --max-depth 6\nstats\n"
+                   "b --max-depth 7\nstats\n"
+                   "write aig_binary_test_balanced.aig\n"
+                   "read aig_binary_test_balanced.aig\n"
+                   "write aig_binary_test_balanced_reimport.aig\n"
+                   "balance -l\n");
+  expect_eq(r.exit_code.value_or(-1), 1, "balance reports rejected depth bound");
+  expect_eq(r.out.starts_with("ok\nerror: ") &&
+                r.out.ends_with("\nands=9 depth=7 pis=8 pos=5\nok\n"
+                                "ok\nands=7 depth=3 pis=8 pos=5\nok\n"
+                                "ok\nok\nok\nok\n"),
+            true, "balance preserves input on error and reduces chain depth");
+
+  std::ifstream output("aig_binary_test_balanced.aig", std::ios::binary);
+  std::string header;
+  std::getline(output, header);
+  std::uint32_t chain = 0, shared = 0, contradiction = 1, inverse = 0, one = 0;
+  output >> chain >> shared >> contradiction >> inverse >> one;
+  expect_eq(static_cast<bool>(output) && (chain ^ 1u) == inverse && (shared & 1u) == 1u &&
+                contradiction == 0 && one == 1,
+            true, "balance preserves ordered output phases and folds contradiction");
+
+  output.seekg(0);
+  std::ifstream reimport("aig_binary_test_balanced_reimport.aig", std::ios::binary);
+  expect_eq(static_cast<bool>(output) && static_cast<bool>(reimport) &&
+                std::equal(std::istreambuf_iterator<char>(output), {},
+                           std::istreambuf_iterator<char>(reimport), {}),
+            true, "balanced AIG is canonical after reimport");
 }
 
 #ifdef AIG_BINARY_TEST_CUDA
@@ -149,6 +190,8 @@ int main() {
     auto u = aig_run({"--bogus"}, "");
     expect_eq(u.exit_code.value_or(0) != 0, true, "unknown option exit");
   }
+
+  cpu_balance_commands();
 
 #ifdef AIG_BINARY_TEST_CUDA
   gpu_snapshot_commands();
