@@ -98,8 +98,9 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
                                                        stream), "scan resub fanouts");
   };
   if (auto status = scan(nullptr); !status) return status;
-  if (auto status = resub_scan_.reserve((scan_bytes + sizeof(NodeId) - 1) / sizeof(NodeId)); !status)
-    return status;
+  constexpr auto word_bytes = sizeof(std::uint32_t);
+  const auto scan_words = (scan_bytes + word_bytes - 1) / word_bytes;
+  if (auto status = resub_scan_.reserve(scan_words); !status) return status;
   if (auto status = scan(resub_scan_.data()); !status) return status;
   if (auto status = clear_cursor(); !status) return status;
   fanout_index<true><<<blocks(ands), kBlockSize, 0, stream>>>(g, cursor, begin, fanouts);
