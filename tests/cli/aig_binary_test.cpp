@@ -178,6 +178,18 @@ int main() {
     expect_eq(r.out.ends_with("ok\n"), true, "rewrite runs");
     expect_eq(std::filesystem::exists("aig_binary_test_out.aig"), true, "write created file");
   }
+  {
+    const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
+    auto r = aig_run({"-t", "1"}, "read " + fixture + "\nresub -K 12 -N 0 -l -z\nstats\n");
+    expect_eq(r.exit_code.value_or(-1), 0, "resub command runs");
+    expect_eq(r.out, std::string("ok\nok\nands=1 depth=1 pis=2 pos=1\nok\n"), "resub markers");
+    auto bad = aig_run({}, "read " + fixture +
+                           "\nresub -K 13\nresub -N 3\nresub --max-depth 0\nstats\n");
+    expect_eq(bad.exit_code.value_or(0), 1, "resub rejects invalid arguments and depth limit");
+    expect_eq(std::count(bad.out.begin(), bad.out.end(), '\n'), 6, "resub sends one marker");
+    expect_eq(bad.out.ends_with("ands=1 depth=1 pis=2 pos=1\nok\n"), true,
+              "rejected resub preserves the snapshot");
+  }
   // The global thread limit accepts positive integers.
   {
     const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";

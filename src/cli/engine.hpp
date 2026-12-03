@@ -44,6 +44,14 @@ struct RewritePairOptions {
   std::optional<std::uint64_t> max_candidates;
 };
 
+struct ResubOptions {
+  std::optional<std::uint32_t> max_depth;
+  std::uint32_t max_leaves = 8;
+  std::uint32_t max_new_nodes = 1;
+  bool zero_gain = false;
+  bool preserve_levels = false;
+};
+
 struct Stats {
   std::uint64_t ands = 0;
   std::uint64_t depth = 0;
@@ -62,6 +70,9 @@ class Engine {
     return std::unexpected(std::string("refactor is not available"));
   }
   virtual Result<> rewrite_pair(const RewritePairOptions& options) = 0;
+  virtual Result<> resub(const ResubOptions&) {
+    return std::unexpected("resub is not available");
+  }
   virtual Result<> run() = 0;
   virtual Result<Stats> stats() = 0;
   virtual Result<> write(const std::filesystem::path& output) = 0;
@@ -78,6 +89,8 @@ class GraphEngine final : public Engine {
   // One rewrite round over a snapshot with the resolved depth bound D. The
   // result must be a topological Aig; the engine checks it before adopting it.
   using RewriteFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth, bool zero_gain)>;
+  using ResubFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth,
+                                           const ResubOptions& options)>;
 
   using RefactorFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth,
                                               unsigned max_leaves, bool zero_gain)>;
@@ -100,6 +113,7 @@ class GraphEngine final : public Engine {
   };
 
   void set_threads(std::uint32_t threads) { threads_ = threads; }
+  void set_resub(ResubFn resub) { resub_fn_ = std::move(resub); }
 
   GraphEngine() = default;
   explicit GraphEngine(RewriteFn rewrite_fn, RefactorFn refactor_fn = {})
@@ -112,6 +126,7 @@ class GraphEngine final : public Engine {
   Result<> balance(const BalanceOptions& options) override;
   Result<> refactor(const RefactorOptions& options) override;
   Result<> rewrite_pair(const RewritePairOptions& options) override;
+  Result<> resub(const ResubOptions& options) override;
   Result<> run() override;
   Result<Stats> stats() override;
   Result<> write(const std::filesystem::path& output) override;
@@ -120,9 +135,11 @@ class GraphEngine final : public Engine {
  private:
   void publish_resident(RewriteSummary summary);
   bool has_graph() const { return graph_ || resident_stats_; }
+  Result<std::uint32_t> depth_bound(std::optional<std::uint32_t> requested) const;
 
   RewriteFn rewrite_fn_;
   RefactorFn refactor_fn_;
+  ResubFn resub_fn_;
   ResidentBackend resident_;
   // Exactly one is set when a host or resident snapshot is authoritative.
   std::optional<Aig> graph_;
