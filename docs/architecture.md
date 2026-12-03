@@ -18,7 +18,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | --- | --- | --- |
 | `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫或檔案無法解析時回報錯誤，原圖與佇列保留。 |
 | `rewrite` | `[--max-depth N] [--rounds N] [-z]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 ABC 的 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
-| `balance`（規劃） | `[-l] [--max-depth N]` | 以 ABC `balance` 為對照，重平衡 AND 樹。 |
+| `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor`（規劃） | `[-N N] [-l] [-z] [--max-depth N]` | 以 ABC `refactor` 為對照，將局部 cone 重新因式分解。 |
 | `resub`（規劃） | `[-K K] [-N N] [-l] [-z] [--max-depth N]` | 以 ABC `resub` 為對照，用現有訊號合成替換。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
@@ -26,7 +26,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
 | `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
 
-三列規劃指令的短旗標以 ABC 為參考。ABC 的 `balance -l` 關閉預設的層數最小化。ABC `refactor` 和 `resub` 預設使用 required level 過濾候選，加入 `-l` 會停用這項檢查。兩者的 `-z` 允許零增益。`refactor -N` 設定折疊 cone 的 support 上限。`resub -K` 設定單個 cut 的最大葉子數，`resub -N` 設定最多新增的節點數。各指令的小節會定義本專案的預設值、範圍和旗標語意。所有支援的模式都受 `--max-depth` 約束。 [ABC balance 與 refactor 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcRewrite.c) · [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L637) · [ABC resub 的 cut 與模擬](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abci/abcResub.c#L160-L163)
+這些指令的短旗標以 ABC 為參考。ABC 的 `balance -l` 關閉預設的層數最小化。ABC `refactor` 和 `resub` 預設使用 required level 過濾候選，加入 `-l` 會停用這項檢查。兩者的 `-z` 允許零增益。`refactor -N` 設定折疊 cone 的 support 上限。`resub -K` 設定單個 cut 的最大葉子數，`resub -N` 設定最多新增的節點數。各指令的小節會定義本專案的預設值、範圍和旗標語意。所有支援的模式都受 `--max-depth` 約束。 [ABC balance 與 refactor 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcRewrite.c) · [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L637) · [ABC resub 的 cut 與模擬](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abci/abcResub.c#L160-L163)
 
 每條改寫指令預設執行一輪：在一份快照上評估、選擇、提交一次。`rewrite --rounds N` 在同一條指令內最多連做 N 輪（每輪以上一輪的結果為快照，深度上限不變），某一輪沒有減少 AND 就提前停止；`--rounds 0` 表示做到沒有減少為止（每輪 AND 數嚴格遞減，必然終止）。實測（EPFL）：單輪一次整批選擇會丟掉衝突者，重複到收斂能大幅減少 AND 數（priority 891→400，ABC `strash; rewrite` 單遍為 845），每輪耗時與單輪相同，收斂通常在 3 到 12 輪。
 
@@ -136,6 +136,14 @@ CPU 候選評估依根 ID 分塊，共用唯讀快照的結構雜湊。每個工
 深度上限沿用 [#41](https://github.com/swear01/AIG/pull/41) 與「首版指令」的定義。每條指令在開始時解析全圖上限 D，省略時取最近一次 `read` 和當下規範化圖深度的較大值。明確指定的 D 小於當下深度時回報錯誤，只對該指令有效。候選先依快照的 `required_level = D + 1 − 反向層數` 檢查新根，提交再重算實際 PO 深度。合併後超限時沿用「正確性與安全」的批次修復，優先保留符合上限的替換。發布失敗時保留最後一次成功提交的快照。
 
 `--backend gpu` 在 CUDA 建置中也涵蓋這三個指令。相鄰 GPU pass 共用已提交的裝置快照，`stats` 讀提交摘要，`write` 取最新快照匯出。GPU 模式可依各指令的工作量、層寬、深度和傳輸成本分派 CPU 後備，門檻用量測決定。GPU → CPU 時只在主機缺少當前版本時回讀。CPU 提交後使舊裝置版本失效，下一個 GPU pass 需要時再上傳。記錄各 pass 的實際後端與搬運成本，以便和全程 GPU 常駐的結果比較。
+
+### `balance`
+
+`balance`（縮寫 `b`）立即重建 AND 樹，保留 PI／PO 的順序與相位。`--max-depth` 沿用首版的全圖上限和錯誤處理。預設優先縮短層數，並在第二淺的同層葉子中尋找可重用的 AND。`-l` 如 ABC，放寬可重用配對的搜尋層數。這些配對讓某個 PO 超過上限時，整輪改用預設策略。
+
+收集 AND 樹時沿未反相的唯一引用展開，遇到共享節點、反相邊、PI 或常數即停。PO 也算引用，且保留它所指的根。各樹用預先定長的葉子區段獨立展開，因此可分給多個 CPU 執行緒。重建從 PO 沿依賴逐樹處理，按已重建葉子的到達層數從淺到深配對，共用一份結構雜湊。重複葉子合併，互補葉子令整樹為零。超過 64 葉的樹改用最小堆，藉由限制配對探查避免平方級處理時間。AND 樹的內部節點各自獨立，邊界只引用已建好的結果，因此 CPU 可依序直接重建。提交後只保留 PO 可達節點，維持規範順序。首版保留共享邊界。ABC 的 `-d`／`-s` 提供跨共享邊界重建的模式。 [Berkeley ABC `abcBalance.c`](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcBalance.c)
+
+目前 CUDA 程序對此指令執行 CPU 路徑，必要時回讀當前裝置快照，通過深度驗證後發布主機快照。後續裝置路徑將平行收集獨立 AND 樹，以快照上的到達層數配對，並沿用裝置的結構雜湊與深度驗證發布新快照。
 
 ## 第二階段：`rewrite_pair`
 
