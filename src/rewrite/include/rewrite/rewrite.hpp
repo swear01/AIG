@@ -46,9 +46,11 @@ class RewriteEngine {
   std::vector<std::uint32_t> chosen_;
   Selector selector_;
   Canonicalizer canon_;
-  // Candidate-free results for the last small graph, keyed by gain mode and bound.
-  Aig unchanged_;
-  std::array<std::optional<std::uint32_t>, 2> unchanged_bounds_;
+  struct NoCandidates {
+    Aig graph;
+    // Bounds for which evaluation found no candidates, indexed by gain mode.
+    std::array<std::optional<std::uint32_t>, 2> bounds;
+  } no_candidates_;
 };
 
 }  // namespace aig

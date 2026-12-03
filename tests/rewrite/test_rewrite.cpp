@@ -18,6 +18,14 @@ void factor_shared_disjunction(RewriteEngine& engine) {
   CHECK_OK(original);
   if (!original) return;
   const auto bound = depth(*original);
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    auto positive = engine.round(*original, bound);
+    CHECK(positive && positive->num_ands() == original->num_ands());
+  }
+  CHECK_ERR(engine.round(*original, bound - 1), ErrorCode::kInvalidGraph);
+  auto zero_gain = engine.round(*original, bound, nullptr, true);
+  CHECK(zero_gain && zero_gain->num_ands() == 9);
+
   RewriteStats stats;
   auto rewritten = engine.round(*original, bound, &stats, true);
   CHECK_OK(rewritten);
