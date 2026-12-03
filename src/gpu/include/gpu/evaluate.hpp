@@ -20,7 +20,7 @@ struct SelectedView {
   const std::uint32_t* winner_by_root = nullptr;  // record index + 1, or zero
 };
 
-// Owns the uploaded NPN library and reusable scratch. Calls use a single
+// Owns the uploaded NPN library and scratch shared by rewrite and refactor. Calls use a single
 // device, with the same stream as the analysis and cut enumeration.
 class CandidateEvaluator {
  public:
@@ -40,6 +40,9 @@ class CandidateEvaluator {
   Status run_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
                     const DeviceCutSet& cuts, std::uint32_t max_depth,
                     bool allow_zero_gain = false, cudaStream_t stream = nullptr);
+  Status run_refactor_device(const DeviceAig& graph, const DeviceAnalysis& timing,
+                             std::uint32_t max_depth, unsigned max_leaves, bool zero_gain,
+                             cudaStream_t stream = nullptr);
   SelectedView selected_view() const { return selected_view_; }
 
   std::size_t bytes() const {

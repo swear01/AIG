@@ -1,0 +1,88 @@
+#include "gpu/rewrite.hpp"
+#include "refactor/options.hpp"
+#include "test_util.hpp"
+
+namespace {
+
+using namespace aig;
+
+void refactor_snapshot(gpu::RewriteEngine& engine) {
+  Aig g = Aig::with_inputs(6);
+  const auto a = g.pi_lit(0), b = lit_not(g.pi_lit(1)), c = g.pi_lit(2);
+  const auto d = g.pi_lit(3), e = g.pi_lit(4), f = lit_not(g.pi_lit(5));
+  const auto ac = g.add_and(a, c), bd = g.add_and(b, d);
+  const auto ae = g.add_and(a, e), bf = g.add_and(b, f);
+  const auto left = g.add_and(ac, bd), right = g.add_and(ae, bf);
+  const auto output = g.add_and(lit_not(left), lit_not(right));
+  g.pos = {lit_not(output), output, lit_not(output), kLitFalse};
+  auto original = canonicalize(g);
+  CHECK_OK(original);
+  if (!original) return;
+  const auto bound = depth(*original);
+  auto rewritten = engine.rewrite(&*original, bound, 1, false);
+  CHECK_OK(rewritten);
+  if (!rewritten) return;
+  auto summary = engine.refactor(nullptr, bound, kRefactorDefaultLeaves, false);
+  CHECK_OK(summary);
+  if (!summary) return;
+  CHECK(summary->ands < rewritten->ands);
+  CHECK(summary->depth <= bound);
+  auto current = engine.download();
+  CHECK_OK(current);
+  if (!current) return;
+  CHECK(summary->ands == current->num_ands());
+  CHECK(summary->depth == depth(*current));
+  CHECK_OK(check_canonical(*current));
+  CHECK(test::truth_tables(*current) == test::truth_tables(*original));
+  auto canonical = canonicalize(*current);
+  CHECK(canonical && *canonical == *current);
+
+  CHECK_ERR(engine.refactor(nullptr, bound, kRefactorMaxLeaves + 1, false),
+            ErrorCode::kInvalidGraph);
+  CHECK_ERR(engine.refactor(nullptr, 0, kRefactorDefaultLeaves, false), ErrorCode::kInvalidGraph);
+  auto preserved = engine.download();
+  CHECK(preserved && *preserved == *current);
+
+  CHECK_OK(engine.rewrite(nullptr, bound, 1, true));
+  auto next = engine.download();
+  CHECK(next && depth(*next) <= bound &&
+        test::truth_tables(*next) == test::truth_tables(*original));
+}
+
+void wide_cut(gpu::RewriteEngine& engine) {
+  // Each product uses seven inputs and they share two. Their 12-leaf
+  // union uses all truth-table words supported by the refactor kernel.
+  Aig g = Aig::with_inputs(kRefactorMaxLeaves);
+  const auto a = g.pi_lit(0), b = g.pi_lit(1);
+  const auto branch = [&](unsigned first) {
+    const auto x = g.add_and(a, g.pi_lit(first));
+    const auto y = g.add_and(b, g.pi_lit(first + 1));
+    const auto z = g.add_and(g.pi_lit(first + 2), g.pi_lit(first + 3));
+    const auto xy = g.add_and(x, y), tail = g.add_and(z, g.pi_lit(first + 4));
+    return g.add_and(xy, tail);
+  };
+  const auto left = branch(2), right = branch(7);
+  g.add_po(lit_not(g.add_and(lit_not(left), lit_not(right))));
+  auto original = canonicalize(g);
+  CHECK_OK(original);
+  if (!original) return;
+  const auto bound = depth(*original) + 1;
+  auto summary = engine.refactor(&*original, bound, kRefactorMaxLeaves, false);
+  CHECK_OK(summary);
+  if (!summary) return;
+  CHECK(summary->ands < original->num_ands());
+  CHECK(summary->depth <= bound);
+  auto current = engine.download();
+  CHECK(current && test::truth_tables(*current) == test::truth_tables(*original));
+}
+
+}  // namespace
+
+int main() {
+  aig::gpu::RewriteEngine device(1, 0);
+  refactor_snapshot(device);
+  wide_cut(device);
+  aig::gpu::RewriteEngine small;
+  refactor_snapshot(small);
+  return aig::test::finish("test_gpu_refactor");
+}

@@ -5,6 +5,8 @@
 #include <memory>
 
 #include "eval/factor.hpp"
+#include "choose.cuh"
+#include "hash.cuh"
 #include "internal.cuh"
 #include "selection.cuh"
 
@@ -18,49 +20,6 @@ constexpr NodeId kNone = 0xffffffffu;
 // GPU evaluation caps old IDs at 30 bits. The free slot bit tags
 // a match carrying two old literals instead of a cut and subgraph index.
 constexpr std::uint32_t kFactoredSlotBit = 1u << 31;
-using HashKey = unsigned long long;
-constexpr HashKey kEmpty = ~HashKey{0};
-
-struct HashView {
-  HashKey* keys;
-  NodeId* ids;
-  std::size_t mask;
-
-  __device__ static HashKey key(Lit a, Lit b) {
-    return (static_cast<HashKey>(a) << 32) | b;
-  }
-
-  __device__ std::size_t slot(HashKey k) const {
-    k ^= k >> 33;
-    k *= 0xff51afd7ed558ccdULL;
-    k ^= k >> 33;
-    return k & mask;
-  }
-
-  __device__ NodeId find(Lit a, Lit b) const {
-    const auto k = key(a, b);
-    for (auto s = slot(k); keys[s] != kEmpty; s = (s + 1) & mask) {
-      if (keys[s] == k) return ids[s];
-    }
-    return kNone;
-  }
-};
-
-__global__ void build_hash(AigView g, HashView hash) {
-  const auto i = detail::thread_index();
-  if (i >= g.node_count - g.first_and) return;
-  const NodeId id = g.first_and + i;
-  const Lit a = g.fanin0[id], b = g.fanin1[id];
-  const auto key = HashView::key(min(a, b), max(a, b));
-  for (auto s = hash.slot(key);; s = (s + 1) & hash.mask) {
-    const auto prior = atomicCAS(&hash.keys[s], kEmpty, key);
-    if (prior == kEmpty || prior == key) {
-      atomicMin(&hash.ids[s], id);
-      return;
-    }
-  }
-}
-
 constexpr std::size_t kPermOffset = rwr::kNumTruths;
 constexpr std::size_t kClassOffset = kPermOffset + rwr::kNumPerms;
 constexpr std::size_t kGraphOffset = kClassOffset + rwr::kNumClasses + 1;
@@ -171,12 +130,9 @@ __device__ std::uint32_t compute_mffc(AigView g, AnalysisView a, NodeId root,
   return count;
 }
 
-struct PackedCandidate {
-  ReplacementRecord replacement;
-  std::uint32_t own_count, prot_count;
-  NodeId own[kMffcCap];
-  NodeId prot[kMaxCutLeaves + kMaxLocal];
-};
+using detail::HashView;
+
+using PackedCandidate = detail::SelectionCandidate<kMffcCap, kMaxCutLeaves + kMaxLocal>;
 static_assert(sizeof(PackedCandidate) % sizeof(std::uint32_t) == 0);
 
 struct Trial {
@@ -349,74 +305,6 @@ __global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView ha
                         kMaxLocal, &out).output;
 }
 
-using Rank = unsigned long long;
-constexpr unsigned kOwn = 1, kOwnNonRoot = 2, kProt = 4;
-
-struct Claims {
-  Rank* own;
-  Rank* own_nonroot;
-  Rank* prot;
-  unsigned* taken;
-  unsigned* closed;
-};
-
-__device__ Rank priority(Match m) {
-  return (Rank{static_cast<std::uint32_t>(kMffcCap - m.gain)} << 32) | m.root;
-}
-
-__global__ void claim(const PackedCandidate* candidates, const std::uint32_t* count, Claims claims) {
-  const auto i = detail::thread_index();
-  if (i >= *count || claims.closed[i]) return;
-  const auto& c = candidates[i];
-  const auto root = c.replacement.match.root;
-  for (unsigned k = 0; k < c.own_count; ++k) {
-    const auto v = c.own[k];
-    if (claims.taken[v] & (v == root ? kOwn : kOwn | kProt)) {
-      claims.closed[i] = 1;
-      return;
-    }
-  }
-  for (unsigned k = 0; k < c.prot_count; ++k) {
-    if (claims.taken[c.prot[k]] & kOwnNonRoot) {
-      claims.closed[i] = 1;
-      return;
-    }
-  }
-  const auto rank = priority(c.replacement.match);
-  for (unsigned k = 0; k < c.own_count; ++k) {
-    const auto v = c.own[k];
-    atomicMin(claims.own + v, rank);
-    if (v != root) atomicMin(claims.own_nonroot + v, rank);
-  }
-  for (unsigned k = 0; k < c.prot_count; ++k) atomicMin(claims.prot + c.prot[k], rank);
-}
-
-__global__ void select_winners(const PackedCandidate* candidates, const std::uint32_t* count,
-                               Claims claims, std::uint32_t* selected, ReplacementRecord* out,
-                               std::uint32_t* winner_by_root) {
-  const auto i = detail::thread_index();
-  if (i >= *count || claims.closed[i]) return;
-  const auto& c = candidates[i];
-  const auto root = c.replacement.match.root;
-  const auto rank = priority(c.replacement.match);
-  for (unsigned k = 0; k < c.own_count; ++k) {
-    const auto v = c.own[k];
-    if (claims.own[v] < rank || (v != root && claims.prot[v] < rank)) return;
-  }
-  for (unsigned k = 0; k < c.prot_count; ++k) {
-    if (claims.own_nonroot[c.prot[k]] < rank) return;
-  }
-  claims.closed[i] = 1;
-  for (unsigned k = 0; k < c.own_count; ++k) {
-    const auto v = c.own[k];
-    atomicOr(claims.taken + v, v == root ? kOwn : kOwn | kOwnNonRoot);
-  }
-  for (unsigned k = 0; k < c.prot_count; ++k) atomicOr(claims.taken + c.prot[k], kProt);
-  const auto index = atomicAdd(selected, 1u);
-  out[index] = c.replacement;
-  if (winner_by_root) winner_by_root[root] = index + 1;
-}
-
 RepRef ref(Lit lit, std::uint32_t node_count) {
   const auto id = lit_id(lit);
   return id < node_count ? RepRef::old_lit(lit) : RepRef::local(id - node_count, lit_is_complement(lit));
@@ -522,18 +410,10 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     if (auto status = upload_library(library_, library_graphs_, stream); !status) return status;
   }
   const LibraryView lib{library_.data(), library_.data() + kGraphOffset + library_graphs_};
-  std::size_t cap = 16;
-  while (cap < 2 * std::size_t{n}) cap *= 2;
-  const auto hash_words = 3 * cap;
-  if (auto status = hash_.reserve(hash_words); !status) return status;
-  const HashView hash{reinterpret_cast<HashKey*>(hash_.data()), hash_.data() + 2 * cap, cap - 1};
-  if (auto status = detail::check(cudaMemsetAsync(hash_.data(), 0xff,
-          hash_words * sizeof(*hash_.data()), stream), "initialize GPU structural hash");
-      !status) return status;
+  HashView hash;
+  if (auto status = detail::prepare_hash(g, hash_, hash, stream); !status) return status;
   using detail::blocks;
   using detail::kBlockSize;
-  build_hash<<<blocks(n), kBlockSize, 0, stream>>>(g, hash);
-  if (auto status = detail::check(cudaGetLastError(), "build_hash"); !status) return status;
   const bool narrow = detail::narrow_deep(g, graph.depth());
   const bool preserve_zero_gain_levels = narrow &&
       (n >= 65'536 || detail::narrow_deep(g, graph.depth(), detail::kVeryNarrowWidth));
@@ -568,40 +448,10 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   if (resident || selection) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
-    const std::size_t nodes = g.node_count;
-    const auto rank_bytes = 3 * nodes * sizeof(Rank);
-    const auto rank_words = rank_bytes / sizeof(std::uint32_t);
-    if (auto status = claims_.reserve(rank_words + nodes + size); !status) return status;
-    auto* ranks = reinterpret_cast<Rank*>(claims_.data());
-    auto* taken = claims_.data() + rank_words;
-    const Claims claims{ranks, ranks + nodes, ranks + 2 * nodes, taken, taken + nodes};
-
-    const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
-    const auto root_words = resident ? nodes : 0;
-    if (auto status = selected_.reserve(root_words + std::size_t{size} * record_words); !status)
-      return status;
-    auto* winner_by_root = resident ? selected_.data() : nullptr;
-    auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + root_words);
-    if (resident) {
-      if (auto status = detail::check(cudaMemsetAsync(winner_by_root, 0,
-              nodes * sizeof(*winner_by_root), stream), "initialize GPU winner indices");
-          !status) return status;
-    }
-    if (auto status = detail::check(cudaMemsetAsync(taken, 0,
-            (nodes + size) * sizeof(*taken), stream), "initialize GPU selection state");
-        !status) return status;
-
-    // Later waves reconsider candidates that only lost to rejected claims.
-    for (unsigned wave = 0; wave < kSelectionWaves; ++wave) {
-      if (auto status = detail::check(cudaMemsetAsync(ranks, 0xff,
-              rank_bytes, stream), "reset GPU claims"); !status) return status;
-      claim<<<blocks(size), kBlockSize, 0, stream>>>(result, count, claims);
-      if (auto status = detail::check(cudaGetLastError(), "claim"); !status) return status;
-      select_winners<<<blocks(size), kBlockSize, 0, stream>>>(result, count, claims, selected,
-                                                             records, winner_by_root);
-      if (auto status = detail::check(cudaGetLastError(), "select_winners"); !status) return status;
-    }
-    if (resident) selected_view_ = {count, selected, records, winner_by_root};
+    SelectedView view;
+    if (auto status = detail::choose_candidates(g.node_count, size, result, count, selected,
+            claims_, selected_, resident, view, stream); !status) return status;
+    if (resident) selected_view_ = view;
     if (selection) {
       std::uint32_t winners;
       if (auto status = detail::copy_and_wait(&winners, selected, sizeof(winners),
@@ -610,7 +460,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       selection->rounds = kSelectionWaves;
       selection->time_ns =
           std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
-      return download_replacements(records, winners, g.node_count, *out, stream);
+      return download_replacements(view.records, winners, g.node_count, *out, stream);
     }
     return {};
   }

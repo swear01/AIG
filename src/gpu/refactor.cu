@@ -1,0 +1,88 @@
+#include "gpu/evaluate.hpp"
+
+#include <type_traits>
+
+#include "choose.cuh"
+#include "hash.cuh"
+#include "refactor/window.hpp"
+
+namespace aig::gpu {
+namespace {
+
+using refactor_detail::Packed;
+using refactor_detail::View;
+
+using RefactorCandidate = detail::SelectionCandidate<std::extent_v<decltype(Packed::own)>,
+                                                     std::extent_v<decltype(Packed::prot)>>;
+static_assert(sizeof(RefactorCandidate) % sizeof(std::uint32_t) == 0);
+constexpr unsigned kLocalAndCapacity = std::extent_v<decltype(ReplacementRecord::ands)> / 2;
+
+__global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
+                                       std::uint32_t max_depth, bool zero_gain,
+                                       std::uint32_t* count, RefactorCandidate* candidates) {
+  const auto index = detail::thread_index();
+  if (index >= graph.num_nodes - graph.first_and) return;
+  const auto root = graph.first_and + index;
+  Packed packed;
+  const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
+  if (!refactor_detail::evaluate_root(graph, root, max_leaves, max_depth, zero_gain,
+                                      kLocalAndCapacity, lookup, packed)) return;
+  if (packed.n_local > kLocalAndCapacity) return;
+
+  auto& candidate = candidates[atomicAdd(count, 1u)];
+  auto& replacement = candidate.replacement;
+  replacement.match = {root, static_cast<std::int32_t>(packed.gain), packed.new_level, 0, 0};
+  replacement.output = packed.output;
+  replacement.and_count = packed.n_local;
+  for (unsigned i = 0; i < packed.n_local; ++i) {
+    replacement.ands[2 * i] = packed.ands[i][0];
+    replacement.ands[2 * i + 1] = packed.ands[i][1];
+  }
+  candidate.own_count = packed.n_own;
+  candidate.prot_count = packed.n_prot;
+  for (unsigned i = 0; i < packed.n_own; ++i) candidate.own[i] = packed.own[i];
+  for (unsigned i = 0; i < packed.n_prot; ++i) candidate.prot[i] = packed.prot[i];
+}
+
+}  // namespace
+
+Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const DeviceAnalysis& timing,
+                                                std::uint32_t max_depth, unsigned max_leaves,
+                                                bool zero_gain, cudaStream_t stream) {
+  selected_view_ = {};
+  const auto g = graph.view();
+  const auto a = timing.view();
+  if (!g.node_count || !a.node_count || timing.revision_ != graph.revision_) {
+    return std::unexpected("GPU refactor requires analysis of the current graph");
+  }
+  const auto ands = g.node_count - g.first_and;
+  if (ands && g.node_count > (kMaxNodeId >> 1)) {
+    return std::unexpected("GPU refactor old node IDs exceed the replacement reference limit");
+  }
+
+  if (auto status = matches_.reserve(2); !status) return status;
+  auto* count = matches_.data();
+  auto* selected = count + 1;
+  if (auto status = detail::check(cudaMemsetAsync(count, 0, 2 * sizeof(*count), stream),
+                                  "initialize GPU refactor candidate and winner counts");
+      !status) return status;
+  if (!ands) {
+    selected_view_ = {count, selected, nullptr, nullptr};
+    return {};
+  }
+
+  detail::HashView hash;
+  if (auto status = detail::prepare_hash(g, hash_, hash, stream); !status) return status;
+  constexpr auto candidate_words = sizeof(RefactorCandidate) / sizeof(std::uint32_t);
+  if (auto status = results_.reserve(std::size_t{ands} * candidate_words); !status) return status;
+  auto* candidates = reinterpret_cast<RefactorCandidate*>(results_.data());
+  const View view{g.fanin0, g.fanin1, a.fanout, a.level, a.rev_level, g.first_and, g.node_count};
+  evaluate_refactor_roots<<<detail::blocks(ands), detail::kBlockSize, 0, stream>>>(
+      view, hash, max_leaves, max_depth, zero_gain, count, candidates);
+  if (auto status = detail::check(cudaGetLastError(), "evaluate_refactor_roots"); !status)
+    return status;
+  return detail::choose_candidates(g.node_count, ands, candidates, count, selected, claims_,
+                                   selected_, true, selected_view_, stream);
+}
+
+}  // namespace aig::gpu
