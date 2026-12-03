@@ -71,11 +71,39 @@ void add_batch(RoundStats& total, const RoundStats& batch) {
   total.device_bytes = batch.device_bytes;
 }
 
+bool small_narrow(Snapshot shape) {
+  return shape.ands >= 4096 && shape.ands < 8192 && shape.depth >= 128 &&
+         shape.depth < 1024 && shape.ands < 32 * shape.depth;
+}
+
 Snapshot snapshot(const DeviceAig& g) {
   return {g.view().node_count - g.view().first_and, g.depth()};
 }
 
 }  // namespace
+
+Status RewriteEngine::analyze_current(const DeviceAig& graph) {
+  if (analysis_.revision_ == graph.revision_ && analysis_.view().node_count) return {};
+  return analyze_resident(graph, analysis_);
+}
+
+void RewriteEngine::discard_device_analysis() {
+  cudaStreamSynchronize(nullptr);
+  analysis_.revision_ = 0;
+  cut_revision_ = 0;
+  evaluator_.hash_revision_ = 0;
+}
+
+Result<const Aig*> RewriteEngine::download_current() {
+  const auto& graph = graphs_[published_];
+  if (analysis_.host_revision_ != graph.revision_) {
+    auto host = read_graph(graph);
+    if (!host) return std::unexpected(host.error());
+    analysis_.host_graph_ = std::move(*host);
+    analysis_.host_revision_ = graph.revision_;
+  }
+  return &analysis_.host_graph_;
+}
 
 Result<Aig> RewriteEngine::download() const {
   if (published_ >= 0) {
@@ -113,7 +141,7 @@ Result<Snapshot> RewriteEngine::rewrite(const Aig* input, std::uint32_t max_dept
                                        std::uint32_t rounds, bool allow_zero_gain,
                                        std::vector<RoundStats>* profile) {
   auto result = rewrite_impl(input, max_depth, rounds, allow_zero_gain, profile);
-  if (!result) cudaStreamSynchronize(nullptr);
+  if (!result) discard_device_analysis();
   return result;
 }
 
@@ -132,18 +160,17 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
       : Snapshot{host->num_ands(), input ? depth(*input) : host_depth_};
   const bool small = shape.ands < min_gpu_ands_.value_or(kMinGpuAnds);
   const bool small_refactor = !min_gpu_ands_ &&
-      (shape.ands < 2048 || (shape.ands < 4096 && shape.depth > 32));
+      (shape.ands < 2048 || (shape.ands < 4096 && shape.depth > 32) ||
+       (small_narrow(shape) && shape.depth < 320));
   if (small || small_refactor) {
-    std::optional<Aig> downloaded;
     if (!host) {
-      auto result = download();
-      if (!result) return std::unexpected(result.error());
-      downloaded = std::move(*result);
-      host = &*downloaded;
+      auto snapshot = download_current();
+      if (!snapshot) return std::unexpected(snapshot.error());
+      host = *snapshot;
     }
     auto next = refactor_cpu_.round(*host, max_depth, max_leaves, allow_zero_gain);
     if (!next) return std::unexpected(next.error());
-    if (downloaded && *next == *downloaded) return shape;
+    if (current >= 0 && *next == *host) return shape;
     host_depth_ = depth(*next);
     host_ = std::move(*next);
     published_ = -1;
@@ -151,7 +178,7 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
   }
 
   auto result = rewrite_impl(input, max_depth, 1, allow_zero_gain, nullptr, max_leaves);
-  if (!result) cudaStreamSynchronize(nullptr);
+  if (!result) discard_device_analysis();
   return result;
 }
 
@@ -166,7 +193,7 @@ Result<Snapshot> RewriteEngine::resub(const Aig* input, std::uint32_t max_depth,
   auto result = rewrite_impl(input, max_depth, 1, options.zero_gain, stats ? &profile : nullptr,
                              std::nullopt, &options);
   if (stats) *stats = profile.empty() ? RoundStats{} : profile.front();
-  if (!result) cudaStreamSynchronize(nullptr);
+  if (!result) discard_device_analysis();
   return result;
 }
 
@@ -213,12 +240,11 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   const bool use_cpu = !refactor_leaves && (ands < min_gpu_ands ||
       (resub_options && resub_options->max_leaves > 8) ||
       (rewrite_cuts && ((narrow && !independent_cuts) || medium_rewrite)));
-  std::optional<Aig> downloaded;
+  const Aig* downloaded = nullptr;
   if (use_cpu && current >= 0) {
-    auto next = download();
-    if (!next) return std::unexpected(next.error());
-    downloaded = std::move(*next);
-    host = &*downloaded;
+    auto snapshot = download_current();
+    if (!snapshot) return std::unexpected(snapshot.error());
+    downloaded = host = *snapshot;
     current = -1;
   }
   constexpr unsigned kNarrowBatches = 5;
@@ -266,7 +292,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const auto previous = snapshot(graph);
     if (batch == 0) round_start_ands = previous.ands;
     auto phase = Clock::now();
-    if (auto status = analyze_resident(graph, analysis_); !status) return backend_error(status);
+    if (auto status = analyze_current(graph); !status) return backend_error(status);
     if (profile) {
       if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU analysis"); !status)
         return backend_error(status);
@@ -283,8 +309,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
               *refactor_leaves, allow_zero_gain); !status) return backend_error(status);
     } else {
       constexpr std::uint32_t kMaxSeededAnds = 65536;
-      const bool small_seeded = previous.ands >= 4096 && previous.ands < 8192 &&
-          previous.depth >= 128 && previous.depth < 1024 && previous.ands < 32 * previous.depth;
+      const bool small_seeded = small_narrow(previous);
       const bool medium_seeded = previous.ands >= 8192 && previous.ands < kMaxSeededAnds &&
           previous.depth >= 128 && previous.depth < 1024 && previous.ands < 80 * previous.depth;
       const bool deep_seeded = previous.ands < kMaxSeededAnds && !very_narrow &&
@@ -294,6 +319,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         seeds = CutSeedPeriod::four;
       } else if (allow_zero_gain && rounds == 0 && medium_seeded) {
         seeds = previous.depth >= 320 ? CutSeedPeriod::four : CutSeedPeriod::sixteen;
+      } else if (!min_gpu_ands_ && rounds == 1 && small_seeded && previous.depth < 320) {
+        seeds = CutSeedPeriod::four;
       } else if (!allow_zero_gain && rounds == 1 && small_seeded) {
         seeds = CutSeedPeriod::five;
       }

@@ -413,7 +413,11 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   }
   const LibraryView lib{library_.data(), library_.data() + kGraphOffset + library_graphs_};
   HashView hash;
-  if (auto status = detail::prepare_hash(g, hash_, hash, stream); !status) return status;
+  const bool reuse_hash = hash_revision_ == graph.revision_;
+  hash_revision_ = 0;
+  if (auto status = detail::prepare_hash(g, hash_, hash, stream, reuse_hash); !status)
+    return status;
+  hash_revision_ = graph.revision_;
   using detail::blocks;
   using detail::kBlockSize;
   const bool narrow = detail::narrow_deep(g, graph.depth());

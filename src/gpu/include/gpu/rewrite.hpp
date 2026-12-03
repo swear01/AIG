@@ -78,6 +78,10 @@ class RewriteEngine {
 
   Result<Snapshot> balance_impl(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
 
+  Status analyze_current(const DeviceAig& graph);
+  Result<const Aig*> download_current();
+  void discard_device_analysis();
+
   bool medium_cpu(Snapshot shape) const {
     return !min_gpu_ands_ && shape.ands >= 20480 && shape.ands < 32768 &&
            shape.depth >= 128 && shape.depth < 320;

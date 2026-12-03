@@ -48,13 +48,14 @@ static __global__ void build_hash(AigView g, HashView hash) {
 }
 
 static inline Status prepare_hash(AigView g, WordBuffer& storage, HashView& hash,
-                           cudaStream_t stream) {
+                           cudaStream_t stream, bool reuse) {
   const auto ands = g.node_count - g.first_and;
   std::size_t cap = 16;
   while (cap < 2 * std::size_t{ands}) cap *= 2;
   const auto hash_words = 3 * cap;
   if (auto status = storage.reserve(hash_words); !status) return status;
   hash = {reinterpret_cast<HashKey*>(storage.data()), storage.data() + 2 * cap, cap - 1};
+  if (reuse) return {};
   if (auto status = check(cudaMemsetAsync(storage.data(), 0xff,
           hash_words * sizeof(*storage.data()), stream), "initialize GPU structural hash");
       !status) return status;

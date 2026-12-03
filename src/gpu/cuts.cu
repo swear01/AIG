@@ -61,7 +61,7 @@ __global__ void init_cuts(CutArrays cuts, NodeId first_and) {
 }
 
 // Swap adjacent variables of a replicated four-variable truth table.
-__device__ unsigned swap_adjacent(unsigned table, int i) {
+__host__ __device__ constexpr unsigned swap_adjacent(unsigned table, int i) {
   switch (i) {
     case 0: return (table & 0x9999) | ((table & 0x2222) << 1) | ((table & 0x4444) >> 1);
     case 1: return (table & 0xC3C3) | ((table & 0x0C0C) << 2) | ((table & 0x3030) >> 2);
@@ -69,7 +69,7 @@ __device__ unsigned swap_adjacent(unsigned table, int i) {
   }
 }
 
-__device__ unsigned stretch(unsigned table, int size, unsigned positions) {
+constexpr unsigned stretch_bits(unsigned table, int size, unsigned positions) {
   int var = size - 1;
   for (int i = 3; i >= 0; --i) {
     if ((positions >> i) & 1u) {
@@ -78,6 +78,32 @@ __device__ unsigned stretch(unsigned table, int size, unsigned positions) {
     }
   }
   return table;
+}
+
+struct StretchTable {
+  std::uint16_t entries[15][256]{};
+};
+
+constexpr StretchTable make_stretch_table() {
+  StretchTable result;
+  for (unsigned mask = 0; mask < 15; ++mask) {
+    unsigned size = 0;
+    for (unsigned bits = mask; bits; bits &= bits - 1) ++size;
+    const auto period = 1u << size;
+    for (unsigned truth = 0; truth < 256; ++truth) {
+      unsigned repeated = 0;
+      for (unsigned i = 0; i < 16; i += period)
+        repeated |= (truth & ((1u << period) - 1)) << i;
+      result.entries[mask][truth] = stretch_bits(repeated, size, mask);
+    }
+  }
+  return result;
+}
+
+__device__ const StretchTable kStretched = make_stretch_table();
+
+__device__ unsigned stretch(unsigned table, unsigned positions) {
+  return positions == 15 ? table : kStretched.entries[positions][table & 255u];
 }
 
 __device__ unsigned variable_mask(int i) {
@@ -93,23 +119,50 @@ __device__ bool merge(const LocalCut& left, const LocalCut& right, unsigned inv0
                       unsigned inv1, const std::uint32_t* fanout, LocalCut& out) {
   const int left_size = size_of(left.meta), right_size = size_of(right.meta);
   unsigned pos0 = 0, pos1 = 0;
-  int p = 0, q = 0, size = 0;
-  while (p < left_size || q < right_size) {
-    if (size == kMaxCutLeaves) return false;
-    const NodeId x = p < left_size ? left.leaves[p] : kMaxNodeId;
-    const NodeId y = q < right_size ? right.leaves[q] : kMaxNodeId;
-    if (x <= y) {
-      pos0 |= 1u << size;
-      ++p;
+  int size = 0;
+  if (left_size == 4 || right_size == 4) {
+    const bool left_full = left_size == 4;
+    const auto& full = left_full ? left : right;
+    const auto& other = left_full ? right : left;
+    const int other_size = left_full ? right_size : left_size;
+    unsigned matched = 0;
+    if (other_size == 4) {
+      if (full.leaves[0] != other.leaves[0] || full.leaves[1] != other.leaves[1] ||
+          full.leaves[2] != other.leaves[2] || full.leaves[3] != other.leaves[3]) return false;
+      matched = 15;
+    } else {
+      int index = 0;
+      for (int i = 0; i < 4 && index < other_size; ++i) {
+        if (full.leaves[i] == other.leaves[index]) {
+          ++index;
+          matched |= 1u << i;
+        }
+      }
+      if (index != other_size) return false;
     }
-    if (y <= x) {
-      pos1 |= 1u << size;
-      ++q;
+    for (int i = 0; i < 4; ++i) out.leaves[i] = full.leaves[i];
+    size = 4;
+    pos0 = left_full ? 15 : matched;
+    pos1 = left_full ? matched : 15;
+  } else {
+    int p = 0, q = 0;
+    while (p < left_size || q < right_size) {
+      if (size == kMaxCutLeaves) return false;
+      const NodeId x = p < left_size ? left.leaves[p] : kMaxNodeId;
+      const NodeId y = q < right_size ? right.leaves[q] : kMaxNodeId;
+      if (x <= y) {
+        pos0 |= 1u << size;
+        ++p;
+      }
+      if (y <= x) {
+        pos1 |= 1u << size;
+        ++q;
+      }
+      out.leaves[size++] = min(x, y);
     }
-    out.leaves[size++] = min(x, y);
   }
-  unsigned truth = stretch(truth_of(left.meta) ^ inv0, left_size, pos0) &
-                   stretch(truth_of(right.meta) ^ inv1, right_size, pos1);
+  unsigned truth = stretch(truth_of(left.meta) ^ inv0, pos0) &
+                   stretch(truth_of(right.meta) ^ inv1, pos1);
 
   unsigned kept = 0;
   for (int i = 0; i < size; ++i) {

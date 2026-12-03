@@ -57,6 +57,8 @@ class CandidateEvaluator {
   }
 
  private:
+  friend class RewriteEngine;
+
   Status run_impl(const DeviceAig& graph, const DeviceAnalysis& analysis,
                   const DeviceCutSet& cuts, std::uint32_t max_depth, std::vector<Candidate>* out,
                   SelectionStats* selection, bool allow_zero_gain, cudaStream_t stream,
@@ -65,6 +67,7 @@ class CandidateEvaluator {
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
   detail::WordBuffer resub_fanouts_, resub_scan_;
   std::uint32_t library_graphs_ = 0;
+  std::uint64_t hash_revision_ = 0;
   SelectedView selected_view_;
 };
 
