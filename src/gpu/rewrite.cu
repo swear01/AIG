@@ -71,6 +71,11 @@ void add_batch(RoundStats& total, const RoundStats& batch) {
   total.device_bytes = batch.device_bytes;
 }
 
+bool small_narrow(Snapshot shape) {
+  return shape.ands >= 4096 && shape.ands < 8192 && shape.depth >= 128 &&
+         shape.depth < 1024 && shape.ands < 32 * shape.depth;
+}
+
 Snapshot snapshot(const DeviceAig& g) {
   return {g.view().node_count - g.view().first_and, g.depth()};
 }
@@ -155,7 +160,8 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
       : Snapshot{host->num_ands(), input ? depth(*input) : host_depth_};
   const bool small = shape.ands < min_gpu_ands_.value_or(kMinGpuAnds);
   const bool small_refactor = !min_gpu_ands_ &&
-      (shape.ands < 2048 || (shape.ands < 4096 && shape.depth > 32));
+      (shape.ands < 2048 || (shape.ands < 4096 && shape.depth > 32) ||
+       (small_narrow(shape) && shape.depth < 320));
   if (small || small_refactor) {
     if (!host) {
       auto snapshot = download_current();
@@ -303,8 +309,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
               *refactor_leaves, allow_zero_gain); !status) return backend_error(status);
     } else {
       constexpr std::uint32_t kMaxSeededAnds = 65536;
-      const bool small_seeded = previous.ands >= 4096 && previous.ands < 8192 &&
-          previous.depth >= 128 && previous.depth < 1024 && previous.ands < 32 * previous.depth;
+      const bool small_seeded = small_narrow(previous);
       const bool medium_seeded = previous.ands >= 8192 && previous.ands < kMaxSeededAnds &&
           previous.depth >= 128 && previous.depth < 1024 && previous.ands < 80 * previous.depth;
       const bool deep_seeded = previous.ands < kMaxSeededAnds && !very_narrow &&
@@ -314,6 +319,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         seeds = CutSeedPeriod::four;
       } else if (allow_zero_gain && rounds == 0 && medium_seeded) {
         seeds = previous.depth >= 320 ? CutSeedPeriod::four : CutSeedPeriod::sixteen;
+      } else if (!min_gpu_ands_ && rounds == 1 && small_seeded && previous.depth < 320) {
+        seeds = CutSeedPeriod::four;
       } else if (!allow_zero_gain && rounds == 1 && small_seeded) {
         seeds = CutSeedPeriod::five;
       }
