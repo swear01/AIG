@@ -87,11 +87,48 @@ Status RewriteEngine::analyze_current(const DeviceAig& graph) {
   return analyze_resident(graph, analysis_);
 }
 
-void RewriteEngine::discard_device_analysis() {
-  cudaStreamSynchronize(nullptr);
+bool RewriteEngine::recover_device_memory(const Error& error) {
+  const auto synchronized = cudaStreamSynchronize(nullptr);
+  cudaGetLastError();
   analysis_.revision_ = 0;
   cut_revision_ = 0;
   evaluator_.hash_revision_ = 0;
+  evaluator_.selected_view_ = {};
+  const auto separator = error.message.rfind(": ");
+  if (synchronized != cudaSuccess || error.code != ErrorCode::kUnsupported ||
+      separator == std::string::npos ||
+      error.message.compare(separator + 2, std::string::npos,
+                            cudaGetErrorString(cudaErrorMemoryAllocation)) != 0)
+    return false;
+
+  // All in-flight users have finished. The last published graph can still
+  // be downloaded or used to replay the pass after discarding scratch.
+  analysis_.view_ = {};
+  cuts_.view_ = {};
+  cuts_.revision_ = 0;
+  for (auto* buffer : {&analysis_.storage_, &cuts_.storage_, &evaluator_.hash_,
+                       &evaluator_.matches_, &evaluator_.results_, &evaluator_.claims_,
+                       &evaluator_.selected_, &evaluator_.resub_fanouts_,
+                       &evaluator_.resub_scan_, &frontier_device_, &commit_scratch_,
+                       &scan_scratch_}) {
+    if (auto status = buffer->discard(); !status) return false;
+  }
+  for (int slot = 0; slot < static_cast<int>(graphs_.size()); ++slot) {
+    auto& graph = graphs_[slot];
+    graph.and_by_level_ = nullptr;
+    graph.device_level_begin_ = nullptr;
+    graph.level_begin_.clear();
+    if (auto status = graph.schedule_.discard(); !status) return false;
+    if (auto status = graph.schedule_scan_.discard(); !status) return false;
+    if (slot != published_) {
+      graph.set_resident({}, 0);
+      if (auto status = graph.storage_.discard(); !status) return false;
+    }
+  }
+
+  if (cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
+  cudaGetLastError();
+  return true;
 }
 
 Result<const Aig*> RewriteEngine::download_current() {
@@ -140,9 +177,10 @@ Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RoundSta
 Result<Snapshot> RewriteEngine::rewrite(const Aig* input, std::uint32_t max_depth,
                                        std::uint32_t rounds, bool allow_zero_gain,
                                        std::vector<RoundStats>* profile) {
-  auto result = rewrite_impl(input, max_depth, rounds, allow_zero_gain, profile);
-  if (!result) discard_device_analysis();
-  return result;
+  return with_memory_fallback([&](bool force_cpu) {
+    return rewrite_impl(input, max_depth, rounds, allow_zero_gain, profile,
+                        std::nullopt, nullptr, force_cpu);
+  });
 }
 
 Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_depth,
@@ -162,7 +200,7 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
   const bool small_refactor = !min_gpu_ands_ &&
       (shape.ands < 2048 || (shape.ands < 4096 && shape.depth > 32) ||
        (small_narrow(shape) && shape.depth < 320));
-  if (small || small_refactor) {
+  const auto on_cpu = [&]() -> Result<Snapshot> {
     if (!host) {
       auto snapshot = download_current();
       if (!snapshot) return std::unexpected(snapshot.error());
@@ -175,11 +213,13 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
     host_ = std::move(*next);
     published_ = -1;
     return Snapshot{host_->num_ands(), host_depth_};
-  }
+  };
+  if (small || small_refactor) return on_cpu();
 
-  auto result = rewrite_impl(input, max_depth, 1, allow_zero_gain, nullptr, max_leaves);
-  if (!result) discard_device_analysis();
-  return result;
+  return with_memory_fallback([&](bool force_cpu) {
+    if (force_cpu) return on_cpu();
+    return rewrite_impl(input, max_depth, 1, allow_zero_gain, nullptr, max_leaves);
+  });
 }
 
 Result<Snapshot> RewriteEngine::resub(const Aig* input, std::uint32_t max_depth,
@@ -190,10 +230,11 @@ Result<Snapshot> RewriteEngine::resub(const Aig* input, std::uint32_t max_depth,
                                  "resub requires 4 <= K <= 12 and 0 <= N <= 2"});
   }
   std::vector<RoundStats> profile;
-  auto result = rewrite_impl(input, max_depth, 1, options.zero_gain, stats ? &profile : nullptr,
-                             std::nullopt, &options);
+  auto result = with_memory_fallback([&](bool force_cpu) {
+    return rewrite_impl(input, max_depth, 1, options.zero_gain, stats ? &profile : nullptr,
+                        std::nullopt, &options, force_cpu);
+  });
   if (stats) *stats = profile.empty() ? RoundStats{} : profile.front();
-  if (!result) discard_device_analysis();
   return result;
 }
 
@@ -201,7 +242,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
                                             std::uint32_t rounds, bool allow_zero_gain,
                                             std::vector<RoundStats>* profile,
                                             std::optional<unsigned> refactor_leaves,
-                                            const ResubSearchOptions* resub_options) {
+                                            const ResubSearchOptions* resub_options,
+                                            bool force_cpu) {
   if (profile) profile->clear();
   int current = input ? -1 : published_;
   const Aig* host = input ? input : (host_ ? &*host_ : nullptr);
@@ -237,7 +279,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   const bool independent_cuts = rewrite_cuts && narrow && ands >= kMinGpuAnds &&
                                 rounds == 1 && !allow_zero_gain;
   const bool medium_rewrite = rounds == 1 && medium_cpu({ands, old_depth});
-  const bool use_cpu = !refactor_leaves && (ands < min_gpu_ands ||
+  const bool use_cpu = !refactor_leaves && (force_cpu || ands < min_gpu_ands ||
       (resub_options && resub_options->max_leaves > 8) ||
       (rewrite_cuts && ((narrow && !independent_cuts) || medium_rewrite)));
   const Aig* downloaded = nullptr;
@@ -385,6 +427,27 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.eval_ns = ns_since(phase);
     }
 
+    const auto record_batch = [&] {
+      stats.device_bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() +
+                           frontier_device_.bytes() + commit_scratch_.bytes() + scan_scratch_.bytes();
+      for (const auto& slot : graphs_) stats.device_bytes += slot.bytes();
+      stats.total_ns = ns_since(start);
+      add_batch(total, stats);
+    };
+    const auto selected = evaluator_.selected_view();
+    if (previous.ands && selected.count && !selected.records) {
+      if (profile) {
+        record_batch();
+        profile->push_back(total);
+      }
+      active = {};
+      if (previous.ands >= round_start_ands) break;
+      total = {};
+      batch = 0;
+      ++round;
+      continue;
+    }
+
     const int next_slot = free_slot();
     auto& next = graphs_[next_slot];
     const auto commit_start = Clock::now();
@@ -427,7 +490,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.commit.depth_retries += retry != DepthRetry::none;
       stats.commit.depth_fallback = retry == DepthRetry::non_deepening;
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
-              evaluator_.selected_view(), previous.depth, max_depth, retry, commit_scratch_,
+              selected, previous.depth, max_depth, retry, commit_scratch_,
               scan_scratch_, next.storage_, view, result, &host_commit_, parallel_commit,
               track_changes); !status)
         return backend_error(status);
@@ -477,11 +540,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.candidates = result.candidates;
       stats.select.selected = result.winners;
       stats.select.rounds = result.candidates ? kSelectionWaves : 0;
-      stats.device_bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() + frontier_device_.bytes() +
-                           commit_scratch_.bytes() + scan_scratch_.bytes();
-      for (const auto& slot : graphs_) stats.device_bytes += slot.bytes();
-      stats.total_ns = ns_since(start);
-      add_batch(total, stats);
+      record_batch();
     }
     // A large first reduction exposes new roots for a short-cut refactor batch.
     const bool retry_refactor = revisit_refactor && batch == 0 && accepted && shrank &&
