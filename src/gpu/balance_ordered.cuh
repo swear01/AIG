@@ -13,20 +13,21 @@ __device__ bool balance_inlined(Lit parent) {
   return parent != 0 && parent != kLitInvalid;
 }
 
-__global__ void link_balance_parents(AigView graph, Lit* parents) {
+__global__ void link_balance_parents(AigView graph, Lit* parents, NodeId begin,
+                                     std::uint32_t ands, std::uint32_t pos) {
   const auto i = thread_index();
-  const auto parent = graph.first_and + i;
+  const auto parent = begin + i;
   const auto link = [&](Lit lit, Lit edge) {
     const auto child = lit >> 1;
     if (child < graph.first_and) return;
     if ((lit & 1u) || edge == kLitInvalid || atomicCAS(parents + child, 0u, edge) != 0)
       atomicExch(parents + child, kLitInvalid);
   };
-  if (parent < graph.node_count) {
+  if (i < ands) {
     link(graph.fanin0[parent], parent << 1);
     link(graph.fanin1[parent], (parent << 1) | 1u);
   }
-  if (i < graph.po_count) link(graph.pos[i], kLitInvalid);
+  if (i < pos) link(graph.pos[i], kLitInvalid);
 }
 
 struct OrderedBalanceWalk {
@@ -82,8 +83,18 @@ __global__ void collect_ordered_balance_leaves(AigView graph, const Lit* parents
 
 }  // namespace
 
-inline Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
-                              BalanceView& plan, std::uint32_t& leaf_count) {
+inline Status link_balance_range(AigView graph, Lit* parents, NodeId begin,
+                                 std::uint32_t ands, std::uint32_t pos) {
+  if (const auto items = std::max(ands, pos)) {
+    link_balance_parents<<<blocks(items), kBlockSize>>>(graph, parents, begin, ands, pos);
+    return check(cudaGetLastError(), "link GPU balance parents");
+  }
+  return {};
+}
+
+template <typename LinkParents>
+Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
+                        BalanceView& plan, std::uint32_t& leaf_count, LinkParents link) {
   plan = {};
   leaf_count = 0;
   if (!graph.first_and || graph.first_and > graph.node_count)
@@ -106,8 +117,7 @@ inline Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& sc
 
   if (auto status = check(cudaMemsetAsync(parents, 0, nodes * sizeof(Lit)),
                           "clear GPU balance parents"); !status) return status;
-  link_balance_parents<<<blocks(std::max(ands, graph.po_count)), kBlockSize>>>(graph, parents);
-  if (auto status = check(cudaGetLastError(), "link GPU balance parents"); !status) return status;
+  if (auto status = link(parents); !status) return status;
   count_ordered_balance_leaves<<<blocks(offset_count), kBlockSize>>>(graph, parents, counts);
   if (auto status = check(cudaGetLastError(), "count GPU balance leaves"); !status) return status;
 

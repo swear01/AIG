@@ -23,6 +23,23 @@ struct RoundStats {
 
 namespace detail {
 
+class BalanceUpload {
+ public:
+  BalanceUpload() = default;
+  ~BalanceUpload();
+  BalanceUpload(const BalanceUpload&) = delete;
+  BalanceUpload& operator=(const BalanceUpload&) = delete;
+  Status prepare();
+  bool ready() const { return staging_ != nullptr; }
+  Status link(const Aig& source, AigView graph, Lit* device, Lit* parents);
+  Status finish();
+
+ private:
+  cudaStream_t stream_ = nullptr;
+  std::array<cudaEvent_t, 2> transferred_{};
+  Lit* staging_ = nullptr;
+};
+
 struct HostCommit {
   Aig ordered;
   bool has_ordered = false;
@@ -112,6 +129,7 @@ class RewriteEngine {
   detail::WordBuffer frontier_device_;
   std::vector<std::uint8_t> cut_required_;
   detail::WordBuffer commit_scratch_, scan_scratch_;
+  detail::BalanceUpload balance_upload_;
   CpuExecutor balance_cpu_{1};
   detail::HostCommit host_commit_;
   aig::RewriteEngine cpu_;
