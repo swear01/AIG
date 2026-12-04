@@ -74,13 +74,24 @@ class RewriteEngine {
                                 std::uint32_t rounds, bool allow_zero_gain,
                                 std::vector<RoundStats>* profile,
                                 std::optional<unsigned> refactor_leaves = std::nullopt,
-                                const ResubSearchOptions* resub_options = nullptr);
+                                const ResubSearchOptions* resub_options = nullptr,
+                                bool force_cpu = false);
 
-  Result<Snapshot> balance_impl(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
+  Result<Snapshot> balance_impl(const Aig* input, std::uint32_t max_depth, bool prefer_sharing,
+                                bool force_cpu);
 
   Status analyze_current(const DeviceAig& graph);
   Result<const Aig*> download_current();
-  void discard_device_analysis();
+  bool recover_device_memory(const Error& error);
+
+  template <class Run>
+  Result<Snapshot> with_memory_fallback(Run run) {
+    auto result = run(false);
+    if (result || !recover_device_memory(result.error())) return result;
+    auto retry = run(false);
+    if (retry || !recover_device_memory(retry.error())) return retry;
+    return run(true);
+  }
 
   bool medium_cpu(Snapshot shape) const {
     return !min_gpu_ands_ && shape.ands >= 20480 && shape.ands < 32768 &&

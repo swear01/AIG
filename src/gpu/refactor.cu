@@ -1,5 +1,6 @@
 #include "gpu/evaluate.hpp"
 
+#include <algorithm>
 #include <type_traits>
 
 #include "choose.cuh"
@@ -19,7 +20,7 @@ constexpr unsigned kLocalAndCapacity = std::extent_v<decltype(ReplacementRecord:
 
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
                                        std::uint32_t max_depth, bool zero_gain,
-                                       unsigned first_cut_leaves,
+                                       unsigned first_cut_leaves, std::uint32_t capacity,
                                        std::uint32_t* count, RefactorCandidate* candidates) {
   const auto index = detail::thread_index();
   if (index >= graph.num_nodes - graph.first_and) return;
@@ -30,7 +31,9 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
                                       kLocalAndCapacity, lookup, packed, first_cut_leaves)) return;
   if (packed.n_local > kLocalAndCapacity) return;
 
-  auto& candidate = candidates[atomicAdd(count, 1u)];
+  const auto slot = atomicAdd(count, 1u);
+  if (slot >= capacity) return;
+  auto& candidate = candidates[slot];
   auto& replacement = candidate.replacement;
   replacement.match = {root, static_cast<std::int32_t>(packed.gain), packed.new_level, 0, 0};
   replacement.output = packed.output;
@@ -79,17 +82,43 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     return status;
   hash_revision_ = graph.revision_;
   constexpr auto candidate_words = sizeof(RefactorCandidate) / sizeof(std::uint32_t);
-  if (auto status = results_.reserve(std::size_t{ands} * candidate_words); !status) return status;
-  auto* candidates = reinterpret_cast<RefactorCandidate*>(results_.data());
   const View view{g.fanin0, g.fanin1, a.fanout, a.level, a.rev_level, g.first_and, g.node_count};
   // The smaller first cut exposes more factoring opportunities in wide, shallow graphs.
   const unsigned first_cut_leaves =
       graph.depth() <= 32 && ands >= 8192 ? 5 : kRefactorFirstCutLeaves;
-  evaluate_refactor_roots<<<detail::blocks(ands), detail::kBlockSize, 0, stream>>>(
-      view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, count, candidates);
-  if (auto status = detail::check(cudaGetLastError(), "evaluate_refactor_roots"); !status)
+  const auto evaluate = [&](std::uint32_t capacity) {
+    const auto words = std::size_t{capacity} * candidate_words;
+    const auto status = ands >= detail::kSparseCandidateAnds
+        ? results_.reserve_scratch(words, stream) : results_.reserve(words);
+    if (!status) return status;
+    auto* records = reinterpret_cast<RefactorCandidate*>(results_.data());
+    evaluate_refactor_roots<<<detail::blocks(ands), detail::kBlockSize, 0, stream>>>(
+        view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, capacity, count, records);
+    return detail::check(cudaGetLastError(), "evaluate_refactor_roots");
+  };
+  std::uint32_t size = ands;
+  if (ands >= detail::kSparseCandidateAnds) {
+    // Zero-gain passes can have candidates at most roots. Positive-gain passes are sparse.
+    const auto estimate = zero_gain ? 5 * std::uint64_t{ands} / 8 : ands / 128;
+    const auto capacity = static_cast<std::uint32_t>(std::min<std::size_t>(
+        ands, std::max<std::size_t>(estimate, results_.bytes() / sizeof(RefactorCandidate))));
+    if (auto status = evaluate(capacity); !status) return status;
+    if (auto status = detail::copy_and_wait(&size, count, sizeof(size), cudaMemcpyDeviceToHost,
+                                           stream); !status) return status;
+    if (!size) {
+      selected_view_ = {count, selected, nullptr, nullptr};
+      return {};
+    }
+    if (size > capacity) {
+      if (auto status = detail::check(cudaMemsetAsync(count, 0, sizeof(*count), stream),
+                                      "reset GPU refactor candidate count"); !status) return status;
+      if (auto status = evaluate(size); !status) return status;
+    }
+  } else if (auto status = evaluate(size); !status) {
     return status;
-  return detail::choose_candidates(g.node_count, ands, candidates, count, selected, claims_,
+  }
+  const auto* candidates = reinterpret_cast<const RefactorCandidate*>(results_.data());
+  return detail::choose_candidates(g.node_count, size, candidates, count, selected, claims_,
                                    selected_, true, selected_view_, stream);
 }
 

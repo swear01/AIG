@@ -430,18 +430,21 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       count, matches, active);
   if (auto status = detail::check(cudaGetLastError(), "evaluate_roots"); !status) return status;
 
-  // Resident scratch is sized for one match per AND so the GPU can keep running.
+  const bool sparse = resident && n >= detail::kSparseCandidateAnds;
   std::uint32_t size = n;
-  if (!resident) {
+  if (!resident || sparse) {
     if (auto status = detail::copy_and_wait(&size, count, sizeof(size), cudaMemcpyDeviceToHost, stream);
         !status) return status;
     if (size == 0) {
-      out->clear();
+      if (resident) selected_view_ = {count, selected, nullptr, nullptr};
+      else out->clear();
       return {};
     }
   }
   const auto bytes = std::size_t{size} * sizeof(PackedCandidate);
-  if (auto status = results_.reserve(bytes / sizeof(std::uint32_t)); !status) return status;
+  const auto words = bytes / sizeof(std::uint32_t);
+  if (auto status = sparse ? results_.reserve_scratch(words, stream) : results_.reserve(words);
+      !status) return status;
   auto* result = reinterpret_cast<PackedCandidate*>(results_.data());
   // Only the full candidate test API copies the unused own and prot tails.
   if (!resident && !selection) {

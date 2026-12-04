@@ -52,12 +52,17 @@ class WordBuffer {
   WordBuffer& operator=(const WordBuffer&) = delete;
 
   Status reserve(std::size_t words);
+  // Scratch contents are dead on growth. Order reuse and release with its consumers.
+  Status reserve_scratch(std::size_t words, cudaStream_t stream);
+  Status discard(cudaStream_t stream = nullptr);
   std::uint32_t* data() { return data_; }
   std::size_t bytes() const { return capacity_ * sizeof(std::uint32_t); }
 
  private:
   std::uint32_t* data_ = nullptr;
   std::size_t capacity_ = 0;
+  cudaMemPool_t pool_ = nullptr;
+  bool stream_ordered_ = false;
 };
 
 }  // namespace detail
@@ -146,6 +151,7 @@ class DeviceCutSet {
                                    cudaStream_t, CutSeedPeriod, const std::uint8_t*);
   friend Status upload_cuts(const DeviceAig&, const CutSet&, DeviceCutSet&, cudaStream_t);
 
+  friend class RewriteEngine;
   friend class CandidateEvaluator;
 
   detail::WordBuffer storage_;

@@ -10,13 +10,13 @@ namespace aig::gpu {
 
 Result<Snapshot> RewriteEngine::balance(const Aig* input, std::uint32_t max_depth,
                                         bool prefer_sharing) {
-  auto next = balance_impl(input, max_depth, prefer_sharing);
-  if (!next) discard_device_analysis();
-  return next;
+  return with_memory_fallback([&](bool force_cpu) {
+    return balance_impl(input, max_depth, prefer_sharing, force_cpu);
+  });
 }
 
 Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max_depth,
-                                             bool prefer_sharing) {
+                                             bool prefer_sharing, bool force_cpu) {
   const auto invalid = [](std::string message) {
     return std::unexpected(Error{ErrorCode::kInvalidGraph, std::move(message)});
   };
@@ -51,7 +51,8 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     return Snapshot{host_->num_ands(), host_depth_};
   };
   constexpr std::uint32_t kMinBalanceGpuAnds = 8192;
-  if (ands < min_gpu_ands_.value_or(kMinBalanceGpuAnds) || medium_cpu({ands, old_depth}))
+  if (force_cpu || ands < min_gpu_ands_.value_or(kMinBalanceGpuAnds) ||
+      medium_cpu({ands, old_depth}))
     return on_cpu();
 
   const auto free_slot = [&] {
