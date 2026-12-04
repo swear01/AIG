@@ -38,7 +38,8 @@ Status detail::BalanceUpload::prepare() {
     }
   }
   Lit* staging = nullptr;
-  const auto result = cudaHostAlloc(&staging, 4 * kUploadTile * sizeof(Lit), cudaHostAllocWriteCombined);
+  const auto bytes = transferred_.size() * 2 * kUploadTile * sizeof(Lit);
+  const auto result = cudaHostAlloc(&staging, bytes, cudaHostAllocWriteCombined);
   if (result == cudaErrorMemoryAllocation) {
     cudaGetLastError();
     return {};
@@ -49,54 +50,68 @@ Status detail::BalanceUpload::prepare() {
 }
 
 Status detail::BalanceUpload::link(const Aig& source, AigView graph, Lit* device, Lit* parents) {
-  const auto copy = [&](Lit* dst, const Lit* src, std::size_t words) {
-    return check(cudaMemcpyAsync(dst, src, words * sizeof(Lit),
-                                 cudaMemcpyHostToDevice, stream_), "prefetch GPU AIG");
+  struct Tile {
+    std::uint32_t begin;
+    std::uint32_t count;
+    bool outputs;
+    cudaEvent_t ready;
   };
-  const auto link = [&](NodeId begin, std::uint32_t count) {
-    const auto slot = (begin / kUploadTile) % transferred_.size();
-    if (auto status = check(cudaStreamWaitEvent(nullptr, transferred_[slot]),
+  const auto stage = [&](Lit* dst, Lit* pinned, const Lit* src, std::size_t words) {
+    std::memcpy(pinned, src, words * sizeof(Lit));
+    return check(cudaMemcpyAsync(dst, pinned, words * sizeof(Lit), cudaMemcpyHostToDevice, stream_),
+                 "prefetch GPU AIG");
+  };
+  const auto link = [&](Tile tile) {
+    if (auto status = check(cudaStreamWaitEvent(nullptr, tile.ready),
                             "wait for prefetched balance tile"); !status) return status;
-    const auto start = std::max(begin, graph.first_and);
-    const auto end = begin + count;
-    return link_balance_range(graph, parents, start, end > start ? end - start : 0,
-                              begin == 0 ? graph.po_count : 0);
-  };
-  const auto enqueue = [&]() -> Status {
-    const auto nodes = graph.node_count;
-    if (graph.po_count) {
-      if (auto status = copy(device + 2 * std::size_t{nodes}, source.pos.data(), graph.po_count);
-          !status) return status;
+    if (tile.outputs) {
+      auto outputs = graph;
+      outputs.pos += tile.begin;
+      return link_balance_range(outputs, parents, 0, 0, tile.count);
     }
-    for (NodeId begin = 0; begin < nodes; begin += kUploadTile) {
-      const auto tile = begin / kUploadTile;
-      const auto slot = tile % transferred_.size();
+    const auto start = std::max(tile.begin, graph.first_and);
+    const auto end = tile.begin + tile.count;
+    return link_balance_range(graph, parents, start, end > start ? end - start : 0, 0);
+  };
+
+  const auto nodes = std::size_t{graph.node_count};
+  std::size_t next_tile = 0;
+  Tile previous{};
+  for (const bool outputs : {false, true}) {
+    const auto limit = outputs ? graph.po_count : graph.node_count;
+    const auto* source_first = outputs ? source.pos.data() : source.fanin0.data();
+    auto* dest_first = outputs ? device + 2 * nodes : device;
+    for (std::uint32_t begin = 0; begin < limit;) {
+      const auto slot = next_tile % transferred_.size();
       const auto event = transferred_[slot];
-      const auto count = std::min(kUploadTile, nodes - begin);
-      auto* left = staging_ + 2 * slot * kUploadTile;
-      auto* right = left + kUploadTile;
-      // Host reuse waits for DMA; the GPU only waits for the tile it is about to read.
-      if (tile >= transferred_.size()) {
+      const auto count = std::min(kUploadTile, limit - begin);
+      auto* left = staging_ + slot * 2 * kUploadTile;
+      if (next_tile >= transferred_.size()) {
         if (auto status = check(cudaEventSynchronize(event), "reuse pinned balance tile");
             !status) return status;
       }
-      std::memcpy(left, source.fanin0.data() + begin, count * sizeof(Lit));
-      std::memcpy(right, source.fanin1.data() + begin, count * sizeof(Lit));
-      if (auto status = copy(device + begin, left, count); !status) return status;
-      if (auto status = copy(device + nodes + begin, right, count); !status) return status;
+      if (auto status = stage(dest_first + begin, left, source_first + begin, count);
+          !status) return status;
+      if (!outputs) {
+        if (auto status = stage(device + nodes + begin, left + kUploadTile,
+                                 source.fanin1.data() + begin, count); !status) return status;
+      }
       if (auto status = check(cudaEventRecord(event, stream_), "record prefetched balance tile");
           !status) return status;
       // Queue the next copy before launching work on the preceding tile.
-      if (begin) {
-        if (auto status = link(begin - kUploadTile, kUploadTile); !status) return status;
+      if (previous.ready) {
+        if (auto status = link(previous); !status) return status;
       }
+      previous = {begin, count, outputs, event};
+      ++next_tile;
+      begin += count;
     }
-    const auto last = (nodes - 1) / kUploadTile * kUploadTile;
-    return link(last, nodes - last);
-  };
-  auto status = enqueue();
-  if (!status) cudaStreamSynchronize(stream_);
-  return status;
+  }
+  return link(previous);
+}
+
+Status detail::BalanceUpload::finish() {
+  return check(cudaStreamSynchronize(stream_), "finish balance upload");
 }
 
 Result<Snapshot> RewriteEngine::balance(const Aig* input, std::uint32_t max_depth,
@@ -207,9 +222,14 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
         if (prefetch) return balance_upload_.link(*prefetch, g, graph.storage_.data(), parents);
         return detail::link_balance_range(g, parents, g.first_and, graph_ands, g.po_count);
       };
-      if (auto status = detail::prepare_balance(g, evaluator_.selected_, scan_scratch_, ordered,
-                                               leaves, link); !status) return backend_error(status);
-      prefetch = nullptr;
+      const auto prepared = detail::prepare_balance(g, evaluator_.selected_, scan_scratch_, ordered,
+                                                    leaves, link);
+      if (prefetch) {
+        // Drain even when preparation failed before attaching a dependency for every copy.
+        if (auto status = balance_upload_.finish(); !status) return backend_error(status);
+        prefetch = nullptr;
+      }
+      if (!prepared) return backend_error(prepared);
       if (!leaves) break;
       // The leaf total signals a nonempty rebuild to shared compaction.
       selection = {nullptr, ordered.offsets + g.node_count, nullptr, nullptr};

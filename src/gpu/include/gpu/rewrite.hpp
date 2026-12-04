@@ -32,6 +32,7 @@ class BalanceUpload {
   Status prepare();
   bool ready() const { return staging_ != nullptr; }
   Status link(const Aig& source, AigView graph, Lit* device, Lit* parents);
+  Status finish();
 
  private:
   cudaStream_t stream_ = nullptr;
