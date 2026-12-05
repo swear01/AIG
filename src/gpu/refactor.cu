@@ -1,6 +1,7 @@
 #include "gpu/evaluate.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <type_traits>
 
 #include "choose.cuh"
@@ -13,10 +14,13 @@ namespace {
 using refactor_detail::Packed;
 using refactor_detail::View;
 
-using RefactorCandidate = detail::SelectionCandidate<std::extent_v<decltype(Packed::own)>,
-                                                     std::extent_v<decltype(Packed::prot)>>;
-static_assert(sizeof(RefactorCandidate) % sizeof(std::uint32_t) == 0);
 constexpr unsigned kLocalAndCapacity = std::extent_v<decltype(ReplacementRecord::ands)> / 2;
+// Every retained local AND reaches the output, so L ANDs have at most L + 1
+// old fanins. The replacement can also protect the original cut leaves.
+constexpr unsigned kProtCapacity = kRefactorMaxLeaves + kLocalAndCapacity + 1;
+using RefactorCandidate = detail::SelectionCandidate<std::extent_v<decltype(Packed::own)>,
+                                                     kProtCapacity>;
+static_assert(sizeof(RefactorCandidate) % sizeof(std::uint32_t) == 0);
 
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
                                        std::uint32_t max_depth, bool zero_gain,
@@ -45,6 +49,7 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
     replacement.ands[2 * i + 1] = packed.ands[i][1];
   }
   candidate.own_count = packed.n_own;
+  assert(packed.n_prot <= kProtCapacity);
   candidate.prot_count = packed.n_prot;
   for (unsigned i = 0; i < packed.n_own; ++i) candidate.own[i] = packed.own[i];
   for (unsigned i = 0; i < packed.n_prot; ++i) candidate.prot[i] = packed.prot[i];
@@ -57,6 +62,9 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
                                                 bool zero_gain, cudaStream_t stream,
                                                 const std::uint8_t* active) {
   selected_view_ = {};
+  if (max_leaves < kRefactorMinLeaves || max_leaves > kRefactorMaxLeaves) {
+    return std::unexpected("refactor cut size is outside the supported range");
+  }
   const auto g = graph.view();
   const auto a = timing.view();
   if (!g.node_count || !a.node_count || timing.revision_ != graph.revision_) {
@@ -102,7 +110,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   std::uint32_t size = ands;
   if (ands >= detail::kSparseCandidateAnds) {
     // Zero-gain passes can have candidates at most roots. Positive-gain passes are sparse.
-    const auto estimate = zero_gain ? 5 * std::uint64_t{ands} / 8 : ands / 128;
+    const auto estimate = zero_gain ? 9 * std::uint64_t{ands} / 16 : ands / 128;
     const auto capacity = static_cast<std::uint32_t>(std::min<std::size_t>(
         ands, std::max<std::size_t>(estimate, results_.bytes() / sizeof(RefactorCandidate))));
     if (auto status = evaluate(capacity); !status) return status;
