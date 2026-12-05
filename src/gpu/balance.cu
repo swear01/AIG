@@ -240,9 +240,11 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     auto& next = graphs_[slot];
     AigView view;
     detail::CommitResult stats;
+    auto& commit_scratch =
+        graph_ands >= detail::kSparseCandidateAnds ? evaluator_.results_ : commit_scratch_;
     const auto rebuild = [&] {
       return detail::commit_device(g, timing, selection, graph.depth(), max_depth,
-              detail::DepthRetry::none, commit_scratch_, scan_scratch_, next.storage_, view, stats,
+              detail::DepthRetry::none, commit_scratch, scan_scratch_, next.storage_, view, stats,
               host_commit, false, false, use_ordered ? &ordered : nullptr);
     };
     if (auto status = rebuild(); !status) return backend_error(status);

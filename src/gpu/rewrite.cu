@@ -498,12 +498,15 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
                      DepthRetry::non_deepening}
         : std::array{DepthRetry::none, DepthRetry::prune, DepthRetry::budget,
                      DepthRetry::non_deepening};
+    // Selection finished reading candidate records and owns its winners separately.
+    auto& commit_scratch =
+        previous.ands >= detail::kSparseCandidateAnds ? evaluator_.results_ : commit_scratch_;
     for (const auto retry : retries) {
       if (retry == DepthRetry::prune && host_commit_.pruned.empty()) continue;
       stats.commit.depth_retries += retry != DepthRetry::none;
       stats.commit.depth_fallback = retry == DepthRetry::non_deepening;
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
-              selected, previous.depth, max_depth, retry, commit_scratch_,
+              selected, previous.depth, max_depth, retry, commit_scratch,
               scan_scratch_, next.storage_, view, result, &host_commit_, parallel_commit,
               track_changes, nullptr, followup); !status)
         return backend_error(status);

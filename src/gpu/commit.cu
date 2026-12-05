@@ -978,12 +978,20 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   if (use_ready && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
     return std::unexpected("GPU commit exceeds dependency index capacity");
   }
+  const bool shared_scratch = ands >= kSparseCandidateAnds;
   const NodeId capacity = balance ? g.node_count : g.node_count + ands;
   const auto hash_size = std::bit_ceil(2 * std::size_t{capacity - g.first_and} + 1);
   constexpr std::size_t state_words = sizeof(State) / sizeof(std::uint32_t);
   static_assert(sizeof(State) % sizeof(std::uint32_t) == 0);
-  if (auto status = scratch.reserve(state_words + 7 * std::size_t{g.node_count} +
-                                    6 * std::size_t{capacity} + hash_size); !status) return status;
+  const auto build_words = state_words + 7 * std::size_t{g.node_count} +
+                           6 * std::size_t{capacity} + hash_size;
+  const auto ready_words = use_ready && !balance
+      ? 2 * std::size_t{g.node_count} + 9 * std::size_t{ands} : 0;
+  // The compaction scan still uses its own small workspace.
+  if (auto status = shared_scratch
+          ? scratch.reserve_scratch(build_words + ready_words, nullptr)
+          : scratch.reserve(build_words);
+      !status) return status;
   if (auto status = output.reserve(2 * std::size_t{capacity} + g.po_count); !status)
     return status;
   auto* state = reinterpret_cast<State*>(scratch.data());
@@ -1078,10 +1086,11 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
       finish_ready<<<std::min(tiles, 32u), 32>>>(b, ready, retry);
     }
   };
-  if (use_ready && ands) {
-    const auto ready_words = 2 * std::size_t{g.node_count} + 9 * std::size_t{ands};
-    if (auto status = scan.reserve(ready_words); !status) return status;
-    auto* heads = scan.data();
+  if (ready_words && ands) {
+    if (!shared_scratch) {
+      if (auto status = scan.reserve(ready_words); !status) return status;
+    }
+    auto* heads = shared_scratch ? scratch.data() + build_words : scan.data();
     auto* tasks = heads + g.node_count;
     auto* dependencies = tasks + ands;
     auto* users = dependencies + g.node_count;
