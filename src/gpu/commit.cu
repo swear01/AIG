@@ -845,6 +845,110 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
   return {};
 }
 
+constexpr std::uint32_t kSameShape = 1, kMergedShape = 2, kChangedUse = 4;
+
+// Compaction reuses the scratch levels for the live old-to-new literals.
+__device__ Lit remap_old_lit(Build b, Lit lit) {
+  const auto node = lit >> 1;
+  if (node < b.graph.first_and) return lit;
+  const Lit mapped = b.level[node];
+  return mapped == kLitInvalid ? mapped : mapped ^ (lit & 1u);
+}
+
+struct MappedShape {
+  Lit root, left, right;
+
+  __device__ bool retained(AigView after) const {
+    const auto node = root >> 1;
+    return root != kLitInvalid && !(root & 1u) && node >= after.first_and &&
+           after.fanin0[node] == min(left, right) && after.fanin1[node] == max(left, right);
+  }
+};
+
+__device__ MappedShape remap_shape(Build b, NodeId old) {
+  return {b.level[old], remap_old_lit(b, b.graph.fanin0[old]),
+          remap_old_lit(b, b.graph.fanin1[old])};
+}
+
+__global__ void match_frontier_shapes(Build b, AigView after, std::uint8_t* frontier) {
+  const auto old = thread_index();
+  if (old == 0) b.state->depth_tile = 0;
+  if (old < after.first_and) {
+    frontier[old] = 0;
+    return;
+  }
+  if (old < after.node_count) b.next_edge[old] = kWaiting;
+  if (old >= b.graph.node_count) return;
+  const auto mapped = remap_shape(b, old);
+  if (!mapped.retained(after)) return;
+  auto* mark = b.parked_at + (mapped.root >> 1);
+  if (atomicOr(mark, kSameShape) & kSameShape) atomicOr(mark, kMergedShape);
+}
+
+__global__ void seed_frontier(Build b, AigView after) {
+  const auto node = b.graph.first_and + thread_index();
+  const auto mark_use = [&](Lit lit) {
+    if (lit != kLitInvalid && (lit >> 1) >= after.first_and)
+      atomicOr(b.parked_at + (lit >> 1), kChangedUse);
+  };
+  if (node < after.node_count) {
+    const auto shape = Atomic(b.parked_at[node]).load(cuda::memory_order_relaxed);
+    if ((shape & (kSameShape | kMergedShape)) != kSameShape) {
+      mark_use(after.fanin0[node]);
+      mark_use(after.fanin1[node]);
+    }
+  }
+  if (node >= b.graph.node_count) return;
+  const auto mapped = remap_shape(b, node);
+  const bool collapsed =
+      ((b.graph.fanin0[node] >> 1) >= after.first_and && (mapped.left >> 1) < after.first_and) ||
+      ((b.graph.fanin1[node] >> 1) >= after.first_and && (mapped.right >> 1) < after.first_and);
+  if (mapped.retained(after) && !collapsed) return;
+  mark_use(mapped.root);
+  mark_use(mapped.left);
+  mark_use(mapped.right);
+}
+
+struct SpreadFrontier {
+  AigView graph;
+  const std::uint32_t* seed;
+  std::uint32_t* distance;
+  std::uint8_t* active;
+
+  __device__ bool operator()(NodeId node) const {
+    constexpr unsigned kSeedDistance = 5;  // Include the seed and four fanout hops.
+    auto hops = kSeedDistance;
+    if (seed[node] == kSameShape) {
+      const auto remaining = [&](Lit lit) {
+        const auto id = lit >> 1;
+        return id < graph.first_and ? 0u : Atomic(distance[id]).load(cuda::memory_order_relaxed);
+      };
+      const auto parent = max(remaining(graph.fanin0[node]), remaining(graph.fanin1[node]));
+      if (parent == kWaiting) return false;
+      hops = parent ? parent - 1 : 0;
+    }
+    active[node] = hops != 0;
+    Atomic(distance[node]).store(hops, cuda::memory_order_relaxed);
+    return true;
+  }
+};
+
+__global__ void spread_frontier(Build b, AigView after, std::uint8_t* frontier) {
+  tile_traverse<false>(after.node_count, after.first_and, &b.state->depth_tile,
+                       SpreadFrontier{after, b.parked_at, b.next_edge, frontier});
+}
+
+Status mark_device_frontier(Build b, AigView after, std::uint8_t* frontier) {
+  // The compacted graph shrank, so both old-node scratch arrays fit its nodes.
+  if (auto status = check(cudaMemsetAsync(b.parked_at, 0,
+                std::size_t{after.node_count} * sizeof(*b.parked_at)), "clear GPU frontier");
+      !status) return status;
+  match_frontier_shapes<<<blocks(b.graph.node_count), kBlockSize>>>(b, after, frontier);
+  seed_frontier<<<blocks(b.graph.node_count - b.graph.first_and), kBlockSize>>>(b, after);
+  spread_frontier<<<tile_blocks(after.node_count - after.first_and), kBlockSize>>>(b, after, frontier);
+  return check(cudaGetLastError(), "mark GPU frontier");
+}
+
 #include "deep_commit.cuh"
 
 }  // namespace
@@ -853,7 +957,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
                      std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
                      WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result,
                      HostCommit* host, bool prefer_parallel, bool track_changes,
-                     const BalanceView* balance) {
+                     const BalanceView* balance, std::uint8_t* device_frontier) {
   if (host) {
     host->has_ordered = false;
     host->old_to_new.clear();
@@ -864,7 +968,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     return std::unexpected("GPU commit requires a device selection");
   }
   if (balance && (!balance->parents || !balance->offsets || !balance->leaves ||
-                  !balance->work || retry != DepthRetry::none || track_changes))
+                  !balance->work || retry != DepthRetry::none || track_changes || device_frontier))
     return std::unexpected("GPU balance requires complete trees and a full rebuild");
   // A local AND costs one unit of MFFC, and selected MFFCs are disjoint.
   const auto ands = g.node_count - g.first_and;
@@ -948,7 +1052,14 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     } else {
       mark_live<<<tile_blocks(capacity - g.first_and), kBlockSize>>>(b);
     }
-    return compact_graph(b, scan, output, view, result);
+    if (auto status = compact_graph(b, scan, output, view, result, device_frontier != nullptr);
+        !status) return status;
+    if (device_frontier && !result.unresolved && result.depth <= max_depth &&
+        result.nodes < g.node_count && result.nodes > g.first_and) {
+      if (auto status = mark_device_frontier(b, view, device_frontier); !status) return status;
+      result.has_frontier = true;
+    }
+    return Status{};
   };
   if (balance) {
     rebuild_balance<<<tiles, kBlockSize>>>(b, *balance);

@@ -45,7 +45,7 @@ class CandidateEvaluator {
                     const std::uint8_t* active = nullptr);
   Status run_refactor_device(const DeviceAig& graph, const DeviceAnalysis& timing,
                              std::uint32_t max_depth, unsigned max_leaves, bool zero_gain,
-                             cudaStream_t stream = nullptr);
+                             cudaStream_t stream = nullptr, const std::uint8_t* active = nullptr);
   Status run_resub_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
                           std::uint32_t max_depth, const ResubSearchOptions& options,
                           cudaStream_t stream = nullptr);
