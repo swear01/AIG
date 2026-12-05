@@ -7,8 +7,9 @@
 namespace aig::gpu {
 namespace {
 
-constexpr std::size_t kLeafPlanes = kMaxCutsPerNode * kMaxCutLeaves;
-constexpr std::size_t kCutPlanes = kLeafPlanes + kMaxCutsPerNode + 1;
+constexpr std::size_t kStoredCutsPerNode = kMaxCutsPerNode - 1;
+constexpr std::size_t kLeafPlanes = kStoredCutsPerNode * kMaxCutLeaves;
+constexpr std::size_t kCutPlanes = kLeafPlanes + kStoredCutsPerNode + 1;
 static_assert(kMaxCutLeaves == 4 && kMaxCutsPerNode > 1);
 
 struct LocalCut {
@@ -25,38 +26,40 @@ __host__ __device__ constexpr unsigned size_of(std::uint32_t meta) { return meta
 __host__ __device__ constexpr unsigned value_of(std::uint32_t meta) { return (meta >> 16) & 1023u; }
 __host__ __device__ constexpr unsigned truth_of(std::uint32_t meta) { return meta & 0xFFFFu; }
 
+__host__ __device__ LocalCut trivial(NodeId node) {
+  return node == 0 ? LocalCut{{}, pack(0, 1001, 0)}
+                   : LocalCut{{node}, pack(1, 1001, 0xAAAA)};
+}
+
 struct CutArrays {
   NodeId* leaves;
   std::uint32_t* metadata;
   std::uint32_t* count;
   std::uint32_t n;
 
-  __device__ LocalCut load(NodeId node, unsigned slot) const {
+  __host__ __device__ LocalCut load(NodeId node, unsigned slot) const {
+    if (slot == 0) return trivial(node);
+    const std::size_t plane = slot - 1;
     LocalCut cut;
     for (unsigned i = 0; i < kMaxCutLeaves; ++i) {
-      cut.leaves[i] = leaves[(std::size_t{slot} * kMaxCutLeaves + i) * n + node];
+      cut.leaves[i] = leaves[(plane * kMaxCutLeaves + i) * n + node];
     }
-    cut.meta = metadata[std::size_t{slot} * n + node];
+    cut.meta = metadata[plane * n + node];
     return cut;
   }
 
-  __device__ void store(NodeId node, unsigned slot, const LocalCut& cut) const {
+  __host__ __device__ void store(NodeId node, unsigned slot, const LocalCut& cut) const {
+    const std::size_t plane = slot - 1;
     for (unsigned i = 0; i < kMaxCutLeaves; ++i) {
-      leaves[(std::size_t{slot} * kMaxCutLeaves + i) * n + node] = cut.leaves[i];
+      leaves[(plane * kMaxCutLeaves + i) * n + node] = cut.leaves[i];
     }
-    metadata[std::size_t{slot} * n + node] = cut.meta;
+    metadata[plane * n + node] = cut.meta;
   }
 };
-
-__host__ __device__ LocalCut trivial(NodeId node) {
-  return node == 0 ? LocalCut{{}, pack(0, 1001, 0)}
-                   : LocalCut{{node}, pack(1, 1001, 0xAAAA)};
-}
 
 __global__ void init_cuts(CutArrays cuts, NodeId first_and) {
   const NodeId node = detail::thread_index();
   if (node >= first_and) return;
-  cuts.store(node, 0, trivial(node));
   cuts.count[node] = 1;
 }
 
@@ -238,7 +241,6 @@ __device__ unsigned enumerate_node(const std::uint32_t* fanout, CutArrays cuts,
   const unsigned inv1 = l1 & 1u ? 0xFFFFu : 0;
   LocalCut stored[kMaxCutsPerNode - 1];
   unsigned count = 0;
-  cuts.store(node, 0, trivial(node));
   for (unsigned p = 0; p < left_count; ++p) {
     const LocalCut a = cuts.load(left, p);
     for (unsigned q = 0; q < right_count; ++q) {
@@ -314,7 +316,6 @@ __device__ void enumerate_warp(AigView g, const std::uint32_t* fanout, CutArrays
     __syncwarp(mask);
   }
   if (lane == 0) {
-    cuts.store(node, 0, trivial(node));
     for (unsigned slot = 0; slot < count; ++slot) cuts.store(node, slot + 1, stored[slot]);
     cuts.count[node] = count + 1;
   }
@@ -346,7 +347,6 @@ __global__ void init_resident_cuts(CutArrays cuts, NodeId first_and, unsigned* n
   const auto node = detail::thread_index();
   if (node >= cuts.n) return;
   if (node < first_and || (required && !required[node])) {
-    cuts.store(node, 0, trivial(node));
     cuts.count[node] = 1;
   } else {
     cuts.count[node] = 0;
@@ -522,27 +522,27 @@ Status upload_cuts(const DeviceAig& g, const CutSet& cuts, DeviceCutSet& out,
   }
 
   out.staging_.resize(kCutPlanes * n);
-  auto* metadata = out.staging_.data() + kLeafPlanes * n;
-  auto* counts = metadata + kMaxCutsPerNode * n;
+  auto* staging = out.staging_.data();
+  const CutArrays arrays{staging, staging + kLeafPlanes * n, staging + (kCutPlanes - 1) * n,
+                         graph.node_count};
   for (NodeId node = 0; node < graph.node_count; ++node) {
     const auto first = cuts.begin[node], end = cuts.begin[node + 1];
     if (end <= first || end - first > kMaxCutsPerNode || end > cuts.cuts.size()) {
       return std::unexpected("invalid host cut offsets");
     }
-    counts[node] = end - first;
-    for (std::size_t slot = 0; slot < counts[node]; ++slot) {
+    arrays.count[node] = end - first;
+    for (unsigned slot = 0; slot < arrays.count[node]; ++slot) {
       const auto& cut = cuts.cuts[first + slot];
       if (cut.size > kMaxCutLeaves || cut.value > 1001) {
         return std::unexpected("invalid host cut metadata");
       }
-      const auto meta = pack(cut.size, cut.value, cut.truth);
+      LocalCut packed{{}, pack(cut.size, cut.value, cut.truth)};
       if (slot == 0) {
         const auto expected = trivial(node);
-        if (meta != expected.meta || cut.leaves[0] != expected.leaves[0]) {
+        if (packed.meta != expected.meta || cut.leaves[0] != expected.leaves[0]) {
           return std::unexpected("invalid trivial host cut");
         }
       }
-      metadata[slot * n + node] = meta;
       const NodeId limit = node + (slot == 0);
       NodeId previous = 0;
       for (std::size_t i = 0; i < kMaxCutLeaves; ++i) {
@@ -550,9 +550,10 @@ Status upload_cuts(const DeviceAig& g, const CutSet& cuts, DeviceCutSet& out,
         if (i < cut.size ? leaf <= previous || leaf >= limit : leaf != 0) {
           return std::unexpected("invalid host cut leaves");
         }
-        out.staging_[(slot * kMaxCutLeaves + i) * n + node] = leaf;
+        packed.leaves[i] = leaf;
         previous = leaf;
       }
+      if (slot) arrays.store(node, slot, packed);
     }
   }
 
@@ -575,13 +576,15 @@ Status download(const DeviceCutSet& cuts, CutSet& out, cudaStream_t stream) {
   std::vector<std::uint32_t> data(kCutPlanes * n);
   if (auto status = detail::copy_and_wait(data.data(), view.leaves,
           data.size() * sizeof(data[0]), cudaMemcpyDeviceToHost, stream); !status) return status;
-  const auto* counts = data.data() + (kCutPlanes - 1) * n;
+  auto* words = data.data();
+  const CutArrays arrays{words, words + kLeafPlanes * n, words + (kCutPlanes - 1) * n,
+                         view.node_count};
   std::size_t total = 0;
   for (std::size_t node = 0; node < n; ++node) {
-    if (counts[node] == 0 || counts[node] > kMaxCutsPerNode) {
+    if (arrays.count[node] == 0 || arrays.count[node] > kMaxCutsPerNode) {
       return std::unexpected("invalid device cut count");
     }
-    total += counts[node];
+    total += arrays.count[node];
   }
   if (total > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected("GPU cuts exceed host CutSet offset range");
@@ -589,16 +592,16 @@ Status download(const DeviceCutSet& cuts, CutSet& out, cudaStream_t stream) {
   out.cuts.resize(total);
   out.begin.resize(n + 1);
   std::uint32_t pos = 0;
-  for (std::size_t node = 0; node < n; ++node) {
+  for (NodeId node = 0; node < view.node_count; ++node) {
     out.begin[node] = pos;
-    for (std::size_t slot = 0; slot < counts[node]; ++slot) {
+    for (unsigned slot = 0; slot < arrays.count[node]; ++slot) {
       auto& cut = out.cuts[pos++];
-      const auto meta = data[(kLeafPlanes + slot) * n + node];
-      cut.size = static_cast<std::uint8_t>(size_of(meta));
-      cut.truth = static_cast<std::uint16_t>(truth_of(meta));
-      cut.value = static_cast<std::uint16_t>(value_of(meta));
+      const auto packed = arrays.load(node, slot);
+      cut.size = static_cast<std::uint8_t>(size_of(packed.meta));
+      cut.truth = static_cast<std::uint16_t>(truth_of(packed.meta));
+      cut.value = static_cast<std::uint16_t>(value_of(packed.meta));
       for (std::size_t i = 0; i < kMaxCutLeaves; ++i) {
-        cut.leaves[i] = data[(slot * kMaxCutLeaves + i) * n + node];
+        cut.leaves[i] = packed.leaves[i];
       }
     }
   }

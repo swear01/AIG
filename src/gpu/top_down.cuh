@@ -93,7 +93,6 @@ __global__ void enumerate_top_down(AigView g, const std::uint32_t* fanout, CutAr
   LocalCut queue[kSearchBudget], result[kMaxCutsPerNode - 1];
   unsigned queued = 1, kept = 0;
   queue[0] = trivial(node);
-  cuts.store(node, 0, queue[0]);
   for (unsigned i = 0; i < queued; ++i) {
     const auto parent = queue[i];
     if (i > 0) {
