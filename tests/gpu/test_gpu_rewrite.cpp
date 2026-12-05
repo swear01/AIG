@@ -110,11 +110,19 @@ void device_commit_policy() {
   const auto run = [](const Aig& graph, std::span<const gpu::ReplacementRecord> records,
                       unsigned bound, gpu::detail::DepthRetry mode,
                       std::string_view expected_error = {}, gpu::detail::HostCommit* host = nullptr,
-                      bool track_changes = false) {
+                      bool track_changes = false, std::vector<std::uint8_t>* frontier = nullptr) {
     gpu::DeviceAig source;
     gpu::DeviceAnalysis analysis;
-    gpu::detail::WordBuffer selected, scratch, scan, output;
+    gpu::detail::WordBuffer selected, scratch, scan, output, device_frontier;
     gpu::detail::CommitResult result;
+    if (frontier) {
+      frontier->clear();
+      const auto words = (graph.num_nodes() + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t);
+      if (!device_frontier.reserve(words)) {
+        CHECK(false);
+        return std::pair{result, Aig{}};
+      }
+    }
     if (!gpu::upload_resident(graph, source) || !gpu::analyze_resident(source, analysis)) {
       CHECK(false);
       return std::pair{result, Aig{}};
@@ -138,13 +146,20 @@ void device_commit_policy() {
     gpu::AigView view;
     auto status = gpu::detail::commit_device(source.view(), analysis.view(),
         {data, data + 1, replacements, data + 2}, source.depth(), bound, mode, scratch, scan, output,
-        view, result, host, false, track_changes);
+        view, result, host, false, track_changes, nullptr,
+        reinterpret_cast<std::uint8_t*>(device_frontier.data()));
     if (!expected_error.empty()) {
       CHECK(!status && status.error() == expected_error);
       return std::pair{result, Aig{}};
     }
     CHECK(status);
-    if (!view.node_count || result.unresolved || result.depth > bound) return std::pair{result, Aig{}};
+    if (!status || !view.node_count || result.unresolved || result.depth > bound)
+      return std::pair{result, Aig{}};
+    if (frontier && result.has_frontier) {
+      frontier->resize(view.node_count);
+      CHECK(cudaMemcpy(frontier->data(), device_frontier.data(), frontier->size(),
+                       cudaMemcpyDeviceToHost) == cudaSuccess);
+    }
     Aig next;
     next.num_pis = graph.num_pis;
     next.fanin0.resize(view.node_count);
@@ -176,6 +191,33 @@ void device_commit_policy() {
   CHECK(initial.depth == 3);
   const auto [filtered, shallow] = run(graph, deeper, 2, DepthRetry::budget);
   CHECK(filtered.depth == 2 && filtered.committed == 1 && shallow.num_ands() == 2);
+
+  {
+    auto frontier_graph = Aig::with_inputs(5);
+    const auto d = frontier_graph.pi_lit(3), e = frontier_graph.pi_lit(4);
+    const auto positive = frontier_graph.add_and(a, b);
+    const auto negative = frontier_graph.add_and(a, lit_not(b));
+    const auto not_a = frontier_graph.add_and(lit_not(positive), lit_not(negative));
+    const auto changed = frontier_graph.add_and(not_a, c);
+    const auto downstream = frontier_graph.add_and(changed, d);
+    const auto independent = frontier_graph.add_and(b, e);
+    for (const auto po : {changed, downstream, independent}) frontier_graph.add_po(po);
+    const gpu::ReplacementRecord simplify{{lit_id(not_a), 3, 0, 0, 0}, lit_not(a), 0, {}};
+    std::vector<std::uint8_t> frontier;
+    const auto bound = depth(frontier_graph);
+    const auto [result, next] =
+        run(frontier_graph, std::span{&simplify, 1}, bound, DepthRetry::none,
+            {}, nullptr, false, &frontier);
+    CHECK(result.has_frontier && result.committed == 1 && result.depth <= bound);
+    CHECK(next.num_ands() == 3 && next.num_pos() == 3 && frontier.size() == next.num_nodes());
+    if (next.num_pos() == 3 && frontier.size() == next.num_nodes()) {
+      CHECK(frontier[lit_id(next.pos[0])] != 0);
+      CHECK(frontier[lit_id(next.pos[1])] != 0);
+      CHECK(frontier[lit_id(next.pos[2])] == 0);
+    }
+    const auto again = canonicalize(next);
+    CHECK(again && *again == next);
+  }
 
   {
     gpu::detail::WordBuffer scratch, scan, output;

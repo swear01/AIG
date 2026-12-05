@@ -21,10 +21,12 @@ constexpr unsigned kLocalAndCapacity = std::extent_v<decltype(ReplacementRecord:
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
                                        std::uint32_t max_depth, bool zero_gain,
                                        unsigned first_cut_leaves, std::uint32_t capacity,
-                                       std::uint32_t* count, RefactorCandidate* candidates) {
+                                       std::uint32_t* count, RefactorCandidate* candidates,
+                                       const std::uint8_t* active) {
   const auto index = detail::thread_index();
   if (index >= graph.num_nodes - graph.first_and) return;
   const auto root = graph.first_and + index;
+  if (active && !active[root]) return;
   Packed packed;
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
   if (!refactor_detail::evaluate_root(graph, root, max_leaves, max_depth, zero_gain,
@@ -52,7 +54,8 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
 
 Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const DeviceAnalysis& timing,
                                                 std::uint32_t max_depth, unsigned max_leaves,
-                                                bool zero_gain, cudaStream_t stream) {
+                                                bool zero_gain, cudaStream_t stream,
+                                                const std::uint8_t* active) {
   selected_view_ = {};
   const auto g = graph.view();
   const auto a = timing.view();
@@ -93,7 +96,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     if (!status) return status;
     auto* records = reinterpret_cast<RefactorCandidate*>(results_.data());
     evaluate_refactor_roots<<<detail::blocks(ands), detail::kBlockSize, 0, stream>>>(
-        view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, capacity, count, records);
+        view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, capacity, count, records, active);
     return detail::check(cudaGetLastError(), "evaluate_refactor_roots");
   };
   std::uint32_t size = ands;

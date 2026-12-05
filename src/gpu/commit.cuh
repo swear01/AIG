@@ -15,6 +15,7 @@ struct CommitResult {
   std::uint32_t dropped = 0;
   std::uint32_t overflow = 0;
   std::int64_t gain = 0;
+  bool has_frontier = false;
 };
 
 enum class DepthRetry { none, prune, budget, non_deepening };
@@ -32,6 +33,7 @@ Status commit_device(AigView graph, AnalysisView analysis, SelectedView selectio
                      WordBuffer& scratch, WordBuffer& scan, WordBuffer& output, AigView& view,
                      CommitResult& result, HostCommit* host = nullptr,
                      bool prefer_parallel = false,
-                     bool track_changes = false, const BalanceView* balance = nullptr);
+                     bool track_changes = false, const BalanceView* balance = nullptr,
+                     std::uint8_t* device_frontier = nullptr);
 
 }  // namespace aig::gpu::detail

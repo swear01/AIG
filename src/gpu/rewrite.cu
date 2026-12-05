@@ -294,9 +294,13 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   const bool revisit = rewrite_cuts && allow_zero_gain && narrow_frontier(ands, old_depth);
   const bool revisit_refactor = refactor_leaves && !allow_zero_gain &&
       ands >= 262144 && old_depth >= 128 && old_depth < 320;
+  const bool revisit_on_device = rounds == 1 && !allow_zero_gain && ands >= 262144 &&
+      ((refactor_leaves && old_depth <= 32) ||
+       (rewrite_cuts && old_depth >= 320 && old_depth < 1024));
   unsigned batch = 0;
   std::uint32_t round_start_ands = ands;
   std::span<const std::uint8_t> active;
+  bool device_active = false;
   RoundStats total;
   for (std::uint32_t round = 0; rounds == 0 || round < rounds;) {
     const auto start = Clock::now();
@@ -343,15 +347,18 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.analyze_ns = ns_since(phase);
       phase = Clock::now();
     }
+    const auto* roots = active.empty() && !device_active ? nullptr
+        : reinterpret_cast<const std::uint8_t*>(frontier_device_.data());
     const bool very_narrow = detail::narrow_deep(graph.view(), previous.depth,
                                                  detail::kVeryNarrowWidth);
     if (resub_options) {
       if (auto status = evaluator_.run_resub_device(graph, analysis_, max_depth, *resub_options);
           !status) return backend_error(status);
     } else if (refactor_leaves) {
-      const unsigned leaves = batch == 0 ? *refactor_leaves : std::min(*refactor_leaves, kRefactorFirstCutLeaves);
+      const unsigned leaves = batch == 0 || device_active
+          ? *refactor_leaves : std::min(*refactor_leaves, kRefactorFirstCutLeaves);
       if (auto status = evaluator_.run_refactor_device(graph, analysis_, max_depth,
-              leaves, allow_zero_gain); !status) return backend_error(status);
+              leaves, allow_zero_gain, nullptr, roots); !status) return backend_error(status);
     } else {
       constexpr std::uint32_t kMaxSeededAnds = 65536;
       const bool small_seeded = small_narrow(previous);
@@ -369,6 +376,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       } else if (!allow_zero_gain && rounds == 1 && small_seeded) {
         seeds = CutSeedPeriod::five;
       }
+      if (device_active) seeds = CutSeedPeriod::one;
       // Very shallow graphs can use wide layers without paying many launches.
       const bool medium_narrow = !min_gpu_ands_ && previous.depth >= 128 &&
           previous.depth < 320 && previous.ands < previous.depth * 80;
@@ -376,14 +384,14 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
           (previous.ands >= 8192 ||
            (previous.depth <= 32 && previous.ands >= kMinGpuAnds) ||
            (allow_zero_gain && previous.ands >= 4096 && medium_narrow));
-      if (!active.empty() || cut_revision_ != graph.revision_ ||
+      if (roots || cut_revision_ != graph.revision_ ||
           cut_seeds_ != seeds || cut_layered_ != layered) {
         cut_revision_ = 0;
         if (layered) {
           if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
           if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
         } else {
-          const std::uint8_t* required = nullptr;
+          const std::uint8_t* required = device_active ? roots : nullptr;
           if (!active.empty()) {
             const auto& host = analysis_.host_graph_;
             const auto& level = analysis_.host_analysis_.level;
@@ -405,7 +413,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
               !status)
             return backend_error(status);
         }
-        cut_revision_ = active.empty() ? graph.revision_ : 0;
+        cut_revision_ = roots ? 0 : graph.revision_;
         cut_seeds_ = seeds;
         cut_layered_ = layered;
       }
@@ -415,8 +423,6 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         stats.cuts_ns = ns_since(phase);
         phase = Clock::now();
       }
-      const auto* roots = active.empty() ? nullptr
-          : reinterpret_cast<const std::uint8_t*>(frontier_device_.data());
       if (auto status = evaluator_.run_device(graph, analysis_, cuts_, max_depth,
                                                allow_zero_gain, nullptr, roots);
           !status) return backend_error(status);
@@ -441,6 +447,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         profile->push_back(total);
       }
       active = {};
+      device_active = false;
       if (previous.ands >= round_start_ands) break;
       total = {};
       batch = 0;
@@ -477,6 +484,12 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const bool track_changes = revisit && batch < kNarrowBatches &&
                                narrow_frontier(previous.ands, previous.depth) &&
                                analysis_.host_revision_ == graph.revision_;
+    std::uint8_t* followup = nullptr;
+    if (revisit_on_device && batch == 0) {
+      if (auto status = frontier_device_.reserve(mask_words(graph.view().node_count)); !status)
+        return backend_error(status);
+      followup = reinterpret_cast<std::uint8_t*>(frontier_device_.data());
+    }
     host_commit_.pruned.clear();
     host_commit_.rejected.clear();
     // On long chains, pruning every delaying root can discard most of the gain.
@@ -492,7 +505,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
               selected, previous.depth, max_depth, retry, commit_scratch_,
               scan_scratch_, next.storage_, view, result, &host_commit_, parallel_commit,
-              track_changes); !status)
+              track_changes, nullptr, followup); !status)
         return backend_error(status);
       if (result.unresolved || result.depth <= max_depth) break;
     }
@@ -510,6 +523,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const bool accepted = result.winners &&
                          (batch == 0 ? (!round || summary.ands <= previous.ands) : shrank);
     active = {};
+    device_active = accepted && result.has_frontier;
     if (accepted && track_changes && narrow_frontier(summary.ands, summary.depth) &&
         !host_commit_.old_to_new.empty()) {
       active = affected_.update(analysis_.host_graph_, host_commit_.ordered,
@@ -545,7 +559,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     // A large first reduction exposes new roots for a short-cut refactor batch.
     const bool retry_refactor = revisit_refactor && batch == 0 && accepted && shrank &&
         16ull * (previous.ands - summary.ands) >= previous.ands;
-    if (!active.empty() || retry_refactor) {
+    if (device_active || !active.empty() || retry_refactor) {
       ++batch;
       continue;
     }

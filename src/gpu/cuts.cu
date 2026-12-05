@@ -462,8 +462,8 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
   if (!n || !a.view().node_count || a.revision_ != g.revision_) {
     return std::unexpected("GPU cuts require analysis of the current graph");
   }
-  if (required && seeds != CutSeedPeriod::four)
-    return std::unexpected("GPU cut masks require a four-layer seed schedule");
+  if (required && seeds != CutSeedPeriod::one && seeds != CutSeedPeriod::four)
+    return std::unexpected("GPU cut masks require independent or four-layer seeded cuts");
   out.view_ = {};
   if (auto status = out.storage_.reserve(kCutPlanes * n + 1); !status) return status;
   auto* data = out.storage_.data();
@@ -478,7 +478,7 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
   if (const auto ands = graph.node_count - graph.first_and; ands) {
     if (seeds == CutSeedPeriod::one || (seeds == CutSeedPeriod::none && g.depth() >= 1024)) {
       enumerate_top_down<1><<<blocks(ands), kBlockSize, 0, stream>>>(
-          graph, a.view().fanout, cuts, a.view().level, nullptr);
+          graph, a.view().fanout, cuts, a.view().level, required);
     } else if (seeds != CutSeedPeriod::none) {
       switch (seeds) {
         case CutSeedPeriod::four:
