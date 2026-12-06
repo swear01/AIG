@@ -642,21 +642,32 @@ __global__ void prepare_cycle_edges(Build b, Ready ready, DepthRetry retry) {
   const auto root = b.graph.first_and + i;
   if (!b.state->parked[kBuildPasses - 1] || b.state->result.overflow ||
       i >= ready.ands || b.mapping[root] != kWaiting) return;
+  // The first ready drain only changes mappings and build data, leaving chosen() stable.
+  const auto* rep = Rebuild{b, retry, kBuildPasses - 1}.chosen(root);
+  const auto slot = ready.cycle_offsets ? ready.cycle_offsets[root] : 0u;
+  const auto tail = b.state->edge_tail;
+  if (!ready.cycle_offsets || (rep != nullptr) != (slot != 0) ||
+      (rep && (rep->and_count > rwr::kMaxSubgraphNodes || slot > tail ||
+               2 * rep->and_count + 1 > tail - (slot - 1)))) {
+    atomicAdd(&b.state->result.unresolved, 1u);
+    return;
+  }
   const auto child = [&](Lit lit) -> NodeId {
     const auto id = lit >> 1;
     return id >= b.graph.first_and && id < b.graph.node_count && b.mapping[id] == kWaiting ? id : 0;
   };
   ready.links[2 * i] = child(b.graph.fanin0[root]);
   ready.links[2 * i + 1] = child(b.graph.fanin1[root]);
-  if (const auto* rep = Rebuild{b, retry, kBuildPasses - 1}.chosen(root)) {
-    const auto begin = 2 * ready.ands + ready.cycle_offsets[root] - 1;
+  if (rep) {
+    const auto begin = 2 * ready.ands + slot - 1;
     auto end = begin;
     const auto append = [&](Lit lit) {
       if (const auto id = child(lit)) ready.links[end++] = id;
     };
     for (unsigned edge = 0; edge < 2 * rep->and_count; ++edge) append(rep->ands[edge]);
     append(rep->output);
-    ready.dependencies[root] = end - begin;
+    // Reuse the drained users array. A complemented count can't be an old NodeId.
+    ready.users[slot - 1] = ~(end - begin);
   }
 }
 
@@ -668,7 +679,8 @@ __global__ void finish_unresolved(Build b, DepthRetry retry, Ready ready) {
   const auto component = b.graph.first_and + thread_index();
   if (!b.state->parked[kBuildPasses - 1] || component >= b.graph.node_count) return;
   if constexpr (!RebuildNodes) {
-    if (b.state->result.overflow) return;
+    if (b.state->result.overflow ||
+        Atomic(b.state->result.unresolved).load(cuda::memory_order_relaxed)) return;
   }
   const Rebuild step{b, retry, kBuildPasses - 1};
   const auto chosen = [&](NodeId node) {
@@ -689,7 +701,18 @@ __global__ void finish_unresolved(Build b, DepthRetry retry, Ready ready) {
       } else {
         const auto slot = ready.cycle_offsets[node];
         begin = slot ? 2 * ready.ands + slot - 1 : 2 * (node - b.graph.first_and);
-        if (slot) edge_count = ready.dependencies[node];
+        if (slot) {
+          const auto tail = b.state->edge_tail;
+          if (slot > tail) {
+            atomicAdd(&b.state->result.unresolved, 1u);
+            return;
+          }
+          edge_count = ~ready.users[slot - 1];
+          if (edge_count > 2 * rwr::kMaxSubgraphNodes + 1 || edge_count > tail - (slot - 1)) {
+            atomicAdd(&b.state->result.unresolved, 1u);
+            return;
+          }
+        }
       }
       auto& next = b.next_edge[node];
       if (next == edge_count) {
