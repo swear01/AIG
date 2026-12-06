@@ -142,44 +142,32 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
   if (auto status = copy_and_wait(&winners, selected, sizeof(winners), cudaMemcpyDeviceToHost, stream);
       !status) return status;
   const auto saved_words = root_words + winners;
-  std::uint32_t* saved = nullptr;
+  // Selection is finished with the claim ranks. That buffer is larger than the
+  // winner index table and stays allocated, so park the table there instead of
+  // a synchronizing cudaMalloc that would run on every small-graph pass.
+  auto* saved = saved_words == 0 ? nullptr : claims_buffer.data();
   if (saved_words != 0) {
-    if (auto status = check(cudaMalloc(&saved, saved_words * sizeof(*saved)), "cudaMalloc");
-        !status) return status;
     if (auto status = copy_and_wait(saved, records_buffer.data(), saved_words * sizeof(*saved),
                                     cudaMemcpyDeviceToDevice, stream);
-        !status) {
-      cudaFree(saved);
-      return status;
-    }
+        !status) return status;
   }
   if (auto status = reserve_table(records_buffer, root_words + std::size_t{winners} * record_words);
-      !status) {
-    cudaFree(saved);
-    return status;
-  }
+      !status) return status;
   winner_by_root = resident ? records_buffer.data() : nullptr;
   auto* records = reinterpret_cast<ReplacementRecord*>(records_buffer.data() + root_words);
   if (saved_words != 0) {
     if (resident) {
       if (auto status = copy_and_wait(winner_by_root, saved, root_words * sizeof(*saved),
                                       cudaMemcpyDeviceToDevice, stream);
-          !status) {
-        cudaFree(saved);
-        return status;
-      }
+          !status) return status;
     }
     if constexpr (!Candidate::kDeferRecords) {
       if (winners != 0) {
         const auto* slots = saved + root_words;
         gather_winners<<<blocks(winners), kBlockSize, 0, stream>>>(result, slots, winners, records);
-        if (auto status = check(cudaGetLastError(), "gather_winners"); !status) {
-          cudaFree(saved);
-          return status;
-        }
+        if (auto status = check(cudaGetLastError(), "gather_winners"); !status) return status;
       }
     }
-    cudaFree(saved);
   }
   view = {count, selected, winners == 0 ? nullptr : records, winner_by_root};
   return {};
