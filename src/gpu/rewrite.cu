@@ -502,8 +502,11 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     auto& commit_scratch =
         previous.ands >= detail::kSparseCandidateAnds ? evaluator_.results_ : commit_scratch_;
     if (previous.ands >= detail::kSparseCandidateAnds && !refactor_leaves && !resub_options) {
-      // Commit does not read the cut table. Hash and match storage stay, because
-      // freeing them after refactor tripped a device fault on the next free.
+      // Commit does not read the cut table. The rebuild kernel was launched on the
+      // null stream and still reads the table. cudaFree of an ordinary allocation
+      // is only documented to possibly synchronize, so wait before releasing it.
+      if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU rewrite cuts");
+          !status) return backend_error(status);
       cuts_.view_ = {};
       cuts_.revision_ = 0;
       if (auto status = cuts_.storage_.discard(); !status) return backend_error(status);

@@ -179,29 +179,29 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   if (winners == 0) return {};
   const auto nodes = g.node_count;
   std::uint32_t* saved = nullptr;
-  if (auto status = detail::check(cudaMalloc(&saved, (nodes + winners) * sizeof(*saved)),
-                                  "cudaMalloc");
+  if (auto status = detail::check(cudaMallocAsync(&saved, (nodes + winners) * sizeof(*saved), stream),
+                                  "cudaMallocAsync");
       !status) return status;
   if (auto status = detail::copy_and_wait(saved, selected_.data(), (nodes + winners) * sizeof(*saved),
                                           cudaMemcpyDeviceToDevice, stream);
       !status) {
-    cudaFree(saved);
+    cudaFreeAsync(saved, stream);
     return status;
   }
   const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
   if (auto status = claims_.discard(stream); !status) {
-    cudaFree(saved);
+    cudaFreeAsync(saved, stream);
     return status;
   }
   if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words, stream);
       !status) {
-    cudaFree(saved);
+    cudaFreeAsync(saved, stream);
     return status;
   }
   if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
                                           cudaMemcpyDeviceToDevice, stream);
       !status) {
-    cudaFree(saved);
+    cudaFreeAsync(saved, stream);
     return status;
   }
   auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
@@ -210,7 +210,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
       reinterpret_cast<const RefactorClaim*>(results_.data()), saved + nodes, winners, records);
   if (auto status = detail::check(cudaGetLastError(), "rebuild_refactor_winners"); !status) {
     cudaStreamSynchronize(stream);
-    cudaFree(saved);
+    cudaFreeAsync(saved, stream);
     return status;
   }
   if (auto status = detail::check(cudaFreeAsync(saved, stream), "cudaFreeAsync"); !status)

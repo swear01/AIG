@@ -344,6 +344,8 @@ __global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, Hash
   if (local.replacement.match.gain < 0 || local.own_count > kStoredOwn ||
       local.prot_count > kStoredProt) {
     dst.replacement.match.gain = -0x7fffffff;
+    dst.own_count = 0;
+    dst.prot_count = 0;
     return;
   }
   dst.own_count = local.own_count;
@@ -539,33 +541,33 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       const auto saved_words = nodes + winners;
       auto* saved = static_cast<std::uint32_t*>(nullptr);
       if (saved_words != 0) {
-        if (auto status = detail::check(cudaMalloc(&saved, saved_words * sizeof(*saved)),
-                                        "cudaMalloc");
+        if (auto status = detail::check(cudaMallocAsync(&saved, saved_words * sizeof(*saved), stream),
+                                        "cudaMallocAsync");
             !status) return status;
         if (auto status = detail::copy_and_wait(saved, selected_.data(),
                                                 saved_words * sizeof(*saved),
                                                 cudaMemcpyDeviceToDevice, stream);
             !status) {
-          cudaFree(saved);
+          cudaFreeAsync(saved, stream);
           return status;
         }
       }
       const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
       // Ranks are finished. Drop them before the winner records are allocated.
       if (auto status = claims_.discard(stream); !status) {
-        cudaFree(saved);
+        cudaFreeAsync(saved, stream);
         return status;
       }
       if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words, stream);
           !status) {
-        cudaFree(saved);
+        cudaFreeAsync(saved, stream);
         return status;
       }
       if (saved != nullptr) {
         if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
                                                 cudaMemcpyDeviceToDevice, stream);
             !status) {
-          cudaFree(saved);
+          cudaFreeAsync(saved, stream);
           return status;
         }
         auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
@@ -575,7 +577,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
               winners, records);
         if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status) {
           cudaStreamSynchronize(stream);
-          cudaFree(saved);
+          cudaFreeAsync(saved, stream);
           return status;
         }
         // The index table cannot live in claims: that buffer is released before

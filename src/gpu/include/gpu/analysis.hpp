@@ -54,8 +54,10 @@ class WordBuffer {
   WordBuffer& operator=(const WordBuffer&) = delete;
 
   Status reserve(std::size_t words);
-  // The previous contents are already unused. Release the ordinary allocation
-  // before growing so the two regions do not coexist. A sufficient capacity is kept.
+  // The previous contents are already unused. Release them before growing so the
+  // two regions do not coexist. An ordinary allocation is freed immediately. A
+  // stream-ordered pool allocation is freed on the stream, then that stream is
+  // synchronized before the replacement cudaMalloc. A sufficient capacity is kept.
   Status reserve_released(std::size_t words, cudaStream_t stream);
   // Scratch contents are dead on growth. Order reuse and release with its consumers.
   Status reserve_scratch(std::size_t words, cudaStream_t stream);

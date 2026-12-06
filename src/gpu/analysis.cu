@@ -45,7 +45,7 @@ Status detail::WordBuffer::reserve_released(std::size_t words, cudaStream_t stre
   const bool retire_pool_allocation = stream_ordered_;
   if (auto status = discard(stream); !status) return status;
   if (retire_pool_allocation) {
-    if (auto status = check(cudaStreamSynchronize(stream), "retire GPU scratch"); !status)
+    if (auto status = check(cudaStreamSynchronize(stream), "retire released GPU buffer"); !status)
       return status;
   }
   std::uint32_t* next = nullptr;

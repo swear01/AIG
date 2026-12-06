@@ -36,6 +36,7 @@ __global__ void claim(const Candidate* candidates, const std::uint32_t* count, C
   const auto i = thread_index();
   if (i >= *count || claims.closed[i]) return;
   const auto& c = candidates[i];
+  if (c.replacement.match.gain < 0) return;
   const auto root = c.replacement.match.root;
   for (unsigned k = 0; k < c.own_count; ++k) {
     const auto v = c.own[k];
@@ -66,6 +67,7 @@ __global__ void select_winners(const Candidate* candidates, const std::uint32_t*
   const auto i = thread_index();
   if (i >= *count || claims.closed[i]) return;
   const auto& c = candidates[i];
+  if (c.replacement.match.gain < 0) return;
   const auto root = c.replacement.match.root;
   const auto rank = priority(c.replacement.match);
   for (unsigned k = 0; k < c.own_count; ++k) {
