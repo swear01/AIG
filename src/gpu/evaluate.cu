@@ -78,13 +78,14 @@ struct EvalCut {
 
 __device__ EvalCut load_cut(CutView cuts, LibraryView lib, NodeId root, std::uint32_t slot) {
   EvalCut cut{};
-  const auto index = std::size_t{slot} * cuts.node_count + root;
+  const std::size_t plane = slot - 1;
+  const auto index = plane * cuts.node_count + root;
   const auto meta = cuts.metadata[index];
   cut.truth = meta & 0xffffu;
   cut.size = (meta >> 26) & 7u;
   cut.info = lib.table[cut.truth];
   for (std::uint32_t i = 0; i < cut.size; ++i) {
-    cut.leaves[i] = cuts.leaves[(std::size_t{slot} * kMaxCutLeaves + i) * cuts.node_count + root];
+    cut.leaves[i] = cuts.leaves[(plane * kMaxCutLeaves + i) * cuts.node_count + root];
   }
   return cut;
 }
@@ -225,9 +226,8 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
   Match best{root, min_gain, 0xffffffffu, 0, 0};
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
   NodeId own[kMffcCap];
-  for (std::uint32_t slot = 0; slot < cuts.count[root]; ++slot) {
+  for (std::uint32_t slot = 1; slot < cuts.count[root]; ++slot) {
     const auto cut = load_cut(cuts, lib, root, slot);
-    if (cut.size == 1 && cut.leaves[0] == root) continue;
     const auto cls = cut.info & 0xffu;
     const auto subs = lib.table[kClassOffset + cls + 1] - lib.table[kClassOffset + cls] -
                       (!narrow_deep && cls == kXorClass);

@@ -33,11 +33,13 @@ struct AnalysisView {
 };
 
 struct CutView {
-  // Plane-major: (slot * kMaxCutLeaves + leaf) * node_count + node.
+  // Slot 0 is implicit. Plane p represents logical slot p + 1.
+  // Plane-major: (p * kMaxCutLeaves + leaf) * node_count + node.
   const NodeId* leaves = nullptr;
-  // Slot-major: slot * node_count + node. Bits 0..15: truth,
+  // Plane-major: p * node_count + node. Bits 0..15: truth,
   // 16..25: value, 26..28: size. Slots at or above count[node] are undefined.
   const std::uint32_t* metadata = nullptr;
+  // Counts include the implicit slot.
   const std::uint32_t* count = nullptr;
   std::uint32_t node_count = 0;
 };
