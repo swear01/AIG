@@ -19,7 +19,6 @@ constexpr Lit kParked = kLitInvalid - 1;
 constexpr unsigned kBuildPasses = 8;
 constexpr std::uint32_t kDeepCommit = 1024;
 constexpr std::uint32_t kLargeCommit = 500'000;
-constexpr std::uint32_t kForwardSeedWidth = 65'536;
 constexpr std::uint32_t kBudgetRejected = 2;
 
 struct State {
@@ -38,6 +37,7 @@ struct Ready {
   NodeId* users;
   std::uint32_t* links;
   std::uint32_t ands;
+  std::uint32_t* cycle_offsets;
 };
 
 struct Build {
@@ -516,12 +516,14 @@ __global__ void prepare_ready(Build b, Ready ready, DepthRetry retry) {
       atomicExch(&b.state->result.overflow, 1u);
       return;
     }
+    if (ready.cycle_offsets) ready.cycle_offsets[root] = begin + 1;
     for (unsigned e = 0; e < width; ++e) {
       const auto edge = 2 * ready.ands + begin + e;
       ready.users[begin + e] = root;
       link(e + 1 == width ? rep->output : rep->ands[e], edge);
     }
   } else {
+    if (ready.cycle_offsets) ready.cycle_offsets[root] = 0;
     link(b.graph.fanin0[root], 2 * i);
     link(b.graph.fanin1[root], 2 * i + 1);
   }
@@ -633,22 +635,85 @@ __global__ void list_unresolved(Build b, DepthRetry retry) {
   b.next_member[node] = atomicExch(b.component_head + component, node);
 }
 
+// The reverse queue is drained. Its edge storage now holds outgoing children
+// so serial cycle recovery only visits unresolved edges.
+__global__ void prepare_cycle_edges(Build b, Ready ready, DepthRetry retry) {
+  const auto i = thread_index();
+  const auto root = b.graph.first_and + i;
+  if (!b.state->parked[kBuildPasses - 1] || b.state->result.overflow ||
+      i >= ready.ands || b.mapping[root] != kWaiting) return;
+  // The first ready drain only changes mappings and build data, leaving chosen() stable.
+  const auto* rep = Rebuild{b, retry, kBuildPasses - 1}.chosen(root);
+  const auto slot = ready.cycle_offsets ? ready.cycle_offsets[root] : 0u;
+  const auto tail = b.state->edge_tail;
+  if (!ready.cycle_offsets || (rep != nullptr) != (slot != 0) ||
+      (rep && (rep->and_count > rwr::kMaxSubgraphNodes || slot > tail ||
+               2 * rep->and_count + 1 > tail - (slot - 1)))) {
+    atomicAdd(&b.state->result.unresolved, 1u);
+    return;
+  }
+  const auto child = [&](Lit lit) -> NodeId {
+    const auto id = lit >> 1;
+    return id >= b.graph.first_and && id < b.graph.node_count && b.mapping[id] == kWaiting ? id : 0;
+  };
+  ready.links[2 * i] = child(b.graph.fanin0[root]);
+  ready.links[2 * i + 1] = child(b.graph.fanin1[root]);
+  if (rep) {
+    const auto begin = 2 * ready.ands + slot - 1;
+    auto end = begin;
+    const auto append = [&](Lit lit) {
+      if (const auto id = child(lit)) ready.links[end++] = id;
+    };
+    for (unsigned edge = 0; edge < 2 * rep->and_count; ++edge) append(rep->ands[edge]);
+    append(rep->output);
+    // Reuse the drained users array. A complemented count can't be an old NodeId.
+    ready.users[slot - 1] = ~(end - begin);
+  }
+}
+
 // The DFS rewinds to a chosen root on each cycle and restores its fanins.
 // For large batches, mark completed visits and leave rebuilding to the queue.
 template <bool RebuildNodes>
-__global__ void finish_unresolved(Build b, DepthRetry retry) {
+__global__ void finish_unresolved(Build b, DepthRetry retry, Ready ready) {
   constexpr auto completed = kWaiting - 1;
   const auto component = b.graph.first_and + thread_index();
   if (!b.state->parked[kBuildPasses - 1] || component >= b.graph.node_count) return;
+  if constexpr (!RebuildNodes) {
+    if (b.state->result.overflow ||
+        Atomic(b.state->result.unresolved).load(cuda::memory_order_relaxed)) return;
+  }
   const Rebuild step{b, retry, kBuildPasses - 1};
+  const auto chosen = [&](NodeId node) {
+    if constexpr (RebuildNodes) return step.chosen(node) != nullptr;
+    return ready.cycle_offsets[node] != 0;
+  };
   for (NodeId root = b.component_head[component]; root; root = b.next_member[root]) {
     if (b.mapping[root] != kWaiting || (!RebuildNodes && b.next_edge[root] == completed))
       continue;
     b.parent[root] = 0;
     b.next_edge[root] = 0;
     for (NodeId node = root; node;) {
-      const auto* rep = step.chosen(node);
-      const auto edge_count = rep ? 2 * rep->and_count + 1 : 2;
+      const ReplacementRecord* rep = nullptr;
+      std::uint32_t begin = 0, edge_count = 2;
+      if constexpr (RebuildNodes) {
+        rep = step.chosen(node);
+        if (rep) edge_count = 2 * rep->and_count + 1;
+      } else {
+        const auto slot = ready.cycle_offsets[node];
+        begin = slot ? 2 * ready.ands + slot - 1 : 2 * (node - b.graph.first_and);
+        if (slot) {
+          const auto tail = b.state->edge_tail;
+          if (slot > tail) {
+            atomicAdd(&b.state->result.unresolved, 1u);
+            return;
+          }
+          edge_count = ~ready.users[slot - 1];
+          if (edge_count > 2 * rwr::kMaxSubgraphNodes + 1 || edge_count > tail - (slot - 1)) {
+            atomicAdd(&b.state->result.unresolved, 1u);
+            return;
+          }
+        }
+      }
       auto& next = b.next_edge[node];
       if (next == edge_count) {
         if constexpr (RebuildNodes) {
@@ -662,11 +727,17 @@ __global__ void finish_unresolved(Build b, DepthRetry retry) {
         continue;
       }
       const auto edge = next++;
-      const Lit lit = rep ? (edge + 1 == edge_count ? rep->output : rep->ands[edge]) :
-                            (edge ? b.graph.fanin1[node] : b.graph.fanin0[node]);
-      const NodeId child = lit >> 1;
-      if (child < b.graph.first_and || child >= b.graph.node_count || b.mapping[child] != kWaiting ||
-          (!RebuildNodes && b.next_edge[child] == completed)) continue;
+      NodeId child;
+      if constexpr (RebuildNodes) {
+        const Lit lit = rep ? (edge + 1 == edge_count ? rep->output : rep->ands[edge]) :
+                              (edge ? b.graph.fanin1[node] : b.graph.fanin0[node]);
+        child = lit >> 1;
+        if (child < b.graph.first_and || child >= b.graph.node_count ||
+            b.mapping[child] != kWaiting) continue;
+      } else {
+        child = ready.links[begin + edge];
+        if (!child || b.next_edge[child] == completed) continue;
+      }
       if (b.next_edge[child] == kWaiting) {
         b.parent[child] = node;
         b.next_edge[child] = 0;
@@ -675,8 +746,8 @@ __global__ void finish_unresolved(Build b, DepthRetry retry) {
       }
       // Rewind the open path to the last replaced root on the cycle.
       NodeId drop = node;
-      while (drop != child && !step.chosen(drop)) drop = b.parent[drop];
-      if (!step.chosen(drop)) {
+      while (drop != child && !chosen(drop)) drop = b.parent[drop];
+      if (!chosen(drop)) {
         atomicAdd(&b.state->result.unresolved, 1u);
         return;
       }
@@ -686,6 +757,7 @@ __global__ void finish_unresolved(Build b, DepthRetry retry) {
       }
       b.next_edge[drop] = 0;
       b.parked_at[drop] = kWaiting;
+      if constexpr (!RebuildNodes) ready.cycle_offsets[drop] = 0;
       atomicAdd(&b.state->result.dropped, 1u);
     }
   }
@@ -1089,7 +1161,9 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     if (narrow) {
       finish_ready<<<std::min(tiles, 64u), 1>>>(b, ready, retry);
     } else {
-      finish_ready<<<std::min(tiles, 32u), 32>>>(b, ready, retry);
+      // More SMs can drain the wide frontier after cycle recovery.
+      const auto workers = shared_scratch ? tiles : std::min(tiles, 32u);
+      finish_ready<<<workers, 32>>>(b, ready, retry);
     }
   };
   if (ready_words && ands) {
@@ -1104,23 +1178,25 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     if (auto status = check(cudaMemsetAsync(heads, 0, (std::size_t{g.node_count} + ands) *
                                                     sizeof(*heads)), "clear GPU ready queue");
         !status) return status;
-    ready = {heads, dependencies, tasks, users, links, ands};
+    // Depth assignment has already finished using required.
+    ready = {heads, dependencies, tasks, users, links, ands, split_cycles ? required : nullptr};
     drain_ready();
   }
   if (ands) {
     group_unresolved<<<blocks(ands), kBlockSize>>>(b, retry);
-    if (split_cycles && ands >= std::uint64_t{old_depth} * kForwardSeedWidth) {
+    if (split_cycles) {
       list_unresolved<true><<<blocks(ands), kBlockSize>>>(b, retry);
     } else {
       list_unresolved<false><<<blocks(ands), kBlockSize>>>(b, retry);
     }
     if (split_cycles) {
-      finish_unresolved<false><<<blocks(ands), kBlockSize>>>(b, retry);
+      prepare_cycle_edges<<<blocks(ands), kBlockSize>>>(b, ready, retry);
+      finish_unresolved<false><<<blocks(ands), kBlockSize>>>(b, retry, ready);
       reset_ready<<<blocks(g.node_count), kBlockSize>>>(b, ready);
       drain_ready();
       validate_ready<<<blocks(ands), kBlockSize>>>(b);
     } else {
-      finish_unresolved<true><<<blocks(ands), kBlockSize>>>(b, retry);
+      finish_unresolved<true><<<blocks(ands), kBlockSize>>>(b, retry, ready);
     }
   }
   return finalize();
