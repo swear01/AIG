@@ -420,7 +420,7 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
   const auto words = kCutPlanes * n;
   const auto ands = n - graph.first_and;
   const auto status = ands >= detail::kSparseCandidateAnds
-                          ? out.storage_.reserve_released(words, stream)
+                          ? out.storage_.reserve_released(words)
                           : out.storage_.reserve(words);
   if (!status) return status;
   auto* data = out.storage_.data();
@@ -473,7 +473,7 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
   const auto words = kCutPlanes * n + 1;
   const auto ands = n - graph.first_and;
   const auto status = ands >= detail::kSparseCandidateAnds
-                          ? out.storage_.reserve_released(words, stream)
+                          ? out.storage_.reserve_released(words)
                           : out.storage_.reserve(words);
   if (!status) return status;
   auto* data = out.storage_.data();

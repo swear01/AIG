@@ -344,17 +344,12 @@ int main() {
     gpu::detail::WordBuffer grown;
     constexpr std::size_t kFirst = 8u << 20;
     constexpr std::size_t kSecond = 16u << 20;
-    if (check_gpu(grown.reserve_released(kFirst, stream), "reserve released")) {
+    if (check_gpu(grown.reserve_released(kFirst), "reserve released")) {
       const auto held = grown.bytes();
-      CHECK(check_gpu(grown.reserve_released(kFirst / 2, stream), "reuse released capacity"));
+      CHECK(check_gpu(grown.reserve_released(kFirst / 2), "reuse released capacity"));
       CHECK(grown.bytes() == held);
-      CHECK(check_gpu(grown.reserve_released(kSecond, stream), "grow released"));
+      CHECK(check_gpu(grown.reserve_released(kSecond), "grow released"));
       CHECK(grown.bytes() == kSecond * sizeof(std::uint32_t));
-    }
-    gpu::detail::WordBuffer pooled;
-    if (check_gpu(pooled.reserve_scratch(kFirst, stream), "scratch before released growth")) {
-      CHECK(check_gpu(pooled.reserve_released(kSecond, stream), "grow released after pool"));
-      CHECK(pooled.bytes() == kSecond * sizeof(std::uint32_t));
     }
   }
   CHECK(cudaStreamDestroy(stream) == cudaSuccess);

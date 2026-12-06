@@ -495,7 +495,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   }
   const auto match_words = 2 + std::size_t{n} * (sizeof(Match) / sizeof(std::uint32_t));
   const auto match_status = resident && n >= detail::kSparseCandidateAnds
-                                ? matches_.reserve_released(match_words, stream)
+                                ? matches_.reserve_released(match_words)
                                 : matches_.reserve(match_words);
   if (!match_status) return match_status;
   // Adjacent counts let an exceptional readback fetch both in one transfer.
@@ -545,7 +545,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   const auto bytes = sparse ? std::size_t{size} * sizeof(SparseClaim)
                             : std::size_t{size} * sizeof(PackedCandidate);
   const auto words = bytes / sizeof(std::uint32_t);
-  if (auto status = sparse ? results_.reserve_scratch(words, stream) : results_.reserve(words);
+  if (auto status = sparse ? results_.reserve_released(words) : results_.reserve(words);
       !status) return status;
   auto* result = results_.data();
   // Only the full candidate test API copies the unused own and prot tails.
@@ -593,7 +593,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
         }
       }
       const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
-      if (auto status = claims_.discard(stream); !status) {
+      if (auto status = claims_.discard(); !status) {
         cudaStreamSynchronize(stream);
         cudaFree(saved);
         return status;
@@ -627,13 +627,13 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       }
       cuts.view_ = {};
       cuts.revision_ = 0;
-      if (auto status = cuts.storage_.discard(stream); !status) {
+      if (auto status = cuts.storage_.discard(); !status) {
         cudaStreamSynchronize(stream);
         cudaFree(packed);
         cudaFree(saved);
         return status;
       }
-      if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words, stream);
+      if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words);
           !status) {
         cudaStreamSynchronize(stream);
         cudaFree(packed);

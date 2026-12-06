@@ -54,22 +54,17 @@ class WordBuffer {
   WordBuffer& operator=(const WordBuffer&) = delete;
 
   Status reserve(std::size_t words);
-  // The previous contents are already unused. Release them before growing so the
-  // two regions do not coexist. An ordinary allocation is freed immediately. A
-  // stream-ordered pool allocation is freed on the stream, then that stream is
-  // synchronized before the replacement cudaMalloc. A sufficient capacity is kept.
-  Status reserve_released(std::size_t words, cudaStream_t stream);
-  // Scratch contents are dead on growth. Order reuse and release with its consumers.
-  Status reserve_scratch(std::size_t words, cudaStream_t stream);
-  Status discard(cudaStream_t stream = nullptr);
+  // The previous contents are already unused. Free them before growing so the two
+  // regions do not coexist. A sufficient capacity is kept. Releasing waits for the
+  // whole device, so the caller's stream does not matter.
+  Status reserve_released(std::size_t words);
+  Status discard();
   std::uint32_t* data() { return data_; }
   std::size_t bytes() const { return capacity_ * sizeof(std::uint32_t); }
 
  private:
   std::uint32_t* data_ = nullptr;
   std::size_t capacity_ = 0;
-  cudaMemPool_t pool_ = nullptr;
-  bool stream_ordered_ = false;
 };
 
 }  // namespace detail

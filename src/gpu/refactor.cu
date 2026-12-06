@@ -175,7 +175,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     const auto evaluate = [&](std::uint32_t capacity) {
       const auto words = std::size_t{capacity} * candidate_words;
       const auto status = Sparse
-          ? results_.reserve_scratch(words, stream) : results_.reserve(words);
+          ? results_.reserve_released(words) : results_.reserve(words);
       if (!status) return status;
       auto* records = reinterpret_cast<Candidate*>(results_.data());
       const auto launch = [&]<unsigned Words>() {
@@ -188,18 +188,32 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     };
     std::uint32_t size = ands;
     if constexpr (Sparse) {
-      // Count without storing. The stored record is much larger than a root, so a
-      // 9/16 guess becomes the allocation peak even when fewer candidates survive.
-      if (auto status = evaluate(0); !status) return status;
+      // The stored record is much larger than a root, so the first pass over a graph only
+      // counts. Later passes size the record from the density the last pass observed and
+      // rerun with the exact count only when that guess was too small.
+      auto& seen = refactor_density_[zero_gain ? 1 : 0];
+      const bool similar = seen.per_2_20 != 0 && seen.leaves == max_leaves &&
+                           std::uint64_t{ands} * 2 >= seen.ands &&
+                           std::uint64_t{seen.ands} * 2 >= ands;
+      std::uint32_t capacity = 0;
+      // The guess is at most the old zero-gain estimate of 9/16 of the roots.
+      if (similar)
+        capacity = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            std::uint64_t{ands} * 9 / 16,
+            (((std::uint64_t{ands} * seen.per_2_20) >> 20) * 5 / 4) + 1024));
+      if (auto status = evaluate(capacity); !status) return status;
       if (auto status = detail::copy_and_wait(&size, count, sizeof(size), cudaMemcpyDeviceToHost,
                                              stream); !status) return status;
+      seen = {(std::uint64_t{size} << 20) / ands + 1, ands, max_leaves};
       if (!size) {
         selected_view_ = {count, selected, nullptr, nullptr};
         return {};
       }
-      if (auto status = detail::check(cudaMemsetAsync(count, 0, sizeof(*count), stream),
-                                      "reset GPU refactor candidate count"); !status) return status;
-      if (auto status = evaluate(size); !status) return status;
+      if (size > capacity) {
+        if (auto status = detail::check(cudaMemsetAsync(count, 0, sizeof(*count), stream),
+                                        "reset GPU refactor candidate count"); !status) return status;
+        if (auto status = evaluate(size); !status) return status;
+      }
     } else if (auto status = evaluate(size); !status) {
       return status;
     }
@@ -228,12 +242,12 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     return status;
   }
   const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
-  if (auto status = claims_.discard(stream); !status) {
+  if (auto status = claims_.discard(); !status) {
     cudaStreamSynchronize(stream);
     cudaFree(saved);
     return status;
   }
-  if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words, stream);
+  if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words);
       !status) {
     cudaStreamSynchronize(stream);
     cudaFree(saved);

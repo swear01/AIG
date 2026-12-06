@@ -991,7 +991,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
       ? 2 * std::size_t{g.node_count} + 9 * std::size_t{ands} : 0;
   // The compaction scan still uses its own small workspace.
   if (auto status = shared_scratch
-          ? scratch.reserve_scratch(build_words + ready_words, nullptr)
+          ? scratch.reserve_released(build_words + ready_words)
           : scratch.reserve(build_words);
       !status) return status;
   if (auto status = output.reserve(2 * std::size_t{capacity} + g.po_count); !status)
