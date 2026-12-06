@@ -209,6 +209,9 @@ struct StackRelease {
 struct DeviceBuffers {
   std::vector<void*> ptrs;
   cudaStream_t stream;
+  explicit DeviceBuffers(cudaStream_t s) : stream(s) {}
+  DeviceBuffers(const DeviceBuffers&) = delete;
+  DeviceBuffers& operator=(const DeviceBuffers&) = delete;
   ~DeviceBuffers() {
     if (ptrs.empty()) return;
     cudaStreamSynchronize(stream);
@@ -242,6 +245,7 @@ Status partition_roots(const View& view, const AigView& graph, unsigned max_leav
   auto* next = lists + capacity;
   seed_po_frontier<<<detail::blocks(graph.po_count), detail::kBlockSize, 0, stream>>>(
       view, graph.pos, graph.po_count, claimed, current, counts, capacity);
+  if (auto status = detail::check(cudaGetLastError(), "seed_po_frontier"); !status) return status;
   std::uint32_t n = 0;
   for (;;) {
     if (auto status = detail::copy_and_wait(&n, counts, sizeof(n), cudaMemcpyDeviceToHost, stream);
@@ -302,7 +306,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   // Large graphs only evaluate the roots of a disjoint MFFC partition built from the outputs
   // (as CULS does), cut with the MFFC-only cut; smaller graphs keep the full scan.
   bool mffc_cut = false;
-  DeviceBuffers partition_buffers{{}, stream};
+  DeviceBuffers partition_buffers{stream};
   if (ands >= kPartitionMinAnds) {
     auto* mask = partition_buffers.alloc<std::uint8_t>(g.node_count);
     if (!mask) return std::unexpected("cudaMalloc");
