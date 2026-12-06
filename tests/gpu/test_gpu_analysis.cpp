@@ -351,11 +351,6 @@ int main() {
       CHECK(check_gpu(grown.reserve_released(kSecond, stream), "grow released"));
       CHECK(grown.bytes() == kSecond * sizeof(std::uint32_t));
     }
-    gpu::detail::WordBuffer pooled;
-    if (check_gpu(pooled.reserve_scratch(kFirst, stream), "scratch before released growth")) {
-      CHECK(check_gpu(pooled.reserve_released(kSecond, stream), "grow released after pool"));
-      CHECK(pooled.bytes() == kSecond * sizeof(std::uint32_t));
-    }
   }
   CHECK(cudaStreamDestroy(stream) == cudaSuccess);
   return test::finish("test_gpu_analysis");

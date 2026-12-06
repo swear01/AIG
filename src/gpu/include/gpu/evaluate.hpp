@@ -79,6 +79,8 @@ class CandidateEvaluator {
   std::uint32_t library_graphs_ = 0;
   std::uint64_t hash_revision_ = 0;
   SelectedView selected_view_;
+  // Candidates per 2^20 ANDs seen by the last large refactor pass, by zero_gain. Zero means unseen.
+  std::uint64_t refactor_density_[2]{};
 };
 
 }  // namespace aig::gpu

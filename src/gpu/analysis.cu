@@ -12,22 +12,14 @@
 namespace aig::gpu {
 
 detail::WordBuffer::~WordBuffer() {
-  if (stream_ordered_) cudaDeviceSynchronize();
   if (data_) cudaFree(data_);
-  if (pool_) cudaMemPoolDestroy(pool_);
 }
 
 Status detail::WordBuffer::reserve(std::size_t words) {
   if (words <= capacity_) return {};
   std::uint32_t* next = nullptr;
-  if (auto status = check(cudaMalloc(&next, words * sizeof(*next)), "cudaMalloc");
-      !status) return status;
-  if (stream_ordered_) {
-    if (auto status = check(cudaDeviceSynchronize(), "retire GPU scratch"); !status) {
-      cudaFree(next);
-      return status;
-    }
-  }
+  if (auto status = check(cudaMalloc(&next, words * sizeof(*next)), "cudaMalloc"); !status)
+    return status;
   if (data_) {
     if (auto status = check(cudaFree(data_), "cudaFree"); !status) {
       cudaFree(next);
@@ -36,77 +28,25 @@ Status detail::WordBuffer::reserve(std::size_t words) {
   }
   data_ = next;
   capacity_ = words;
-  stream_ordered_ = false;
   return {};
 }
 
-Status detail::WordBuffer::reserve_released(std::size_t words, cudaStream_t stream) {
+Status detail::WordBuffer::reserve_released(std::size_t words, cudaStream_t) {
   if (words <= capacity_) return {};
-  const bool retire_pool_allocation = stream_ordered_;
-  if (auto status = discard(stream); !status) return status;
-  if (retire_pool_allocation) {
-    if (auto status = check(cudaStreamSynchronize(stream), "retire released GPU buffer"); !status)
-      return status;
-  }
+  if (auto status = discard(); !status) return status;
   std::uint32_t* next = nullptr;
   if (auto status = check(cudaMalloc(&next, words * sizeof(*next)), "cudaMalloc"); !status)
     return status;
   data_ = next;
   capacity_ = words;
-  stream_ordered_ = false;
   return {};
 }
 
-Status detail::WordBuffer::reserve_scratch(std::size_t words, cudaStream_t stream) {
-  if (words <= capacity_) return {};
-  const bool retire_pool_allocation = stream_ordered_;
-  if (auto status = discard(stream); !status) return status;
-  constexpr std::uint64_t max_pool_bytes = 8ull << 30;
-  const auto bytes = words * sizeof(*data_);
-  // The pool releases retired pages at synchronization. Avoid reserving a
-  // second backing region while the preceding allocation is still pending free.
-  if (retire_pool_allocation || bytes > max_pool_bytes) {
-    if (auto status = check(cudaStreamSynchronize(stream), "retire GPU scratch"); !status)
-      return status;
-  }
-  if (bytes > max_pool_bytes) return reserve(words);
-  if (!pool_) {
-    cudaMemPoolProps props{};
-    props.allocType = cudaMemAllocationTypePinned;
-    props.location.type = cudaMemLocationTypeDevice;
-    if (auto status = check(cudaGetDevice(&props.location.id), "get GPU scratch device"); !status)
-      return status;
-    // The default CUDA pool can reserve more address space than a process is allowed.
-    props.maxSize = max_pool_bytes;
-    const auto rc = cudaMemPoolCreate(&pool_, &props);
-    if (rc == cudaErrorNotSupported || rc == cudaErrorMemoryAllocation) {
-      cudaGetLastError();
-      return reserve(words);
-    }
-    if (auto status = check(rc, "create GPU scratch pool"); !status) return status;
-  }
-  const auto rc = cudaMallocFromPoolAsync(&data_, bytes, pool_, stream);
-  if (auto status = check(rc, "allocate GPU scratch from pool"); !status) {
-    data_ = nullptr;
-    if (rc != cudaErrorMemoryAllocation) return status;
-    cudaGetLastError();
-    if (auto sync = check(cudaStreamSynchronize(stream), "retire GPU scratch"); !sync)
-      return sync;
-    return reserve(words);
-  }
-  capacity_ = words;
-  stream_ordered_ = true;
-  return {};
-}
-
-Status detail::WordBuffer::discard(cudaStream_t stream) {
+Status detail::WordBuffer::discard(cudaStream_t) {
   if (!data_) return {};
-  const auto status = stream_ordered_ ? check(cudaFreeAsync(data_, stream), "cudaFreeAsync")
-                                     : check(cudaFree(data_), "cudaFree");
-  if (!status) return status;
+  if (auto status = check(cudaFree(data_), "cudaFree"); !status) return status;
   data_ = nullptr;
   capacity_ = 0;
-  stream_ordered_ = false;
   return {};
 }
 
