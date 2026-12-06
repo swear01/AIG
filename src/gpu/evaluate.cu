@@ -585,7 +585,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
           return status;
         }
         // The index table cannot live in claims: that buffer is released before
-        // the winner records. Freeing it on the stream avoids a device sync.
+        // the winner records. This copy is an ordinary cudaMalloc.
         if (auto status = detail::check(cudaFree(saved), "cudaFree");
             !status) return status;
         view.records = winners == 0 ? nullptr : records;
