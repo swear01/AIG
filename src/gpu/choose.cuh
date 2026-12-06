@@ -102,7 +102,9 @@ __global__ void gather_winners(const Candidate* candidates, const std::uint32_t*
   const auto and_count = from.and_count;
   to.and_count = and_count;
   constexpr auto kPairs = std::extent_v<decltype(ReplacementRecord::ands)>;
-  for (unsigned k = 0; k < kPairs; ++k) to.ands[k] = k < 2 * and_count ? from.ands[k] : Lit{0};
+  const auto limit = 2 * and_count;
+  for (unsigned k = 0; k < limit; ++k) to.ands[k] = from.ands[k];
+  for (unsigned k = limit; k < kPairs; ++k) to.ands[k] = Lit{0};
 }
 
 template <class Candidate>
