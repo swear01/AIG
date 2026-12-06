@@ -442,13 +442,8 @@ __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays
         c = scratch[half_base + at];
         pairs &= pairs - 1;
       }
-      if (go && size_of(c.meta) == 0) {
-        if (half_lane == 0) {
-          stored[0] = c;
-          count = 1;
-        }
-        constant = true;
-      }
+      const bool is_constant = go && size_of(c.meta) == 0;
+      if (is_constant) constant = true;
       // Subset tests run one slot per lane, then the first lane of each half replays the
       // swap-with-last walk so the stored order does not change.
       const bool test = go && !constant;
@@ -461,6 +456,10 @@ __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays
       unsigned drop_m = (__ballot_sync(mask, drop) >> (half * kHalfLanes)) & 0xffu;
       unsigned repl_m = (__ballot_sync(mask, replace) >> (half * kHalfLanes)) & 0xffu;
       __syncwarp(mask);
+      if (half_lane == 0 && is_constant) {
+        stored[0] = c;
+        count = 1;
+      }
       if (half_lane == 0 && test) {
         unsigned i = 0;
         bool dropped = false;
