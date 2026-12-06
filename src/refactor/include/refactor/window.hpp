@@ -50,8 +50,11 @@ struct Window {
   NodeId nodes[kMaxWindow];
   unsigned leaves[kMaxLeaves];
   unsigned missing[kMaxLeaves];
+  // Uses of each leaf outside the window; only kept up to date by grow_mffc().
+  unsigned refs[kMaxLeaves];
   unsigned n_nodes = 0;
   unsigned n_leaves = 0;
+  bool mffc = false;
 
   AIG_RF_HD unsigned find(NodeId id) const {
     unsigned i = 0;
@@ -60,7 +63,15 @@ struct Window {
   }
 
   AIG_RF_HD void add_leaf(const View& g, NodeId id) {
-    if (id == 0 || find(id) < n_nodes) return;
+    if (id == 0) return;
+    if (const unsigned at = find(id); at < n_nodes) {
+      if (mffc) {
+        for (unsigned i = 0; i < n_leaves; ++i) {
+          if (leaves[i] == at) --refs[i];
+        }
+      }
+      return;
+    }
     for (unsigned i = 0; i < n_leaves; ++i) {
       const NodeId leaf = nodes[leaves[i]];
       missing[i] -= unsigned((g.fanin0[leaf] >> 1) == id)
@@ -69,6 +80,7 @@ struct Window {
     const NodeId a = g.fanin0[id] >> 1;
     const NodeId b = g.fanin1[id] >> 1;
     missing[n_leaves] = unsigned(a && find(a) == n_nodes) + unsigned(b && find(b) == n_nodes);
+    refs[n_leaves] = g.fanout[id] - 1;
     leaves[n_leaves++] = n_nodes;
     nodes[n_nodes++] = id;
   }
@@ -77,6 +89,35 @@ struct Window {
     nodes[n_nodes++] = root;
     add_leaf(g, g.fanin0[root] >> 1);
     add_leaf(g, g.fanin1[root] >> 1);
+  }
+
+  // Reconvergence-driven cut over the root's MFFC only: a leaf is expanded when every use of
+  // it lies inside the window.
+  AIG_RF_HD void grow_mffc(const View& g, unsigned max_leaves) {
+    mffc = true;
+    for (;;) {
+      unsigned best = n_leaves;
+      unsigned cost = 3;
+      NodeId best_id = 0;
+      for (unsigned i = 0; i < n_leaves; ++i) {
+        const NodeId id = nodes[leaves[i]];
+        if (id < g.first_and || refs[i] != 0) continue;
+        const unsigned extra = missing[i];
+        if (extra < cost || (extra == cost && g.level[id] > g.level[best_id])) {
+          cost = extra;
+          best = i;
+          best_id = id;
+        }
+        if (cost == 0) break;
+      }
+      if (best == n_leaves || n_leaves - 1 + cost > max_leaves || n_nodes + cost > kMaxWindow)
+        return;
+      leaves[best] = leaves[--n_leaves];
+      missing[best] = missing[n_leaves];
+      refs[best] = refs[n_leaves];
+      add_leaf(g, g.fanin0[best_id] >> 1);
+      add_leaf(g, g.fanin1[best_id] >> 1);
+    }
   }
 
   AIG_RF_HD void grow(const View& g, unsigned max_leaves) {
@@ -353,9 +394,17 @@ template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords>
 AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
                              std::uint32_t max_depth, bool zero_gain, unsigned max_local,
                              Lookup lookup, PackedReplacement<LocalCapacity>& out,
-                             unsigned first_cut_leaves = kRefactorFirstCutLeaves) {
+                             unsigned first_cut_leaves = kRefactorFirstCutLeaves,
+                             bool mffc_cut = false) {
   if (g.fanout[root] == 0) return false;
   Window window;
+  if (mffc_cut) {
+    window.mffc = true;
+    window.start(g, root);
+    window.grow_mffc(g, max_leaves);
+    return evaluate_window<Lookup, LocalCapacity, Words>(g, window, root, max_depth, zero_gain,
+                                                         max_local, lookup, out, false);
+  }
   window.start(g, root);
   window.grow(g, max_leaves < first_cut_leaves ? max_leaves : first_cut_leaves);
   bool covered = false;

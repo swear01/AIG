@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <type_traits>
+#include <vector>
 
 #include "choose.cuh"
 #include "hash.cuh"
@@ -28,6 +29,7 @@ constexpr unsigned kSparseList = 16;
 constexpr unsigned kSmallLeaves = 10;
 constexpr unsigned kSmallWords = 1u << (kSmallLeaves - 6);
 
+
 struct RefactorClaim {
   static constexpr bool kDeferRecords = true;
   struct MatchOnly { Match match; } replacement;
@@ -36,10 +38,87 @@ struct RefactorClaim {
   NodeId prot[kSparseList]{};
 };
 
+
+constexpr unsigned kPartitionStack = 192;
+constexpr std::uint32_t kPartitionMinAnds = 10u << 20;
+
+// Claim a node as a partition root once; returns true for the first claimer.
+__device__ bool claim_root(std::uint32_t* claimed, NodeId id) {
+  const auto bit = 1u << (id & 31);
+  return (atomicOr(claimed + (id >> 5), bit) & bit) == 0;
+}
+
+// One level of the disjoint MFFC partition: find each frontier root's reconvergence-driven cut
+// over its own MFFC, mark it as a root to evaluate when the cone has two or more nodes, and
+// push the unclaimed AND leaves as the next frontier.
+__global__ void partition_level(View g, unsigned max_leaves, const std::uint32_t* frontier,
+                                std::uint32_t n, std::uint32_t* claimed, std::uint8_t* mask,
+                                const std::uint8_t* active, std::uint32_t* next,
+                                std::uint32_t* next_count, std::uint32_t next_capacity) {
+  const auto t = detail::thread_index();
+  if (t >= n) return;
+  const NodeId root = frontier[t];
+  NodeId ids[kPartitionStack];
+  std::uint32_t refs[kPartitionStack];
+  NodeId cut[refactor_detail::kMaxLeaves];
+  unsigned size = 0, leaves = 0, cone = 1;
+  const auto visit = [&](NodeId id) -> int {
+    for (unsigned j = 0; j < size; ++j) if (ids[j] == id) return int(j);
+    return -1;
+  };
+  ids[size] = root; refs[size++] = 0;
+  for (const NodeId id : {g.fanin0[root] >> 1, g.fanin1[root] >> 1}) {
+    const int at = visit(id);
+    if (at >= 0) { --refs[at]; continue; }
+    ids[size] = id; refs[size++] = g.fanout[id] - 1;
+    cut[leaves++] = id;
+  }
+  for (;;) {
+    unsigned best = leaves, cost = 3; NodeId best_id = 0;
+    for (unsigned i = 0; i < leaves; ++i) {
+      const NodeId id = cut[i];
+      if (id < g.first_and || refs[visit(id)] != 0) continue;
+      unsigned extra = 0;
+      for (const NodeId f : {g.fanin0[id] >> 1, g.fanin1[id] >> 1}) extra += visit(f) < 0;
+      if (extra < cost || (extra == cost && g.level[id] > g.level[best_id])) {
+        cost = extra; best = i; best_id = id;
+      }
+      if (cost == 0) break;
+    }
+    if (best == leaves || leaves - 1 + cost > max_leaves || size + cost > kPartitionStack) break;
+    cut[best] = cut[--leaves];
+    for (const NodeId f : {g.fanin0[best_id] >> 1, g.fanin1[best_id] >> 1}) {
+      const int at = visit(f);
+      if (at >= 0) { --refs[at]; continue; }
+      ids[size] = f; refs[size++] = g.fanout[f] - 1;
+      cut[leaves++] = f;
+    }
+    ++cone;
+  }
+  mask[root] = cone >= 2 && (!active || active[root]);
+  for (unsigned i = 0; i < leaves; ++i) {
+    const NodeId id = cut[i];
+    if (id < g.first_and || !claim_root(claimed, id)) continue;
+    const auto slot = atomicAdd(next_count, 1u);
+    if (slot < next_capacity) next[slot] = id;  // overflow is detected from the count
+  }
+}
+
+__global__ void seed_po_frontier(View g, const Lit* pos, std::uint32_t count, std::uint32_t* claimed,
+                                 std::uint32_t* frontier, std::uint32_t* frontier_count,
+                                 std::uint32_t capacity) {
+  const auto i = detail::thread_index();
+  if (i >= count) return;
+  const NodeId id = pos[i] >> 1;
+  if (id < g.first_and || !claim_root(claimed, id)) return;
+  const auto slot = atomicAdd(frontier_count, 1u);
+  if (slot < capacity) frontier[slot] = id;
+}
+
 template <unsigned Words>
 __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsigned max_leaves,
                                          std::uint32_t max_depth, bool zero_gain,
-                                         unsigned first_cut_leaves, const RefactorClaim* claims,
+                                         unsigned first_cut_leaves, bool mffc_cut, const RefactorClaim* claims,
                                          const std::uint32_t* slots, std::uint32_t winners,
                                          ReplacementRecord* records) {
   const auto i = detail::thread_index();
@@ -49,7 +128,7 @@ __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsi
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
   if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, kLocalAndCapacity, Words>(
           graph, claim.replacement.match.root, max_leaves, max_depth, zero_gain, kLocalAndCapacity,
-          lookup, packed, first_cut_leaves)) {
+          lookup, packed, first_cut_leaves, mffc_cut)) {
     auto& replacement = records[i];
     replacement = {};
     replacement.match = claim.replacement.match;
@@ -70,7 +149,7 @@ __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsi
 template <unsigned Words, class Evaluation, class Candidate>
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
                                        std::uint32_t max_depth, bool zero_gain,
-                                       unsigned first_cut_leaves, std::uint32_t capacity,
+                                       unsigned first_cut_leaves, bool mffc_cut, std::uint32_t capacity,
                                        std::uint32_t* count, Candidate* candidates,
                                        const std::uint8_t* active) {
   const auto index = detail::thread_index();
@@ -82,7 +161,7 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
   if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, Evaluation::kCapacity,
                                       Words>(graph, root, max_leaves, max_depth, zero_gain,
                                              kLocalAndCapacity, lookup, packed,
-                                             first_cut_leaves)) return;
+                                             first_cut_leaves, mffc_cut)) return;
   if (packed.n_local > kLocalAndCapacity) return;
   constexpr auto own_capacity = std::extent_v<decltype(Candidate::own)>;
   constexpr auto prot_capacity = std::extent_v<decltype(Candidate::prot)>;
@@ -126,6 +205,62 @@ struct StackRelease {
   }
 };
 
+
+struct DeviceBuffers {
+  std::vector<void*> ptrs;
+  cudaStream_t stream;
+  explicit DeviceBuffers(cudaStream_t s) : stream(s) {}
+  DeviceBuffers(const DeviceBuffers&) = delete;
+  DeviceBuffers& operator=(const DeviceBuffers&) = delete;
+  ~DeviceBuffers() {
+    if (ptrs.empty()) return;
+    cudaStreamSynchronize(stream);
+    for (auto* p : ptrs) cudaFree(p);
+  }
+  template <class T> T* alloc(std::size_t n) {
+    void* p = nullptr;
+    if (cudaMalloc(&p, n * sizeof(T)) != cudaSuccess) return nullptr;
+    ptrs.push_back(p);
+    return static_cast<T*>(p);
+  }
+};
+
+// Mark the roots to evaluate: every node whose MFFC cut is not inside another root's cut,
+// starting from the primary outputs. Sets *ok = false when it ran out of frontier space.
+Status partition_roots(const View& view, const AigView& graph, unsigned max_leaves,
+                       const std::uint8_t* active, std::uint8_t* mask, DeviceBuffers& buffers,
+                       cudaStream_t stream, bool& ok) {
+  ok = true;
+  const auto nodes = view.num_nodes;
+  const auto ands = nodes - view.first_and;
+  const std::uint32_t capacity = std::min<std::uint32_t>(ands, 1u << 22);
+  auto* claimed = buffers.alloc<std::uint32_t>(nodes / 32 + 1);
+  auto* lists = buffers.alloc<std::uint32_t>(2 * std::size_t{capacity});
+  auto* counts = buffers.alloc<std::uint32_t>(2);
+  if (!claimed || !lists || !counts) return std::unexpected("cudaMalloc");
+  cudaMemsetAsync(claimed, 0, (nodes / 32 + 1) * sizeof(std::uint32_t), stream);
+  cudaMemsetAsync(mask, 0, nodes, stream);
+  cudaMemsetAsync(counts, 0, 2 * sizeof(std::uint32_t), stream);
+  auto* current = lists;
+  auto* next = lists + capacity;
+  seed_po_frontier<<<detail::blocks(graph.po_count), detail::kBlockSize, 0, stream>>>(
+      view, graph.pos, graph.po_count, claimed, current, counts, capacity);
+  if (auto status = detail::check(cudaGetLastError(), "seed_po_frontier"); !status) return status;
+  std::uint32_t n = 0;
+  for (;;) {
+    if (auto status = detail::copy_and_wait(&n, counts, sizeof(n), cudaMemcpyDeviceToHost, stream);
+        !status) return status;
+    if (n > capacity) { ok = false; return {}; }
+    if (n == 0) break;
+    cudaMemsetAsync(counts, 0, sizeof(std::uint32_t), stream);
+    partition_level<<<detail::blocks(n), detail::kBlockSize, 0, stream>>>(
+        view, max_leaves, current, n, claimed, mask, active, next, counts, capacity);
+    if (auto status = detail::check(cudaGetLastError(), "partition_level"); !status) return status;
+    std::swap(current, next);
+  }
+  return {};
+}
+
 }  // namespace
 
 Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const DeviceAnalysis& timing,
@@ -168,6 +303,18 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   // The smaller first cut exposes more factoring opportunities in wide, shallow graphs.
   const unsigned first_cut_leaves =
       graph.depth() <= 32 && ands >= 8192 ? 5 : kRefactorFirstCutLeaves;
+  // Large graphs only evaluate the roots of a disjoint MFFC partition built from the outputs
+  // (as CULS does), cut with the MFFC-only cut; smaller graphs keep the full scan.
+  bool mffc_cut = false;
+  DeviceBuffers partition_buffers{stream};
+  if (ands >= kPartitionMinAnds) {
+    auto* mask = partition_buffers.alloc<std::uint8_t>(g.node_count);
+    if (!mask) return std::unexpected("cudaMalloc");
+    if (auto status = partition_roots(view, g, max_leaves, active, mask, partition_buffers, stream,
+                                      mffc_cut);
+        !status) return status;
+    if (mffc_cut) active = mask;
+  }
   const auto collect = [&]<class Candidate, bool Sparse>() -> Status {
     static_assert(sizeof(Candidate) % sizeof(std::uint32_t) == 0);
     using Evaluation = std::conditional_t<Sparse, PackedReplacement<kLocalAndCapacity>, Packed>;
@@ -180,7 +327,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
       auto* records = reinterpret_cast<Candidate*>(results_.data());
       const auto launch = [&]<unsigned Words>() {
         evaluate_refactor_roots<Words, Evaluation><<<detail::blocks(ands), detail::kBlockSize, 0, stream>>>(
-            view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, capacity, count, records, active);
+            view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, mffc_cut, capacity, count, records, active);
       };
       if (max_leaves <= kSmallLeaves) launch.template operator()<kSmallWords>();
       else launch.template operator()<refactor_detail::kMaxWords>();
@@ -263,7 +410,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
   const auto rebuild = [&]<unsigned Words>() {
     rebuild_refactor_winners<Words><<<detail::blocks(winners), detail::kBlockSize, 0, stream>>>(
-        view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves,
+        view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, mffc_cut,
         reinterpret_cast<const RefactorClaim*>(results_.data()), saved + nodes, winners, records);
   };
   if (max_leaves <= kSmallLeaves) rebuild.template operator()<kSmallWords>();
