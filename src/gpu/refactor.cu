@@ -23,6 +23,10 @@ using RefactorCandidate = detail::SelectionCandidate<std::extent_v<decltype(Pack
 // sixteen, twenty, and twentythree never exceed 16 own nodes or 14 protected
 // nodes. Keep that measured bound instead of the window maximum.
 constexpr unsigned kSparseList = 16;
+// Truth tables of up to ten leaves need 16 words. The 12-leaf kernel has a frame about
+// 2.6 KiB larger, and the CUDA runtime keeps threads x frame resident after launch.
+constexpr unsigned kSmallLeaves = 10;
+constexpr unsigned kSmallWords = 1u << (kSmallLeaves - 6);
 
 struct RefactorClaim {
   static constexpr bool kDeferRecords = true;
@@ -32,6 +36,7 @@ struct RefactorClaim {
   NodeId prot[kSparseList]{};
 };
 
+template <unsigned Words>
 __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsigned max_leaves,
                                          std::uint32_t max_depth, bool zero_gain,
                                          unsigned first_cut_leaves, const RefactorClaim* claims,
@@ -42,9 +47,9 @@ __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsi
   const auto& claim = claims[slots[i]];
   PackedReplacement<kLocalAndCapacity> packed;
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
-  if (!refactor_detail::evaluate_root(graph, claim.replacement.match.root, max_leaves, max_depth,
-                                      zero_gain, kLocalAndCapacity, lookup, packed,
-                                      first_cut_leaves)) {
+  if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, kLocalAndCapacity, Words>(
+          graph, claim.replacement.match.root, max_leaves, max_depth, zero_gain, kLocalAndCapacity,
+          lookup, packed, first_cut_leaves)) {
     auto& replacement = records[i];
     replacement = {};
     replacement.match = claim.replacement.match;
@@ -62,7 +67,7 @@ __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsi
   }
 }
 
-template <class Evaluation, class Candidate>
+template <unsigned Words, class Evaluation, class Candidate>
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
                                        std::uint32_t max_depth, bool zero_gain,
                                        unsigned first_cut_leaves, std::uint32_t capacity,
@@ -74,8 +79,10 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
   if (active && !active[root]) return;
   Evaluation packed;
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
-  if (!refactor_detail::evaluate_root(graph, root, max_leaves, max_depth, zero_gain,
-                                      kLocalAndCapacity, lookup, packed, first_cut_leaves)) return;
+  if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, Evaluation::kCapacity,
+                                      Words>(graph, root, max_leaves, max_depth, zero_gain,
+                                             kLocalAndCapacity, lookup, packed,
+                                             first_cut_leaves)) return;
   if (packed.n_local > kLocalAndCapacity) return;
   constexpr auto own_capacity = std::extent_v<decltype(Candidate::own)>;
   constexpr auto prot_capacity = std::extent_v<decltype(Candidate::prot)>;
@@ -100,6 +107,21 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
   for (unsigned i = 0; i < packed.n_prot; ++i) candidate.prot[i] = packed.prot[i];
 }
 
+// The refactor kernels' stack frames make the CUDA runtime keep frame x resident threads of
+// local memory (about 1 GiB on a 4090) until the limit is lowered. Return it once the pass is
+// done; the next launch grows the reservation again, which costs a few milliseconds, so only
+// graphs large enough to care pay for it.
+constexpr std::uint32_t kReleaseStackAnds = 1u << 20;
+struct StackRelease {
+  cudaStream_t stream;
+  bool enabled;
+  ~StackRelease() {
+    if (!enabled) return;
+    cudaStreamSynchronize(stream);
+    cudaDeviceSetLimit(cudaLimitStackSize, 1024);
+  }
+};
+
 }  // namespace
 
 Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const DeviceAnalysis& timing,
@@ -120,6 +142,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     return std::unexpected("GPU refactor old node IDs exceed the replacement reference limit");
   }
 
+  const StackRelease release{stream, ands >= kReleaseStackAnds};
   if (auto status = matches_.reserve(2); !status) return status;
   auto* count = matches_.data();
   auto* selected = count + 1;
@@ -151,8 +174,12 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
           ? results_.reserve_scratch(words, stream) : results_.reserve(words);
       if (!status) return status;
       auto* records = reinterpret_cast<Candidate*>(results_.data());
-      evaluate_refactor_roots<Evaluation><<<detail::blocks(ands), detail::kBlockSize, 0, stream>>>(
-          view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, capacity, count, records, active);
+      const auto launch = [&]<unsigned Words>() {
+        evaluate_refactor_roots<Words, Evaluation><<<detail::blocks(ands), detail::kBlockSize, 0, stream>>>(
+            view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, capacity, count, records, active);
+      };
+      if (max_leaves <= kSmallLeaves) launch.template operator()<kSmallWords>();
+      else launch.template operator()<refactor_detail::kMaxWords>();
       return detail::check(cudaGetLastError(), "evaluate_refactor_roots");
     };
     std::uint32_t size = ands;
@@ -216,9 +243,13 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     return status;
   }
   auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
-  rebuild_refactor_winners<<<detail::blocks(winners), detail::kBlockSize, 0, stream>>>(
-      view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves,
-      reinterpret_cast<const RefactorClaim*>(results_.data()), saved + nodes, winners, records);
+  const auto rebuild = [&]<unsigned Words>() {
+    rebuild_refactor_winners<Words><<<detail::blocks(winners), detail::kBlockSize, 0, stream>>>(
+        view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves,
+        reinterpret_cast<const RefactorClaim*>(results_.data()), saved + nodes, winners, records);
+  };
+  if (max_leaves <= kSmallLeaves) rebuild.template operator()<kSmallWords>();
+  else rebuild.template operator()<refactor_detail::kMaxWords>();
   if (auto status = detail::check(cudaGetLastError(), "rebuild_refactor_winners"); !status) {
     cudaStreamSynchronize(stream);
     cudaFree(saved);
