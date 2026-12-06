@@ -249,9 +249,10 @@ __device__ void save_cut_warp(LocalCut* cuts, unsigned& count, const LocalCut& c
   constexpr unsigned mask = 0xffffffffu;
   const unsigned new_size = size_of(candidate.meta);
   const bool mine = lane < count;
-  const unsigned stored_size = mine ? size_of(cuts[lane].meta) : 0;
-  const bool drop = mine && stored_size <= new_size && subset(cuts[lane], candidate);
-  const bool replace = mine && new_size < stored_size && subset(candidate, cuts[lane]);
+  const LocalCut slot = cuts[mine ? lane : 0];
+  const unsigned stored_size = mine ? size_of(slot.meta) : 0;
+  const bool drop = mine && stored_size <= new_size && subset(slot, candidate);
+  const bool replace = mine && new_size < stored_size && subset(candidate, slot);
   unsigned drop_m = __ballot_sync(mask, drop);
   unsigned repl_m = __ballot_sync(mask, replace);
   if (lane != 0) return;
@@ -362,11 +363,13 @@ __device__ void enumerate_warp(AigView g, const std::uint32_t* fanout, CutArrays
           stored[0] = c;
           count = 1;
         }
+        __syncwarp(mask);
         count = __shfl_sync(mask, count, 0);
         constant = true;
         break;
       }
       save_cut_warp(stored, count, c, lane);
+      __syncwarp(mask);
       count = __shfl_sync(mask, count, 0);
     }
     if (constant) break;
