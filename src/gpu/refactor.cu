@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -225,11 +226,18 @@ struct DeviceBuffers {
   }
 };
 
+__global__ void count_partition_roots(const std::uint8_t* mask, NodeId nodes,
+                                      std::uint32_t* count) {
+  const auto node = detail::thread_index();
+  const auto marked = __syncthreads_count(node < nodes && mask[node]);
+  if (threadIdx.x == 0 && marked) atomicAdd(count, static_cast<std::uint32_t>(marked));
+}
+
 // Mark the roots to evaluate: every node whose MFFC cut is not inside another root's cut,
 // starting from the primary outputs. Sets *ok = false when it ran out of frontier space.
 Status partition_roots(const View& view, const AigView& graph, unsigned max_leaves,
                        const std::uint8_t* active, std::uint8_t* mask, DeviceBuffers& buffers,
-                       cudaStream_t stream, bool& ok) {
+                       cudaStream_t stream, bool& ok, std::uint32_t* mask_roots) {
   ok = true;
   const auto nodes = view.num_nodes;
   const auto ands = nodes - view.first_and;
@@ -258,7 +266,20 @@ Status partition_roots(const View& view, const AigView& graph, unsigned max_leav
     if (auto status = detail::check(cudaGetLastError(), "partition_level"); !status) return status;
     std::swap(current, next);
   }
-  return {};
+
+  // Learned capacity needs no mask count. The second counter was zeroed at seed time.
+  if (!mask_roots) return {};
+  count_partition_roots<<<detail::blocks(nodes), detail::kBlockSize, 0, stream>>>(
+      mask, nodes, counts + 1);
+  if (auto status = detail::check(cudaGetLastError(), "count GPU refactor partition roots");
+      !status) return status;
+  return detail::copy_and_wait(mask_roots, counts + 1, sizeof(*mask_roots),
+                               cudaMemcpyDeviceToHost, stream);
+}
+
+// A separate launch makes reallocations countable in CUDA traces.
+__global__ void reset_refactor_count_for_growth(std::uint32_t* count) {
+  *count = 0;
 }
 
 }  // namespace
@@ -305,13 +326,18 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
       graph.depth() <= 32 && ands >= 8192 ? 5 : kRefactorFirstCutLeaves;
   // Large graphs only evaluate the roots of a disjoint MFFC partition built from the outputs
   // (as CULS does), cut with the MFFC-only cut; smaller graphs keep the full scan.
+  auto& seen = refactor_density_[zero_gain ? 1 : 0];
+  const bool similar = seen.per_2_20 != 0 && seen.leaves == max_leaves &&
+                       std::uint64_t{ands} * 2 >= seen.ands &&
+                       std::uint64_t{seen.ands} * 2 >= ands;
   bool mffc_cut = false;
+  std::uint32_t mask_roots = 0;
   DeviceBuffers partition_buffers{stream};
   if (ands >= kPartitionMinAnds) {
     auto* mask = partition_buffers.alloc<std::uint8_t>(g.node_count);
     if (!mask) return std::unexpected("cudaMalloc");
     if (auto status = partition_roots(view, g, max_leaves, active, mask, partition_buffers, stream,
-                                      mffc_cut);
+                                      mffc_cut, similar ? nullptr : &mask_roots);
         !status) return status;
     if (mffc_cut) active = mask;
   }
@@ -335,31 +361,42 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     };
     std::uint32_t size = ands;
     if constexpr (Sparse) {
-      // The stored record is much larger than a root, so the first pass over a graph only
-      // counts. Later passes size the record from the density the last pass observed and
-      // rerun with the exact count only when that guess was too small.
-      auto& seen = refactor_density_[zero_gain ? 1 : 0];
-      const bool similar = seen.per_2_20 != 0 && seen.leaves == max_leaves &&
-                           std::uint64_t{ands} * 2 >= seen.ands &&
-                           std::uint64_t{seen.ands} * 2 >= ands;
-      std::uint32_t capacity = 0;
-      // The guess is at most the old zero-gain estimate of 9/16 of the roots.
-      if (similar)
-        capacity = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            std::uint64_t{ands} * 9 / 16,
-            (((std::uint64_t{ands} * seen.per_2_20) >> 20) * 5 / 4) + 1024));
-      if (auto status = evaluate(capacity); !status) return status;
-      if (auto status = detail::copy_and_wait(&size, count, sizeof(size), cudaMemcpyDeviceToHost,
-                                             stream); !status) return status;
+      // Each masked root contributes at most one record. Keep the existing
+      // speculative allocation limit, even for a large mask or learned density.
+      const auto limit = std::uint64_t{ands} * 9 / 16;
+      // Zero-gain refactor can accept every masked root. Positive-gain
+      // candidates are typically sparse, so start with a fraction of the mask.
+      const auto initial_guess = zero_gain ? mask_roots : (mask_roots + 31) / 32;
+      const auto estimate = similar ? (((std::uint64_t{ands} * seen.per_2_20) >> 20) * 5 / 4) + 1024
+                                   : initial_guess;
+      auto capacity = static_cast<std::uint32_t>(std::min(limit, estimate));
+      bool speculative = capacity != 0;
+      for (;;) {
+        if (auto status = evaluate(capacity); !status) {
+          // The exact candidate allocation can fit even if the initial guess does not.
+          if (!speculative ||
+              status.error() != std::string("cudaMalloc: ") + cudaGetErrorString(cudaErrorMemoryAllocation))
+            return status;
+          cudaGetLastError();
+          capacity = 0;
+          speculative = false;
+          continue;
+        }
+        if (auto status = detail::copy_and_wait(&size, count, sizeof(size),
+                                               cudaMemcpyDeviceToHost, stream); !status) return status;
+        if (size <= capacity) break;
+        // The truncated attempt only reports the required size. Retry the entire
+        // batch after growing so selection never sees partial records.
+        capacity = size;
+        speculative = false;
+        reset_refactor_count_for_growth<<<1, 1, 0, stream>>>(count);
+        if (auto status = detail::check(cudaGetLastError(), "reset GPU refactor candidate count");
+            !status) return status;
+      }
       seen = {(std::uint64_t{size} << 20) / ands + 1, ands, max_leaves};
       if (!size) {
         selected_view_ = {count, selected, nullptr, nullptr};
         return {};
-      }
-      if (size > capacity) {
-        if (auto status = detail::check(cudaMemsetAsync(count, 0, sizeof(*count), stream),
-                                        "reset GPU refactor candidate count"); !status) return status;
-        if (auto status = evaluate(size); !status) return status;
       }
     } else if (auto status = evaluate(size); !status) {
       return status;
