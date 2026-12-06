@@ -93,7 +93,18 @@ __global__ void gather_winners(const Candidate* candidates, const std::uint32_t*
                                std::uint32_t winners, ReplacementRecord* records) {
   const auto i = thread_index();
   if (i >= winners) return;
-  records[i] = candidates[winner_slot[i]].replacement;
+  // Candidates only write the first and_count AND pairs; copying the rest would read
+  // uninitialized memory. Zero the tail so winner records are fully defined.
+  const auto& from = candidates[winner_slot[i]].replacement;
+  auto& to = records[i];
+  to.match = from.match;
+  to.output = from.output;
+  const auto and_count = from.and_count;
+  to.and_count = and_count;
+  constexpr auto kPairs = std::extent_v<decltype(ReplacementRecord::ands)>;
+  const auto limit = 2 * and_count;
+  for (unsigned k = 0; k < limit; ++k) to.ands[k] = from.ands[k];
+  for (unsigned k = limit; k < kPairs; ++k) to.ands[k] = Lit{0};
 }
 
 template <class Candidate>
