@@ -228,48 +228,114 @@ __device__ Trial instantiate(AigView g, AnalysisView a, HashView hash, LibraryVi
   }
 }
 
+// One warp owns one root. Lane c of the first phase filters cut c and counts its MFFC; the
+// second phase deals the (cut, subgraph) trials of all cuts out to the lanes. The winner is
+// the lexicographic best (gain, level) with the same tie rule as scanning the trials in order.
+constexpr std::uint32_t kEvalWarps = detail::kBlockSize / 32;
+static_assert(kMaxCutsPerNode <= 32);
+
+struct WarpCut {
+  EvalCut cut;
+  std::uint32_t nown, first;
+  NodeId own[kMffcCap];
+};
+
+struct Best {
+  std::int32_t gain;
+  std::uint32_t level, slot, sub, index;
+};
+
+__device__ bool better(const Best& x, const Best& y, bool prefer_later) {
+  if (x.gain != y.gain) return x.gain > y.gain;
+  if (x.level != y.level) return x.level < y.level;
+  return prefer_later ? x.index > y.index : x.index < y.index;
+}
+
 __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                LibraryView lib, std::uint32_t max_depth, std::int32_t min_gain,
                                bool narrow_deep, bool preserve_zero_gain_levels, bool prefer_later_ties,
                                std::uint32_t* count,
                                Match* matches, const std::uint8_t* active) {
-  const auto i = detail::thread_index();
-  if (i >= g.node_count - g.first_and || *a.depth > max_depth) return;
+  __shared__ WarpCut shared_cuts[kEvalWarps][kMaxCutsPerNode];
+  constexpr unsigned kAll = 0xffffffffu;
+  if (*a.depth > max_depth) return;
+  const auto lane = threadIdx.x & 31u;
+  const auto warp = threadIdx.x >> 5;
+  const auto i = blockIdx.x * kEvalWarps + warp;
+  if (i >= g.node_count - g.first_and) return;
   const auto root = g.first_and + i;
   if ((active && !active[root]) || a.fanout[root] == 0) return;
-  Match best{root, min_gain, 0xffffffffu, 0, 0};
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
-  NodeId own[kMffcCap];
-  for (std::uint32_t slot = 1; slot < cuts.count[root]; ++slot) {
-    const auto cut = load_cut(cuts, lib, root, slot);
+  WarpCut* const wc = shared_cuts[warp];
+  const std::uint32_t ncuts = cuts.count[root];
+
+  std::uint32_t trials = 0;
+  if (lane >= 1 && lane < ncuts) {
+    WarpCut& w = wc[lane];
+    w.cut = load_cut(cuts, lib, root, lane);
+    const auto& cut = w.cut;
     const auto cls = cut.info & 0xffu;
     const auto subs = lib.table[kClassOffset + cls + 1] - lib.table[kClassOffset + cls] -
                       (!narrow_deep && cls == kXorClass);
-    if (cut.size >= 2 && subs == 0) continue;
-    if ((cut.size == 0 && cut.truth != 0 && cut.truth != 0xffffu) ||
-        (cut.size == 1 && cut.truth != 0xaaaau && cut.truth != 0x5555u)) continue;
-    std::uint32_t ones = 0;
-    for (std::uint32_t leaf = 0; leaf < cut.size; ++leaf) ones += a.fanout[cut.leaves[leaf]] == 1;
-    if (ones > 2) continue;
-    const auto nown = compute_mffc(g, a, root, cut, own);
-    if (nown == 0 || static_cast<std::int32_t>(nown) < best.gain) continue;
-
-    for (std::uint32_t s = 0; s < (cut.size < 2 ? 1u : subs); ++s) {
-      const Trial trial = cut.size < 2
-          ? Trial{leaf_output(cut), 0, a.level[leaf_output(cut) >> 1]}
-          : instantiate<false, PackedCandidate>(g, a, hash, lib, cut, root, own, nown, s,
-                               static_cast<std::int32_t>(nown) - best.gain, nullptr);
-      if (trial.output == kLitInvalid || std::uint64_t{trial.level} + a.rev_level[root] > limit)
-        continue;
-      const auto gain = static_cast<std::int32_t>(nown) - trial.cost;
-      if (gain == 0 && preserve_zero_gain_levels && trial.level > a.level[root]) continue;
-      const bool better_level = trial.level < best.level ||
-                                (prefer_later_ties && trial.level == best.level);
-      if (gain > best.gain || (gain == best.gain && better_level)) {
-        best = {root, gain, trial.level, slot, s};
-      }
+    bool skip = (cut.size >= 2 && subs == 0) ||
+                (cut.size == 0 && cut.truth != 0 && cut.truth != 0xffffu) ||
+                (cut.size == 1 && cut.truth != 0xaaaau && cut.truth != 0x5555u);
+    if (!skip) {
+      std::uint32_t ones = 0;
+      for (std::uint32_t leaf = 0; leaf < cut.size; ++leaf) ones += a.fanout[cut.leaves[leaf]] == 1;
+      skip = ones > 2;
+    }
+    if (!skip) {
+      w.nown = compute_mffc(g, a, root, cut, w.own);
+      if (w.nown != 0 && static_cast<std::int32_t>(w.nown) >= min_gain)
+        trials = cut.size < 2 ? 1u : subs;
     }
   }
+  std::uint32_t inclusive = trials;
+  for (unsigned d = 1; d < 32; d <<= 1) {
+    const auto v = __shfl_up_sync(kAll, inclusive, d);
+    if (lane >= d) inclusive += v;
+  }
+  const auto total = __shfl_sync(kAll, inclusive, 31);
+  if (lane < ncuts) wc[lane].first = inclusive - trials;
+  __syncwarp(kAll);
+
+  Best mine{min_gain, 0xffffffffu, 0, 0, 0};
+  std::int32_t warp_gain = min_gain;
+  for (std::uint32_t base = 0; base < total; base += 32) {
+    const auto t = base + lane;
+    if (t < total) {
+      std::uint32_t c = 1;
+      while (c + 1 < ncuts && wc[c + 1].first <= t) ++c;
+      const auto& w = wc[c];
+      const auto sub = t - w.first;
+      const EvalCut cut = w.cut;
+      const Trial trial = cut.size < 2
+          ? Trial{leaf_output(cut), 0, a.level[leaf_output(cut) >> 1]}
+          : instantiate<false, PackedCandidate>(g, a, hash, lib, cut, root, w.own, w.nown, sub,
+                               static_cast<std::int32_t>(w.nown) - warp_gain, nullptr);
+      if (trial.output != kLitInvalid && std::uint64_t{trial.level} + a.rev_level[root] <= limit) {
+        const auto gain = static_cast<std::int32_t>(w.nown) - trial.cost;
+        if (!(gain == 0 && preserve_zero_gain_levels && trial.level > a.level[root])) {
+          const Best cand{gain, trial.level, c, sub, t};
+          if (better(cand, mine, prefer_later_ties)) mine = cand;
+        }
+      }
+    }
+    warp_gain = __reduce_max_sync(kAll, mine.gain);
+  }
+  // Every lane ends with the overall winner.
+  for (unsigned d = 16; d; d >>= 1) {
+    Best other;
+    other.gain = __shfl_xor_sync(kAll, mine.gain, d);
+    other.level = __shfl_xor_sync(kAll, mine.level, d);
+    other.slot = __shfl_xor_sync(kAll, mine.slot, d);
+    other.sub = __shfl_xor_sync(kAll, mine.sub, d);
+    other.index = __shfl_xor_sync(kAll, mine.index, d);
+    if (better(other, mine, prefer_later_ties)) mine = other;
+  }
+  if (lane != 0) return;
+  Match best{root, mine.gain, mine.level, mine.slot, mine.sub};
   ProductFactoring factor;
   if (min_gain == 0 && best.gain <= kProductFactoringGain &&
       find_product_factoring(g.fanin0, g.fanin1, a.fanout, g.first_and, root,
@@ -526,7 +592,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       (n >= 65'536 || detail::narrow_deep(g, graph.depth(), detail::kVeryNarrowWidth));
   // Later matches expose more sharing across rounds on shallow scheduled cuts.
   const bool prefer_later_ties = allow_zero_gain && n >= 8192 && graph.depth() <= 128;
-  evaluate_roots<<<blocks(n), kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(), hash, lib,
+  evaluate_roots<<<(n + kEvalWarps - 1) / kEvalWarps, kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(), hash, lib,
       max_depth, allow_zero_gain ? 0 : 1, narrow, preserve_zero_gain_levels, prefer_later_ties,
       count, matches, active);
   if (auto status = detail::check(cudaGetLastError(), "evaluate_roots"); !status) return status;
