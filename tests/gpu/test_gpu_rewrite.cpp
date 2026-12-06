@@ -305,16 +305,18 @@ void device_commit_policy() {
     const auto via_right = wide.add_and(a, cycle_right);
     const auto via_left = wide.add_and(b, cycle_left);
     mixed.push_back({{lit_id(cycle_left), 0, 3, 0, 0}, via_right, 0, {}});
-    mixed.push_back({{lit_id(cycle_right), 0, 3, 0, 0}, via_left, 0, {}});
     const auto fork_left = wide.add_and(via_right, lhs);
     const auto fork_right = wide.add_and(via_right, rhs);
     wide.add_po(wide.add_and(fork_left, fork_right));
     while (wide.num_ands() < 500'000) wide.add_and(kLitFalse, f);
     const auto check_wide_cycle = [&](std::uint32_t original_depth) {
       const auto bound = original_depth + 1;
-      const auto [wide_result, wide_rebuilt] = run(wide, mixed, bound, DepthRetry::none);
+      auto replacements = mixed;
+      const auto output = make_lit(wide.num_nodes());
+      replacements.push_back({{lit_id(cycle_right), 0, 3, 0, 0}, output, 1, {kLitTrue, via_left}});
+      const auto [wide_result, wide_rebuilt] = run(wide, replacements, bound, DepthRetry::none);
       CHECK(wide_result.unresolved == 0 && wide_result.dropped == 1);
-      CHECK(wide_result.committed == mixed.size() - 1 && wide_result.depth <= bound);
+      CHECK(wide_result.committed == replacements.size() - 1 && wide_result.depth <= bound);
       const auto canonical = canonicalize(wide_rebuilt);
       CHECK(canonical && *canonical == wide_rebuilt);
     };
@@ -322,7 +324,7 @@ void device_commit_policy() {
     CHECK(shallow_depth < 8);
     check_wide_cycle(shallow_depth);
 
-    // A separate output moves the same waiting component below 65,536 ANDs per level.
+    // The same cycle must resolve with an independent, deeper output.
     Lit tail = f;
     for (unsigned i = 0; i < 8; ++i) tail = lit_not(wide.add_and(tail, i % 2 ? a : b));
     wide.add_po(tail);
