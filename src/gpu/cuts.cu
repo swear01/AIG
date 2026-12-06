@@ -417,7 +417,12 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
   }
   const std::size_t n = graph.node_count;
   out.view_ = {};
-  if (auto status = out.storage_.reserve(kCutPlanes * n); !status) return status;
+  const auto words = kCutPlanes * n;
+  const auto ands = n - graph.first_and;
+  const auto status = ands >= detail::kSparseCandidateAnds
+                          ? out.storage_.reserve_released(words, stream)
+                          : out.storage_.reserve(words);
+  if (!status) return status;
   auto* data = out.storage_.data();
   const CutArrays cuts{data, data + kLeafPlanes * n, data + (kCutPlanes - 1) * n,
                        graph.node_count};
@@ -465,7 +470,12 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
   if (required && seeds != CutSeedPeriod::one && seeds != CutSeedPeriod::four)
     return std::unexpected("GPU cut masks require independent or four-layer seeded cuts");
   out.view_ = {};
-  if (auto status = out.storage_.reserve(kCutPlanes * n + 1); !status) return status;
+  const auto words = kCutPlanes * n + 1;
+  const auto ands = n - graph.first_and;
+  const auto status = ands >= detail::kSparseCandidateAnds
+                          ? out.storage_.reserve_released(words, stream)
+                          : out.storage_.reserve(words);
+  if (!status) return status;
   auto* data = out.storage_.data();
   auto* next_tile = data + kCutPlanes * n;
   const CutArrays cuts{data, data + kLeafPlanes * n, data + (kCutPlanes - 1) * n,

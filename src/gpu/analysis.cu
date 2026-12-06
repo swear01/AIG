@@ -40,6 +40,23 @@ Status detail::WordBuffer::reserve(std::size_t words) {
   return {};
 }
 
+Status detail::WordBuffer::reserve_released(std::size_t words, cudaStream_t stream) {
+  if (words <= capacity_) return {};
+  const bool retire_pool_allocation = stream_ordered_;
+  if (auto status = discard(stream); !status) return status;
+  if (retire_pool_allocation) {
+    if (auto status = check(cudaStreamSynchronize(stream), "retire GPU scratch"); !status)
+      return status;
+  }
+  std::uint32_t* next = nullptr;
+  if (auto status = check(cudaMalloc(&next, words * sizeof(*next)), "cudaMalloc"); !status)
+    return status;
+  data_ = next;
+  capacity_ = words;
+  stream_ordered_ = false;
+  return {};
+}
+
 Status detail::WordBuffer::reserve_scratch(std::size_t words, cudaStream_t stream) {
   if (words <= capacity_) return {};
   const bool retire_pool_allocation = stream_ordered_;

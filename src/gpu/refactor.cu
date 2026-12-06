@@ -18,11 +18,42 @@ using refactor_detail::View;
 constexpr unsigned kLocalAndCapacity = std::extent_v<decltype(ReplacementRecord::ands)> / 2;
 // Every retained local AND reaches the output, so L ANDs have at most L + 1
 // old fanins. The replacement can also protect the original cut leaves.
-constexpr unsigned kProtCapacity = kRefactorMaxLeaves + kLocalAndCapacity + 1;
 using RefactorCandidate = detail::SelectionCandidate<std::extent_v<decltype(Packed::own)>,
                                                      std::extent_v<decltype(Packed::prot)>>;
-using LargeRefactorCandidate = detail::SelectionCandidate<std::extent_v<decltype(Packed::own)>,
-                                                          kProtCapacity>;
+// sixteen, twenty, and twentythree never exceed 16 own nodes or 14 protected
+// nodes. Keep that measured bound instead of the window maximum.
+constexpr unsigned kSparseList = 16;
+
+struct RefactorClaim {
+  static constexpr bool kDeferRecords = true;
+  struct MatchOnly { Match match; } replacement;
+  std::uint32_t own_count = 0, prot_count = 0;
+  NodeId own[kSparseList]{};
+  NodeId prot[kSparseList]{};
+};
+
+__global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsigned max_leaves,
+                                         std::uint32_t max_depth, bool zero_gain,
+                                         unsigned first_cut_leaves, const RefactorClaim* claims,
+                                         const std::uint32_t* slots, std::uint32_t winners,
+                                         ReplacementRecord* records) {
+  const auto i = detail::thread_index();
+  if (i >= winners) return;
+  const auto& claim = claims[slots[i]];
+  PackedReplacement<kLocalAndCapacity> packed;
+  const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
+  if (!refactor_detail::evaluate_root(graph, claim.replacement.match.root, max_leaves, max_depth,
+                                      zero_gain, kLocalAndCapacity, lookup, packed,
+                                      first_cut_leaves)) return;
+  auto& replacement = records[i];
+  replacement.match = claim.replacement.match;
+  replacement.output = packed.output;
+  replacement.and_count = packed.n_local;
+  for (unsigned n = 0; n < packed.n_local && n < kLocalAndCapacity; ++n) {
+    replacement.ands[2 * n] = packed.ands[n][0];
+    replacement.ands[2 * n + 1] = packed.ands[n][1];
+  }
+}
 
 template <class Evaluation, class Candidate>
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
@@ -39,22 +70,22 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
   if (!refactor_detail::evaluate_root(graph, root, max_leaves, max_depth, zero_gain,
                                       kLocalAndCapacity, lookup, packed, first_cut_leaves)) return;
   if (packed.n_local > kLocalAndCapacity) return;
+  constexpr auto own_capacity = std::extent_v<decltype(Candidate::own)>;
   constexpr auto prot_capacity = std::extent_v<decltype(Candidate::prot)>;
-  if (packed.n_prot > prot_capacity) {
-    assert(packed.n_prot <= prot_capacity);
-    return;
-  }
+  if (packed.n_own > own_capacity || packed.n_prot > prot_capacity) return;
 
   const auto slot = atomicAdd(count, 1u);
   if (slot >= capacity) return;
   auto& candidate = candidates[slot];
-  auto& replacement = candidate.replacement;
-  replacement.match = {root, static_cast<std::int32_t>(packed.gain), packed.new_level, 0, 0};
-  replacement.output = packed.output;
-  replacement.and_count = packed.n_local;
-  for (unsigned i = 0; i < packed.n_local; ++i) {
-    replacement.ands[2 * i] = packed.ands[i][0];
-    replacement.ands[2 * i + 1] = packed.ands[i][1];
+  candidate.replacement.match = {root, static_cast<std::int32_t>(packed.gain), packed.new_level, 0, 0};
+  if constexpr (!Candidate::kDeferRecords) {
+    auto& replacement = candidate.replacement;
+    replacement.output = packed.output;
+    replacement.and_count = packed.n_local;
+    for (unsigned i = 0; i < packed.n_local; ++i) {
+      replacement.ands[2 * i] = packed.ands[i][0];
+      replacement.ands[2 * i + 1] = packed.ands[i][1];
+    }
   }
   candidate.own_count = packed.n_own;
   candidate.prot_count = packed.n_prot;
@@ -119,32 +150,70 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     };
     std::uint32_t size = ands;
     if constexpr (Sparse) {
-      // Zero-gain passes can have candidates at most roots. Positive-gain passes are sparse.
-      const auto estimate = zero_gain ? 9 * std::uint64_t{ands} / 16 : ands / 128;
-      const auto capacity = static_cast<std::uint32_t>(std::min<std::size_t>(
-          ands, std::max<std::size_t>(estimate, results_.bytes() / sizeof(Candidate))));
-      if (auto status = evaluate(capacity); !status) return status;
+      // Count without storing. The stored record is much larger than a root, so a
+      // 9/16 guess becomes the allocation peak even when fewer candidates survive.
+      if (auto status = evaluate(0); !status) return status;
       if (auto status = detail::copy_and_wait(&size, count, sizeof(size), cudaMemcpyDeviceToHost,
                                              stream); !status) return status;
       if (!size) {
         selected_view_ = {count, selected, nullptr, nullptr};
         return {};
       }
-      if (size > capacity) {
-        if (auto status = detail::check(cudaMemsetAsync(count, 0, sizeof(*count), stream),
-                                        "reset GPU refactor candidate count"); !status) return status;
-        if (auto status = evaluate(size); !status) return status;
-      }
+      if (auto status = detail::check(cudaMemsetAsync(count, 0, sizeof(*count), stream),
+                                      "reset GPU refactor candidate count"); !status) return status;
+      if (auto status = evaluate(size); !status) return status;
     } else if (auto status = evaluate(size); !status) {
       return status;
     }
     const auto* candidates = reinterpret_cast<const Candidate*>(results_.data());
     return detail::choose_candidates(g.node_count, size, candidates, count, selected, claims_,
-                                     selected_, true, selected_view_, stream);
+                                     selected_, true, selected_view_, stream, Sparse);
   };
-  if (ands >= detail::kSparseCandidateAnds)
-    return collect.template operator()<LargeRefactorCandidate, true>();
-  return collect.template operator()<RefactorCandidate, false>();
+  if (ands < detail::kSparseCandidateAnds)
+    return collect.template operator()<RefactorCandidate, false>();
+  if (auto status = collect.template operator()<RefactorClaim, true>(); !status) return status;
+  std::uint32_t winners = 0;
+  if (auto status = detail::copy_and_wait(&winners, selected, sizeof(winners),
+                                          cudaMemcpyDeviceToHost, stream);
+      !status) return status;
+  if (winners == 0) return {};
+  const auto nodes = g.node_count;
+  std::uint32_t* saved = nullptr;
+  if (auto status = detail::check(cudaMalloc(&saved, (nodes + winners) * sizeof(*saved)),
+                                  "cudaMalloc");
+      !status) return status;
+  if (auto status = detail::copy_and_wait(saved, selected_.data(), (nodes + winners) * sizeof(*saved),
+                                          cudaMemcpyDeviceToDevice, stream);
+      !status) {
+    cudaFree(saved);
+    return status;
+  }
+  const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
+  if (auto status = claims_.discard(stream); !status) {
+    cudaFree(saved);
+    return status;
+  }
+  if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words, stream);
+      !status) {
+    cudaFree(saved);
+    return status;
+  }
+  if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
+                                          cudaMemcpyDeviceToDevice, stream);
+      !status) {
+    cudaFree(saved);
+    return status;
+  }
+  auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
+  rebuild_refactor_winners<<<detail::blocks(winners), detail::kBlockSize, 0, stream>>>(
+      view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves,
+      reinterpret_cast<const RefactorClaim*>(results_.data()), saved + nodes, winners, records);
+  cudaFree(saved);
+  if (auto status = detail::check(cudaGetLastError(), "rebuild_refactor_winners"); !status)
+    return status;
+  selected_view_.records = records;
+  selected_view_.winner_by_root = selected_.data();
+  return {};
 }
 
 }  // namespace aig::gpu

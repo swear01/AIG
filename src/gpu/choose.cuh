@@ -8,6 +8,7 @@ namespace aig::gpu::detail {
 
 template <unsigned OwnCapacity, unsigned ProtCapacity>
 struct SelectionCandidate {
+  static constexpr bool kDeferRecords = false;
   ReplacementRecord replacement;
   std::uint32_t own_count, prot_count;
   NodeId own[OwnCapacity];
@@ -60,7 +61,7 @@ __global__ void claim(const Candidate* candidates, const std::uint32_t* count, C
 
 template <class Candidate>
 __global__ void select_winners(const Candidate* candidates, const std::uint32_t* count,
-                               Claims claims, std::uint32_t* selected, ReplacementRecord* out,
+                               Claims claims, std::uint32_t* selected, std::uint32_t* winner_slot,
                                std::uint32_t* winner_by_root) {
   const auto i = thread_index();
   if (i >= *count || claims.closed[i]) return;
@@ -81,28 +82,39 @@ __global__ void select_winners(const Candidate* candidates, const std::uint32_t*
   }
   for (unsigned k = 0; k < c.prot_count; ++k) atomicOr(claims.taken + c.prot[k], kProt);
   const auto index = atomicAdd(selected, 1u);
-  out[index] = c.replacement;
+  winner_slot[index] = i;
   if (winner_by_root) winner_by_root[root] = index + 1;
+}
+
+template <class Candidate>
+__global__ void gather_winners(const Candidate* candidates, const std::uint32_t* winner_slot,
+                               std::uint32_t winners, ReplacementRecord* records) {
+  const auto i = thread_index();
+  if (i >= winners) return;
+  records[i] = candidates[winner_slot[i]].replacement;
 }
 
 template <class Candidate>
 Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidate* result,
                          const std::uint32_t* count, std::uint32_t* selected,
                          WordBuffer& claims_buffer, WordBuffer& records_buffer, bool resident,
-                         SelectedView& view, cudaStream_t stream) {
+                         SelectedView& view, cudaStream_t stream, bool release_growth = false) {
+  const auto reserve_table = [&](WordBuffer& buffer, std::size_t words) {
+    return release_growth ? buffer.reserve_released(words, stream) : buffer.reserve(words);
+  };
   const auto rank_bytes = 3 * nodes * sizeof(Rank);
   const auto rank_words = rank_bytes / sizeof(std::uint32_t);
-  if (auto status = claims_buffer.reserve(rank_words + nodes + size); !status) return status;
+  if (auto status = reserve_table(claims_buffer, rank_words + nodes + size); !status) return status;
   auto* ranks = reinterpret_cast<Rank*>(claims_buffer.data());
   auto* taken = claims_buffer.data() + rank_words;
   const Claims claims{ranks, ranks + nodes, ranks + 2 * nodes, taken, taken + nodes};
 
   const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
   const auto root_words = resident ? nodes : 0;
-  if (auto status = records_buffer.reserve(root_words + std::size_t{size} * record_words); !status)
-    return status;
+  // Slots are candidate indices. The full replacement is gathered after the winner count is known.
+  if (auto status = reserve_table(records_buffer, root_words + size); !status) return status;
   auto* winner_by_root = resident ? records_buffer.data() : nullptr;
-  auto* records = reinterpret_cast<ReplacementRecord*>(records_buffer.data() + root_words);
+  auto* winner_slot = records_buffer.data() + root_words;
   if (resident) {
     if (auto status = check(cudaMemsetAsync(winner_by_root, 0,
             nodes * sizeof(*winner_by_root), stream), "initialize GPU winner indices");
@@ -119,10 +131,57 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
     claim<<<blocks(size), kBlockSize, 0, stream>>>(result, count, claims);
     if (auto status = check(cudaGetLastError(), "claim"); !status) return status;
     select_winners<<<blocks(size), kBlockSize, 0, stream>>>(result, count, claims, selected,
-                                                           records, winner_by_root);
+                                                           winner_slot, winner_by_root);
     if (auto status = check(cudaGetLastError(), "select_winners"); !status) return status;
   }
-  view = {count, selected, records, winner_by_root};
+  if constexpr (Candidate::kDeferRecords) {
+    view = {count, selected, nullptr, winner_by_root};
+    return {};
+  }
+  std::uint32_t winners = 0;
+  if (auto status = copy_and_wait(&winners, selected, sizeof(winners), cudaMemcpyDeviceToHost, stream);
+      !status) return status;
+  const auto saved_words = root_words + winners;
+  std::uint32_t* saved = nullptr;
+  if (saved_words != 0) {
+    if (auto status = check(cudaMalloc(&saved, saved_words * sizeof(*saved)), "cudaMalloc");
+        !status) return status;
+    if (auto status = copy_and_wait(saved, records_buffer.data(), saved_words * sizeof(*saved),
+                                    cudaMemcpyDeviceToDevice, stream);
+        !status) {
+      cudaFree(saved);
+      return status;
+    }
+  }
+  if (auto status = reserve_table(records_buffer, root_words + std::size_t{winners} * record_words);
+      !status) {
+    cudaFree(saved);
+    return status;
+  }
+  winner_by_root = resident ? records_buffer.data() : nullptr;
+  auto* records = reinterpret_cast<ReplacementRecord*>(records_buffer.data() + root_words);
+  if (saved_words != 0) {
+    if (resident) {
+      if (auto status = copy_and_wait(winner_by_root, saved, root_words * sizeof(*saved),
+                                      cudaMemcpyDeviceToDevice, stream);
+          !status) {
+        cudaFree(saved);
+        return status;
+      }
+    }
+    if constexpr (!Candidate::kDeferRecords) {
+      if (winners != 0) {
+        const auto* slots = saved + root_words;
+        gather_winners<<<blocks(winners), kBlockSize, 0, stream>>>(result, slots, winners, records);
+        if (auto status = check(cudaGetLastError(), "gather_winners"); !status) {
+          cudaFree(saved);
+          return status;
+        }
+      }
+    }
+    cudaFree(saved);
+  }
+  view = {count, selected, winners == 0 ? nullptr : records, winner_by_root};
   return {};
 }
 

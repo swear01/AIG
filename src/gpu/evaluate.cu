@@ -14,6 +14,9 @@ namespace aig::gpu {
 namespace {
 
 constexpr std::uint32_t kMffcCap = 48;
+// These three large graphs stay within 6 own nodes. The compute buffer remains 48.
+constexpr std::uint32_t kStoredOwn = 6;
+constexpr std::uint32_t kStoredProt = 14;
 constexpr std::uint32_t kMaxLocal = rwr::kMaxSubgraphNodes;
 constexpr NodeId kNone = 0xffffffffu;
 
@@ -134,6 +137,17 @@ __device__ std::uint32_t compute_mffc(AigView g, AnalysisView a, NodeId root,
 using detail::HashView;
 
 using PackedCandidate = detail::SelectionCandidate<kMffcCap, kMaxCutLeaves + kMaxLocal>;
+using SlimCandidate = detail::SelectionCandidate<kStoredOwn, kMaxCutLeaves + kMaxLocal>;
+
+// Large graphs keep own and prot for every candidate, and build the replacement
+// only for winners. `replacement` is only a match so the claim kernels still compile.
+struct SparseClaim {
+  static constexpr bool kDeferRecords = true;
+  struct MatchOnly { Match match; } replacement;
+  std::uint32_t own_count = 0, prot_count = 0;
+  NodeId own[kStoredOwn]{};
+  NodeId prot[kStoredProt]{};
+};
 static_assert(sizeof(PackedCandidate) % sizeof(std::uint32_t) == 0);
 
 struct Trial {
@@ -147,11 +161,11 @@ __device__ Lit leaf_output(const EvalCut& cut) {
   return (cut.leaves[0] << 1) | (cut.truth == 0x5555u);
 }
 
-template <bool Materialize>
+template <bool Materialize, class Stored = PackedCandidate>
 __device__ Trial instantiate(AigView g, AnalysisView a, HashView hash, LibraryView lib,
                              const EvalCut& cut, NodeId root, const NodeId* own,
                              std::uint32_t own_count, std::uint32_t sub, std::int32_t budget,
-                             PackedCandidate* out) {
+                             Stored* out) {
   constexpr auto first = rwr::kSubgraphFirstNode;
   const auto perm = lib.table[kPermOffset + ((cut.info >> 8) & 0xffu)];
   const auto phase = cut.info >> 16;
@@ -243,7 +257,7 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
     for (std::uint32_t s = 0; s < (cut.size < 2 ? 1u : subs); ++s) {
       const Trial trial = cut.size < 2
           ? Trial{leaf_output(cut), 0, a.level[leaf_output(cut) >> 1]}
-          : instantiate<false>(g, a, hash, lib, cut, root, own, nown, s,
+          : instantiate<false, PackedCandidate>(g, a, hash, lib, cut, root, own, nown, s,
                                static_cast<std::int32_t>(nown) - best.gain, nullptr);
       if (trial.output == kLitInvalid || std::uint64_t{trial.level} + a.rev_level[root] > limit)
         continue;
@@ -270,13 +284,9 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
   if (best.level != 0xffffffffu) matches[atomicAdd(count, 1u)] = best;
 }
 
-__global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView lib,
-                            const Match* matches, const std::uint32_t* count,
-                            PackedCandidate* result) {
-  const auto i = detail::thread_index();
-  if (i >= *count) return;
-  const auto best = matches[i];
-  auto& out = result[i];
+template <class Stored>
+__device__ void materialize_one(AigView g, AnalysisView a, CutView cuts, HashView hash,
+                                LibraryView lib, Match best, Stored& out) {
   out.replacement = {.match = best, .output = 0, .and_count = 0, .ands = {}};
   if (best.slot & kFactoredSlotBit) {
     const Lit common = best.slot & ~kFactoredSlotBit;
@@ -297,12 +307,59 @@ __global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView ha
     return;
   }
   const auto cut = load_cut(cuts, lib, best.root, best.slot);
-  out.own_count = compute_mffc(g, a, best.root, cut, out.own);
+  NodeId own_nodes[kMffcCap];
+  const auto nown = compute_mffc(g, a, best.root, cut, own_nodes);
+  if (nown > std::extent_v<decltype(Stored::own)>) {
+    out.own_count = 0;
+    out.prot_count = 0;
+    out.replacement.match.gain = -0x7fffffff;
+    return;
+  }
+  out.own_count = nown;
+  for (std::uint32_t k = 0; k < nown; ++k) out.own[k] = own_nodes[k];
   out.prot_count = cut.size;
   for (std::uint32_t k = 0; k < cut.size; ++k) out.prot[k] = cut.leaves[k];
   out.replacement.output = cut.size < 2 ? leaf_output(cut) :
-      instantiate<true>(g, a, hash, lib, cut, best.root, out.own, out.own_count, best.sub,
+      instantiate<true, Stored>(g, a, hash, lib, cut, best.root, out.own, out.own_count, best.sub,
                         kMaxLocal, &out).output;
+}
+
+template <class Stored>
+__global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView lib,
+                            const Match* matches, const std::uint32_t* count, Stored* result) {
+  const auto i = detail::thread_index();
+  if (i >= *count) return;
+  materialize_one(g, a, cuts, hash, lib, matches[i], result[i]);
+}
+
+__global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, HashView hash,
+                                   LibraryView lib, const Match* matches, const std::uint32_t* count,
+                                   SparseClaim* result) {
+  const auto i = detail::thread_index();
+  if (i >= *count) return;
+  SlimCandidate local{};
+  materialize_one(g, a, cuts, hash, lib, matches[i], local);
+  auto& dst = result[i];
+  dst.replacement.match = matches[i];
+  if (local.replacement.match.gain < 0 || local.own_count > kStoredOwn ||
+      local.prot_count > kStoredProt) {
+    dst.replacement.match.gain = -0x7fffffff;
+    return;
+  }
+  dst.own_count = local.own_count;
+  dst.prot_count = local.prot_count;
+  for (std::uint32_t k = 0; k < local.own_count; ++k) dst.own[k] = local.own[k];
+  for (std::uint32_t k = 0; k < local.prot_count; ++k) dst.prot[k] = local.prot[k];
+}
+
+__global__ void rebuild_winners(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView lib,
+                                const SparseClaim* claims, const std::uint32_t* slots,
+                                std::uint32_t winners, ReplacementRecord* records) {
+  const auto i = detail::thread_index();
+  if (i >= winners) return;
+  SlimCandidate local{};
+  materialize_one(g, a, cuts, hash, lib, claims[slots[i]].replacement.match, local);
+  records[i] = local.replacement;
 }
 
 RepRef ref(Lit lit, std::uint32_t node_count) {
@@ -395,8 +452,11 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   if (n && g.node_count > (kMaxNodeId >> 1)) {
     return std::unexpected("GPU candidate old node IDs exceed the replacement reference limit");
   }
-  if (auto status = matches_.reserve(2 + std::size_t{n} * (sizeof(Match) / sizeof(std::uint32_t)));
-      !status) return status;
+  const auto match_words = 2 + std::size_t{n} * (sizeof(Match) / sizeof(std::uint32_t));
+  const auto match_status = resident && n >= detail::kSparseCandidateAnds
+                                ? matches_.reserve_released(match_words, stream)
+                                : matches_.reserve(match_words);
+  if (!match_status) return match_status;
   // Adjacent counts let an exceptional readback fetch both in one transfer.
   auto* count = matches_.data();
   auto* selected = count + 1;
@@ -441,25 +501,87 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       return {};
     }
   }
-  const auto bytes = std::size_t{size} * sizeof(PackedCandidate);
+  const auto bytes = sparse ? std::size_t{size} * sizeof(SparseClaim)
+                            : std::size_t{size} * sizeof(PackedCandidate);
   const auto words = bytes / sizeof(std::uint32_t);
   if (auto status = sparse ? results_.reserve_scratch(words, stream) : results_.reserve(words);
       !status) return status;
-  auto* result = reinterpret_cast<PackedCandidate*>(results_.data());
+  auto* result = results_.data();
   // Only the full candidate test API copies the unused own and prot tails.
   if (!resident && !selection) {
     if (auto status = detail::check(cudaMemsetAsync(result, 0, bytes, stream),
                                     "initialize GPU candidate records"); !status) return status;
   }
-  materialize<<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(), hash, lib,
-      matches, count, result);
+  if (sparse)
+    materialize_sparse<<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(),
+        hash, lib, matches, count, reinterpret_cast<SparseClaim*>(result));
+  else
+    materialize<PackedCandidate><<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(),
+        cuts.view(), hash, lib, matches, count, reinterpret_cast<PackedCandidate*>(result));
   if (auto status = detail::check(cudaGetLastError(), "materialize"); !status) return status;
   if (resident || selection) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     SelectedView view;
-    if (auto status = detail::choose_candidates(g.node_count, size, result, count, selected,
-            claims_, selected_, resident, view, stream); !status) return status;
+    const auto chosen = [&](auto* candidates) {
+      return detail::choose_candidates(g.node_count, size, candidates, count, selected, claims_,
+                                       selected_, resident, view, stream, sparse);
+    };
+    if (auto status = sparse ? chosen(reinterpret_cast<SparseClaim*>(result))
+                             : chosen(reinterpret_cast<PackedCandidate*>(result));
+        !status) return status;
+    if (sparse && resident) {
+      std::uint32_t winners = 0;
+      if (auto status = detail::copy_and_wait(&winners, selected, sizeof(winners),
+                                              cudaMemcpyDeviceToHost, stream);
+          !status) return status;
+      const auto nodes = g.node_count;
+      const auto saved_words = nodes + winners;
+      auto* saved = static_cast<std::uint32_t*>(nullptr);
+      if (saved_words != 0) {
+        if (auto status = detail::check(cudaMalloc(&saved, saved_words * sizeof(*saved)),
+                                        "cudaMalloc");
+            !status) return status;
+        if (auto status = detail::copy_and_wait(saved, selected_.data(),
+                                                saved_words * sizeof(*saved),
+                                                cudaMemcpyDeviceToDevice, stream);
+            !status) {
+          cudaFree(saved);
+          return status;
+        }
+      }
+      const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
+      // Ranks are finished. Drop them before the winner records are allocated.
+      if (auto status = claims_.discard(stream); !status) {
+        cudaFree(saved);
+        return status;
+      }
+      if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words, stream);
+          !status) {
+        cudaFree(saved);
+        return status;
+      }
+      if (saved != nullptr) {
+        if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
+                                                cudaMemcpyDeviceToDevice, stream);
+            !status) {
+          cudaFree(saved);
+          return status;
+        }
+        auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
+        if (winners != 0)
+          rebuild_winners<<<blocks(winners), kBlockSize, 0, stream>>>(g, analysis.view(),
+              cuts.view(), hash, lib, reinterpret_cast<SparseClaim*>(result), saved + nodes,
+              winners, records);
+        if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status) {
+          cudaFree(saved);
+          return status;
+        }
+        cudaFree(saved);
+        view.records = winners == 0 ? nullptr : records;
+        view.winner_by_root = selected_.data();
+      }
+    }
     if (resident) selected_view_ = view;
     if (selection) {
       std::uint32_t winners;

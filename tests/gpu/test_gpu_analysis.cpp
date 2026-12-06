@@ -340,6 +340,17 @@ int main() {
       CHECK(!gpu::enumerate_resident(graph, analysis, cuts, stream));
       CHECK(!gpu::prepare_schedule(graph, analysis, stream));
     }
+
+    gpu::detail::WordBuffer grown;
+    constexpr std::size_t kFirst = 8u << 20;
+    constexpr std::size_t kSecond = 16u << 20;
+    if (check_gpu(grown.reserve_released(kFirst, stream), "reserve released")) {
+      const auto held = grown.bytes();
+      CHECK(check_gpu(grown.reserve_released(kFirst / 2, stream), "reuse released capacity"));
+      CHECK(grown.bytes() == held);
+      CHECK(check_gpu(grown.reserve_released(kSecond, stream), "grow released"));
+      CHECK(grown.bytes() == kSecond * sizeof(std::uint32_t));
+    }
   }
   CHECK(cudaStreamDestroy(stream) == cudaSuccess);
   return test::finish("test_gpu_analysis");

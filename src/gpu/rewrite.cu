@@ -501,6 +501,13 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     // Selection finished reading candidate records and owns its winners separately.
     auto& commit_scratch =
         previous.ands >= detail::kSparseCandidateAnds ? evaluator_.results_ : commit_scratch_;
+    if (previous.ands >= detail::kSparseCandidateAnds && !refactor_leaves && !resub_options) {
+      // Commit does not read the cut table. Hash and match storage stay, because
+      // freeing them after refactor tripped a device fault on the next free.
+      cuts_.view_ = {};
+      cuts_.revision_ = 0;
+      if (auto status = cuts_.storage_.discard(); !status) return backend_error(status);
+    }
     for (const auto retry : retries) {
       if (retry == DepthRetry::prune && host_commit_.pruned.empty()) continue;
       stats.commit.depth_retries += retry != DepthRetry::none;
@@ -511,6 +518,9 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
               track_changes, nullptr, followup); !status)
         return backend_error(status);
       if (result.unresolved || result.depth <= max_depth) break;
+    }
+    if (previous.ands >= detail::kSparseCandidateAnds) {
+      if (auto status = evaluator_.release_pass(); !status) return backend_error(status);
     }
 
     if (result.unresolved) return invalid("GPU commit could not resolve replacement dependencies");
