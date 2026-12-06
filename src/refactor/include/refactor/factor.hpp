@@ -215,13 +215,14 @@ AIG_REFACTOR_HD inline void isop_words(const Word* on, const Word* allowed, Word
   }
 }
 
+template <unsigned Words = kMaxWords>
 AIG_REFACTOR_HD inline void isop(const Word* truth, unsigned vars, bool complement, Cover& cover) {
   if (vars <= 6) {
     const Word on = truth[0] ^ (complement ? ~Word{0} : Word{0});
     isop_word(on, on, vars, 0, cover);
     return;
   }
-  Word inverse[kMaxWords], result[kMaxWords], scratch[3 * (kMaxWords - 1)];
+  Word inverse[Words], result[Words], scratch[3 * (Words - 1)];
   if (complement) {
     const unsigned words = 1u << (vars - 6);
     for (unsigned i = 0; i < words; ++i) inverse[i] = ~truth[i];
@@ -515,11 +516,11 @@ AIG_REFACTOR_HD inline const sop::Word* affine_base(const sop::Word* truth, unsi
   return base;
 }
 
-template <class Builder>
+template <unsigned Words = kMaxWords, class Builder>
 AIG_REFACTOR_HD Lit factor_truth(const sop::Word* truth, unsigned leaves, unsigned affine,
                                bool complement, Builder& builder) {
   sop::Cover cover;
-  sop::isop(truth, leaves, complement, cover);
+  sop::isop<Words>(truth, leaves, complement, cover);
   if (cover.overflow()) return kLitInvalid;
   sop::sort_cubes(cover.cubes, cover.size);
   const Lit lit = sop::Factor<Builder>(builder).run(cover.cubes, cover.size);

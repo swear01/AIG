@@ -30,6 +30,7 @@ struct View {
 template <unsigned LocalCapacity>
 struct PackedReplacement {
   static_assert(LocalCapacity > 0 && LocalCapacity <= kMaxWindow);
+  static constexpr unsigned kCapacity = LocalCapacity;
 
   NodeId root;
   std::uint32_t gain;
@@ -281,7 +282,7 @@ class Builder {
   std::uint32_t levels_[LocalCapacity];
 };
 
-template <class Lookup, unsigned LocalCapacity>
+template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords>
 AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
                                std::uint32_t max_depth, bool zero_gain, unsigned max_local,
                                Lookup lookup, PackedReplacement<LocalCapacity>& out, bool found) {
@@ -296,14 +297,17 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
   if (budget > max_local) budget = max_local;
   if (budget > LocalCapacity) budget = LocalCapacity;
 
-  std::uint64_t truth[kMaxWords];
+  static_assert(Words <= kMaxWords);
+  // Callers bound the window by max_leaves; keep release builds from overrunning truth[].
+  if (window.n_leaves > 6 && (1u << (window.n_leaves - 6)) > Words) return found;
+  std::uint64_t truth[Words];
   cone.truth(window, truth);
   const unsigned affine = window.n_leaves > 3 ? sop::affine_support(truth, window.n_leaves) : 0;
-  sop::Word base[kMaxWords];
+  sop::Word base[Words];
   const auto* reduced = affine_base(truth, window.n_leaves, affine, base);
   for (unsigned polarity = 0; polarity < 2; ++polarity) {
     Builder builder(g, window, lookup, trial, budget);
-    const Lit output = factor_truth(reduced, window.n_leaves, affine, polarity != 0, builder);
+    const Lit output = factor_truth<Words>(reduced, window.n_leaves, affine, polarity != 0, builder);
     if (output == kLitInvalid) continue;
     const auto level = builder.level(output);
     if (std::uint64_t{level} + g.rev_level[root] > std::uint64_t{max_depth} + 1) continue;
@@ -331,7 +335,9 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
   return found;
 }
 
-template <class Lookup, unsigned LocalCapacity>
+// Words bounds the truth-table storage: callers with max_leaves <= 10 use 16 to keep
+// the GPU stack frame small.
+template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords>
 AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
                              std::uint32_t max_depth, bool zero_gain, unsigned max_local,
                              Lookup lookup, PackedReplacement<LocalCapacity>& out,
@@ -340,13 +346,14 @@ AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
   Window window;
   window.start(g, root);
   window.grow(g, max_leaves < first_cut_leaves ? max_leaves : first_cut_leaves);
-  const bool found = evaluate_window(g, window, root, max_depth, zero_gain, max_local,
-                                     lookup, out, false);
+  const bool found = evaluate_window<Lookup, LocalCapacity, Words>(g, window, root, max_depth, zero_gain,
+                                     max_local, lookup, out, false);
   if (max_leaves <= first_cut_leaves) return found;
   const unsigned size = window.n_nodes - window.n_leaves;
   window.grow(g, max_leaves);
   if (window.n_nodes - window.n_leaves == size) return found;
-  return evaluate_window(g, window, root, max_depth, zero_gain, max_local, lookup, out, found);
+  return evaluate_window<Lookup, LocalCapacity, Words>(g, window, root, max_depth, zero_gain,
+                                                       max_local, lookup, out, found);
 }
 
 }  // namespace aig::refactor_detail
