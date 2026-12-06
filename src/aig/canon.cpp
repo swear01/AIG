@@ -17,12 +17,23 @@ Error rep_error(std::string message) {
   return Error{ErrorCode::kInvalidReplacement, std::move(message)};
 }
 
+template <class V>
+void release(V& v) {
+  V().swap(v);
+}
+
 }  // namespace
 
 Result<void> Canonicalizer::validate(const Aig& g, Replacements reps) {
   const NodeId n = g.num_nodes();
-  root_of_.assign(n, kNone);
-  root_out_.resize(n);
+  if (!reps.empty()) {
+    root_of_.assign(n, kNone);
+    root_out_.resize(n);
+  } else {
+    // No replacements: the per-node tables are never read.
+    release(root_of_);
+    release(root_out_);
+  }
   local_base_.assign(reps.size() + 1, 0);
   rep_fast_.assign(reps.size(), 0);
   // RepRef packs its index in 30 bits.
@@ -247,7 +258,53 @@ Result<Aig> Canonicalizer::run_selected(const Aig& g, Replacements reps) {
   dropped_roots_.clear();
   if (auto ok = check_topological(g); !ok) return std::unexpected(ok.error());
   if (auto ok = validate(g, reps); !ok) return std::unexpected(ok.error());
+  scan(g, reps);
+  return finish(g.num_pis, g.pos, g.num_nodes());
+}
 
+Result<Aig> Canonicalizer::run_consuming(Aig&& g) {
+  dropped_roots_.clear();
+  if (auto ok = check_topological(g); !ok) return std::unexpected(ok.error());
+  if (auto ok = validate(g, {}); !ok) return std::unexpected(ok.error());
+  scan(g, {});
+  const std::uint32_t num_pis = g.num_pis;
+  const NodeId n = g.num_nodes();
+  std::vector<Lit> pos = std::move(g.pos);
+  release(g.fanin0);
+  release(g.fanin1);
+  return finish(num_pis, pos, n);
+}
+
+void Canonicalizer::begin_stream(std::uint32_t num_pis, std::uint32_t num_ands) {
+  dropped_roots_.clear();
+  const NodeId n = 1 + num_pis + num_ands;
+  release(root_of_);
+  release(root_out_);
+  local_base_.assign(1, 0);
+  rep_fast_.clear();
+  release(local_lit_);
+  first_and_ = 1 + num_pis;
+  tmp0_.assign(first_and_, 0);
+  tmp1_.assign(first_and_, 0);
+  tmp0_.reserve(n);
+  tmp1_.reserve(n);
+  hash_reset(num_ands);
+  old_map_.assign(n, kLitInvalid);
+  for (NodeId id = 0; id < first_and_; ++id) old_map_[id] = make_lit(id);
+  stream_next_ = first_and_;
+}
+
+void Canonicalizer::stream_and(Lit a, Lit b) {
+  old_map_[stream_next_++] =
+      hash_and(lit_not_cond(old_map_[lit_id(a)], lit_is_complement(a)),
+               lit_not_cond(old_map_[lit_id(b)], lit_is_complement(b)));
+}
+
+Result<Aig> Canonicalizer::finish_stream(std::uint32_t num_pis, std::span<const Lit> pos) {
+  return finish(num_pis, pos, stream_next_);
+}
+
+void Canonicalizer::scan(const Aig& g, Replacements reps) {
   const NodeId n = g.num_nodes();
   const NodeId pis_end = g.first_and();
 
@@ -266,7 +323,7 @@ Result<Aig> Canonicalizer::run_selected(const Aig& g, Replacements reps) {
   // are built on demand by build_deps; the scan then skips what is done.
   for (NodeId id = g.first_and(); id < n; ++id) {
     if (old_map_[id] != kLitInvalid) continue;
-    const std::uint32_t r = root_of_[id];
+    const std::uint32_t r = reps.empty() ? kNone : root_of_[id];
     if (r == kNone) {
       const Lit a = g.fanin0[id];
       const Lit b = g.fanin1[id];
@@ -284,14 +341,24 @@ Result<Aig> Canonicalizer::run_selected(const Aig& g, Replacements reps) {
       build_deps(g, reps, id);
     }
   }
+}
+
+Result<Aig> Canonicalizer::finish(std::uint32_t num_pis, std::span<const Lit> pos, NodeId n) {
+  const NodeId pis_end = 1 + num_pis;
+  auto tmp_of = [&](Lit old) {
+    return lit_not_cond(old_map_[lit_id(old)], lit_is_complement(old));
+  };
+  // One-shot runs keep neither the hash table nor, below, the node map.
+  if (!track_map_) release(table_);
+  std::vector<Lit> tmp_pos;
+  tmp_pos.reserve(pos.size());
+  for (Lit po : pos) tmp_pos.push_back(tmp_of(po));
+  if (!track_map_) release(old_map_);
 
   // Mark from the POs using the ID buffer, then number the live ANDs.
   const auto tmp_n = static_cast<NodeId>(tmp0_.size());
   new_id_.assign(tmp_n, kNone);
-  auto tmp_of = [&](Lit old) {
-    return lit_not_cond(old_map_[lit_id(old)], lit_is_complement(old));
-  };
-  for (Lit po : g.pos) new_id_[lit_id(tmp_of(po))] = 0;
+  for (Lit t : tmp_pos) new_id_[lit_id(t)] = 0;
   std::size_t live_nodes = pis_end;
   for (NodeId t = tmp_n; t-- > pis_end;) {
     if (new_id_[t] == kNone) continue;
@@ -299,7 +366,7 @@ Result<Aig> Canonicalizer::run_selected(const Aig& g, Replacements reps) {
     new_id_[lit_id(tmp1_[t])] = 0;
     ++live_nodes;
   }
-  Aig out = Aig::with_inputs(g.num_pis);
+  Aig out = Aig::with_inputs(num_pis);
   out.fanin0.reserve(live_nodes);
   out.fanin1.reserve(live_nodes);
   for (NodeId id = 0; id < pis_end; ++id) new_id_[id] = id;
@@ -310,20 +377,33 @@ Result<Aig> Canonicalizer::run_selected(const Aig& g, Replacements reps) {
     out.fanin0.push_back(remap(tmp0_[t]));
     out.fanin1.push_back(remap(tmp1_[t]));
   }
-  out.pos.reserve(g.pos.size());
-  for (Lit po : g.pos) out.add_po(remap(tmp_of(po)));
+  out.pos.reserve(pos.size());
+  for (Lit t : tmp_pos) out.add_po(remap(t));
 
-  old_to_new_.resize(n);
-  for (NodeId id = 0; id < n; ++id) {
-    const Lit t = old_map_[id];
-    old_to_new_[id] = new_id_[lit_id(t)] == kNone ? kLitInvalid : remap(t);
+  if (track_map_) {
+    old_to_new_.resize(n);
+    for (NodeId id = 0; id < n; ++id) {
+      const Lit t = old_map_[id];
+      old_to_new_[id] = new_id_[lit_id(t)] == kNone ? kLitInvalid : remap(t);
+    }
+  } else {
+    release(tmp0_);
+    release(tmp1_);
+    release(new_id_);
   }
   return out;
 }
 
 Result<Aig> canonicalize(const Aig& g, std::span<const Replacement> replacements) {
   Canonicalizer c;
+  c.keep_old_to_new(false);
   return c.run(g, replacements);
+}
+
+Result<Aig> canonicalize(Aig&& g) {
+  Canonicalizer c;
+  c.keep_old_to_new(false);
+  return c.run_consuming(std::move(g));
 }
 
 }  // namespace aig
