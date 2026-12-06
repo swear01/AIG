@@ -424,7 +424,8 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
     const auto tiles = detail::tile_blocks(ands);
     forward_levels<<<tiles, kBlockSize, 0, stream>>>(graph, data + n, data + 3 * n + 1);
     if (auto status = detail::check(cudaGetLastError(), "forward_levels"); !status) return status;
-    reverse_levels<<<tiles, kBlockSize, 0, stream>>>(graph, data + 2 * n, pending, data + 3 * n + 2);
+    reverse_levels<<<detail::scaled_tile_blocks(ands), kBlockSize, 0, stream>>>(
+        graph, data + 2 * n, pending, data + 3 * n + 2);
     if (auto status = detail::check(cudaGetLastError(), "reverse_levels"); !status) return status;
   }
   if (graph.po_count) {
