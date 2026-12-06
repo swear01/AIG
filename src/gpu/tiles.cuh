@@ -24,7 +24,7 @@ inline std::uint32_t scaled_tile_blocks(std::uint32_t count) {
   if (tiles <= 1) return 1;
   if (tiles <= 8192) return tiles < 128u ? tiles : 128u;
   if (tiles <= 16384) return 512u;
-  return tiles < 1024u ? tiles : 1024u;
+  return 1024u;
 }
 
 // A block claims its tile only once it is running. A dependency in an older
