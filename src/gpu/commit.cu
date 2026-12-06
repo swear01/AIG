@@ -65,7 +65,9 @@ struct Build {
 __global__ void initialize(Build b, bool parallel, std::uint32_t old_depth) {
   const auto i = thread_index();
   if (i == 0) {
-    *b.state = {};
+    // Zero every word; a member-wise store can leave bytes the host later copies back.
+    auto* words = reinterpret_cast<std::uint32_t*>(b.state);
+    for (unsigned w = 0; w < sizeof(State) / sizeof(std::uint32_t); ++w) words[w] = 0;
     b.state->allocated = parallel ? b.graph.node_count : b.graph.first_and;
     if (b.selected.candidate_count) {
       b.state->result.candidates = *b.selected.candidate_count;

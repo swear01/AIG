@@ -206,14 +206,19 @@ std::expected<bool, std::string> order_parallel(AigView g, HostCommit& host,
   if (!aliases) host.level.resize(g.node_count);
   host.stack.clear();
   host.topological.clear();
-  const auto read = [](std::vector<Lit>& dest, const Lit* src) -> Status {
-    if (dest.empty()) return {};
-    return check(cudaMemcpy(dest.data(), src, dest.size() * sizeof(Lit), cudaMemcpyDeviceToHost),
-                 "read parallel commit graph");
+  // Entries below first_and are inputs, which the device never writes. Keep
+  // them zero and copy only the AND tail.
+  const auto read = [](std::vector<Lit>& dest, const Lit* src, NodeId skip) -> Status {
+    std::fill_n(dest.begin(), std::min<std::size_t>(skip, dest.size()), Lit{0});
+    if (dest.size() <= skip) return {};
+    return check(cudaMemcpy(dest.data() + skip, src + skip, (dest.size() - skip) * sizeof(Lit),
+                            cudaMemcpyDeviceToHost), "read parallel commit graph");
   };
-  if (auto status = read(host.first, g.fanin0); !status) return std::unexpected(status.error());
-  if (auto status = read(host.second, g.fanin1); !status) return std::unexpected(status.error());
-  if (auto status = read(host.pos, g.pos); !status) return std::unexpected(status.error());
+  if (auto status = read(host.first, g.fanin0, g.first_and); !status)
+    return std::unexpected(status.error());
+  if (auto status = read(host.second, g.fanin1, g.first_and); !status)
+    return std::unexpected(status.error());
+  if (auto status = read(host.pos, g.pos, 0); !status) return std::unexpected(status.error());
   for (NodeId i = 0; i < g.first_and; ++i) host.order[i] = i;
   if (!aliases) std::fill_n(host.level.begin(), g.first_and, 0);
   NodeId next = g.first_and;
