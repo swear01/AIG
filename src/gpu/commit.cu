@@ -1064,7 +1064,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
       peel_dead<<<blocks(capacity - g.first_and), kBlockSize>>>(b);
       flag_retained<<<blocks(capacity - g.first_and), kBlockSize>>>(b);
     } else {
-      mark_live<<<tile_blocks(capacity - g.first_and), kBlockSize>>>(b);
+      mark_live<<<scaled_tile_blocks(capacity - g.first_and), kBlockSize>>>(b);
     }
     if (auto status = compact_graph(b, scan, output, view, result, device_frontier != nullptr);
         !status) return status;
@@ -1076,11 +1076,11 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     return Status{};
   };
   if (balance) {
-    rebuild_balance<<<tiles, kBlockSize>>>(b, *balance);
+    rebuild_balance<<<scaled_tile_blocks(g.node_count - g.first_and), kBlockSize>>>(b, *balance);
     return finalize();
   }
   for (unsigned pass = 0; pass < kBuildPasses; ++pass) {
-    rebuild<<<tiles, kBlockSize>>>(b, retry, pass);
+    rebuild<<<scaled_tile_blocks(g.node_count - g.first_and), kBlockSize>>>(b, retry, pass);
   }
   Ready ready{};
   const auto drain_ready = [&] {
