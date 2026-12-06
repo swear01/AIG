@@ -56,9 +56,9 @@ class CandidateEvaluator {
   // Call after the pass has synchronized, on the stream that allocated the scratch.
   Status release_pass(cudaStream_t stream = nullptr) {
     selected_view_ = {};
-    if (auto status = results_.discard(stream); !status) return status;
-    if (auto status = claims_.discard(stream); !status) return status;
-    return selected_.discard(stream);
+    if (auto status = results_.discard(); !status) return status;
+    if (auto status = claims_.discard(); !status) return status;
+    return selected_.discard();
   }
 
   std::size_t bytes() const {
@@ -79,8 +79,13 @@ class CandidateEvaluator {
   std::uint32_t library_graphs_ = 0;
   std::uint64_t hash_revision_ = 0;
   SelectedView selected_view_;
-  // Candidates per 2^20 ANDs seen by the last large refactor pass, by zero_gain. Zero means unseen.
-  std::uint64_t refactor_density_[2]{};
+  // The last large refactor pass, by zero_gain. It only sizes the first guess, so it is
+  // valid for a similar graph (within 2x of its ANDs) and the same cut size.
+  struct RefactorDensity {
+    std::uint64_t per_2_20 = 0;  // candidates per 2^20 ANDs
+    std::uint32_t ands = 0;
+    unsigned leaves = 0;
+  } refactor_density_[2];
 };
 
 }  // namespace aig::gpu

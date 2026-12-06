@@ -102,7 +102,7 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
                          WordBuffer& claims_buffer, WordBuffer& records_buffer, bool resident,
                          SelectedView& view, cudaStream_t stream, bool release_growth = false) {
   const auto reserve_table = [&](WordBuffer& buffer, std::size_t words) {
-    return release_growth ? buffer.reserve_released(words, stream) : buffer.reserve(words);
+    return release_growth ? buffer.reserve_released(words) : buffer.reserve(words);
   };
   const auto rank_bytes = 3 * nodes * sizeof(Rank);
   const auto rank_words = rank_bytes / sizeof(std::uint32_t);

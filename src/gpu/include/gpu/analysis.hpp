@@ -55,9 +55,10 @@ class WordBuffer {
 
   Status reserve(std::size_t words);
   // The previous contents are already unused. Free them before growing so the two
-  // regions do not coexist. A sufficient capacity is kept.
-  Status reserve_released(std::size_t words, cudaStream_t stream = nullptr);
-  Status discard(cudaStream_t stream = nullptr);
+  // regions do not coexist. A sufficient capacity is kept. Releasing waits for the
+  // whole device, so the caller's stream does not matter.
+  Status reserve_released(std::size_t words);
+  Status discard();
   std::uint32_t* data() { return data_; }
   std::size_t bytes() const { return capacity_ * sizeof(std::uint32_t); }
 

@@ -11,8 +11,12 @@
 
 namespace aig::gpu {
 
+// cudaFree only may synchronize, and queued kernels can still read the buffer.
+// Every release waits for the whole device first.
 detail::WordBuffer::~WordBuffer() {
-  if (data_) cudaFree(data_);
+  if (!data_) return;
+  cudaDeviceSynchronize();
+  cudaFree(data_);
 }
 
 Status detail::WordBuffer::reserve(std::size_t words) {
@@ -21,6 +25,10 @@ Status detail::WordBuffer::reserve(std::size_t words) {
   if (auto status = check(cudaMalloc(&next, words * sizeof(*next)), "cudaMalloc"); !status)
     return status;
   if (data_) {
+    if (auto status = check(cudaDeviceSynchronize(), "retire GPU buffer"); !status) {
+      cudaFree(next);
+      return status;
+    }
     if (auto status = check(cudaFree(data_), "cudaFree"); !status) {
       cudaFree(next);
       return status;
@@ -31,7 +39,7 @@ Status detail::WordBuffer::reserve(std::size_t words) {
   return {};
 }
 
-Status detail::WordBuffer::reserve_released(std::size_t words, cudaStream_t) {
+Status detail::WordBuffer::reserve_released(std::size_t words) {
   if (words <= capacity_) return {};
   if (auto status = discard(); !status) return status;
   std::uint32_t* next = nullptr;
@@ -42,9 +50,8 @@ Status detail::WordBuffer::reserve_released(std::size_t words, cudaStream_t) {
   return {};
 }
 
-Status detail::WordBuffer::discard(cudaStream_t) {
+Status detail::WordBuffer::discard() {
   if (!data_) return {};
-  // cudaFree only may synchronize. Queued kernels can still read this buffer.
   if (auto status = check(cudaDeviceSynchronize(), "retire GPU buffer"); !status) return status;
   if (auto status = check(cudaFree(data_), "cudaFree"); !status) return status;
   data_ = nullptr;
