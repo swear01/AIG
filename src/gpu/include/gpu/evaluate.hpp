@@ -40,7 +40,7 @@ class CandidateEvaluator {
   // The view borrows evaluator storage until the next run or destruction.
   // A device mask of one byte per node limits evaluation to marked roots.
   Status run_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
-                    const DeviceCutSet& cuts, std::uint32_t max_depth,
+                    DeviceCutSet& cuts, std::uint32_t max_depth,
                     bool allow_zero_gain = false, cudaStream_t stream = nullptr,
                     const std::uint8_t* active = nullptr);
   Status run_refactor_device(const DeviceAig& graph, const DeviceAnalysis& timing,
@@ -70,7 +70,7 @@ class CandidateEvaluator {
   friend class RewriteEngine;
 
   Status run_impl(const DeviceAig& graph, const DeviceAnalysis& analysis,
-                  const DeviceCutSet& cuts, std::uint32_t max_depth, std::vector<Candidate>* out,
+                  DeviceCutSet& cuts, std::uint32_t max_depth, std::vector<Candidate>* out,
                   SelectionStats* selection, bool allow_zero_gain, cudaStream_t stream,
                   const std::uint8_t* active = nullptr);
 
