@@ -318,14 +318,11 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
         const auto gain = static_cast<std::int32_t>(w.nown) - trial.cost;
         if (!(gain == 0 && preserve_zero_gain_levels && trial.level > a.level[root])) {
           const Best cand{gain, trial.level, c, sub, t};
-          if (better(cand, mine, prefer_later_ties) ||
-              (cand.gain == mine.gain && cand.level == mine.level && prefer_later_ties))
-            mine = cand;
+          if (better(cand, mine, prefer_later_ties)) mine = cand;
         }
       }
     }
-    warp_gain = static_cast<std::int32_t>(
-        __reduce_max_sync(kAll, static_cast<std::uint32_t>(mine.gain)));
+    warp_gain = __reduce_max_sync(kAll, mine.gain);
   }
   // Every lane ends with the overall winner.
   for (unsigned d = 16; d; d >>= 1) {
