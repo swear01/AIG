@@ -53,8 +53,8 @@ class CandidateEvaluator {
 
   // Commit has finished reading this pass. Drop the candidate, claim, and winner
   // buffers so the next operator does not keep their high-water allocation.
-  // Call after the pass has synchronized, on the stream that allocated the scratch.
-  Status release_pass(cudaStream_t stream = nullptr) {
+  // Each release waits for the whole device, so no stream is needed.
+  Status release_pass() {
     selected_view_ = {};
     if (auto status = results_.discard(); !status) return status;
     if (auto status = claims_.discard(); !status) return status;
