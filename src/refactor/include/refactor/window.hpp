@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cassert>
 #include <cstdint>
 
 #include "aig/aig.hpp"
@@ -299,7 +298,8 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
   if (budget > LocalCapacity) budget = LocalCapacity;
 
   static_assert(Words <= kMaxWords);
-  assert(window.n_leaves <= 6 || (1u << (window.n_leaves - 6)) <= Words);
+  // Callers bound the window by max_leaves; keep release builds from overrunning truth[].
+  if (window.n_leaves > 6 && (1u << (window.n_leaves - 6)) > Words) return found;
   std::uint64_t truth[Words];
   cone.truth(window, truth);
   const unsigned affine = window.n_leaves > 3 ? sop::affine_support(truth, window.n_leaves) : 0;
