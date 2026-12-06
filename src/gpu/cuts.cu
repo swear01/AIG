@@ -118,6 +118,17 @@ __device__ unsigned variable_mask(int i) {
   }
 }
 
+// A union of more than four signature bits cannot fit in four leaves. Colliding
+// low bits only hide extra leaves, so a passing pair is still merged in order.
+__device__ unsigned signature(const LocalCut& cut) {
+  unsigned sign = 0;
+  const unsigned n = size_of(cut.meta);
+#pragma unroll
+  for (unsigned i = 0; i < kMaxCutLeaves; ++i)
+    if (i < n) sign |= 1u << (cut.leaves[i] & 31u);
+  return sign;
+}
+
 __device__ bool merge(const LocalCut& left, const LocalCut& right, unsigned inv0,
                       unsigned inv1, const std::uint32_t* fanout, LocalCut& out) {
   const int left_size = size_of(left.meta), right_size = size_of(right.meta);
@@ -231,6 +242,44 @@ __device__ void save_cut(LocalCut* cuts, unsigned& count, const LocalCut& candid
   cuts[victim] = candidate;
 }
 
+// Same deletions as save_cut. Subset tests run one slot per lane, then lane 0
+// replays the swap-with-last walk so the stored order does not change.
+__device__ void save_cut_warp(LocalCut* cuts, unsigned& count, const LocalCut& candidate,
+                              unsigned lane) {
+  constexpr unsigned mask = 0xffffffffu;
+  const unsigned new_size = size_of(candidate.meta);
+  const bool mine = lane < count;
+  const LocalCut slot = cuts[mine ? lane : 0];
+  const unsigned stored_size = mine ? size_of(slot.meta) : 0;
+  const bool drop = mine && stored_size <= new_size && subset(slot, candidate);
+  const bool replace = mine && new_size < stored_size && subset(candidate, slot);
+  unsigned drop_m = __ballot_sync(mask, drop);
+  unsigned repl_m = __ballot_sync(mask, replace);
+  if (lane != 0) return;
+  unsigned i = 0;
+  while (i < count) {
+    const unsigned bit_i = 1u << i;
+    if (drop_m & bit_i) return;
+    if (repl_m & bit_i) {
+      const unsigned last = --count;
+      cuts[i] = cuts[last];
+      const unsigned bit_last = 1u << last;
+      drop_m = (drop_m & ~bit_i & ~bit_last) | ((drop_m & bit_last) ? bit_i : 0);
+      repl_m = (repl_m & ~bit_i & ~bit_last) | ((repl_m & bit_last) ? bit_i : 0);
+    } else {
+      ++i;
+    }
+  }
+  if (count < kMaxCutsPerNode - 1) {
+    cuts[count++] = candidate;
+    return;
+  }
+  unsigned victim = 0;
+  for (unsigned j = 1; j < count; ++j)
+    if (eviction_priority(cuts[j].meta) < eviction_priority(cuts[victim].meta)) victim = j;
+  cuts[victim] = candidate;
+}
+
 #include "top_down.cuh"
 
 __device__ unsigned enumerate_node(const std::uint32_t* fanout, CutArrays cuts,
@@ -243,9 +292,12 @@ __device__ unsigned enumerate_node(const std::uint32_t* fanout, CutArrays cuts,
   unsigned count = 0;
   for (unsigned p = 0; p < left_count; ++p) {
     const LocalCut a = cuts.load(left, p);
+    const unsigned sign_a = signature(a);
     for (unsigned q = 0; q < right_count; ++q) {
+      const LocalCut b = cuts.load(right, q);
+      if (__popc(sign_a | signature(b)) > 4) continue;
       LocalCut candidate;
-      if (!merge(a, cuts.load(right, q), inv0, inv1, fanout, candidate)) continue;
+      if (!merge(a, b, inv0, inv1, fanout, candidate)) continue;
       if (size_of(candidate.meta) == 0) {
         cuts.store(node, 1, candidate);
         return 2;
@@ -289,30 +341,38 @@ __device__ void enumerate_warp(AigView g, const std::uint32_t* fanout, CutArrays
   const unsigned inv1 = l1 & 1u ? 0xFFFFu : 0;
   const unsigned left_count = cuts.count[left], right_count = cuts.count[right];
   const LocalCut b = pair_col < right_count ? cuts.load(right, pair_col) : LocalCut{};
-  LocalCut stored[kMaxCutsPerNode - 1];
+  const unsigned sign_b = signature(b);
+  __shared__ LocalCut warp_cuts[detail::kBlockSize / 32][kMaxCutsPerNode - 1];
+  LocalCut* stored = warp_cuts[threadIdx.x / 32];
   unsigned count = 0;
   bool constant = false;
   for (unsigned p = 0; p < left_count; p += kRowsPerWarp) {
     LocalCut candidate;
-    const bool valid = pair_col < right_count && p + pair_row < left_count &&
-                       merge(cuts.load(left, p + pair_row), b, inv0, inv1, fanout, candidate);
+    const bool in_range = pair_col < right_count && p + pair_row < left_count;
+    const LocalCut a = in_range ? cuts.load(left, p + pair_row) : LocalCut{};
+    const bool valid = in_range && __popc(signature(a) | sign_b) <= 4 &&
+                       merge(a, b, inv0, inv1, fanout, candidate);
     if (valid) scratch[threadIdx.x] = candidate;
     const unsigned valid_pairs = __ballot_sync(mask, valid);
     __syncwarp(mask);
-    if (lane == 0) {
-      for (unsigned pairs = valid_pairs; pairs; pairs &= pairs - 1) {
-        const unsigned index = __ffs(static_cast<int>(pairs)) - 1;
-        const LocalCut c = scratch[base + index];
-        if (size_of(c.meta) == 0) {
+    for (unsigned pairs = valid_pairs; pairs; pairs &= pairs - 1) {
+      const unsigned index = __ffs(static_cast<int>(pairs)) - 1;
+      const LocalCut c = scratch[base + index];
+      if (size_of(c.meta) == 0) {
+        if (lane == 0) {
           stored[0] = c;
           count = 1;
-          constant = true;
-          break;
         }
-        save_cut(stored, count, c);
+        __syncwarp(mask);
+        count = __shfl_sync(mask, count, 0);
+        constant = true;
+        break;
       }
+      save_cut_warp(stored, count, c, lane);
+      __syncwarp(mask);
+      count = __shfl_sync(mask, count, 0);
     }
-    if (__shfl_sync(mask, static_cast<int>(constant), 0, kCutLanes)) break;
+    if (constant) break;
     __syncwarp(mask);
   }
   if (lane == 0) {
