@@ -78,6 +78,22 @@ class Canonicalizer {
   Result<Aig> run_selected(
       const Aig& g, std::span<const std::reference_wrapper<const Replacement>> replacements);
 
+  // Consuming variant without replacements: releases the input's fanin
+  // arrays as soon as they are scanned, so the peak is lower than run().
+  Result<Aig> run_consuming(Aig&& g);
+
+  // Streaming build of a topological graph without replacements: call
+  // begin_stream, then stream_and(a, b) once per AND in ID order (fanins are
+  // literals of earlier nodes; the caller guarantees that), then
+  // finish_stream with the POs. Equivalent to run() on the graph built from
+  // the same calls, without materialising it.
+  void begin_stream(std::uint32_t num_pis, std::uint32_t num_ands);
+  void stream_and(Lit a, Lit b);
+  Result<Aig> finish_stream(std::uint32_t num_pis, std::span<const Lit> pos);
+
+  // One-shot use: skip old_to_new() and free work buffers before returning.
+  void keep_old_to_new(bool keep) { track_map_ = keep; }
+
   // After a successful run: literal in the result for every node of the
   // input graph, or kLitInvalid when the node did not survive cleanup.
   std::span<const Lit> old_to_new() const { return old_to_new_; }
@@ -94,6 +110,8 @@ class Canonicalizer {
   Lit hash_and(Lit a, Lit b);
   void hash_reset(std::size_t expected);
   Lit resolve(RepRef ref, std::span<const Lit> local) const;
+  void scan(const Aig& g, Replacements reps);
+  Result<Aig> finish(std::uint32_t num_pis, std::span<const Lit> pos, NodeId n);
   void build_deps(const Aig& g, Replacements reps, NodeId start);
 
   // Temporary graph in key order; IDs are compacted at the end.
@@ -116,11 +134,15 @@ class Canonicalizer {
   std::vector<std::uint32_t> table_;
   std::size_t table_mask_ = 0;
   NodeId first_and_ = 0;
+  NodeId stream_next_ = 0;
+  bool track_map_ = true;
   std::vector<NodeId> new_id_;
 };
 
 // Convenience wrapper around a temporary Canonicalizer.
 Result<Aig> canonicalize(const Aig& g,
                          std::span<const Replacement> replacements = {});
+// Same without replacements, consuming `g` to keep the peak memory low.
+Result<Aig> canonicalize(Aig&& g);
 
 }  // namespace aig

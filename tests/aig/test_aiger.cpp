@@ -1,4 +1,7 @@
 // AIGER parsing and writing on hand-written inputs, including malformed ones.
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -114,6 +117,34 @@ int main() {
   {
     // Files.
     CHECK_ERR(read_aiger_file("/nonexistent/x.aig"), ErrorCode::kIo);
+  }
+  {
+    // A file larger than the streaming window reads the same as its bytes,
+    // and a truncated copy is a format error.
+    std::mt19937 rng(7);
+    Aig g = Aig::with_inputs(64);
+    for (std::uint32_t k = 0; k < 400000; ++k) {
+      const std::uint32_t n = g.num_nodes();
+      g.add_and(make_lit(rng() % n, rng() & 1), make_lit(rng() % n, rng() & 1));
+    }
+    g.add_po(make_lit(g.num_nodes() - 1));
+    auto bytes = write_aiger(g);
+    CHECK_OK(bytes);
+    if (!bytes) return finish("test_aiger");
+    CHECK(bytes->size() > (std::size_t{1} << 20));
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto full = dir / "aig_test_reader_full.aig";
+    const auto cut = dir / "aig_test_reader_cut.aig";
+    std::ofstream(full, std::ios::binary).write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
+    std::ofstream(cut, std::ios::binary).write(bytes->data(), static_cast<std::streamsize>(bytes->size() / 2));
+    auto from_file = read_aiger_file(full);
+    auto from_bytes = read_aiger(*bytes);
+    CHECK_OK(from_file);
+    CHECK_OK(from_bytes);
+    CHECK(from_file && from_bytes && *from_file == *from_bytes);
+    CHECK_ERR(read_aiger_file(cut), ErrorCode::kFormat);
+    std::filesystem::remove(full);
+    std::filesystem::remove(cut);
   }
 
   // --- malformed inputs ---------------------------------------------------

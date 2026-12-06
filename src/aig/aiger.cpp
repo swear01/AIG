@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <functional>
@@ -30,36 +31,55 @@ Error limit_error(std::string message) {
   return Error{ErrorCode::kLimit, std::move(message)};
 }
 
+// Byte reader over memory or, with a stream, over a fixed-size window that
+// is refilled as the parser advances. Offsets in messages are file offsets.
 class Cursor {
  public:
-  explicit Cursor(std::string_view data) : data_(data) {}
+  explicit Cursor(std::string_view data) : data_(data), total_(data.size()) {}
+  Cursor(std::istream& in, std::size_t total)
+      : total_(total), in_(&in), buf_(kWindow) {}
 
-  std::size_t remaining() const { return data_.size() - pos_; }
+  std::size_t remaining() const { return total_ - offset(); }
 
   bool consume(char c) {
-    if (pos_ < data_.size() && data_[pos_] == c) {
-      ++pos_;
-      return true;
-    }
-    return false;
+    if (!ensure(1) || data_[pos_] != c) return false;
+    ++pos_;
+    return true;
   }
   bool consume(std::string_view s) {
-    if (data_.substr(pos_).starts_with(s)) {
-      pos_ += s.size();
-      return true;
-    }
-    return false;
+    if (!ensure(s.size()) || !data_.substr(pos_).starts_with(s)) return false;
+    pos_ += s.size();
+    return true;
   }
   std::optional<unsigned char> next_byte() {
-    if (pos_ >= data_.size()) return std::nullopt;
+    if (pos_ >= data_.size() && !ensure(1)) return std::nullopt;
     return static_cast<unsigned char>(data_[pos_++]);
+  }
+
+  // Decodes one 7-bit varint of at most 5 bytes (32 bits) when 5 bytes are in
+  // the window; returns false (nothing consumed) otherwise or when malformed.
+  bool fast_varint(u64& value) {
+    if (data_.size() - pos_ < 5 && !ensure(5)) return false;
+    const auto* p = reinterpret_cast<const unsigned char*>(data_.data() + pos_);
+    u64 v = p[0] & 0x7fu;
+    std::size_t n = 1;
+    while (p[n - 1] & 0x80u) {
+      if (n == 5) return false;
+      v |= u64{p[n] & 0x7fu} << (7 * n);
+      ++n;
+    }
+    if (v > 0xffffffffu) return false;
+    pos_ += n;
+    value = v;
+    return true;
   }
 
   // Decimal number without sign; at least one digit.
   Result<u64> number(std::string_view what) {
-    const std::size_t start = pos_;
+    const std::size_t start = offset();
     u64 value = 0;
-    while (pos_ < data_.size() && data_[pos_] >= '0' && data_[pos_] <= '9') {
+    bool any = false;
+    while (ensure(1) && data_[pos_] >= '0' && data_[pos_] <= '9') {
       const u64 digit = static_cast<u64>(data_[pos_] - '0');
       if (value > (kHeaderNumberMax - digit) / 10) {
         return std::unexpected(
@@ -67,8 +87,9 @@ class Cursor {
       }
       value = value * 10 + digit;
       ++pos_;
+      any = true;
     }
-    if (pos_ == start) {
+    if (!any) {
       return std::unexpected(
           format_error(std::format("expected {} at byte {}", what, start)));
     }
@@ -78,12 +99,33 @@ class Cursor {
   Result<void> expect(char c, std::string_view what) {
     if (consume(c)) return {};
     return std::unexpected(
-        format_error(std::format("expected {} at byte {}", what, pos_)));
+        format_error(std::format("expected {} at byte {}", what, offset())));
   }
 
  private:
+  static constexpr std::size_t kWindow = std::size_t{1} << 20;
+
+  std::size_t offset() const { return base_ + pos_; }
+
+  // Makes at least n bytes available at pos_ when the input has them.
+  bool ensure(std::size_t n) {
+    if (data_.size() - pos_ >= n) return true;
+    if (!in_) return false;
+    const std::size_t keep = data_.size() - pos_;
+    std::memmove(buf_.data(), buf_.data() + pos_, keep);
+    base_ += pos_;
+    pos_ = 0;
+    in_->read(buf_.data() + keep, static_cast<std::streamsize>(buf_.size() - keep));
+    data_ = std::string_view(buf_.data(), keep + static_cast<std::size_t>(in_->gcount()));
+    return data_.size() >= n;
+  }
+
   std::string_view data_;
   std::size_t pos_ = 0;
+  std::size_t base_ = 0;
+  std::size_t total_ = 0;
+  std::istream* in_ = nullptr;
+  std::vector<char> buf_;
 };
 
 struct Header {
@@ -178,6 +220,7 @@ Result<Lit> literal_line(Cursor& cur, u64 max_lit, std::string_view what) {
 
 Result<u64> read_varint(Cursor& cur) {
   u64 value = 0;
+  if (cur.fast_varint(value)) return value;
   for (unsigned shift = 0;; shift += 7) {
     auto byte = cur.next_byte();
     if (!byte) {
@@ -226,6 +269,48 @@ Result<Aig> parse_binary(Cursor& cur, const Header& h) {
     g.add_and(static_cast<Lit>(rhs1), static_cast<Lit>(rhs0));
   }
   return g;
+}
+
+// Reads the binary AND section straight into the canonicalizer: same result
+// as parse_binary() followed by canonicalize(), without the raw graph.
+Result<Aig> read_binary_canonical(Cursor& cur, const Header& h) {
+  const u64 max_lit = 2 * h.m + 1;
+  std::vector<Lit> pos;
+  pos.reserve(h.o);
+  for (u64 k = 0; k < h.o; ++k) {
+    auto lit = literal_line(cur, max_lit, "output");
+    if (!lit) return std::unexpected(lit.error());
+    pos.push_back(*lit);
+  }
+  Canonicalizer canon;
+  canon.keep_old_to_new(false);
+  canon.begin_stream(static_cast<std::uint32_t>(h.i), static_cast<std::uint32_t>(h.a));
+  // Decode a block of deltas, then hash it: the two phases keep their own
+  // working sets (the file window vs. the node map and hash table).
+  constexpr std::size_t kBlock = 4096;
+  std::array<std::array<Lit, 2>, kBlock> block;
+  for (u64 k = 0; k < h.a;) {
+    const std::size_t count = static_cast<std::size_t>(std::min<u64>(kBlock, h.a - k));
+    for (std::size_t j = 0; j < count; ++j, ++k) {
+      const u64 lhs = 2 * (h.i + 1 + k);
+      auto d0 = read_varint(cur);
+      if (!d0) return std::unexpected(d0.error());
+      auto d1 = read_varint(cur);
+      if (!d1) return std::unexpected(d1.error());
+      if (*d0 == 0 || *d0 > lhs) {
+        return std::unexpected(format_error(
+            std::format("AND {} has an invalid first delta {}", lhs, *d0)));
+      }
+      const u64 rhs0 = lhs - *d0;
+      if (*d1 > rhs0) {
+        return std::unexpected(format_error(
+            std::format("AND {} has an invalid second delta {}", lhs, *d1)));
+      }
+      block[j] = {static_cast<Lit>(rhs0 - *d1), static_cast<Lit>(rhs0)};
+    }
+    for (std::size_t j = 0; j < count; ++j) canon.stream_and(block[j][0], block[j][1]);
+  }
+  return canon.finish_stream(static_cast<std::uint32_t>(h.i), pos);
 }
 
 Result<Aig> parse_ascii(Cursor& cur, const Header& h) {
@@ -404,9 +489,16 @@ Result<Aig> parse_aiger(std::string_view data, const ReadOptions& options) {
 }
 
 Result<Aig> read_aiger(std::string_view data, const ReadOptions& options) {
-  auto raw = parse_aiger(data, options);
+  Cursor cur(data);
+  auto header = parse_header(cur);
+  if (!header) return std::unexpected(header.error());
+  if (auto ok = check_limits(*header, cur, options); !ok) {
+    return std::unexpected(ok.error());
+  }
+  if (header->binary) return read_binary_canonical(cur, *header);
+  auto raw = parse_ascii(cur, *header);
   if (!raw) return raw;
-  return canonicalize(*raw);
+  return canonicalize(std::move(*raw));
 }
 
 Result<Aig> read_aiger_file(const std::filesystem::path& path,
@@ -424,9 +516,30 @@ Result<Aig> read_aiger_file(const std::filesystem::path& path,
   const std::streamoff size = in.tellg();
   if (size < 0) return io_error();
   in.seekg(0, std::ios::beg);
+  // Binary files stream through a small window; ASCII needs the whole text
+  // for its definition table and is read in one piece.
+  Cursor cur(in, static_cast<std::size_t>(size));
+  auto header = parse_header(cur);
+  if (!header) {
+    if (!in.bad()) return std::unexpected(header.error());
+    return io_error();
+  }
+  if (auto ok = check_limits(*header, cur, options); !ok) {
+    return std::unexpected(ok.error());
+  }
+  if (header->binary) {
+    auto g = read_binary_canonical(cur, *header);
+    if (!g && in.bad()) return io_error();
+    return g;
+  }
+  in.clear();
+  in.seekg(0, std::ios::beg);
   std::string data(static_cast<std::size_t>(size), '\0');
   if (!in.read(data.data(), size)) return io_error();
-  return read_aiger(data, options);
+  auto raw = parse_aiger(data, options);
+  std::string().swap(data);
+  if (!raw) return raw;
+  return canonicalize(std::move(*raw));
 }
 
 Result<std::string> write_aiger(const Aig& g) {
