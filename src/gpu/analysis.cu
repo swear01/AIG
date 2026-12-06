@@ -42,14 +42,17 @@ Status detail::WordBuffer::reserve(std::size_t words) {
 
 Status detail::WordBuffer::reserve_scratch(std::size_t words, cudaStream_t stream) {
   if (words <= capacity_) return {};
+  const bool retire_pool_allocation = stream_ordered_;
   if (auto status = discard(stream); !status) return status;
   constexpr std::uint64_t max_pool_bytes = 8ull << 30;
   const auto bytes = words * sizeof(*data_);
-  if (bytes > max_pool_bytes) {
+  // The pool releases retired pages at synchronization. Avoid reserving a
+  // second backing region while the preceding allocation is still pending free.
+  if (retire_pool_allocation || bytes > max_pool_bytes) {
     if (auto status = check(cudaStreamSynchronize(stream), "retire GPU scratch"); !status)
       return status;
-    return reserve(words);
   }
+  if (bytes > max_pool_bytes) return reserve(words);
   if (!pool_) {
     cudaMemPoolProps props{};
     props.allocType = cudaMemAllocationTypePinned;
