@@ -109,16 +109,20 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
 
 // The refactor kernels' stack frames make the CUDA runtime keep frame x resident threads of
 // local memory (about 1 GiB on a 4090) until the limit is lowered. Return it once the pass is
-// done; the next launch grows the reservation again, which costs a few milliseconds, so only
+// done by restoring the limit seen on entry; the next launch grows the reservation again, which costs a few milliseconds, so only
 // graphs large enough to care pay for it.
 constexpr std::uint32_t kReleaseStackAnds = 1u << 20;
 struct StackRelease {
   cudaStream_t stream;
   bool enabled;
+  std::size_t limit = 1024;
+  StackRelease(cudaStream_t s, bool on) : stream(s), enabled(on) {
+    if (enabled && cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) enabled = false;
+  }
   ~StackRelease() {
     if (!enabled) return;
     cudaStreamSynchronize(stream);
-    cudaDeviceSetLimit(cudaLimitStackSize, 1024);
+    cudaDeviceSetLimit(cudaLimitStackSize, limit);
   }
 };
 
