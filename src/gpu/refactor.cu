@@ -195,7 +195,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
       std::uint32_t capacity = 0;
       if (density != 0)
         capacity = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            ands, ((std::uint64_t{ands} * density >> 20) * 5 >> 2) + 1024));
+            ands, ((((std::uint64_t{ands} * density) >> 20) * 5) >> 2) + 1024));
       if (auto status = evaluate(capacity); !status) return status;
       if (auto status = detail::copy_and_wait(&size, count, sizeof(size), cudaMemcpyDeviceToHost,
                                              stream); !status) return status;

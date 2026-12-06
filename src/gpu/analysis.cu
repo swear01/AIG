@@ -44,6 +44,8 @@ Status detail::WordBuffer::reserve_released(std::size_t words, cudaStream_t) {
 
 Status detail::WordBuffer::discard(cudaStream_t) {
   if (!data_) return {};
+  // cudaFree only may synchronize. Queued kernels can still read this buffer.
+  if (auto status = check(cudaDeviceSynchronize(), "retire GPU buffer"); !status) return status;
   if (auto status = check(cudaFree(data_), "cudaFree"); !status) return status;
   data_ = nullptr;
   capacity_ = 0;
