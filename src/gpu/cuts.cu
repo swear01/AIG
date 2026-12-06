@@ -388,15 +388,18 @@ __device__ void enumerate_warp(AigView g, const std::uint32_t* fanout, CutArrays
 // Two nodes per warp, one per half. Each half merges two rows of fanin cut pairs at a time and
 // replays the same dominance rules in pair order, so the serial replays of both nodes share one
 // instruction stream.
-constexpr unsigned kHalfLanes = 16;
-constexpr unsigned kHalfRows = kHalfLanes / kMaxCutsPerNode;
-static_assert(kHalfLanes % kMaxCutsPerNode == 0 && kMaxCutsPerNode <= 8);
-constexpr unsigned kNodesPerWarp = 2;
-static_assert(kNodesPerWarp * kHalfLanes == 32);
+constexpr unsigned kPairedLanes = 16;
+// Levels narrower than this keep one node per warp so that enough blocks still fill the GPU.
+constexpr std::uint32_t kPairedMinWidth = 8192;
 
+template <unsigned kHalfLanes>
 __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays cuts,
                                const NodeId* nodes, std::uint32_t node_count) {
   constexpr unsigned mask = 0xffffffffu;
+  constexpr unsigned kHalfRows = kHalfLanes / kMaxCutsPerNode;
+  constexpr unsigned kNodesPerWarp = 32 / kHalfLanes;
+  constexpr unsigned half_mask = kHalfLanes == 32 ? 0xffffffffu : (1u << kHalfLanes) - 1;
+  static_assert(kHalfLanes % kMaxCutsPerNode == 0 && kMaxCutsPerNode <= 8);
   __shared__ LocalCut scratch[detail::kBlockSize];
   __shared__ LocalCut warp_cuts[detail::kBlockSize / 32][kNodesPerWarp][kMaxCutsPerNode - 1];
   const unsigned lane = threadIdx.x & 31u;
@@ -429,7 +432,7 @@ __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays
     if (valid) scratch[threadIdx.x] = candidate;
     const unsigned valid_all = __ballot_sync(mask, valid);
     __syncwarp(mask);
-    unsigned pairs = (valid_all >> (half * kHalfLanes)) & ((1u << kHalfLanes) - 1);
+    unsigned pairs = (valid_all >> (half * kHalfLanes)) & half_mask;
     const unsigned steps = __reduce_max_sync(mask, static_cast<unsigned>(__popc(pairs)));
     for (unsigned step = 0; step < steps; ++step) {
       const bool go = pairs != 0 && !constant;
@@ -613,9 +616,16 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
              begin[end + 1] - begin[end] < kMinWarpWidth) ++end;
     }
     if (count >= kMinWarpWidth) {
-      constexpr auto nodes_per_block = kBlockSize / kCutLanes * kNodesPerWarp;
-      enumerate_wide<<<(count + nodes_per_block - 1) / nodes_per_block, kBlockSize, 0, stream>>>(
-          graph, a.view().fanout, cuts, g.and_by_level_ + begin[first], count);
+      const auto* nodes = g.and_by_level_ + begin[first];
+      if (count >= kPairedMinWidth) {
+        constexpr auto per_block = kBlockSize / 32 * (32 / kPairedLanes);
+        enumerate_wide<kPairedLanes><<<(count + per_block - 1) / per_block, kBlockSize, 0, stream>>>(
+            graph, a.view().fanout, cuts, nodes, count);
+      } else {
+        constexpr auto per_block = kBlockSize / 32;
+        enumerate_wide<32><<<(count + per_block - 1) / per_block, kBlockSize, 0, stream>>>(
+            graph, a.view().fanout, cuts, nodes, count);
+      }
     } else if (end == first + 1) {
       enumerate_level<<<blocks(count), kBlockSize, 0, stream>>>(
           graph, a.view().fanout, cuts, g.and_by_level_ + begin[first], count);
