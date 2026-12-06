@@ -44,7 +44,14 @@ __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsi
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
   if (!refactor_detail::evaluate_root(graph, claim.replacement.match.root, max_leaves, max_depth,
                                       zero_gain, kLocalAndCapacity, lookup, packed,
-                                      first_cut_leaves)) return;
+                                      first_cut_leaves)) {
+    auto& replacement = records[i];
+    replacement = {};
+    replacement.match = claim.replacement.match;
+    replacement.match.gain = -0x7fffffff;
+    replacement.and_count = 0;
+    return;
+  }
   auto& replacement = records[i];
   replacement.match = claim.replacement.match;
   replacement.output = packed.output;
