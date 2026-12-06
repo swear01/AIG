@@ -385,11 +385,119 @@ __device__ void enumerate_warp(AigView g, const std::uint32_t* fanout, CutArrays
   __syncwarp(mask);
 }
 
+// Two nodes per warp, one per half. Each half merges two rows of fanin cut pairs at a time and
+// replays the same dominance rules in pair order, so the serial replays of both nodes share one
+// instruction stream.
+constexpr unsigned kHalfLanes = 16;
+constexpr unsigned kHalfRows = kHalfLanes / kMaxCutsPerNode;
+static_assert(kHalfLanes % kMaxCutsPerNode == 0 && kMaxCutsPerNode <= 8);
+constexpr unsigned kNodesPerWarp = 2;
+static_assert(kNodesPerWarp * kHalfLanes == 32);
+
 __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays cuts,
                                const NodeId* nodes, std::uint32_t node_count) {
+  constexpr unsigned mask = 0xffffffffu;
   __shared__ LocalCut scratch[detail::kBlockSize];
-  const auto i = blockIdx.x * (blockDim.x / kCutLanes) + threadIdx.x / kCutLanes;
-  if (i < node_count) enumerate_warp(g, fanout, cuts, nodes[i], scratch);
+  __shared__ LocalCut warp_cuts[detail::kBlockSize / 32][kNodesPerWarp][kMaxCutsPerNode - 1];
+  const unsigned lane = threadIdx.x & 31u;
+  const unsigned half = lane / kHalfLanes;
+  const unsigned half_lane = lane % kHalfLanes;
+  const unsigned half_base = threadIdx.x & ~(kHalfLanes - 1);
+  const unsigned pair_col = half_lane % kMaxCutsPerNode;
+  const unsigned pair_row = half_lane / kMaxCutsPerNode;
+  const auto index = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * kNodesPerWarp + half;
+  const bool has_node = index < node_count;
+  const NodeId node = has_node ? nodes[index] : 0;
+  LocalCut* stored = warp_cuts[threadIdx.x / 32][half];
+  const Lit l0 = has_node ? g.fanin0[node] : 0, l1 = has_node ? g.fanin1[node] : 0;
+  const NodeId left = l0 >> 1, right = l1 >> 1;
+  const unsigned inv0 = l0 & 1u ? 0xFFFFu : 0;
+  const unsigned inv1 = l1 & 1u ? 0xFFFFu : 0;
+  const unsigned left_count = has_node ? cuts.count[left] : 0;
+  const unsigned right_count = has_node ? cuts.count[right] : 0;
+  const LocalCut b = pair_col < right_count ? cuts.load(right, pair_col) : LocalCut{};
+  const unsigned sign_b = signature(b);
+  unsigned count = 0;
+  bool constant = false;
+  const unsigned rounds = __reduce_max_sync(mask, left_count);
+  for (unsigned p = 0; p < rounds; p += kHalfRows) {
+    LocalCut candidate;
+    const bool in_range = !constant && pair_col < right_count && p + pair_row < left_count;
+    const LocalCut a = in_range ? cuts.load(left, p + pair_row) : LocalCut{};
+    const bool valid = in_range && __popc(signature(a) | sign_b) <= 4 &&
+                       merge(a, b, inv0, inv1, fanout, candidate);
+    if (valid) scratch[threadIdx.x] = candidate;
+    const unsigned valid_all = __ballot_sync(mask, valid);
+    __syncwarp(mask);
+    unsigned pairs = (valid_all >> (half * kHalfLanes)) & ((1u << kHalfLanes) - 1);
+    const unsigned steps = __reduce_max_sync(mask, static_cast<unsigned>(__popc(pairs)));
+    for (unsigned step = 0; step < steps; ++step) {
+      const bool go = pairs != 0 && !constant;
+      LocalCut c{};
+      if (go) {
+        const unsigned at = __ffs(static_cast<int>(pairs)) - 1;
+        c = scratch[half_base + at];
+        pairs &= pairs - 1;
+      }
+      if (go && size_of(c.meta) == 0) {
+        if (half_lane == 0) {
+          stored[0] = c;
+          count = 1;
+        }
+        constant = true;
+      }
+      // Subset tests run one slot per lane, then the first lane of each half replays the
+      // swap-with-last walk so the stored order does not change.
+      const bool test = go && !constant;
+      const unsigned new_size = size_of(c.meta);
+      const bool mine = test && half_lane < count;
+      const LocalCut slot = stored[mine ? half_lane : 0];
+      const unsigned stored_size = mine ? size_of(slot.meta) : 0;
+      const bool drop = mine && stored_size <= new_size && subset(slot, c);
+      const bool replace = mine && new_size < stored_size && subset(c, slot);
+      unsigned drop_m = (__ballot_sync(mask, drop) >> (half * kHalfLanes)) & 0xffu;
+      unsigned repl_m = (__ballot_sync(mask, replace) >> (half * kHalfLanes)) & 0xffu;
+      __syncwarp(mask);
+      if (half_lane == 0 && test) {
+        unsigned i = 0;
+        bool dropped = false;
+        while (i < count) {
+          const unsigned bit_i = 1u << i;
+          if (drop_m & bit_i) {
+            dropped = true;
+            break;
+          }
+          if (repl_m & bit_i) {
+            const unsigned last = --count;
+            stored[i] = stored[last];
+            const unsigned bit_last = 1u << last;
+            drop_m = (drop_m & ~bit_i & ~bit_last) | ((drop_m & bit_last) ? bit_i : 0);
+            repl_m = (repl_m & ~bit_i & ~bit_last) | ((repl_m & bit_last) ? bit_i : 0);
+          } else {
+            ++i;
+          }
+        }
+        if (!dropped) {
+          if (count < kMaxCutsPerNode - 1) {
+            stored[count++] = c;
+          } else {
+            unsigned victim = 0;
+            for (unsigned j = 1; j < count; ++j)
+              if (eviction_priority(stored[j].meta) < eviction_priority(stored[victim].meta))
+                victim = j;
+            stored[victim] = c;
+          }
+        }
+      }
+      __syncwarp(mask);
+      count = __shfl_sync(mask, count, half * kHalfLanes);
+    }
+    __syncwarp(mask);
+  }
+  if (half_lane == 0 && has_node) {
+    for (unsigned slot = 0; slot < count; ++slot) cuts.store(node, slot + 1, stored[slot]);
+    cuts.count[node] = count + 1;
+  }
 }
 
 // Consecutive layers that fit in one block only need a block-wide barrier.
@@ -505,7 +613,7 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
              begin[end + 1] - begin[end] < kMinWarpWidth) ++end;
     }
     if (count >= kMinWarpWidth) {
-      constexpr auto nodes_per_block = kBlockSize / kCutLanes;
+      constexpr auto nodes_per_block = kBlockSize / kCutLanes * kNodesPerWarp;
       enumerate_wide<<<(count + nodes_per_block - 1) / nodes_per_block, kBlockSize, 0, stream>>>(
           graph, a.view().fanout, cuts, g.and_by_level_ + begin[first], count);
     } else if (end == first + 1) {
