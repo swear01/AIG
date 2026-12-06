@@ -130,7 +130,8 @@ struct Cone {
   }
 
   template <unsigned LocalCapacity>
-  AIG_RF_HD void own(const View& g, const Window& w, PackedReplacement<LocalCapacity>& out) const {
+  AIG_RF_HD void own(const View& g, const Window& w, PackedReplacement<LocalCapacity>& out,
+                     bool* covered = nullptr) const {
     std::uint8_t incoming[kMaxWindow];
     for (unsigned i = 0; i < w.n_nodes; ++i) incoming[i] = 0;
     out.n_own = 0;
@@ -146,6 +147,16 @@ struct Cone {
       const auto right = pair >> 9;
       if (left < w.n_nodes) ++incoming[left];
       if (right < w.n_nodes) ++incoming[right];
+    }
+    if (covered) {
+      // A leaf whose every use lies in the deleted portion belongs to the MFFC; with none,
+      // the window already holds all of it.
+      bool open = false;
+      for (unsigned i = 0; i < w.n_leaves; ++i) {
+        const NodeId id = w.nodes[w.leaves[i]];
+        if (id >= g.first_and && incoming[w.leaves[i]] == g.fanout[id]) open = true;
+      }
+      *covered = !open;
     }
   }
 
@@ -285,12 +296,13 @@ class Builder {
 template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords>
 AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
                                std::uint32_t max_depth, bool zero_gain, unsigned max_local,
-                               Lookup lookup, PackedReplacement<LocalCapacity>& out, bool found) {
+                               Lookup lookup, PackedReplacement<LocalCapacity>& out, bool found,
+                               bool* covered = nullptr) {
   if (window.n_nodes <= 1 + window.n_leaves) return found;
   const Cone cone(g, window);
   PackedReplacement<LocalCapacity> trial;
   trial.root = root;
-  cone.own(g, window, trial);
+  cone.own(g, window, trial, covered);
   const unsigned min_gain = found ? out.gain : unsigned(!zero_gain);
   if (trial.n_own < min_gain) return found;
   unsigned budget = trial.n_own - min_gain;
@@ -346,9 +358,12 @@ AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
   Window window;
   window.start(g, root);
   window.grow(g, max_leaves < first_cut_leaves ? max_leaves : first_cut_leaves);
+  bool covered = false;
   const bool found = evaluate_window<Lookup, LocalCapacity, Words>(g, window, root, max_depth, zero_gain,
-                                     max_local, lookup, out, false);
+                                     max_local, lookup, out, false, &covered);
   if (max_leaves <= first_cut_leaves) return found;
+  // The first window already holds the whole MFFC, so a wider cut cannot own more nodes.
+  if (covered) return found;
   const unsigned size = window.n_nodes - window.n_leaves;
   window.grow(g, max_leaves);
   if (window.n_nodes - window.n_leaves == size) return found;
