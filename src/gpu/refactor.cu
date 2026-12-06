@@ -208,8 +208,12 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   rebuild_refactor_winners<<<detail::blocks(winners), detail::kBlockSize, 0, stream>>>(
       view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves,
       reinterpret_cast<const RefactorClaim*>(results_.data()), saved + nodes, winners, records);
-  cudaFree(saved);
-  if (auto status = detail::check(cudaGetLastError(), "rebuild_refactor_winners"); !status)
+  if (auto status = detail::check(cudaGetLastError(), "rebuild_refactor_winners"); !status) {
+    cudaStreamSynchronize(stream);
+    cudaFree(saved);
+    return status;
+  }
+  if (auto status = detail::check(cudaFreeAsync(saved, stream), "cudaFreeAsync"); !status)
     return status;
   selected_view_.records = records;
   selected_view_.winner_by_root = selected_.data();

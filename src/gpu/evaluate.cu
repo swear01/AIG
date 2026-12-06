@@ -574,10 +574,14 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
               cuts.view(), hash, lib, reinterpret_cast<SparseClaim*>(result), saved + nodes,
               winners, records);
         if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status) {
+          cudaStreamSynchronize(stream);
           cudaFree(saved);
           return status;
         }
-        cudaFree(saved);
+        // The index table cannot live in claims: that buffer is released before
+        // the winner records. Freeing it on the stream avoids a device sync.
+        if (auto status = detail::check(cudaFreeAsync(saved, stream), "cudaFreeAsync");
+            !status) return status;
         view.records = winners == 0 ? nullptr : records;
         view.winner_by_root = selected_.data();
       }
