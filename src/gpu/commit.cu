@@ -1024,6 +1024,10 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     // The legacy scan is unconditional, even when no winners were selected.
     if (auto status = check(cudaMemsetAsync(live, 0, capacity * sizeof(*live)),
                             "clear live flags"); !status) return status;
+    // The host reads forward after this kernel. Zero the record here so a
+    // field with no device reader is still defined when it is copied back.
+    if (auto status = check(cudaMemsetAsync(state, 0, sizeof(State)),
+                            "clear commit state"); !status) return status;
     initialize<<<blocks(capacity), kBlockSize>>>(b, parallel, old_depth);
     if (retry == DepthRetry::prune)
       return check(cudaMemcpy(b.dense, host->pruned.data(),

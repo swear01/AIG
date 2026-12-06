@@ -185,22 +185,26 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   if (auto status = detail::copy_and_wait(saved, selected_.data(), (nodes + winners) * sizeof(*saved),
                                           cudaMemcpyDeviceToDevice, stream);
       !status) {
+    cudaStreamSynchronize(stream);
     cudaFreeAsync(saved, stream);
     return status;
   }
   const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
   if (auto status = claims_.discard(stream); !status) {
+    cudaStreamSynchronize(stream);
     cudaFreeAsync(saved, stream);
     return status;
   }
   if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words, stream);
       !status) {
+    cudaStreamSynchronize(stream);
     cudaFreeAsync(saved, stream);
     return status;
   }
   if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
                                           cudaMemcpyDeviceToDevice, stream);
       !status) {
+    cudaStreamSynchronize(stream);
     cudaFreeAsync(saved, stream);
     return status;
   }

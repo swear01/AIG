@@ -548,6 +548,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
                                                 saved_words * sizeof(*saved),
                                                 cudaMemcpyDeviceToDevice, stream);
             !status) {
+          cudaStreamSynchronize(stream);
           cudaFreeAsync(saved, stream);
           return status;
         }
@@ -555,11 +556,13 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
       // Ranks are finished. Drop them before the winner records are allocated.
       if (auto status = claims_.discard(stream); !status) {
+        cudaStreamSynchronize(stream);
         cudaFreeAsync(saved, stream);
         return status;
       }
       if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words, stream);
           !status) {
+        cudaStreamSynchronize(stream);
         cudaFreeAsync(saved, stream);
         return status;
       }
@@ -567,6 +570,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
         if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
                                                 cudaMemcpyDeviceToDevice, stream);
             !status) {
+          cudaStreamSynchronize(stream);
           cudaFreeAsync(saved, stream);
           return status;
         }
