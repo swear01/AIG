@@ -51,6 +51,16 @@ class CandidateEvaluator {
                           cudaStream_t stream = nullptr);
   SelectedView selected_view() const { return selected_view_; }
 
+  // Commit has finished reading this pass. Drop the candidate, claim, and winner
+  // buffers so the next operator does not keep their high-water allocation.
+  // Call after the pass has synchronized, on the stream that allocated the scratch.
+  Status release_pass(cudaStream_t stream = nullptr) {
+    selected_view_ = {};
+    if (auto status = results_.discard(stream); !status) return status;
+    if (auto status = claims_.discard(stream); !status) return status;
+    return selected_.discard(stream);
+  }
+
   std::size_t bytes() const {
     return library_.bytes() + hash_.bytes() + matches_.bytes() + results_.bytes() +
            claims_.bytes() + selected_.bytes() + resub_fanouts_.bytes() + resub_scan_.bytes();

@@ -270,6 +270,10 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     }
   }
 
+  if (ands >= detail::kSparseCandidateAnds) {
+    if (auto status = evaluator_.release_pass(); !status) return backend_error(status);
+    if (auto status = scan_scratch_.discard(); !status) return backend_error(status);
+  }
   published_ = current;
   host_.reset();
   const auto view = graphs_[current].view();
