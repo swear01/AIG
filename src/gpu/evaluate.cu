@@ -368,7 +368,10 @@ __global__ void gather_winner_cuts(CutView cuts, LibraryView lib, const SparseCl
   const auto i = detail::thread_index();
   if (i >= winners) return;
   const auto match = claims[slots[i]].replacement.match;
-  if (match.slot & kFactoredSlotBit) return;
+  if (match.slot & kFactoredSlotBit) {
+    packed[i] = {};
+    return;
+  }
   const auto cut = load_cut(cuts, lib, match.root, match.slot);
   // load_cut masks the stored size to 3 bits. Only four leaves are packed.
   const auto leaves = cut.size < kMaxCutLeaves ? cut.size : kMaxCutLeaves;
@@ -604,15 +607,6 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
           cudaFree(saved);
           return status;
         }
-        if (auto status = detail::check(cudaMemsetAsync(packed, 0, std::size_t{winners} * sizeof(WinnerCut),
-                                                        stream),
-                                        "clear winner cuts");
-            !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(packed);
-          cudaFree(saved);
-          return status;
-        }
         gather_winner_cuts<<<blocks(winners), kBlockSize, 0, stream>>>(cuts.view(), lib,
             reinterpret_cast<SparseClaim*>(result), saved + nodes, winners, packed);
         if (auto status = detail::check(cudaGetLastError(), "gather_winner_cuts"); !status) {
@@ -666,8 +660,10 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
           return status;
         }
         // The index copy and the packed cuts are ordinary allocations.
-        if (auto status = detail::check(cudaFree(packed), "cudaFree"); !status) return status;
-        if (auto status = detail::check(cudaFree(saved), "cudaFree"); !status) return status;
+        const auto packed_status = detail::check(cudaFree(packed), "cudaFree");
+        const auto saved_status = detail::check(cudaFree(saved), "cudaFree");
+        if (!packed_status) return packed_status;
+        if (!saved_status) return saved_status;
         view.records = winners == 0 ? nullptr : records;
         view.winner_by_root = selected_.data();
       }
