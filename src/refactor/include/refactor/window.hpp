@@ -27,7 +27,10 @@ struct View {
   NodeId num_nodes;
 };
 
-struct Packed {
+template <unsigned LocalCapacity>
+struct PackedReplacement {
+  static_assert(LocalCapacity > 0 && LocalCapacity <= kMaxWindow);
+
   NodeId root;
   std::uint32_t gain;
   std::uint32_t new_level;
@@ -36,9 +39,11 @@ struct Packed {
   unsigned n_local;
   NodeId own[kMaxWindow];
   NodeId prot[kMaxWindow + kMaxLeaves];
-  Lit ands[kMaxWindow][2];
+  Lit ands[LocalCapacity][2];
   Lit output;
 };
+
+using Packed = PackedReplacement<kMaxWindow>;
 
 struct Window {
   NodeId nodes[kMaxWindow];
@@ -123,7 +128,8 @@ struct Cone {
     }
   }
 
-  AIG_RF_HD void own(const View& g, const Window& w, Packed& out) const {
+  template <unsigned LocalCapacity>
+  AIG_RF_HD void own(const View& g, const Window& w, PackedReplacement<LocalCapacity>& out) const {
     std::uint8_t incoming[kMaxWindow];
     for (unsigned i = 0; i < w.n_nodes; ++i) incoming[i] = 0;
     out.n_own = 0;
@@ -167,10 +173,11 @@ struct Cone {
   }
 };
 
-template<class Lookup>
+template <class Lookup, unsigned LocalCapacity>
 class Builder {
  public:
-  AIG_RF_HD Builder(const View& g, const Window& w, Lookup lookup, Packed& packed, unsigned budget)
+  AIG_RF_HD Builder(const View& g, const Window& w, Lookup lookup,
+                    PackedReplacement<LocalCapacity>& packed, unsigned budget)
       : g_(g), w_(w), lookup_(lookup), packed_(packed), budget_(budget) {
     packed_.n_local = 0;
     packed_.n_prot = 0;
@@ -227,7 +234,7 @@ class Builder {
         mark(packed_.ands[i][1], live);
       }
     }
-    unsigned remap[kMaxWindow];
+    unsigned remap[LocalCapacity];
     unsigned size = 0;
     for (unsigned i = 0; i < packed_.n_local; ++i) {
       if (((live >> i) & 1u) == 0) continue;
@@ -269,24 +276,25 @@ class Builder {
   const View& g_;
   const Window& w_;
   Lookup lookup_;
-  Packed& packed_;
+  PackedReplacement<LocalCapacity>& packed_;
   unsigned budget_;
-  std::uint32_t levels_[kMaxWindow];
+  std::uint32_t levels_[LocalCapacity];
 };
 
-template<class Lookup>
+template <class Lookup, unsigned LocalCapacity>
 AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
                                std::uint32_t max_depth, bool zero_gain, unsigned max_local,
-                               Lookup lookup, Packed& out, bool found) {
+                               Lookup lookup, PackedReplacement<LocalCapacity>& out, bool found) {
   if (window.n_nodes <= 1 + window.n_leaves) return found;
   const Cone cone(g, window);
-  Packed trial;
+  PackedReplacement<LocalCapacity> trial;
   trial.root = root;
   cone.own(g, window, trial);
   const unsigned min_gain = found ? out.gain : unsigned(!zero_gain);
   if (trial.n_own < min_gain) return found;
   unsigned budget = trial.n_own - min_gain;
   if (budget > max_local) budget = max_local;
+  if (budget > LocalCapacity) budget = LocalCapacity;
 
   std::uint64_t truth[kMaxWords];
   cone.truth(window, truth);
@@ -323,10 +331,10 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
   return found;
 }
 
-template<class Lookup>
+template <class Lookup, unsigned LocalCapacity>
 AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
                              std::uint32_t max_depth, bool zero_gain, unsigned max_local,
-                             Lookup lookup, Packed& out,
+                             Lookup lookup, PackedReplacement<LocalCapacity>& out,
                              unsigned first_cut_leaves = kRefactorFirstCutLeaves) {
   if (g.fanout[root] == 0) return false;
   Window window;
