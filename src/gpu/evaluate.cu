@@ -370,9 +370,11 @@ __global__ void gather_winner_cuts(CutView cuts, LibraryView lib, const SparseCl
   const auto match = claims[slots[i]].replacement.match;
   if (match.slot & kFactoredSlotBit) return;
   const auto cut = load_cut(cuts, lib, match.root, match.slot);
+  // load_cut masks the stored size to 3 bits. Only four leaves are packed.
+  const auto leaves = cut.size < kMaxCutLeaves ? cut.size : kMaxCutLeaves;
   WinnerCut dst{};
-  for (std::uint32_t k = 0; k < cut.size && k < kMaxCutLeaves; ++k) dst.leaves[k] = cut.leaves[k];
-  dst.meta = cut.truth | (cut.size << 16);
+  for (std::uint32_t k = 0; k < leaves; ++k) dst.leaves[k] = cut.leaves[k];
+  dst.meta = cut.truth | (leaves << 16);
   packed[i] = dst;
 }
 
@@ -387,7 +389,8 @@ __global__ void rebuild_winners(AigView g, AnalysisView a, HashView hash, Librar
   if (!(match.slot & kFactoredSlotBit)) {
     const auto stored = packed[i];
     cut.truth = stored.meta & 0xffffu;
-    cut.size = stored.meta >> 16;
+    const auto stored_size = stored.meta >> 16;
+    cut.size = stored_size < kMaxCutLeaves ? stored_size : kMaxCutLeaves;
     cut.info = lib.table[cut.truth];
     for (std::uint32_t k = 0; k < kMaxCutLeaves; ++k) cut.leaves[k] = stored.leaves[k];
   }
@@ -446,19 +449,17 @@ Status download_replacements(const ReplacementRecord* records, std::uint32_t win
 }  // namespace
 
 Status CandidateEvaluator::run(const DeviceAig& graph, const DeviceAnalysis& analysis,
-                               const DeviceCutSet& cuts, std::uint32_t max_depth,
+                               DeviceCutSet& cuts, std::uint32_t max_depth,
                                std::vector<Candidate>& out, bool allow_zero_gain, cudaStream_t stream) {
-  return run_impl(graph, analysis, const_cast<DeviceCutSet&>(cuts), max_depth, &out, nullptr,
-                  allow_zero_gain, stream);
+  return run_impl(graph, analysis, cuts, max_depth, &out, nullptr, allow_zero_gain, stream);
 }
 
 Status CandidateEvaluator::run_selected(const DeviceAig& graph, const DeviceAnalysis& analysis,
-                                        const DeviceCutSet& cuts, std::uint32_t max_depth,
+                                        DeviceCutSet& cuts, std::uint32_t max_depth,
                                         std::vector<Candidate>& out, SelectionStats& stats,
                                         bool allow_zero_gain, cudaStream_t stream) {
   stats = {};
-  return run_impl(graph, analysis, const_cast<DeviceCutSet&>(cuts), max_depth, &out, &stats,
-                  allow_zero_gain, stream);
+  return run_impl(graph, analysis, cuts, max_depth, &out, &stats, allow_zero_gain, stream);
 }
 
 Status CandidateEvaluator::run_device(const DeviceAig& graph, const DeviceAnalysis& analysis,

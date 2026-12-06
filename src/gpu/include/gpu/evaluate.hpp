@@ -26,13 +26,13 @@ struct SelectedView {
 class CandidateEvaluator {
  public:
   // Replaces out on success with at most one candidate per AND.
-  Status run(const DeviceAig& graph, const DeviceAnalysis& analysis, const DeviceCutSet& cuts,
+  Status run(const DeviceAig& graph, const DeviceAnalysis& analysis, DeviceCutSet& cuts,
              std::uint32_t max_depth, std::vector<Candidate>& out, bool allow_zero_gain = false,
              cudaStream_t stream = nullptr);
 
   // Selects compatible winners on the device and returns only their replacements.
   Status run_selected(const DeviceAig& graph, const DeviceAnalysis& analysis,
-                      const DeviceCutSet& cuts, std::uint32_t max_depth,
+                      DeviceCutSet& cuts, std::uint32_t max_depth,
                       std::vector<Candidate>& out, SelectionStats& stats,
                       bool allow_zero_gain = false, cudaStream_t stream = nullptr);
 
