@@ -255,6 +255,8 @@ __device__ void save_cut_warp(LocalCut* cuts, unsigned& count, const LocalCut& c
   const bool replace = mine && new_size < stored_size && subset(candidate, slot);
   unsigned drop_m = __ballot_sync(mask, drop);
   unsigned repl_m = __ballot_sync(mask, replace);
+  // Every lane has read its slot before lane 0 starts rewriting the array.
+  __syncwarp(mask);
   if (lane != 0) return;
   unsigned i = 0;
   while (i < count) {
@@ -379,6 +381,8 @@ __device__ void enumerate_warp(AigView g, const std::uint32_t* fanout, CutArrays
     for (unsigned slot = 0; slot < count; ++slot) cuts.store(node, slot + 1, stored[slot]);
     cuts.count[node] = count + 1;
   }
+  // The next node reuses this warp's shared cut array.
+  __syncwarp(mask);
 }
 
 __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays cuts,
