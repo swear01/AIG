@@ -191,6 +191,20 @@ Aig wide_cuts() {
   return g;
 }
 
+// One level wide enough for the two-nodes-per-warp enumeration, with varied fanin cut pairs.
+Aig very_wide_level() {
+  Aig g = Aig::with_inputs(16);
+  std::vector<Lit> low;
+  for (unsigned i = 0; i < 16; ++i)
+    for (unsigned j = i + 1; j < 16; ++j)
+      low.push_back(g.add_and(g.pi_lit(i), lit_not_cond(g.pi_lit(j), (i + j) & 1u)));
+  for (unsigned i = 0; i < 9000; ++i) {
+    const Lit x = low[i % low.size()], y = low[(i / low.size() + i % low.size() * 5 + 1) % low.size()];
+    g.add_po(g.add_and(lit_not_cond(x, i & 1u), lit_not_cond(y, (i >> 1) & 1u)));
+  }
+  return g;
+}
+
 Aig chain_layers(unsigned length) {
   Aig g = reductions();
   Lit chain = g.pos[0];
@@ -283,6 +297,7 @@ int main() {
     }
     check(mixed_layers());
     check(wide_cuts());
+    check(very_wide_level());
     if (check_gpu(gpu::upload(tree, graph, stream), "replace GPU graph")) {
       CHECK(!gpu::enumerate_cuts(graph, analysis, cuts, stream));
       CHECK(!graph.prefer_host_cuts());
