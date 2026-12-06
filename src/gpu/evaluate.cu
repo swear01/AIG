@@ -286,7 +286,8 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
 
 template <class Stored>
 __device__ void materialize_one(AigView g, AnalysisView a, CutView cuts, HashView hash,
-                                LibraryView lib, Match best, Stored& out) {
+                                LibraryView lib, Match best, Stored& out,
+                                const EvalCut* prepared = nullptr) {
   out.replacement = {.match = best, .output = 0, .and_count = 0, .ands = {}};
   if (best.slot & kFactoredSlotBit) {
     const Lit common = best.slot & ~kFactoredSlotBit;
@@ -306,7 +307,7 @@ __device__ void materialize_one(AigView g, AnalysisView a, CutView cuts, HashVie
     out.replacement.output = (g.node_count << 1) | 1u;
     return;
   }
-  const auto cut = load_cut(cuts, lib, best.root, best.slot);
+  const auto cut = prepared ? *prepared : load_cut(cuts, lib, best.root, best.slot);
   NodeId own_nodes[kMffcCap];
   const auto nown = compute_mffc(g, a, best.root, cut, own_nodes);
   if (nown > std::extent_v<decltype(Stored::own)>) {
@@ -354,13 +355,51 @@ __global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, Hash
   for (std::uint32_t k = 0; k < local.prot_count; ++k) dst.prot[k] = local.prot[k];
 }
 
-__global__ void rebuild_winners(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView lib,
-                                const SparseClaim* claims, const std::uint32_t* slots,
-                                std::uint32_t winners, ReplacementRecord* records) {
+// One selected cut: four leaf ids plus the truth table and the leaf count.
+// info is looked up from the library, and the other six stored cuts are not read.
+struct WinnerCut {
+  NodeId leaves[kMaxCutLeaves];
+  std::uint32_t meta;
+};
+
+__global__ void gather_winner_cuts(CutView cuts, LibraryView lib, const SparseClaim* claims,
+                                   const std::uint32_t* slots, std::uint32_t winners,
+                                   WinnerCut* packed) {
   const auto i = detail::thread_index();
   if (i >= winners) return;
+  const auto match = claims[slots[i]].replacement.match;
+  if (match.slot & kFactoredSlotBit) {
+    packed[i] = {};
+    return;
+  }
+  const auto cut = load_cut(cuts, lib, match.root, match.slot);
+  // load_cut masks the stored size to 3 bits. Only four leaves are packed.
+  const auto leaves = cut.size < kMaxCutLeaves ? cut.size : kMaxCutLeaves;
+  WinnerCut dst{};
+  for (std::uint32_t k = 0; k < leaves; ++k) dst.leaves[k] = cut.leaves[k];
+  dst.meta = cut.truth | (leaves << 16);
+  packed[i] = dst;
+}
+
+__global__ void rebuild_winners(AigView g, AnalysisView a, HashView hash, LibraryView lib,
+                                const SparseClaim* claims, const std::uint32_t* slots,
+                                const WinnerCut* packed, std::uint32_t winners,
+                                ReplacementRecord* records) {
+  const auto i = detail::thread_index();
+  if (i >= winners) return;
+  const auto match = claims[slots[i]].replacement.match;
+  EvalCut cut{};
+  if (!(match.slot & kFactoredSlotBit)) {
+    const auto stored = packed[i];
+    cut.truth = stored.meta & 0xffffu;
+    const auto stored_size = stored.meta >> 16;
+    cut.size = stored_size < kMaxCutLeaves ? stored_size : kMaxCutLeaves;
+    cut.info = lib.table[cut.truth];
+    for (std::uint32_t k = 0; k < kMaxCutLeaves; ++k) cut.leaves[k] = stored.leaves[k];
+  }
   SlimCandidate local{};
-  materialize_one(g, a, cuts, hash, lib, claims[slots[i]].replacement.match, local);
+  materialize_one(g, a, {}, hash, lib, match, local,
+                  (match.slot & kFactoredSlotBit) ? nullptr : &cut);
   records[i] = local.replacement;
 }
 
@@ -413,13 +452,13 @@ Status download_replacements(const ReplacementRecord* records, std::uint32_t win
 }  // namespace
 
 Status CandidateEvaluator::run(const DeviceAig& graph, const DeviceAnalysis& analysis,
-                               const DeviceCutSet& cuts, std::uint32_t max_depth,
+                               DeviceCutSet& cuts, std::uint32_t max_depth,
                                std::vector<Candidate>& out, bool allow_zero_gain, cudaStream_t stream) {
   return run_impl(graph, analysis, cuts, max_depth, &out, nullptr, allow_zero_gain, stream);
 }
 
 Status CandidateEvaluator::run_selected(const DeviceAig& graph, const DeviceAnalysis& analysis,
-                                        const DeviceCutSet& cuts, std::uint32_t max_depth,
+                                        DeviceCutSet& cuts, std::uint32_t max_depth,
                                         std::vector<Candidate>& out, SelectionStats& stats,
                                         bool allow_zero_gain, cudaStream_t stream) {
   stats = {};
@@ -427,14 +466,14 @@ Status CandidateEvaluator::run_selected(const DeviceAig& graph, const DeviceAnal
 }
 
 Status CandidateEvaluator::run_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
-                                      const DeviceCutSet& cuts, std::uint32_t max_depth,
+                                      DeviceCutSet& cuts, std::uint32_t max_depth,
                                       bool allow_zero_gain, cudaStream_t stream,
                                       const std::uint8_t* active) {
   return run_impl(graph, analysis, cuts, max_depth, nullptr, nullptr, allow_zero_gain, stream, active);
 }
 
 Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis& analysis,
-                                    const DeviceCutSet& cuts, std::uint32_t max_depth,
+                                    DeviceCutSet& cuts, std::uint32_t max_depth,
                                     std::vector<Candidate>* out, SelectionStats* selection,
                                     bool allow_zero_gain, cudaStream_t stream,
                                     const std::uint8_t* active) {
@@ -554,15 +593,50 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
         }
       }
       const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
-      // Ranks are finished. Drop them before the winner records are allocated.
       if (auto status = claims_.discard(stream); !status) {
         cudaStreamSynchronize(stream);
+        cudaFree(saved);
+        return status;
+      }
+      WinnerCut* packed = nullptr;
+      if (winners != 0) {
+        if (auto status = detail::check(cudaMalloc(&packed, std::size_t{winners} * sizeof(WinnerCut)),
+                                        "cudaMalloc");
+            !status) {
+          cudaStreamSynchronize(stream);
+          cudaFree(saved);
+          return status;
+        }
+        gather_winner_cuts<<<blocks(winners), kBlockSize, 0, stream>>>(cuts.view(), lib,
+            reinterpret_cast<SparseClaim*>(result), saved + nodes, winners, packed);
+        if (auto status = detail::check(cudaGetLastError(), "gather_winner_cuts"); !status) {
+          cudaStreamSynchronize(stream);
+          cudaFree(packed);
+          cudaFree(saved);
+          return status;
+        }
+      }
+      // Gather has read the table. cudaFree of an ordinary allocation is only
+      // documented to possibly synchronize, so wait before releasing it.
+      if (auto status = detail::check(cudaStreamSynchronize(stream), "GPU winner cuts");
+          !status) {
+        cudaStreamSynchronize(stream);
+        cudaFree(packed);
+        cudaFree(saved);
+        return status;
+      }
+      cuts.view_ = {};
+      cuts.revision_ = 0;
+      if (auto status = cuts.storage_.discard(stream); !status) {
+        cudaStreamSynchronize(stream);
+        cudaFree(packed);
         cudaFree(saved);
         return status;
       }
       if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words, stream);
           !status) {
         cudaStreamSynchronize(stream);
+        cudaFree(packed);
         cudaFree(saved);
         return status;
       }
@@ -571,23 +645,25 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
                                                 cudaMemcpyDeviceToDevice, stream);
             !status) {
           cudaStreamSynchronize(stream);
+          cudaFree(packed);
           cudaFree(saved);
           return status;
         }
         auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
         if (winners != 0)
-          rebuild_winners<<<blocks(winners), kBlockSize, 0, stream>>>(g, analysis.view(),
-              cuts.view(), hash, lib, reinterpret_cast<SparseClaim*>(result), saved + nodes,
-              winners, records);
+          rebuild_winners<<<blocks(winners), kBlockSize, 0, stream>>>(g, analysis.view(), hash, lib,
+              reinterpret_cast<SparseClaim*>(result), saved + nodes, packed, winners, records);
         if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status) {
           cudaStreamSynchronize(stream);
+          cudaFree(packed);
           cudaFree(saved);
           return status;
         }
-        // The index table cannot live in claims: that buffer is released before
-        // the winner records. This copy is an ordinary cudaMalloc.
-        if (auto status = detail::check(cudaFree(saved), "cudaFree");
-            !status) return status;
+        // The index copy and the packed cuts are ordinary allocations.
+        const auto packed_status = detail::check(cudaFree(packed), "cudaFree");
+        const auto saved_status = detail::check(cudaFree(saved), "cudaFree");
+        if (!packed_status) return packed_status;
+        if (!saved_status) return saved_status;
         view.records = winners == 0 ? nullptr : records;
         view.winner_by_root = selected_.data();
       }
