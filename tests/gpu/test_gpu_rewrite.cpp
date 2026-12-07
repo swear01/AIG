@@ -198,7 +198,7 @@ void device_commit_policy() {
     gpu::AigView view;
     auto status = gpu::detail::commit_device(source.view(), analysis.view(),
         {data, data + 1, replacements, data + 2}, source.depth(), bound, mode, scratch, scan, output,
-        view, result, host, false, track_changes, nullptr,
+        view, result, host, track_changes, nullptr,
         reinterpret_cast<std::uint8_t*>(device_frontier.data()));
     if (!expected_error.empty()) {
       CHECK(!status && status.error() == expected_error);
@@ -584,7 +584,7 @@ void small_graph_fallback() {
   CHECK(stats.device_bytes == 0 && stats.upload_ns == 0);
 }
 
-void narrow_graph_fallback() {
+void narrow_graph_rewrite() {
   Aig graph = Aig::with_inputs(4);
   for (std::uint32_t chain = 0; chain < 2; ++chain) {
     Lit tail = graph.pi_lit(chain);
@@ -599,13 +599,12 @@ void narrow_graph_fallback() {
 
   gpu::RewriteEngine automatic;
   gpu::RoundStats stats;
-  CHECK_OK(check_round(automatic, *input, bound, &stats, true));
-  CHECK(stats.device_bytes == 0);
-  CHECK_OK(check_round(automatic, *input, bound, &stats));
-  CHECK(stats.device_bytes > 0);
-  std::vector<gpu::RoundStats> rounds;
-  CHECK_OK(automatic.rewrite(nullptr, bound, 0, true, &rounds));
-  CHECK(!rounds.empty() && rounds.front().device_bytes == 0);
+  CHECK_OK(check_round(automatic, *input, bound, nullptr, true));
+  CHECK_OK(check_round(automatic, *input, bound));
+  const auto summary = automatic.rewrite(nullptr, bound, 0, true);
+  CHECK(summary && summary->ands <= input->num_ands() && summary->depth <= bound);
+  const auto rewritten = automatic.download();
+  CHECK(rewritten && test::truth_tables(*rewritten) == test::truth_tables(*input));
 
   gpu::RewriteEngine cpu_only(1, 2048);
   CHECK_OK(check_round(cpu_only, *input, bound, &stats));
@@ -670,7 +669,7 @@ void deep_narrow(gpu::RewriteEngine& engine) {
   (void)check_round(engine, *canonical, bound, nullptr, true);
 }
 
-void seeded_medium_rewrite(gpu::RewriteEngine& engine, unsigned chain_length,
+void rewrite_medium_depth(gpu::RewriteEngine& engine, unsigned chain_length,
                            unsigned rounds, bool zero_gain) {
   Aig graph = Aig::with_inputs(8);
   for (unsigned i = 0; i < graph.num_pis; ++i) {
@@ -813,7 +812,7 @@ int main() {
   expanded_library_truths();
   gpu::RewriteEngine engine(1, 0);
   small_graph_fallback();
-  narrow_graph_fallback();
+  narrow_graph_rewrite();
   short_snapshot_levels();
   resident_snapshot();
   resident_balance();
@@ -827,9 +826,9 @@ int main() {
   zero_gain(engine);
   zero_gain_ties_share_a_product(engine);
   factor_shared_disjunction(engine);
-  seeded_medium_rewrite(engine, 340, 0, true);
-  seeded_medium_rewrite(engine, 300, 0, true);
-  seeded_medium_rewrite(engine, 190, 1, false);
+  rewrite_medium_depth(engine, 340, 0, true);
+  rewrite_medium_depth(engine, 300, 0, true);
+  rewrite_medium_depth(engine, 190, 1, false);
   deep_narrow(engine);
   deep_chain_avoids_depth_retry(engine);
   deep_xor_reuses_existing_product(engine);

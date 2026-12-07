@@ -606,15 +606,14 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
   if (auto status = detail::check(cudaGetLastError(), "init_cuts"); !status) return status;
   const auto& begin = g.level_begin_;
   // Keep launch batching for layers too narrow to put many warps on separate blocks.
-  constexpr std::uint32_t kMinWarpWidth = 16;
   for (std::uint32_t first = 0; first + 1 < begin.size();) {
     const auto count = begin[first + 1] - begin[first];
     auto end = first + 1;
-    if (count < kMinWarpWidth) {
+    if (count < detail::kCutWarpWidth) {
       while (end + 1 < begin.size() && end - first < detail::kMaxNarrowLevels &&
-             begin[end + 1] - begin[end] < kMinWarpWidth) ++end;
+             begin[end + 1] - begin[end] < detail::kCutWarpWidth) ++end;
     }
-    if (count >= kMinWarpWidth) {
+    if (count >= detail::kCutWarpWidth) {
       const auto* nodes = g.and_by_level_ + begin[first];
       if (count >= kPairedMinWidth) {
         constexpr auto per_block = kBlockSize / 32 * (32 / kPairedLanes);

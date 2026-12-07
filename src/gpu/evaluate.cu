@@ -14,7 +14,7 @@ namespace aig::gpu {
 namespace {
 
 constexpr std::uint32_t kMffcCap = 48;
-// These three large graphs stay within 6 own nodes. The compute buffer remains 48.
+// Most candidates fit the compact record. A batch with a longer list uses full records.
 constexpr std::uint32_t kStoredOwn = 6;
 constexpr std::uint32_t kStoredProt = 14;
 constexpr std::uint32_t kMaxLocal = rwr::kMaxSubgraphNodes;
@@ -278,7 +278,7 @@ __device__ bool better(const Best& x, const Best& y, bool prefer_later) {
 template <bool Expanded>
 __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                LibraryView<Expanded> lib, std::uint32_t max_depth, std::int32_t min_gain,
-                               bool narrow_deep, bool preserve_zero_gain_levels, bool prefer_later_ties,
+                               bool preserve_zero_gain_levels, bool prefer_later_ties,
                                std::uint32_t capacity, std::uint32_t* count,
                                Match* matches, const std::uint8_t* active) {
   __shared__ WarpCut shared_cuts[kEvalWarps][kMaxCutsPerNode];
@@ -301,8 +301,7 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
     const auto& cut = w.cut;
     const auto cls = cut.info & 0xffu;
     const auto* classes = lib.class_offsets();
-    const auto subs = classes[cls + 1] - classes[cls] -
-                      (!Expanded && !narrow_deep && cls == kXorClass);
+    const auto subs = classes[cls + 1] - classes[cls];
     bool skip = (cut.size >= 2 && subs == 0) ||
                 (cut.size == 0 && cut.truth != 0 && cut.truth != 0xffffu) ||
                 (cut.size == 1 && cut.truth != 0xaaaau && cut.truth != 0x5555u);
@@ -430,7 +429,7 @@ __global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView ha
 
 __global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                    LibraryView<true> lib, const Match* matches, const std::uint32_t* count,
-                                   SparseClaim* result) {
+                                   SparseClaim* result, std::uint32_t* overflow) {
   const auto i = detail::thread_index();
   if (i >= *count) return;
   SlimCandidate local{};
@@ -439,9 +438,7 @@ __global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, Hash
   dst.replacement.match = matches[i];
   if (local.replacement.match.gain < 0 || local.own_count > kStoredOwn ||
       local.prot_count > kStoredProt) {
-    dst.replacement.match.gain = -0x7fffffff;
-    dst.own_count = 0;
-    dst.prot_count = 0;
+    atomicExch(overflow, 1u);
     return;
   }
   dst.own_count = local.own_count;
@@ -623,16 +620,16 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   hash_revision_ = graph.revision_;
   using detail::blocks;
   using detail::kBlockSize;
-  const bool narrow = detail::narrow_deep(g, graph.depth());
-  const bool preserve_zero_gain_levels = narrow &&
-      (n >= 65'536 || detail::narrow_deep(g, graph.depth(), detail::kVeryNarrowWidth));
+  const bool narrow_deep = detail::narrow_deep(g, graph.depth());
+  const bool preserve_zero_gain_levels = narrow_deep &&
+      (n >= 65'536 || detail::narrow_deep(g, graph.depth(), 8));
   // Later matches expose more sharing across rounds on shallow scheduled cuts.
   const bool prefer_later_ties = allow_zero_gain && n >= 8192 && graph.depth() <= 128;
   const auto evaluate = [&] {
     const auto launch = [&](auto library) {
       evaluate_roots<<<(n + kEvalWarps - 1) / kEvalWarps, kBlockSize, 0, stream>>>(
           g, analysis.view(), cuts.view(), hash, library, max_depth, allow_zero_gain ? 0 : 1,
-          narrow, preserve_zero_gain_levels, prefer_later_ties, capacity, count, matches, active);
+          preserve_zero_gain_levels, prefer_later_ties, capacity, count, matches, active);
     };
     if (resident) launch(expanded_lib);
     else launch(lib);
@@ -660,21 +657,33 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       return {};
     }
   }
-  const auto bytes = sparse ? std::size_t{size} * sizeof(SparseClaim)
-                            : std::size_t{size} * sizeof(PackedCandidate);
-  const auto words = bytes / sizeof(std::uint32_t);
-  // These records belong to the previous pass and can be discarded before growth.
-  if (auto status = results_.reserve_released(words); !status) return status;
-  auto* result = results_.data();
-  // Only the full candidate test API copies the unused own and prot tails.
-  if (!resident && !selection) {
-    if (auto status = detail::check(cudaMemsetAsync(result, 0, bytes, stream),
-                                    "initialize GPU candidate records"); !status) return status;
-  }
-  if (sparse) {
+  const auto bytes = std::size_t{size} * sizeof(PackedCandidate);
+  bool compact = sparse;
+  if (compact) {
+    const auto words = std::size_t{size} * sizeof(SparseClaim) / sizeof(std::uint32_t);
+    if (auto status = results_.reserve_released(words); !status) return status;
+    auto* claims = reinterpret_cast<SparseClaim*>(results_.data());
+    // The winner count is still zero and can signal a claim that needs more space.
     materialize_sparse<<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(),
-        hash, expanded_lib, matches, count, reinterpret_cast<SparseClaim*>(result));
-  } else {
+        hash, expanded_lib, matches, count, claims, selected);
+    if (auto status = detail::check(cudaGetLastError(), "materialize_sparse"); !status) return status;
+    std::uint32_t overflow;
+    if (auto status = detail::copy_and_wait(&overflow, selected, sizeof(overflow),
+                                           cudaMemcpyDeviceToHost, stream); !status) return status;
+    compact = !overflow;
+    if (overflow) {
+      if (auto status = detail::check(cudaMemsetAsync(selected, 0, sizeof(*selected), stream),
+                                      "reset GPU winner count"); !status) return status;
+    }
+  }
+  if (!compact) {
+    if (auto status = results_.reserve_released(bytes / sizeof(std::uint32_t)); !status) return status;
+    auto* result = results_.data();
+    // The full candidate test API copies the unused own and prot tails.
+    if (!resident && !selection) {
+      if (auto status = detail::check(cudaMemsetAsync(result, 0, bytes, stream),
+                                      "initialize GPU candidate records"); !status) return status;
+    }
     const auto launch = [&](auto library) {
       materialize<PackedCandidate><<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(),
           cuts.view(), hash, library, matches, count, reinterpret_cast<PackedCandidate*>(result));
@@ -683,6 +692,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     else launch(lib);
   }
   if (auto status = detail::check(cudaGetLastError(), "materialize"); !status) return status;
+  auto* result = results_.data();
   if (resident || selection) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
@@ -691,10 +701,10 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       return detail::choose_candidates(g.node_count, size, candidates, count, selected, claims_,
                                        selected_, resident, view, stream, sparse);
     };
-    if (auto status = sparse ? chosen(reinterpret_cast<SparseClaim*>(result))
+    if (auto status = compact ? chosen(reinterpret_cast<SparseClaim*>(result))
                              : chosen(reinterpret_cast<PackedCandidate*>(result));
         !status) return status;
-    if (sparse && resident) {
+    if (compact) {
       std::uint32_t winners = 0;
       if (auto status = detail::copy_and_wait(&winners, selected, sizeof(winners),
                                               cudaMemcpyDeviceToHost, stream);

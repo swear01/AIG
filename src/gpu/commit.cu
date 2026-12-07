@@ -18,7 +18,6 @@ constexpr Lit kWaiting = kLitInvalid;
 constexpr Lit kParked = kLitInvalid - 1;
 constexpr unsigned kBuildPasses = 8;
 constexpr std::uint32_t kDeepCommit = 1024;
-constexpr std::uint32_t kLargeCommit = 500'000;
 constexpr std::uint32_t kBudgetRejected = 2;
 constexpr std::uint32_t kSingleCycleChild = 1u << 31;
 
@@ -1044,7 +1043,7 @@ Status mark_device_frontier(Build b, AigView after, std::uint8_t* frontier) {
 Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint32_t old_depth,
                      std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
                      WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result,
-                     HostCommit* host, bool prefer_parallel, bool track_changes,
+                     HostCommit* host, bool track_changes,
                      const BalanceView* balance, std::uint8_t* device_frontier) {
   if (host) {
     host->has_ordered = false;
@@ -1061,9 +1060,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   // A local AND costs one unit of MFFC, and selected MFFCs are disjoint.
   const auto ands = g.node_count - g.first_and;
   const bool deep = old_depth >= kDeepCommit;
-  const bool split_cycles = !deep && ands >= kLargeCommit;
-  const bool use_ready = deep || split_cycles;
-  if (use_ready && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
+  if (!balance && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
     return std::unexpected("GPU commit exceeds dependency index capacity");
   }
   const bool shared_scratch = ands >= kSparseCandidateAnds;
@@ -1073,7 +1070,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   static_assert(sizeof(State) % sizeof(std::uint32_t) == 0);
   const auto build_words = state_words + 7 * std::size_t{g.node_count} +
                            6 * std::size_t{capacity} + hash_size;
-  const auto ready_words = use_ready && !balance
+  const auto ready_words = !balance
       ? 2 * std::size_t{g.node_count} + 9 * std::size_t{ands} : 0;
   // The compaction scan still uses its own small workspace.
   if (auto status = shared_scratch
@@ -1103,7 +1100,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
           hash, hash_size - 1, capacity, max_depth};
   const auto tiles = tile_blocks(g.node_count - g.first_and);
   const bool narrow = narrow_deep(g, old_depth);
-  const bool use_parallel = !balance && host && (narrow || prefer_parallel);
+  const bool use_parallel = !balance && host && narrow;
   if (retry == DepthRetry::prune && (!host || host->pruned.size() != g.node_count))
     return std::unexpected("GPU pruning requires a mask for the current graph");
   const auto prepare = [&](bool parallel) -> Status {
@@ -1193,25 +1190,17 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
                                                     sizeof(*heads)), "clear GPU ready queue");
         !status) return status;
     // Depth assignment has already finished using required.
-    ready = {heads, dependencies, tasks, users, links, ands, split_cycles ? required : nullptr};
+    ready = {heads, dependencies, tasks, users, links, ands, required};
     drain_ready();
   }
   if (ands) {
     group_unresolved<<<blocks(ands), kBlockSize>>>(b, retry);
-    if (split_cycles) {
-      list_unresolved<true><<<blocks(ands), kBlockSize>>>(b, retry);
-    } else {
-      list_unresolved<false><<<blocks(ands), kBlockSize>>>(b, retry);
-    }
-    if (split_cycles) {
-      prepare_cycle_edges<<<blocks(ands), kBlockSize>>>(b, ready, retry);
-      finish_unresolved<false><<<blocks(ands), kBlockSize>>>(b, retry, ready);
-      reset_ready<<<blocks(g.node_count), kBlockSize>>>(b, ready);
-      drain_ready();
-      validate_ready<<<blocks(ands), kBlockSize>>>(b);
-    } else {
-      finish_unresolved<true><<<blocks(ands), kBlockSize>>>(b, retry, ready);
-    }
+    list_unresolved<true><<<blocks(ands), kBlockSize>>>(b, retry);
+    prepare_cycle_edges<<<blocks(ands), kBlockSize>>>(b, ready, retry);
+    finish_unresolved<false><<<blocks(ands), kBlockSize>>>(b, retry, ready);
+    reset_ready<<<blocks(g.node_count), kBlockSize>>>(b, ready);
+    drain_ready();
+    validate_ready<<<blocks(ands), kBlockSize>>>(b);
   }
   return finalize();
 }

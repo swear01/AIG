@@ -156,9 +156,7 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     published_ = -1;
     return Snapshot{host_->num_ands(), host_depth_};
   };
-  constexpr std::uint32_t kMinBalanceGpuAnds = 8192;
-  if (force_cpu || ands < min_gpu_ands_.value_or(kMinBalanceGpuAnds) ||
-      medium_cpu({ands, old_depth}))
+  if (force_cpu || ands < min_gpu_ands_.value_or(kMinGpuAnds))
     return on_cpu();
 
   const auto free_slot = [&] {
@@ -245,7 +243,7 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     const auto rebuild = [&] {
       return detail::commit_device(g, timing, selection, graph.depth(), max_depth,
               detail::DepthRetry::none, commit_scratch, scan_scratch_, next.storage_, view, stats,
-              host_commit, false, false, use_ordered ? &ordered : nullptr);
+              host_commit, false, use_ordered ? &ordered : nullptr);
     };
     if (auto status = rebuild(); !status) return backend_error(status);
     if (use_ordered && prefer_sharing && stats.depth > max_depth) {
