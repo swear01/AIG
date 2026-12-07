@@ -5,9 +5,11 @@
 #include <cstring>
 #include <limits>
 
+#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 
 #include "internal.cuh"
+#include "rank_levels.cuh"
 #include "tiles.cuh"
 
 namespace aig::gpu::detail {
@@ -26,7 +28,9 @@ struct State {
   std::uint32_t next_tile[kBuildPasses];
   std::uint32_t depth_tile;
   std::uint32_t parked[kBuildPasses];
-  std::uint32_t edge_tail, ready_read, ready_write, active, changed, forward;
+  std::uint32_t edge_tail, ready_read, ready_write, active, changed;
+  std::uint32_t uphill;     // replacements naming a node at or above their root's level
+  std::uint32_t signal[2];  // unmet cap, changed decision
 };
 
 struct Ready {
@@ -859,7 +863,6 @@ __global__ void flag_retained(Build b) {
   b.live[node] = b.first[node] != kLitInvalid && b.pending[node] != kWaiting;
 }
 
-template <bool RecordOldMapping>
 __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
   if (!*b.selected.count || b.state->result.unresolved || b.state->result.depth > b.bound) return;
   const auto i = thread_index();
@@ -877,14 +880,6 @@ __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
     second[id] = max(a, c);
   }
   if (i < b.graph.po_count) pos[i] = translate(output_lit(b, i));
-  if constexpr (RecordOldMapping) {
-    if (i >= b.graph.first_and && i < b.graph.node_count) {
-      const auto mapped = b.mapping[i];
-      const auto id = mapped >> 1;
-      b.level[i] = mapped != kLitInvalid && (id < b.graph.first_and || b.live[id])
-          ? translate(mapped) : kLitInvalid;
-    }
-  }
   if (i == 0) {
     const auto last = b.capacity - 1;
     b.state->result.nodes = b.graph.first_and + b.dense[last] + b.live[last];
@@ -892,7 +887,7 @@ __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
 }
 
 Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& view,
-                     CommitResult& result, bool record_old_mapping = false) {
+                     CommitResult& result) {
   std::size_t bytes = 0;
   if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, b.live, b.dense, b.capacity),
                           "size GPU compaction"); !status) return status;
@@ -905,11 +900,7 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
   auto* second = first + b.capacity;
   auto* pos = second + b.capacity;
   const auto grid = blocks(std::max(b.capacity, b.graph.po_count));
-  if (record_old_mapping) {
-    compact<true><<<grid, kBlockSize>>>(b, first, second, pos);
-  } else {
-    compact<false><<<grid, kBlockSize>>>(b, first, second, pos);
-  }
+  compact<<<grid, kBlockSize>>>(b, first, second, pos);
   if (auto status = check(cudaGetLastError(), "GPU compact"); !status) return status;
   if (auto status = copy_and_wait(&result, &b.state->result, sizeof(result),
                                   cudaMemcpyDeviceToHost, nullptr); !status) return status;
@@ -1044,19 +1035,15 @@ Status mark_device_frontier(Build b, AigView after, std::uint8_t* frontier) {
 Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint32_t old_depth,
                      std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
                      WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result,
-                     HostCommit* host, bool track_changes,
-                     const BalanceView* balance, DeviceFrontier device_frontier) {
-  if (host) {
-    host->has_ordered = false;
-    host->old_to_new.clear();
-  }
+                     RankedCommit* ranked, const BalanceView* balance,
+                     DeviceFrontier device_frontier) {
   if (!selected.count ||
       (!balance && (!selected.candidate_count ||
                     (g.node_count > g.first_and && (!selected.records || !selected.winner_by_root))))) {
     return std::unexpected("GPU commit requires a device selection");
   }
   if (balance && (!balance->parents || !balance->offsets || !balance->leaves ||
-                  !balance->work || retry != DepthRetry::none || track_changes || device_frontier.storage))
+                  !balance->work || retry != DepthRetry::none || device_frontier.storage))
     return std::unexpected("GPU balance requires complete trees and a full rebuild");
   // A local AND costs one unit of MFFC, and selected MFFCs are disjoint.
   const auto ands = g.node_count - g.first_and;
@@ -1068,14 +1055,15 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   const auto hash_size = std::bit_ceil(2 * std::size_t{capacity - g.first_and} + 1);
   constexpr std::size_t state_words = sizeof(State) / sizeof(std::uint32_t);
   static_assert(sizeof(State) % sizeof(std::uint32_t) == 0);
+  // One spare word lets the raw fanin slots hold aligned 64-bit links.
   const auto build_words = state_words + 7 * std::size_t{g.node_count} +
-                           6 * std::size_t{capacity} + hash_size;
+                           6 * std::size_t{capacity} + hash_size + 1;
   const auto ready_words = !balance
       ? 2 * std::size_t{g.node_count} + 9 * std::size_t{ands} : 0;
   // The compaction scan still uses its own small workspace.
-  if (auto status = shared_scratch
-          ? scratch.reserve_released(build_words + ready_words)
-          : scratch.reserve(build_words);
+  // Nothing in the scratch outlives a commit, so growing may free it first.
+  if (auto status = scratch.reserve_released(shared_scratch ? build_words + ready_words
+                                                            : build_words);
       !status) return status;
   if (auto status = output.reserve(2 * std::size_t{capacity} + g.po_count); !status)
     return status;
@@ -1099,8 +1087,9 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
           first, second, level, pending, live, dense,
           hash, hash_size - 1, capacity, max_depth};
   const auto tiles = tile_blocks(g.node_count - g.first_and);
-  const bool use_parallel = !balance && host && (host->graph || track_changes);
-  if (retry == DepthRetry::prune && (!host || host->pruned.size() != g.node_count))
+  // A graph whose levels had to be ranked would stall the tile rebuild too.
+  const bool use_parallel = !balance && ranked && ranked->enabled && a.level && a.rev_level;
+  if (retry == DepthRetry::prune && (!ranked || !ranked->has_pruned))
     return std::unexpected("GPU pruning requires a mask for the current graph");
   const auto prepare = [&](bool parallel) -> Status {
     if (auto status = check(cudaMemsetAsync(hash, 0, hash_size * sizeof(*hash)),
@@ -1108,24 +1097,20 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     // The legacy scan is unconditional, even when no winners were selected.
     if (auto status = check(cudaMemsetAsync(live, 0, capacity * sizeof(*live)),
                             "clear live flags"); !status) return status;
-    // The host reads forward after this kernel. Zero the record here so a
-    // field with no device reader is still defined when it is copied back.
+    // The host reads the record after this kernel. Zero it here so a field
+    // with no device reader is still defined when it is copied back.
     if (auto status = check(cudaMemsetAsync(state, 0, sizeof(State)),
                             "clear commit state"); !status) return status;
     initialize<<<blocks(capacity), kBlockSize>>>(b, parallel, old_depth);
     if (retry == DepthRetry::prune)
-      return check(cudaMemcpy(b.dense, host->pruned.data(),
-                              host->pruned.size() * sizeof(std::uint32_t),
-                              cudaMemcpyHostToDevice), "upload depth repair");
+      return check(cudaMemcpyAsync(b.dense, ranked->pruned.data(),
+                                   std::size_t{g.node_count} * sizeof(std::uint32_t),
+                                   cudaMemcpyDeviceToDevice), "copy depth repair");
     if (retry != DepthRetry::budget || !ands) return {};
-    if (use_parallel && host->graph && host->timing) {
-      if (host->rejected.empty()) {
-        if (auto status = assign_host_budget(b, *host, *host->graph, *host->timing); !status)
-          return status;
-      }
-      return check(cudaMemcpy(b.dense, host->rejected.data(),
-                              host->rejected.size() * sizeof(std::uint32_t),
-                              cudaMemcpyHostToDevice), "upload depth budget");
+    if (use_parallel) {
+      bool settled = false;
+      if (auto status = rank_budget(b, settled); !status) return status;
+      if (settled) return {};
     }
     initialize_budget<<<blocks(ands), kBlockSize>>>(b);
     count_budget_dependencies<<<blocks(ands), kBlockSize>>>(b);
@@ -1134,7 +1119,18 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   };
   if (auto status = prepare(use_parallel); !status) return status;
   if (use_parallel) {
-    const auto done = parallel_commit(b, retry, *host, scan, output, view, result, track_changes);
+    bool uphill = false;
+    const auto attempt = [&](bool drop_uphill_winners) {
+      return parallel_commit(b, retry, *ranked, scan, output, view, result, drop_uphill_winners,
+                             uphill);
+    };
+    auto done = attempt(false);
+    if (done && !*done && uphill) {
+      // Without the uphill replacements the batch is acyclic by construction.
+      if (auto status = prepare(true); !status) return status;
+      auto again = attempt(true);
+      done.swap(again);
+    }
     if (!done) return std::unexpected(done.error());
     if (*done) return {};
     if (auto status = prepare(false); !status) return status;

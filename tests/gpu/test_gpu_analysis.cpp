@@ -226,7 +226,10 @@ bool check_snapshot(const Aig& g, gpu::DeviceAig& graph, gpu::DeviceAnalysis& an
                     CutPath path = CutPath::uploaded) {
   const bool resident = path != CutPath::uploaded;
   const auto upload = resident ? gpu::upload_resident : gpu::upload;
-  const auto analyze_on_device = resident ? gpu::analyze_resident : gpu::analyze;
+  const auto analyze_on_device = [resident](const gpu::DeviceAig& g, gpu::DeviceAnalysis& out,
+                                            cudaStream_t on) {
+    return resident ? gpu::analyze_resident(g, out, on) : gpu::analyze(g, out, on);
+  };
   if (!check_gpu(upload(g, graph, stream), "upload") ||
       !check_gpu(analyze_on_device(graph, analysis, stream), "analyze")) return false;
   if (path == CutPath::device_schedule &&

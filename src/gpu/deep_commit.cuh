@@ -1,68 +1,176 @@
-// Narrow deep-graph commit, included beside the shared CUDA commit helpers.
+// Commit for narrow, deep graphs, included beside the shared CUDA commit
+// helpers. Every dependency chain here is too long for a tile walk, so the
+// batch is built without an order and levels are ranked afterwards.
 
-// Reverse old-ID order gives the same cap dependencies as the device walk.
-// Reuse the graph and timing already read back by narrow analysis.
-Status assign_host_budget(Build b, HostCommit& host, const Aig& graph, const Analysis& timing) {
-  std::uint32_t count = 0;
-  if (auto status = check(cudaMemcpy(&count, b.selected.count, sizeof(count), cudaMemcpyDeviceToHost),
-                          "read depth budget winner count"); !status) return status;
-  const auto bytes = std::size_t{count} * sizeof(ReplacementRecord);
-  host.winner_words.resize(bytes / sizeof(Lit));
-  if (auto status = check(cudaMemcpy(host.winner_words.data(), b.selected.records, bytes,
-                                      cudaMemcpyDeviceToHost),
-                          "read depth budget winners"); !status) return status;
-  constexpr auto words = sizeof(ReplacementRecord) / sizeof(Lit);
-  host.order.assign(b.graph.node_count, 0);
-  host.rejected.assign(b.graph.node_count, 0);
-  host.required.resize(b.graph.node_count);
-  static_assert(offsetof(ReplacementRecord, match) == 0 && offsetof(Match, root) == 0);
-  for (std::uint32_t i = 0; i < count; ++i) host.order[host.winner_words[i * words]] = i + 1;
-  for (NodeId id = 0; id < b.graph.node_count; ++id) {
-    const auto dist = timing.rev_level[id] - 1;
-    const auto cap = b.bound >= dist ? std::min(b.bound - dist, b.capacity) : 0;
-    host.required[id] = std::max(timing.level[id], cap);
-  }
-  for (NodeId root = b.graph.node_count; root-- > b.graph.first_and;) {
-    const auto limit = host.required[root];
-    const auto constrain = [&](NodeId id, std::uint32_t cap) {
-      if (id >= b.graph.first_and && id < root)
-        host.required[id] = std::min(host.required[id], cap);
-    };
-    const auto fanin_limit = limit ? limit - 1 : 0;
-    constrain(lit_id(graph.fanin0[root]), fanin_limit);
-    constrain(lit_id(graph.fanin1[root]), fanin_limit);
-    const auto index = host.order[root];
-    if (!index) continue;
-    ReplacementRecord rep;
-    std::memcpy(&rep, host.winner_words.data() + (index - 1) * words, sizeof(rep));
-    std::uint32_t local[rwr::kMaxSubgraphNodes]{};
-    const auto level_of = [&](Lit lit) {
-      const NodeId id = lit_id(lit);
-      if (id >= b.graph.node_count) return local[id - b.graph.node_count];
-      return id < root ? timing.level[id] : host.required[id];
-    };
-    for (unsigned i = 0; i < rep.and_count; ++i)
-      local[i] = 1 + std::max(level_of(rep.ands[2 * i]), level_of(rep.ands[2 * i + 1]));
-    if (level_of(rep.output) > limit) {
-      host.rejected[root] = kBudgetRejected;
-      continue;
+inline constexpr unsigned kBudgetIterations = 64;
+
+__device__ std::uint32_t budget_cap(Build b, NodeId id) {
+  const auto dist = b.analysis.rev_level[id] - 1;
+  const auto cap = b.bound >= dist ? min(b.bound - dist, b.capacity) : 0;
+  return max(b.analysis.level[id], cap);
+}
+
+// Calls visit(id, cap) for every level cap this node puts on a lower ID: its
+// original fanins always, in case a cycle restores them, and the leaves of
+// its replacement while that replacement is kept.
+template <class Visit>
+__device__ void budget_caps(Build b, NodeId root, std::uint32_t limit, Visit visit) {
+  const auto constrain = [&](NodeId id, std::uint32_t cap) {
+    if (id >= b.graph.first_and && id < root) visit(id, cap);
+  };
+  const auto fanin_limit = limit ? limit - 1 : 0;
+  constrain(b.graph.fanin0[root] >> 1, fanin_limit);
+  constrain(b.graph.fanin1[root] >> 1, fanin_limit);
+  const auto* rep = replacement(b, root);
+  if (!rep || b.dense[root] == kBudgetRejected) return;
+  std::uint32_t local[rwr::kMaxSubgraphNodes];
+  for (unsigned i = 0; i < rep->and_count; ++i) local[i] = kWaiting;
+  const auto require = [&](Lit lit, std::uint32_t cap) {
+    const auto id = lit >> 1;
+    if (id < b.graph.node_count) {
+      constrain(id, cap);
+    } else {
+      auto& need = local[id - b.graph.node_count];
+      need = min(need, cap);
     }
-    std::fill_n(local, rep.and_count, kWaiting);
-    const auto require = [&](Lit lit, std::uint32_t cap) {
-      const NodeId id = lit_id(lit);
-      if (id < b.graph.node_count) {
-        constrain(id, cap);
-      } else {
-        auto& need = local[id - b.graph.node_count];
-        need = std::min(need, cap);
-      }
-    };
-    require(rep.output, limit);
-    for (unsigned i = rep.and_count; i-- > 0;) {
-      if (local[i] == kWaiting) continue;
-      const auto cap = local[i] ? local[i] - 1 : 0;
-      require(rep.ands[2 * i], cap);
-      require(rep.ands[2 * i + 1], cap);
+  };
+  require(rep->output, limit);
+  for (unsigned i = rep->and_count; i-- > 0;) {
+    if (local[i] == kWaiting) continue;
+    const auto cap = local[i] ? local[i] - 1 : 0;
+    require(rep->ands[2 * i], cap);
+    require(rep->ands[2 * i + 1], cap);
+  }
+}
+
+__global__ void reset_budget(Build b, bool keep_all) {
+  const auto root = b.graph.first_and + thread_index();
+  if (root == b.graph.first_and) b.state->signal[0] = b.state->signal[1] = 0;
+  if (!*b.selected.count || root >= b.graph.node_count) return;
+  b.required[root] = budget_cap(b, root);
+  if (keep_all) b.dense[root] = 0;
+}
+
+// Offer every cap to its target and note whether any target still exceeds one.
+__global__ void select_budget(Build b, RankWord* links) {
+  const auto root = b.graph.first_and + thread_index();
+  if (!*b.selected.count || root >= b.graph.node_count) return;
+  budget_caps(b, root, b.required[root], [&](NodeId id, std::uint32_t cap) {
+    if (cap < b.required[id]) b.state->signal[0] = 1;
+    atomicMax(links + id, (RankWord{~cap} << 32) | root);
+  });
+}
+
+// Keep the tightest offer as a link to its source with the level distance.
+// A node whose own cap is strictly tighter starts a chain. An offer equal to
+// the cap is an edge without slack: linking through it lets a cap lowered at
+// the top of a critical path reach the whole path in one jump.
+__global__ void link_budget(Build b, RankWord* links) {
+  const auto id = thread_index();
+  if (id == 0) b.state->signal[0] = 0;  // read by the host; the next select sets it again
+  if (!*b.selected.count || id >= b.graph.node_count) return;
+  const auto key = links[id];
+  const auto cap = ~static_cast<std::uint32_t>(key >> 32);
+  const auto source = static_cast<NodeId>(key);
+  links[id] = !key || id < b.graph.first_and || cap > budget_cap(b, id)
+      ? RankWord{id} << 32 : (RankWord{source} << 32) | (b.required[source] - cap);
+}
+
+// A chain gives the cap of its start minus the summed distances. Links only
+// lead to higher IDs, and any value read on the way is a valid upper bound.
+__global__ void jump_budget(Build b, RankWord* links) {
+  const auto id = b.graph.first_and + thread_index();
+  if (!*b.selected.count || id >= b.graph.node_count) return;
+  auto word = RankAtomic(links[id]).load(cuda::memory_order_relaxed);
+  for (;;) {
+    const auto parent = static_cast<NodeId>(word >> 32);
+    const auto next = RankAtomic(links[parent]).load(cuda::memory_order_relaxed);
+    const auto grand = static_cast<NodeId>(next >> 32);
+    if (grand == parent) break;
+    const auto distance = min(std::uint64_t{static_cast<std::uint32_t>(word)} +
+                              static_cast<std::uint32_t>(next), std::uint64_t{kWaiting});
+    word = (RankWord{grand} << 32) | distance;
+    RankAtomic(links[id]).store(word, cuda::memory_order_relaxed);
+  }
+  const auto start = Atomic(b.required[static_cast<NodeId>(word >> 32)])
+                         .load(cuda::memory_order_relaxed);
+  const auto distance = static_cast<std::uint32_t>(word);
+  atomicMin(b.required + id, start > distance ? start - distance : 0u);
+}
+
+// One thread walks a window of IDs downward and applies each cap in place.
+__global__ void sweep_budget(Build b, std::uint32_t shift) {
+  if (!*b.selected.count) return;
+  const std::uint64_t base = std::uint64_t{b.graph.first_and} +
+                             std::uint64_t{thread_index()} * kRankWindow;
+  const std::uint64_t begin = base > shift + b.graph.first_and ? base - shift : b.graph.first_and;
+  const std::uint64_t end = min(base + kRankWindow - shift, std::uint64_t{b.graph.node_count});
+  if (begin >= end) return;
+  for (auto root = static_cast<NodeId>(end); root-- > static_cast<NodeId>(begin);) {
+    budget_caps(b, root, Atomic(b.required[root]).load(cuda::memory_order_relaxed),
+                [&](NodeId id, std::uint32_t cap) { atomicMin(b.required + id, cap); });
+  }
+}
+
+// With the caps settled for the current choice, keep a replacement only when
+// it fits under its root's cap. Leaves above the root count at their own cap.
+__global__ void decide_budget(Build b) {
+  const auto root = b.graph.first_and + thread_index();
+  if (!*b.selected.count || root >= b.graph.node_count) return;
+  const auto* rep = replacement(b, root);
+  if (!rep) return;
+  std::uint32_t local[rwr::kMaxSubgraphNodes]{};
+  const auto level_of = [&](Lit lit) {
+    const NodeId id = lit >> 1;
+    if (id >= b.graph.node_count) return local[id - b.graph.node_count];
+    return id < root ? b.analysis.level[id] : b.required[id];
+  };
+  for (unsigned i = 0; i < rep->and_count; ++i)
+    local[i] = 1 + max(level_of(rep->ands[2 * i]), level_of(rep->ands[2 * i + 1]));
+  const auto decision = level_of(rep->output) <= b.required[root] ? 1u : kBudgetRejected;
+  if ((decision == kBudgetRejected) != (b.dense[root] == kBudgetRejected)) b.state->signal[1] = 1;
+  b.dense[root] = decision;
+}
+
+// The host walk this replaces visited roots in reverse ID order: the cap of a
+// root, and so whether its replacement fits, depends only on higher IDs. For
+// a fixed set of kept replacements the caps are the greatest solution of the
+// cap constraints, found here the way levels are ranked. Deciding every root
+// from those caps and repeating until no decision changes reaches the same
+// result as the walk: by induction over descending IDs, each repeat settles
+// at least the highest root that was still wrong. Returns false in settled
+// when the repeat limit is reached.
+Status rank_budget(Build b, bool& settled) {
+  const auto ands = b.graph.node_count - b.graph.first_and;
+  // The raw fanin slots are unused until the batch is materialized.
+  auto* links = align_words(b.first);
+  std::uint32_t signal[2];
+  const auto read_signal = [&] {
+    return copy_and_wait(signal, b.state->signal, sizeof(signal), cudaMemcpyDeviceToHost, nullptr);
+  };
+  settled = false;
+  for (unsigned iteration = 0; iteration < kBudgetIterations; ++iteration) {
+    reset_budget<<<blocks(ands), kBlockSize>>>(b, iteration == 0);
+    std::uint32_t round = 0;
+    for (;; ++round) {
+      if (round == kRankRounds) return {};
+      if (auto status = check(cudaMemsetAsync(links, 0, std::size_t{b.graph.node_count} *
+                                                         sizeof(RankWord)), "clear budget links");
+          !status) return status;
+      select_budget<<<blocks(ands), kBlockSize>>>(b, links);
+      if (auto status = read_signal(); !status) return status;
+      if (!signal[0]) break;
+      link_budget<<<blocks(b.graph.node_count), kBlockSize>>>(b, links);
+      jump_budget<<<blocks(ands), kBlockSize>>>(b, links);
+      sweep_budget<<<blocks(ands / kRankWindow + 2), kBlockSize>>>(
+          b, (round & 1u) ? kRankWindow / 2 : 0);
+    }
+    decide_budget<<<blocks(ands), kBlockSize>>>(b);
+    if (auto status = check(cudaGetLastError(), "rank depth budget"); !status) return status;
+    if (auto status = read_signal(); !status) return status;
+    if (!signal[1]) {
+      settled = true;
+      return {};
     }
   }
   return {};
@@ -70,10 +178,24 @@ Status assign_host_budget(Build b, HostCommit& host, const Aig& graph, const Ana
 
 // Materialize the batch with fixed slots before normalizing any literal. This
 // makes even the ANDs on a long path independent during materialization.
+//
+// Call a replacement uphill when it names an old node at or above the old
+// level of its root; reuse of an existing AND can do that. Without uphill
+// replacements every edge of the batch, original or replaced, leads from an
+// old node to old nodes on a strictly lower old level, with the private new
+// ANDs of one replacement in between, so the batch cannot contain a cycle.
+// Uphill roots are counted and marked here. They stay in the batch unless
+// ranking the result finds a cycle; then the batch is rebuilt without them.
 __global__ void materialize(Build b, DepthRetry retry) {
   const NodeId root = b.graph.first_and + thread_index();
   if (!*b.selected.count || root >= b.graph.node_count) return;
   const auto* rep = Rebuild{b, retry, 0}.chosen(root);
+  // The level and parent slots are free on this path. They carry the old
+  // levels as guesses for ranking the rebuilt graph.
+  auto* level_guess = b.level;
+  auto* above_guess = b.parent;
+  level_guess[root] = b.analysis.level[root];
+  above_guess[root] = b.analysis.rev_level[root];
   if (!rep) {
     b.first[root] = b.graph.fanin0[root];
     b.second[root] = b.graph.fanin1[root];
@@ -87,35 +209,54 @@ __global__ void materialize(Build b, DepthRetry retry) {
     atomicExch(&b.state->result.overflow, 1u);
     return;
   }
+  bool uphill = false;
   const auto place = [&](Lit lit) {
     const auto id = lit >> 1;
     if (id >= b.graph.node_count) return ((base + id - b.graph.node_count) << 1) ^ (lit & 1u);
-    if (id >= root) atomicExch(&b.state->forward, 1u);
+    uphill |= b.analysis.level[id] >= b.analysis.level[root];
     return lit;
+  };
+  std::uint32_t local_level[rwr::kMaxSubgraphNodes]{}, local_above[rwr::kMaxSubgraphNodes]{};
+  const auto guess = [&](Lit lit) {
+    const auto id = lit >> 1;
+    return id < b.graph.node_count ? b.analysis.level[id] : local_level[id - b.graph.node_count];
   };
   for (unsigned i = 0; i < rep->and_count; ++i) {
     const auto node = base + i;
     b.first[node] = place(rep->ands[2 * i]);
     b.second[node] = place(rep->ands[2 * i + 1]);
     b.live[node] = node << 1;
+    local_level[i] = 1 + max(guess(rep->ands[2 * i]), guess(rep->ands[2 * i + 1]));
+    local_above[i] = 0;
+  }
+  for (unsigned i = rep->and_count; i-- > 0;) {
+    level_guess[base + i] = local_level[i];
+    above_guess[base + i] = b.analysis.rev_level[root] + local_above[i];
+    for (const auto lit : {rep->ands[2 * i], rep->ands[2 * i + 1]}) {
+      if ((lit >> 1) < b.graph.node_count) continue;
+      auto& above = local_above[(lit >> 1) - b.graph.node_count];
+      above = max(above, local_above[i] + 1);
+    }
   }
   b.first[root] = place(rep->output);
   b.second[root] = kWaiting;
   b.live[root] = b.first[root];
+  if (uphill) {
+    // Only this thread reads or writes the entry of its own root.
+    b.parked_at[root] = kWaiting;
+    atomicAdd(&b.state->uphill, 1u);
+  }
   atomicAdd(&b.state->result.committed, 1u);
   cuda::atomic_ref<std::int64_t, cuda::thread_scope_device>(b.state->result.gain)
       .fetch_add(rep->match.gain, cuda::memory_order_relaxed);
 }
 
-__global__ void drop_parallel_cycles(Build b, std::uint32_t count) {
-  const auto i = thread_index();
-  if (i < count) b.parked_at[b.required[i]] = kWaiting;
-  if (i == 0) {
-    b.state->allocated = b.graph.node_count;
-    b.state->result.committed = 0;
-    b.state->result.gain = 0;
-    b.state->result.dropped = count;
-  }
+__global__ void drop_uphill(Build b) {
+  b.state->allocated = b.graph.node_count;
+  b.state->result.committed = 0;
+  b.state->result.gain = 0;
+  b.state->result.dropped = b.state->uphill;
+  b.state->uphill = 0;
 }
 
 __device__ Lit representative(Build b, Lit lit) {
@@ -194,222 +335,180 @@ __global__ void protect_parallel_outputs(Build b) {
   if (id >= b.graph.first_and) atomicExch(b.live + id, 1u);
 }
 
-
-// The parallel hash does not impose an ID order. On narrow, deep graphs a
-// linear host walk labels the compact graph much faster than a device queue.
-std::expected<bool, std::string> order_parallel(AigView g, HostCommit& host,
-                                               std::uint32_t& depth, bool aliases = false) {
-  host.first.resize(g.node_count);
-  host.second.resize(g.node_count);
-  host.pos.resize(g.po_count);
-  host.order.assign(g.node_count, kWaiting);
-  if (!aliases) host.level.resize(g.node_count);
-  host.stack.clear();
-  host.topological.clear();
-  // Entries below first_and are inputs, which the device never writes. Keep
-  // them zero and copy only the AND tail.
-  const auto read = [](std::vector<Lit>& dest, const Lit* src, NodeId skip) -> Status {
-    std::fill_n(dest.begin(), std::min<std::size_t>(skip, dest.size()), Lit{0});
-    if (dest.size() <= skip) return {};
-    return check(cudaMemcpy(dest.data() + skip, src + skip, (dest.size() - skip) * sizeof(Lit),
-                            cudaMemcpyDeviceToHost), "read parallel commit graph");
-  };
-  if (auto status = read(host.first, g.fanin0, g.first_and); !status)
-    return std::unexpected(status.error());
-  if (auto status = read(host.second, g.fanin1, g.first_and); !status)
-    return std::unexpected(status.error());
-  if (auto status = read(host.pos, g.pos, 0); !status) return std::unexpected(status.error());
-  for (NodeId i = 0; i < g.first_and; ++i) host.order[i] = i;
-  if (!aliases) std::fill_n(host.level.begin(), g.first_and, 0);
-  NodeId next = g.first_and;
-  const auto right = [&](NodeId node) {
-    return aliases && host.second[node] == kWaiting ? 0 : lit_id(host.second[node]);
-  };
-  const auto finish = [&](NodeId node, NodeId a, NodeId c) {
-    host.order[node] = next++;
-    if (!aliases) {
-      host.topological.push_back(node);
-      host.level[node] = 1 + std::max(host.level[a], host.level[c]);
-    }
-  };
-  for (NodeId i = g.first_and; i < g.node_count; ++i) {
-    if (host.order[i] != kWaiting) continue;
-    const auto a = lit_id(host.first[i]), c = right(i);
-    if (a >= g.node_count || c >= g.node_count) return false;
-    if (host.order[a] < kParked && host.order[c] < kParked) {
-      finish(i, a, c);
-      continue;
-    }
-    host.order[i] = kParked;
-    host.stack.push_back(i);
-    while (!host.stack.empty()) {
-      const auto node = host.stack.back();
-      const auto a = lit_id(host.first[node]);
-      const auto c = right(node);
-      if (a >= g.node_count || c >= g.node_count) return false;
-      const auto child = host.order[a] >= kParked ? a : c;
-      if (host.order[child] == kParked) {
-        if (!aliases || !host.graph) return false;
-        auto hit = host.stack.rbegin();
-        for (;; ++hit) {
-          if (*hit < host.graph->num_nodes() && host.second[*hit] == kWaiting) break;
-          if (*hit == child) return false;
-        }
-        const auto root = *hit;
-        host.dropped.push_back(root);
-        host.first[root] = host.graph->fanin0[root];
-        host.second[root] = host.graph->fanin1[root];
-        while (host.stack.back() != root) {
-          host.order[host.stack.back()] = kWaiting;
-          host.stack.pop_back();
-        }
-        continue;
-      }
-      if (host.order[child] == kWaiting) {
-        host.order[child] = kParked;
-        host.stack.push_back(child);
-        continue;
-      }
-      finish(node, a, c);
-      host.stack.pop_back();
-    }
-  }
-  depth = 0;
-  for (const auto lit : host.pos) {
-    if (lit_id(lit) >= g.node_count) return false;
-    depth = std::max(depth, host.level[lit_id(lit)]);
-  }
-  return true;
+__global__ void output_depth(AigView g, const std::uint32_t* level, std::uint32_t* depth) {
+  const auto i = thread_index();
+  if (i < g.po_count) atomicMax(depth, level[g.pos[i] >> 1]);
 }
 
-__global__ void map_parallel_timing(Build b) {
-  const auto node = b.graph.first_and + thread_index();
-  if (node >= b.graph.node_count) return;
-  const auto mapped = b.mapping[node];
-  const auto id = mapped >> 1;
-  b.level[node] = id < b.graph.first_and ? id :
-      b.live[id] ? b.graph.first_and + b.dense[id] : kWaiting;
-}
-
-Status prune_parallel(Build b, AigView trial, HostCommit& host) {
-  host.map.resize(b.graph.node_count);
-  host.reverse.assign(trial.node_count, 0);
-  host.pruned.assign(b.graph.node_count, 0);
-  map_parallel_timing<<<blocks(b.graph.node_count - b.graph.first_and), kBlockSize>>>(b);
-  if (auto status = copy_and_wait(host.map.data(), b.level,
-                                  host.map.size() * sizeof(NodeId), cudaMemcpyDeviceToHost, nullptr);
-      !status) return status;
-  for (const auto lit : host.pos) host.reverse[lit_id(lit)] = 1;
-  for (auto it = host.topological.rbegin(); it != host.topological.rend(); ++it) {
-    const auto node = *it;
-    const auto a = lit_id(host.first[node]), c = lit_id(host.second[node]);
-    const auto next = host.reverse[node] + 1;
-    host.reverse[a] = std::max(host.reverse[a], next);
-    host.reverse[c] = std::max(host.reverse[c], next);
-  }
-  const auto level = [&](NodeId id) {
-    if (id < b.graph.first_and) return 0u;
-    return host.map[id] == kWaiting ? host.timing->level[id] : host.level[host.map[id]];
+// Mark the replacements that lengthened a path past the bound in the trial
+// graph. Restoring a root's own fanins must also make that root shallower.
+__global__ void mark_pruned(Build b, const std::uint32_t* level, const std::uint32_t* reverse,
+                            std::uint32_t* pruned) {
+  const auto root = thread_index();
+  if (root >= b.graph.node_count) return;
+  pruned[root] = 0;
+  b.required[root] = root;
+  if (root < b.graph.first_and) return;
+  // Compaction left the retained flags in live and the new positions in dense.
+  const auto trial = [&](NodeId old) {
+    const auto id = b.mapping[old] >> 1;
+    return id < b.graph.first_and ? id : b.live[id] ? b.graph.first_and + b.dense[id] : kWaiting;
   };
+  const auto mapped = trial(root);
+  b.required[root] = mapped;  // only read back by a commit trace
+  if (mapped == kWaiting) return;
+  const auto current = level[mapped];
   const auto max_path = std::uint64_t{b.bound} + 1;
-  for (NodeId root = b.graph.first_and; root < b.graph.node_count; ++root) {
-    const auto mapped = host.map[root];
-    if (mapped == kWaiting) continue;
-    const auto current = host.level[mapped];
-    if (current + std::uint64_t{host.reverse[mapped]} <= max_path ||
-        current + std::uint64_t{host.timing->rev_level[root]} <= max_path) continue;
-    const auto restored = 1 + std::max(level(lit_id(host.graph->fanin0[root])),
-                                       level(lit_id(host.graph->fanin1[root])));
-    if (current > restored) host.pruned[root] = kBudgetRejected;
-  }
-  return {};
-
+  if (current + std::uint64_t{reverse[mapped]} <= max_path ||
+      current + std::uint64_t{b.analysis.rev_level[root]} <= max_path) return;
+  const auto level_of = [&](NodeId id) {
+    if (id < b.graph.first_and) return 0u;
+    const auto to = trial(id);
+    return to == kWaiting ? b.analysis.level[id] : level[to];
+  };
+  const auto restored = 1 + max(level_of(b.graph.fanin0[root] >> 1),
+                                level_of(b.graph.fanin1[root] >> 1));
+  if (current > restored) pruned[root] = kBudgetRejected;
 }
 
-Status publish_parallel(AigView view, HostCommit& host, Lit* first, Lit* second, Lit* pos) {
-  auto& graph = host.ordered;
-  graph.num_pis = view.first_and - 1;
-  graph.fanin0.resize(view.node_count);
-  graph.fanin1.resize(view.node_count);
-  graph.pos.resize(view.po_count);
-  const auto translate = [&](Lit lit) {
-    return make_lit(host.order[lit_id(lit)], lit_is_complement(lit));
-  };
-  for (const auto node : host.topological) {
-    const auto id = host.order[node];
-    const auto a = translate(host.first[node]), c = translate(host.second[node]);
-    graph.fanin0[id] = std::min(a, c);
-    graph.fanin1[id] = std::max(a, c);
+// Carry the guesses written by materialize over to the compact IDs.
+__global__ void gather_guesses(Build b, std::uint32_t* level, std::uint32_t* above) {
+  const auto i = thread_index();
+  if (i < b.graph.first_and) {
+    level[i] = 0;
+    above[i] = b.analysis.rev_level[i];
+  } else if (i < b.state->allocated && b.live[i]) {
+    const auto to = b.graph.first_and + b.dense[i];
+    level[to] = b.level[i];
+    above[to] = b.parent[i];
   }
-  std::fill_n(graph.fanin0.begin(), view.first_and, 0);
-  std::fill_n(graph.fanin1.begin(), view.first_and, 0);
-  std::ranges::transform(host.pos, graph.pos.begin(), translate);
-  const auto copy = [](Lit* dst, const std::vector<Lit>& src) {
-    if (src.empty()) return Status{};
-    return check(cudaMemcpy(dst, src.data(), src.size() * sizeof(Lit), cudaMemcpyHostToDevice),
-                 "upload ordered commit graph");
-  };
-  if (auto status = copy(first, graph.fanin0); !status) return status;
-  if (auto status = copy(second, graph.fanin1); !status) return status;
-  if (auto status = copy(pos, graph.pos); !status) return status;
-  host.has_ordered = true;
-  return {};
 }
 
-std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, HostCommit& host,
+__global__ void number_ands(NodeId* ids, NodeId first_and, std::uint32_t ands) {
+  const auto i = thread_index();
+  if (i < ands) ids[i] = first_and + i;
+}
+
+__global__ void place_ranked(const NodeId* sorted, NodeId* order, NodeId first_and,
+                             std::uint32_t ands) {
+  const auto i = thread_index();
+  if (i < first_and) order[i] = i;
+  if (i < ands) order[sorted[i]] = first_and + i;
+}
+
+// Writes the graph under its new IDs, and for the next analysis its exact
+// levels and a guess of each reverse level.
+__global__ void renumber_ranked(AigView from, const NodeId* sorted, const NodeId* order,
+                                const std::uint32_t* sorted_level, const std::uint32_t* above,
+                                Lit* first, Lit* second, Lit* pos, std::uint32_t* seed_level,
+                                std::uint32_t* seed_above) {
+  const auto i = thread_index();
+  const auto translate = [&](Lit lit) { return (order[lit >> 1] << 1) | (lit & 1u); };
+  if (i < from.first_and) {
+    first[i] = 0;
+    second[i] = 0;
+    seed_level[i] = 0;
+    seed_above[i] = above[i];
+  } else if (i < from.node_count) {
+    const auto old = sorted[i - from.first_and];
+    const Lit a = translate(from.fanin0[old]), c = translate(from.fanin1[old]);
+    first[i] = min(a, c);
+    second[i] = max(a, c);
+    seed_level[i] = sorted_level[i - from.first_and];
+    seed_above[i] = above[old];
+  }
+  if (i < from.po_count) pos[i] = translate(pos[i]);
+}
+
+template <class T>
+Status read_device(std::vector<T>& out, const void* from, std::size_t count) {
+  out.resize(count);
+  if (!count) return {};
+  return copy_and_wait(out.data(), from, count * sizeof(T), cudaMemcpyDeviceToHost, nullptr);
+}
+
+// Returns false when the batch could not be finished here: a dependency
+// cycle, or a hash that did not settle. uphill reports whether dropping the
+// uphill replacements is still an option.
+std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, RankedCommit& ranked,
                                                 WordBuffer& scan, WordBuffer& output,
                                                 AigView& view, CommitResult& result,
-                                                bool track_changes) {
+                                                bool drop_uphill_winners, bool& uphill) {
   const auto ands = b.graph.node_count - b.graph.first_and;
   const auto width = blocks(b.capacity - b.graph.first_and);
   auto* first = output.data();
   auto* second = first + b.capacity;
   auto* pos = second + b.capacity;
+  const auto fail = [](const Status& status) { return std::unexpected(status.error()); };
+  CommitTrace* trace = nullptr;
+  if (ranked.trace) {
+    trace = &ranked.trace->emplace_back();
+    trace->retry = static_cast<unsigned>(retry);
+    trace->bound = b.bound;
+    trace->first_and = b.graph.first_and;
+    std::uint32_t winners = 0;
+    if (auto status = copy_and_wait(&winners, b.selected.count, sizeof(winners),
+                                    cudaMemcpyDeviceToHost, nullptr); !status) return fail(status);
+    if (auto status = read_device(trace->fanin0, b.graph.fanin0, b.graph.node_count); !status)
+      return fail(status);
+    if (auto status = read_device(trace->fanin1, b.graph.fanin1, b.graph.node_count); !status)
+      return fail(status);
+    if (auto status = read_device(trace->pos, b.graph.pos, b.graph.po_count); !status)
+      return fail(status);
+    if (auto status = read_device(trace->level, b.analysis.level, b.graph.node_count); !status)
+      return fail(status);
+    if (auto status = read_device(trace->rev_level, b.analysis.rev_level, b.graph.node_count);
+        !status) return fail(status);
+    if (auto status = read_device(trace->winners, b.selected.records,
+                                  winners * (sizeof(ReplacementRecord) / sizeof(Lit))); !status)
+      return fail(status);
+    if (retry == DepthRetry::budget || retry == DepthRetry::prune) {
+      if (auto status = read_device(trace->rejected, b.dense, b.graph.node_count); !status)
+        return fail(status);
+    }
+  }
   materialize<<<blocks(ands), kBlockSize>>>(b, retry);
   if (auto status = check(cudaGetLastError(), "materialize GPU batch"); !status)
-    return std::unexpected(status.error());
+    return fail(status);
   State meta;
   const auto read_state = [&] {
     return copy_and_wait(&meta, b.state, sizeof(meta), cudaMemcpyDeviceToHost, nullptr);
   };
-  if (auto status = read_state(); !status) return std::unexpected(status.error());
+  if (auto status = read_state(); !status) return fail(status);
   if (meta.result.overflow) return std::unexpected("GPU commit exceeded rebuild capacity");
   if (!meta.result.winners) {
     result = meta.result;
     view = b.graph;
+    if (trace) ranked.trace->pop_back();
     return true;
   }
-  if (meta.forward) {
-    // Old IDs already order the original edges. Check batches with forward
-    // references before simplification can hide a replacement cycle.
-    const AigView raw{b.first, b.second, nullptr, meta.allocated, b.graph.first_and, 0};
-    std::uint32_t unused;
-    host.dropped.clear();
-    const auto ordered = order_parallel(raw, host, unused, true);
-    if (!ordered || !*ordered) return ordered;
-    if (!host.dropped.empty()) {
-      const auto count = static_cast<std::uint32_t>(host.dropped.size());
-      if (auto status = check(cudaMemcpy(b.required, host.dropped.data(),
-                                        host.dropped.size() * sizeof(NodeId),
-                                        cudaMemcpyHostToDevice), "upload cyclic winner drops"); !status)
-        return std::unexpected(status.error());
-      drop_parallel_cycles<<<blocks(count), kBlockSize>>>(b, count);
-      materialize<<<blocks(ands), kBlockSize>>>(b, retry);
-      if (auto status = check(cudaGetLastError(), "rebuild without cyclic winners"); !status)
-        return std::unexpected(status.error());
+  if (trace) {
+    if (auto status = read_device(trace->raw0, b.first, meta.allocated); !status) return fail(status);
+    if (auto status = read_device(trace->raw1, b.second, meta.allocated); !status)
+      return fail(status);
+    if (drop_uphill_winners) {
+      if (auto status = read_device(trace->dropped, b.parked_at, b.graph.node_count); !status)
+        return fail(status);
     }
+    trace->uphill = meta.uphill;
+  }
+  uphill = meta.uphill && !drop_uphill_winners;
+  if (meta.uphill && drop_uphill_winners) {
+    drop_uphill<<<1, 1>>>(b);
+    materialize<<<blocks(ands), kBlockSize>>>(b, retry);
+    if (auto status = check(cudaGetLastError(), "rebuild without uphill winners"); !status)
+      return fail(status);
   }
 
   constexpr unsigned kStrashPasses = 24;
   for (unsigned pass = 0; pass < kStrashPasses; ++pass) {
     if (auto status = check(cudaMemsetAsync(b.hash, 0, (b.hash_mask + 1) * sizeof(*b.hash)),
-                            "clear parallel hash"); !status) return std::unexpected(status.error());
+                            "clear parallel hash"); !status) return fail(status);
     if (auto status = check(cudaMemsetAsync(&b.state->changed, 0, sizeof(b.state->changed)),
-                            "clear strash changes"); !status) return std::unexpected(status.error());
+                            "clear strash changes"); !status) return fail(status);
     strash_parallel<<<width, kBlockSize>>>(b, first, second);
-    if (auto status = check(cudaGetLastError(), "parallel strash"); !status)
-      return std::unexpected(status.error());
-    if (auto status = read_state(); !status) return std::unexpected(status.error());
+    if (auto status = check(cudaGetLastError(), "parallel strash"); !status) return fail(status);
+    if (auto status = read_state(); !status) return fail(status);
     if (meta.result.unresolved) return false;
     if (!meta.changed) break;
     if (pass + 1 == kStrashPasses) return false;
@@ -418,43 +517,123 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Host
 
   count_parallel_uses<<<width, kBlockSize>>>(b, first, second);
   if (auto status = check(cudaMemsetAsync(b.live, 0, b.capacity * sizeof(*b.live)),
-                          "clear parallel live flags"); !status) return std::unexpected(status.error());
+                          "clear parallel live flags"); !status) return fail(status);
   prepare_compact<<<1, 1>>>(b);
   if (b.graph.po_count) protect_parallel_outputs<<<blocks(b.graph.po_count), kBlockSize>>>(b);
   peel_dead<<<width, kBlockSize>>>(b);
   flag_retained<<<width, kBlockSize>>>(b);
-  if (auto status = compact_graph(b, scan, output, view, result, track_changes); !status)
-    return std::unexpected(status.error());
+  if (auto status = compact_graph(b, scan, output, view, result); !status) return fail(status);
 
-  const auto ordered = order_parallel(view, host, result.depth);
-  if (!ordered || !*ordered) return ordered;
+  // The parallel hash imposes no ID order. Rank the compact graph for its
+  // levels, then number it by level. The use counts are no longer needed.
+  auto* level = b.pending;
+  const std::size_t n = view.node_count;
+  const auto compact_ands = view.node_count - view.first_and;
+  std::size_t sort_bytes = 0;
+  NodeId* none = nullptr;
+  if (auto status = check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, level, level, none,
+                                                         none, compact_ands, 0, 32),
+                          "size level sort"); !status) return fail(status);
+  // Once the graph is compact, the raw fanin slots hold the guesses under
+  // compact IDs and the other per-node slots take the sort. Only the links
+  // and the staged copy of the graph need the scan buffer.
+  if (auto status = scan.reserve(std::max(rank_scratch_words(n, false) + 1,
+                                          2 * n + (sort_bytes + 3) / 4)); !status)
+    return fail(status);
+  auto* level_guess = b.first;
+  auto* above_guess = b.second;
+  bool acyclic = false;
+  {
+    auto* links = align_words(scan.data());
+    auto* flags = reinterpret_cast<std::uint32_t*>(links + n);
+    gather_guesses<<<blocks(b.capacity), kBlockSize>>>(b, level_guess, above_guess);
+    RankView r{view, level, nullptr, links, nullptr, flags};
+    r.level_guess = level_guess;
+    std::uint32_t rounds;
+    if (auto status = rank_levels(r, nullptr, rounds, acyclic); !status) return fail(status);
+  }
+  if (!acyclic) return false;
+  if (view.po_count) output_depth<<<blocks(view.po_count), kBlockSize>>>(view, level, &b.state->result.depth);
+  if (auto status = copy_and_wait(&result.depth, &b.state->result.depth, sizeof(result.depth),
+                                  cudaMemcpyDeviceToHost, nullptr); !status) return fail(status);
+  if (trace) {
+    if (auto status = read_device(trace->trial0, view.fanin0, view.node_count); !status)
+      return fail(status);
+    if (auto status = read_device(trace->trial1, view.fanin1, view.node_count); !status)
+      return fail(status);
+    if (auto status = read_device(trace->trial_pos, view.pos, view.po_count); !status)
+      return fail(status);
+    if (auto status = read_device(trace->trial_level, level, view.node_count); !status)
+      return fail(status);
+    trace->depth = result.depth;
+  }
   if (result.depth > b.bound) {
-    constexpr auto kPruneMaxAnds = 65536u;
-    if (retry == DepthRetry::none && ands < kPruneMaxAnds && host.graph && host.timing) {
-      if (auto status = prune_parallel(b, view, host); !status)
-        return std::unexpected(status.error());
+    if (retry == DepthRetry::none) {
+      if (auto status = ranked.pruned.reserve(b.graph.node_count); !status) return fail(status);
+      // Only the reverse levels of the trial graph are missing.
+      if (auto status = scan.reserve(rank_scratch_words(n, false) + 1 + n); !status)
+        return fail(status);
+      auto* links = align_words(scan.data());
+      auto* flags = reinterpret_cast<std::uint32_t*>(links + n);
+      auto* reverse = flags + kRankFlags;
+      RankView r{view, level, reverse, nullptr, links, flags};
+      r.level_known = true;
+      std::uint32_t rounds;
+      if (auto status = rank_levels(r, nullptr, rounds, acyclic); !status) return fail(status);
+      if (!acyclic) return false;
+      mark_pruned<<<blocks(b.graph.node_count), kBlockSize>>>(b, level, reverse,
+                                                             ranked.pruned.data());
+      if (auto status = check(cudaGetLastError(), "mark pruned replacements"); !status)
+        return fail(status);
+      ranked.has_pruned = true;
+      if (trace) {
+        if (auto status = read_device(trace->pruned, ranked.pruned.data(), b.graph.node_count);
+            !status) return fail(status);
+        if (auto status = read_device(trace->map, b.required, b.graph.node_count); !status)
+          return fail(status);
+      }
     }
+    if (trace) trace->finished = true;
     return true;
   }
-  if (auto status = publish_parallel(view, host, first, second, pos); !status)
-    return std::unexpected(status.error());
-  if (track_changes && result.committed) {
-    auto& mapping = host.old_to_new;
-    mapping.resize(b.graph.node_count);
-    const auto first_and = b.graph.first_and;
-    // Compaction saved phase and liveness in the scratch levels; apply the
-    // additional host topological renumbering before exposing these literals.
-    if (auto status = copy_and_wait(mapping.data() + first_and, b.level + first_and,
-                                    std::size_t{ands} * sizeof(Lit),
-                                    cudaMemcpyDeviceToHost, nullptr); !status) {
-      mapping.clear();
-      return std::unexpected(status.error());
-    }
-    for (NodeId id = 0; id < first_and; ++id) mapping[id] = make_lit(id);
-    for (NodeId id = first_and; id < b.graph.node_count; ++id) {
-      auto& lit = mapping[id];
-      if (lit != kLitInvalid) lit = make_lit(host.order[lit_id(lit)], lit_is_complement(lit));
-    }
+
+  const auto bits = std::max(1, static_cast<int>(std::bit_width(result.depth)));
+  ranked.seed_revision = 0;
+  if (auto status = ranked.seed.reserve(2 * n); !status) return fail(status);
+  auto* staged = scan.data();
+  auto* sort_scratch = staged + 2 * n;
+  auto* keys = b.parent;  // spans four slots of the old node count
+  auto* ids = b.live;
+  auto* sorted = b.dense;
+  auto* order = b.level;
+  const auto bytes = n * sizeof(Lit);
+  if (auto status = check(cudaMemcpyAsync(staged, view.fanin0, bytes, cudaMemcpyDeviceToDevice),
+                          "stage compact graph"); !status) return fail(status);
+  if (auto status = check(cudaMemcpyAsync(staged + n, view.fanin1, bytes, cudaMemcpyDeviceToDevice),
+                          "stage compact graph"); !status) return fail(status);
+  if (compact_ands) {
+    number_ands<<<blocks(compact_ands), kBlockSize>>>(ids, view.first_and, compact_ands);
+    // The sort is stable, so equal levels keep their compact order.
+    if (auto status = check(cub::DeviceRadixSort::SortPairs(sort_scratch, sort_bytes,
+                                level + view.first_and, keys, ids, sorted, compact_ands, 0, bits),
+                            "sort nodes by level"); !status) return fail(status);
+  }
+  place_ranked<<<blocks(std::max(view.first_and, compact_ands)), kBlockSize>>>(
+      sorted, order, view.first_and, compact_ands);
+  const AigView from{staged, staged + n, view.pos, view.node_count, view.first_and, view.po_count};
+  renumber_ranked<<<blocks(std::max(view.node_count, view.po_count)), kBlockSize>>>(
+      from, sorted, order, keys, above_guess, first, second, pos, ranked.seed.data(),
+      ranked.seed.data() + n);
+  if (auto status = check(cudaGetLastError(), "renumber ranked commit"); !status) return fail(status);
+  result.ranked = true;
+  if (trace) {
+    if (auto status = read_device(trace->final0, view.fanin0, view.node_count); !status)
+      return fail(status);
+    if (auto status = read_device(trace->final1, view.fanin1, view.node_count); !status)
+      return fail(status);
+    if (auto status = read_device(trace->final_pos, view.pos, view.po_count); !status)
+      return fail(status);
+    trace->finished = true;
   }
   return true;
 }

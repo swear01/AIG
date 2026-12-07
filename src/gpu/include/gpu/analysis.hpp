@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -71,6 +72,17 @@ class WordBuffer {
 
 enum class CutSeedPeriod { none, one, four, five, sixteen };
 
+// How the resident analysis finds levels. `measured` walks ID tiles and
+// switches to ranking when that walk stalls on a narrow frontier. `ranked`
+// skips the walk. Both are exact on every graph.
+enum class ResidentLevels { measured, ranked };
+
+// Device arrays with one word per node of the graph being analyzed.
+struct RankSeed {
+  const std::uint32_t* level = nullptr;      // exact levels
+  const std::uint32_t* rev_guess = nullptr;  // reverse levels of the graph it was built from
+};
+
 class DeviceAnalysis;
 class DeviceCutSet;
 class CandidateEvaluator;
@@ -89,7 +101,8 @@ class DeviceAig {
   friend Status upload(const Aig&, DeviceAig&, cudaStream_t);
   friend Status upload_resident(const Aig&, DeviceAig&, cudaStream_t);
   friend Status analyze(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
-  friend Status analyze_resident(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
+  friend Status analyze_resident(const DeviceAig&, DeviceAnalysis&, cudaStream_t, ResidentLevels,
+                                 const RankSeed*);
   friend Status prepare_schedule(DeviceAig&, const DeviceAnalysis&, cudaStream_t, bool);
   friend Status upload_analysis(const DeviceAig&, const Analysis&, DeviceAnalysis&,
                                 cudaStream_t);
@@ -117,11 +130,14 @@ class DeviceAig {
 class DeviceAnalysis {
  public:
   AnalysisView view() const { return view_; }
-  std::size_t bytes() const { return storage_.bytes(); }
+  std::size_t bytes() const { return storage_.bytes() + rank_scratch_.bytes(); }
+  // True when the level traversal stalled and the levels were ranked instead.
+  bool ranked() const { return ranked_revision_ != 0 && ranked_revision_ == revision_; }
 
  private:
   friend Status analyze(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
-  friend Status analyze_resident(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
+  friend Status analyze_resident(const DeviceAig&, DeviceAnalysis&, cudaStream_t, ResidentLevels,
+                                 const RankSeed*);
   friend Status prepare_schedule(DeviceAig&, const DeviceAnalysis&, cudaStream_t, bool);
   friend Status upload_analysis(const DeviceAig&, const Analysis&, DeviceAnalysis&,
                                 cudaStream_t);
@@ -134,12 +150,14 @@ class DeviceAnalysis {
   friend class RewriteEngine;
 
   detail::WordBuffer storage_;
-  Aig host_graph_;
-  std::uint64_t host_revision_ = 0;
-  Analysis host_analysis_;
-  std::uint64_t host_timing_revision_ = 0;
+  // Links for ranking, allocated the first time levels are ranked. An owner
+  // with scratch that is idle during analysis lends that instead.
+  detail::WordBuffer rank_scratch_;
+  detail::WordBuffer* borrowed_scratch_ = nullptr;
+  detail::WordBuffer& rank_scratch() { return borrowed_scratch_ ? *borrowed_scratch_ : rank_scratch_; }
   AnalysisView view_;
   std::uint64_t revision_ = 0;
+  std::uint64_t ranked_revision_ = 0;  // the snapshot whose levels were ranked
 };
 
 class DeviceCutSet {
@@ -173,7 +191,10 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
                       cudaStream_t stream = nullptr);
 
 // Traverse the resident graph in topological ID order without a level schedule.
-Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nullptr);
+// A seed comes from the commit that built the graph and selects ranking.
+Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream = nullptr,
+                        ResidentLevels levels = ResidentLevels::measured,
+                        const RankSeed* seed = nullptr);
 // Seeded enumeration publishes independent cuts on periodic levels before
 // merging the remaining nodes in topological ID order. A device mask with
 // one byte per node may restrict four-layer seeded enumeration. Include all
@@ -195,6 +216,13 @@ Status upload_analysis(const DeviceAig& g, const Analysis& analysis, DeviceAnaly
 // Uploads host-enumerated cuts of the same graph snapshot and waits for the copy.
 Status upload_cuts(const DeviceAig& g, const CutSet& cuts, DeviceCutSet& out,
                    cudaStream_t stream = nullptr);
+
+namespace detail {
+// Test entry for the ranking kernels: exact levels of a graph whose IDs need
+// not be topological. A cycle or an out-of-range fanin clears acyclic.
+Status rank_unordered(std::span<const Lit> fanin0, std::span<const Lit> fanin1, NodeId first_and,
+                      std::vector<std::uint32_t>& level, bool& acyclic);
+}  // namespace detail
 
 // Explicit, synchronous readback for host callers and correctness tests.
 Status download(const DeviceAnalysis& a, Analysis& out, cudaStream_t stream = nullptr);

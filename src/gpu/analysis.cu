@@ -1,4 +1,5 @@
 #include "internal.cuh"
+#include "rank_levels.cuh"
 #include "tiles.cuh"
 
 #include <algorithm>
@@ -128,7 +129,7 @@ __global__ void init_resident_analysis(AigView g, std::uint32_t* data) {
     data[3 * n] = 0;  // depth
     data[3 * n + 1] = 0;  // forward tile counter
     data[3 * n + 2] = 0;  // reverse tile counter
-    data[4 * n + 3] = 0;  // fallback request
+    data[4 * n + 3] = 0;  // set when the tile walk stalls
   }
 }
 
@@ -328,41 +329,46 @@ Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
   return {};
 }
 
-Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
+namespace {
+
+// Counts AND fanout, then ranks both level directions into the analysis arrays.
+Status rank_analysis(AigView graph, std::uint32_t* data, detail::WordBuffer& scratch,
+                     bool count_uses, const RankSeed* seed, cudaStream_t stream) {
+  using detail::blocks;
+  using detail::kBlockSize;
+  const std::size_t n = graph.node_count;
+  if (auto status = scratch.reserve(detail::rank_scratch_words(n, true) + 1); !status)
+    return status;
+  auto* links = detail::align_words(scratch.data());
+  detail::RankView rank{graph, data + n, data + 2 * n, links, links + n,
+                        reinterpret_cast<std::uint32_t*>(links + 2 * n)};
+  if (const auto ands = graph.node_count - graph.first_and; count_uses && ands) {
+    count_and_uses<<<blocks(ands), kBlockSize, 0, stream>>>(graph, data);
+    if (auto status = detail::check(cudaGetLastError(), "count_and_uses"); !status) return status;
+  }
+  if (seed) {
+    if (auto status = detail::check(cudaMemcpyAsync(data + n, seed->level, n * sizeof(*data),
+                                                    cudaMemcpyDeviceToDevice, stream),
+                                    "copy ranked levels"); !status) return status;
+    rank.level_known = true;
+    rank.rev_guess = seed->rev_guess;
+  }
+  std::uint32_t rounds = 0;
+  bool acyclic = false;
+  if (auto status = detail::rank_levels(rank, stream, rounds, acyclic); !status) return status;
+  if (!acyclic) return std::unexpected("GPU analysis found a cycle in the graph");
+  return {};
+}
+
+}  // namespace
+
+Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream,
+                        ResidentLevels levels, const RankSeed* seed) {
   const auto graph = g.view();
   const std::size_t n = graph.node_count;
   if (!n) return std::unexpected("GPU graph is unavailable");
   out.view_ = {};
-  const auto analyze_on_host = [&]() -> Status {
-    // Narrow critical paths move faster through a linear host sweep than through
-    // the cross-block fanout dependencies of the resident kernels.
-    auto& host = out.host_graph_;
-    if (out.host_revision_ != g.revision_) {
-      out.host_revision_ = 0;
-      host.num_pis = graph.first_and - 1;
-      host.fanin0.resize(n);
-      host.fanin1.resize(n);
-      host.pos.resize(graph.po_count);
-      const auto copy = [&](std::vector<Lit>& dst, const Lit* src) {
-        if (dst.empty()) return Status{};
-        auto status = detail::check(cudaMemcpyAsync(dst.data(), src, dst.size() * sizeof(Lit),
-                                                    cudaMemcpyDeviceToHost, stream),
-                                    "download graph for analysis");
-        if (!status) cudaStreamSynchronize(stream);
-        return status;
-      };
-      if (auto status = copy(host.fanin0, graph.fanin0); !status) return status;
-      if (auto status = copy(host.fanin1, graph.fanin1); !status) return status;
-      if (auto status = copy(host.pos, graph.pos); !status) return status;
-      if (auto status = detail::check(cudaStreamSynchronize(stream), "download graph for analysis");
-          !status) return status;
-      out.host_revision_ = g.revision_;
-    }
-    aig::analyze(host, out.host_analysis_);
-    out.host_timing_revision_ = g.revision_;
-    return upload_analysis(g, out.host_analysis_, out, stream);
-  };
-  if (out.host_revision_ == g.revision_) return analyze_on_host();
+  out.ranked_revision_ = 0;
   if (auto status = out.storage_.reserve(4 * n + 4); !status) return status;
   auto* data = out.storage_.data();
   using detail::blocks;
@@ -370,7 +376,14 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
   init_resident_analysis<<<blocks(graph.node_count), kBlockSize, 0, stream>>>(graph, data);
   if (auto status = detail::check(cudaGetLastError(), "init_resident_analysis"); !status)
     return status;
-  if (const auto ands = graph.node_count - graph.first_and; ands) {
+  const auto ands = graph.node_count - graph.first_and;
+  // A seed means the graph was built from one whose walk stalled, and one
+  // batch of replacements does not widen it. Ranking is exact either way.
+  bool ranked = seed || levels == ResidentLevels::ranked;
+  if (ranked) {
+    if (auto status = rank_analysis(graph, data, out.rank_scratch(), true, seed, stream); !status)
+      return status;
+  } else if (ands) {
     count_and_uses<<<blocks(ands), kBlockSize, 0, stream>>>(graph, data);
     if (auto status = detail::check(cudaGetLastError(), "count_and_uses"); !status) return status;
     auto* pending = data + 3 * n + 3;
@@ -383,19 +396,56 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
     reverse_levels<<<detail::scaled_tile_blocks(ands), kBlockSize, 0, stream>>>(
         graph, data + 2 * n, pending, data + 3 * n + 2, data + 4 * n + 3);
     if (auto status = detail::check(cudaGetLastError(), "reverse_levels"); !status) return status;
+    // A stall means the frontier is too narrow to keep the tile workers busy.
+    // Ranking does not depend on the frontier width.
+    std::uint32_t stalled;
+    if (auto status = detail::copy_and_wait(&stalled, data + 4 * n + 3, sizeof(stalled),
+                                            cudaMemcpyDeviceToHost, stream); !status) return status;
+    if (stalled) {
+      ranked = true;
+      if (auto status = rank_analysis(graph, data, out.rank_scratch(), false, nullptr, stream);
+          !status) return status;
+    }
   }
-  std::uint32_t fallback;
-  if (auto status = detail::copy_and_wait(&fallback, data + 4 * n + 3, sizeof(fallback),
-                                          cudaMemcpyDeviceToHost, stream); !status) return status;
-  if (fallback) return analyze_on_host();
   if (graph.po_count) {
     count_outputs<<<blocks(graph.po_count), kBlockSize, 0, stream>>>(graph, data);
     if (auto status = detail::check(cudaGetLastError(), "count_outputs"); !status) return status;
   }
   out.view_ = {data, data + n, data + 2 * n, data + 3 * n, graph.node_count};
   out.revision_ = g.revision_;
+  if (ranked) out.ranked_revision_ = g.revision_;
   return {};
 }
+
+namespace detail {
+
+Status rank_unordered(std::span<const Lit> fanin0, std::span<const Lit> fanin1, NodeId first_and,
+                      std::vector<std::uint32_t>& level, bool& acyclic) {
+  const std::size_t n = fanin0.size();
+  acyclic = true;
+  level.assign(n, 0);
+  if (fanin1.size() != n || first_and > n) return std::unexpected("rank input is malformed");
+  if (!n) return {};
+  WordBuffer graph, scratch;
+  if (auto status = graph.reserve(3 * n); !status) return status;
+  if (auto status = scratch.reserve(rank_scratch_words(n, false) + 1); !status) return status;
+  auto* data = graph.data();
+  if (auto status = check(cudaMemcpy(data, fanin0.data(), n * sizeof(Lit), cudaMemcpyHostToDevice),
+                          "upload rank fanins"); !status) return status;
+  if (auto status = check(cudaMemcpy(data + n, fanin1.data(), n * sizeof(Lit),
+                                     cudaMemcpyHostToDevice), "upload rank fanins"); !status)
+    return status;
+  auto* links = align_words(scratch.data());
+  const RankView rank{{data, data + n, nullptr, static_cast<std::uint32_t>(n), first_and, 0},
+                      data + 2 * n, nullptr, links, nullptr,
+                      reinterpret_cast<std::uint32_t*>(links + n)};
+  std::uint32_t rounds = 0;
+  if (auto status = rank_levels(rank, nullptr, rounds, acyclic); !status) return status;
+  return copy_and_wait(level.data(), data + 2 * n, n * sizeof(std::uint32_t),
+                       cudaMemcpyDeviceToHost, nullptr);
+}
+
+}  // namespace detail
 
 Status prepare_schedule(DeviceAig& g, const DeviceAnalysis& a, cudaStream_t stream,
                         bool build_order) {
