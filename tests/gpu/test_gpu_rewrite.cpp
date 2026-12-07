@@ -456,7 +456,7 @@ void device_commit_policy() {
 }
 
 void resident_snapshot() {
-  gpu::RewriteEngine engine(1, 0);
+  gpu::RewriteEngine engine;
   Aig original = Aig::with_inputs(3);
   const Lit a = original.pi_lit(0), b = original.pi_lit(1), c = original.pi_lit(2);
   const auto p = original.add_and(a, b), q = original.add_and(a, lit_not(b));
@@ -498,7 +498,7 @@ void resident_snapshot() {
 }
 
 void resident_balance() {
-  gpu::RewriteEngine engine(1, 0);
+  gpu::RewriteEngine engine;
   Aig graph = Aig::with_inputs(70);
   Lit long_tree = graph.pi_lit(0);
   for (unsigned i = 1; i < 67; ++i) long_tree = graph.add_and(long_tree, graph.pi_lit(i));
@@ -532,7 +532,7 @@ void resident_balance() {
 }
 
 void resident_balance_tight_bound() {
-  gpu::RewriteEngine engine(1, 0);
+  gpu::RewriteEngine engine;
   Aig graph = Aig::with_inputs(5);
   const auto a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2);
   const auto d = graph.pi_lit(3), e = graph.pi_lit(4);
@@ -575,13 +575,13 @@ void stale_snapshot() {
   CHECK(candidates.empty() && selection.candidates == 0);
 }
 
-void small_graph_fallback() {
+void small_graph_device() {
   gpu::RewriteEngine engine;
   Aig graph = Aig::with_inputs(2);
   graph.add_po(graph.add_and(graph.pi_lit(0), graph.pi_lit(1)));
   gpu::RoundStats stats;
   CHECK_OK(check_round(engine, graph, 1, &stats));
-  CHECK(stats.device_bytes == 0 && stats.upload_ns == 0);
+  CHECK(stats.device_bytes != 0 && stats.upload_ns != 0);
 }
 
 void narrow_graph_rewrite() {
@@ -600,19 +600,12 @@ void narrow_graph_rewrite() {
   gpu::RewriteEngine automatic;
   gpu::RoundStats stats;
   CHECK_OK(check_round(automatic, *input, bound, nullptr, true));
-  CHECK_OK(check_round(automatic, *input, bound));
+  CHECK_OK(check_round(automatic, *input, bound, &stats));
+  CHECK(stats.device_bytes > 0);
   const auto summary = automatic.rewrite(nullptr, bound, 0, true);
   CHECK(summary && summary->ands <= input->num_ands() && summary->depth <= bound);
   const auto rewritten = automatic.download();
   CHECK(rewritten && test::truth_tables(*rewritten) == test::truth_tables(*input));
-
-  gpu::RewriteEngine cpu_only(1, 2048);
-  CHECK_OK(check_round(cpu_only, *input, bound, &stats));
-  CHECK(stats.device_bytes == 0);
-
-  gpu::RewriteEngine forced(1, 0);
-  CHECK_OK(check_round(forced, *input, bound, &stats));
-  CHECK(stats.device_bytes > 0);
 }
 
 void short_snapshot_levels() {
@@ -848,8 +841,8 @@ void factor_shared_disjunction(gpu::RewriteEngine& engine) {
 
 int main() {
   expanded_library_truths();
-  gpu::RewriteEngine engine(1, 0);
-  small_graph_fallback();
+  gpu::RewriteEngine engine;
+  small_graph_device();
   narrow_graph_rewrite();
   short_snapshot_levels();
   resident_snapshot();

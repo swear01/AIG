@@ -30,7 +30,7 @@ void resident_snapshot() {
   CHECK_OK(graph);
   if (!graph) return;
 
-  gpu::RewriteEngine engine(1, 0);
+  gpu::RewriteEngine engine;
   const auto bound = depth(*graph);
   gpu::RoundStats stats;
   const auto resubbed = engine.resub(&*graph, bound, {}, &stats);
@@ -60,7 +60,7 @@ void two_new_ands(std::uint32_t leaves) {
   CHECK_OK(graph);
   if (!graph) return;
 
-  gpu::RewriteEngine engine(1, 0);
+  gpu::RewriteEngine engine;
   const auto bound = depth(*graph);
   gpu::RoundStats stats;
   const auto result = engine.resub(&*graph, bound, {.max_leaves = leaves, .max_new_nodes = 2}, &stats);
@@ -85,7 +85,7 @@ void leaf_window(std::uint32_t leaves) {
   CHECK_OK(graph);
   if (!graph) return;
 
-  gpu::RewriteEngine engine(1, 0);
+  gpu::RewriteEngine engine;
   const auto bound = depth(*graph);
   gpu::RoundStats stats;
   const auto result = engine.resub(&*graph, bound, {.max_leaves = leaves, .max_new_nodes = 0}, &stats);
@@ -107,7 +107,7 @@ void sparse_wide_truth() {
   CHECK_OK(graph);
   if (!graph) return;
 
-  gpu::RewriteEngine engine(1, 0);
+  gpu::RewriteEngine engine;
   const auto bound = depth(*graph);
   gpu::RoundStats stats;
   const auto result = engine.resub(&*graph, bound, {.max_leaves = 12, .max_new_nodes = 2}, &stats);

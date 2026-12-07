@@ -2,10 +2,10 @@
 
 #include <algorithm>
 #include <chrono>
-#include <numeric>
 
 #include "commit.cuh"
 #include "internal.cuh"
+#include "refactor/options.hpp"
 
 namespace aig::gpu {
 namespace {
@@ -116,24 +116,12 @@ bool RewriteEngine::recover_device_memory(const Error& error) {
   return true;
 }
 
-Result<const Aig*> RewriteEngine::download_current() {
-  const auto& graph = graphs_[published_];
-  if (analysis_.host_revision_ != graph.revision_) {
-    auto host = read_graph(graph);
-    if (!host) return std::unexpected(host.error());
-    analysis_.host_graph_ = std::move(*host);
-    analysis_.host_revision_ = graph.revision_;
-  }
-  return &analysis_.host_graph_;
-}
-
 Result<Aig> RewriteEngine::download() const {
   if (published_ >= 0) {
     const auto& graph = graphs_[published_];
     if (analysis_.host_revision_ == graph.revision_) return analysis_.host_graph_;
     return read_graph(graph);
   }
-  if (host_) return *host_;
   return invalid("GPU rewrite has no snapshot");
 }
 
@@ -162,9 +150,9 @@ Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RoundSta
 Result<Snapshot> RewriteEngine::rewrite(const Aig* input, std::uint32_t max_depth,
                                        std::uint32_t rounds, bool allow_zero_gain,
                                        std::vector<RoundStats>* profile) {
-  return with_memory_fallback([&](bool force_cpu) {
+  return with_memory_retry([&]() {
     return rewrite_impl(input, max_depth, rounds, allow_zero_gain, profile,
-                        std::nullopt, nullptr, force_cpu);
+                        std::nullopt, nullptr);
   });
 }
 
@@ -173,33 +161,7 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
   if (max_leaves < kRefactorMinLeaves || max_leaves > kRefactorMaxLeaves)
     return invalid("refactor cut size is outside the supported range");
 
-  const int current = input ? -1 : published_;
-  const Aig* host = input ? input : (host_ ? &*host_ : nullptr);
-  if (current < 0 && !host) return invalid("GPU refactor has no snapshot");
-  if (input) {
-    if (auto valid = check_topological(*input); !valid) return std::unexpected(valid.error());
-  }
-  const auto shape = current >= 0 ? snapshot(graphs_[current])
-      : Snapshot{host->num_ands(), input ? depth(*input) : host_depth_};
-  const bool small = shape.ands < min_gpu_ands_.value_or(kMinGpuAnds);
-  const auto on_cpu = [&]() -> Result<Snapshot> {
-    if (!host) {
-      auto snapshot = download_current();
-      if (!snapshot) return std::unexpected(snapshot.error());
-      host = *snapshot;
-    }
-    auto next = refactor_cpu_.round(*host, max_depth, max_leaves, allow_zero_gain);
-    if (!next) return std::unexpected(next.error());
-    if (current >= 0 && *next == *host) return shape;
-    host_depth_ = depth(*next);
-    host_ = std::move(*next);
-    published_ = -1;
-    return Snapshot{host_->num_ands(), host_depth_};
-  };
-  if (small) return on_cpu();
-
-  return with_memory_fallback([&](bool force_cpu) {
-    if (force_cpu) return on_cpu();
+  return with_memory_retry([&]() {
     return rewrite_impl(input, max_depth, 1, allow_zero_gain, nullptr, max_leaves);
   });
 }
@@ -212,9 +174,9 @@ Result<Snapshot> RewriteEngine::resub(const Aig* input, std::uint32_t max_depth,
                                  "resub requires 4 <= K <= 12 and 0 <= N <= 2"});
   }
   std::vector<RoundStats> profile;
-  auto result = with_memory_fallback([&](bool force_cpu) {
+  auto result = with_memory_retry([&]() {
     return rewrite_impl(input, max_depth, 1, options.zero_gain, stats ? &profile : nullptr,
-                        std::nullopt, &options, force_cpu);
+                        std::nullopt, &options);
   });
   if (stats) *stats = profile.empty() ? RoundStats{} : profile.front();
   return result;
@@ -224,12 +186,9 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
                                             std::uint32_t rounds, bool allow_zero_gain,
                                             std::vector<RoundStats>* profile,
                                             std::optional<unsigned> refactor_leaves,
-                                            const ResubSearchOptions* resub_options,
-                                            bool force_cpu) {
+                                            const ResubSearchOptions* resub_options) {
   if (profile) profile->clear();
   int current = input ? -1 : published_;
-  const Aig* host = input ? input : (host_ ? &*host_ : nullptr);
-  std::optional<Aig> work;
   auto free_slot = [&] {
     for (int slot = 0; slot < static_cast<int>(graphs_.size()); ++slot) {
       if (slot != published_ && slot != current) return slot;
@@ -241,63 +200,23 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   if (current >= 0) {
     old_depth = graphs_[current].depth();
   } else {
-    if (!host) return invalid("GPU rewrite has no snapshot");
-    if (input) {
-      if (auto valid = check_topological(*input); !valid) return std::unexpected(valid.error());
-      old_depth = depth(*input);
-    } else {
-      old_depth = host_depth_;
-    }
+    if (!input) return invalid("GPU rewrite has no snapshot");
+    if (auto valid = check_topological(*input); !valid) return std::unexpected(valid.error());
+    old_depth = depth(*input);
   }
   if (max_depth < old_depth) return invalid("max depth is below the current depth");
 
-  const auto min_gpu_ands = min_gpu_ands_.value_or(kMinGpuAnds);
-  const auto ands = current >= 0 ? snapshot(graphs_[current]).ands : host->num_ands();
-  const bool rewrite_cuts = !refactor_leaves && !resub_options;
-  const bool use_cpu = !refactor_leaves && (force_cpu || ands < min_gpu_ands);
-  const Aig* downloaded = nullptr;
-  if (use_cpu && current >= 0) {
-    auto snapshot = download_current();
-    if (!snapshot) return std::unexpected(snapshot.error());
-    downloaded = host = *snapshot;
-    current = -1;
-  }
   const bool revisit_on_device = rounds == 1 && !allow_zero_gain && !resub_options;
   unsigned batch = 0;
-  std::uint32_t round_start_ands = ands;
+  std::uint32_t round_start_ands = 0;
   bool device_active = false;
   RoundStats total;
   for (std::uint32_t round = 0; rounds == 0 || round < rounds;) {
     const auto start = Clock::now();
     RoundStats stats;
-    if (use_cpu) {
-      RewriteStats c;
-      auto next = resub_options ? cpu_resub_.round(*host, max_depth, *resub_options)
-                               : cpu_.round(*host, max_depth, profile ? &c : nullptr, allow_zero_gain);
-      if (!next) return std::unexpected(next.error());
-      if (profile) {
-        stats.select = c.select;
-        stats.commit = c.commit;
-        stats.candidates = c.candidates;
-        stats.analyze_ns = c.analyze_ns;
-        stats.cuts_ns = c.cuts_ns;
-        stats.eval_ns = c.eval_ns;
-        stats.select_ns = c.select_ns;
-        stats.total_ns = ns_since(start);
-        profile->push_back(stats);
-      }
-      if (round && next->num_ands() > host->num_ands()) break;
-      const bool progress = next->num_ands() < host->num_ands();
-      work = std::move(*next);
-      host = &*work;
-      if (!progress) break;
-      ++round;
-      continue;
-    }
-
     if (current < 0) {
       current = free_slot();
-      if (auto status = upload_resident(*host, graphs_[current]); !status)
+      if (auto status = upload_resident(*input, graphs_[current]); !status)
         return backend_error(status);
       stats.upload_ns = ns_since(start);
     }
@@ -325,25 +244,10 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         cut_revision_ = 0;
         bool layered = false;
         if (!roots) {
-          if (analysis_.host_revision_ == graph.revision_ &&
-              analysis_.host_timing_revision_ == graph.revision_) {
-            // Resident analysis already has these levels on the host.
-            std::vector<std::uint32_t> offsets(std::size_t{graph.depth()} + 1);
-            const auto& level = analysis_.host_analysis_.level;
-            for (NodeId id = graph.view().first_and; id < graph.view().node_count; ++id) {
-              if (level[id] >= offsets.size())
-                return invalid("GPU schedule found an AND beyond the graph depth");
-              ++offsets[level[id]];
-            }
-            std::inclusive_scan(offsets.begin(), offsets.end(), offsets.begin());
-            layered = detail::use_layered_cuts(offsets, allow_zero_gain);
-          } else {
-            if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
-            layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain);
-          }
+          if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
+          layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain);
         }
         if (layered) {
-          if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
           if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
         } else {
           if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr,
@@ -477,16 +381,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     ++round;
   }
 
-  if (downloaded && work && *work == *downloaded) return snapshot(graphs_[published_]);
-  if (current >= 0) {
-    published_ = current;
-    host_.reset();
-    return snapshot(graphs_[current]);
-  }
-  if (work) host_ = std::move(work);
-  published_ = -1;
-  host_depth_ = depth(*host_);
-  return Snapshot{host_->num_ands(), host_depth_};
+  published_ = current;
+  return snapshot(graphs_[current]);
 }
 
 }  // namespace aig::gpu

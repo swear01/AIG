@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
   }
 #ifdef AIG_ENABLE_CUDA
   else {
-    gpu.emplace(threads);
+    gpu.emplace();
     engine = GraphEngine(GraphEngine::ResidentBackend{
         .rewrite = [&](const aig::Aig* g, std::uint32_t max_depth, std::uint32_t rounds,
                        bool zero_gain) -> aig::cli::Result<GraphEngine::RewriteSummary> {

@@ -105,11 +105,9 @@ void wide_cut(gpu::RewriteEngine& engine) {
 }  // namespace
 
 int main() {
-  aig::gpu::RewriteEngine device(1, 0);
+  aig::gpu::RewriteEngine device;
   refactor_snapshot(device);
   wide_cut(device);
   equal_area_shorter_mux(device);
-  aig::gpu::RewriteEngine small;
-  refactor_snapshot(small);
   return aig::test::finish("test_gpu_refactor");
 }

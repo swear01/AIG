@@ -215,6 +215,8 @@ struct StackRelease {
 struct DeviceBuffers {
   std::vector<void*> ptrs;
   cudaStream_t stream;
+  cudaError_t allocation_error = cudaSuccess;
+
   explicit DeviceBuffers(cudaStream_t s) : stream(s) {}
   DeviceBuffers(const DeviceBuffers&) = delete;
   DeviceBuffers& operator=(const DeviceBuffers&) = delete;
@@ -225,7 +227,9 @@ struct DeviceBuffers {
   }
   template <class T> T* alloc(std::size_t n) {
     void* p = nullptr;
-    if (cudaMalloc(&p, n * sizeof(T)) != cudaSuccess) return nullptr;
+    if (allocation_error != cudaSuccess) return nullptr;
+    allocation_error = cudaMalloc(&p, n * sizeof(T));
+    if (allocation_error != cudaSuccess) return nullptr;
     ptrs.push_back(p);
     return static_cast<T*>(p);
   }
@@ -250,7 +254,7 @@ Status partition_roots(const View& view, const AigView& graph, unsigned max_leav
   auto* claimed = buffers.alloc<std::uint32_t>(nodes / 32 + 1);
   auto* lists = buffers.alloc<std::uint32_t>(2 * std::size_t{capacity});
   auto* counts = buffers.alloc<std::uint32_t>(2);
-  if (!claimed || !lists || !counts) return std::unexpected("cudaMalloc");
+  if (!counts) return detail::check(buffers.allocation_error, "allocate GPU refactor partition");
   cudaMemsetAsync(claimed, 0, (nodes / 32 + 1) * sizeof(std::uint32_t), stream);
   cudaMemsetAsync(mask, 0, nodes, stream);
   cudaMemsetAsync(counts, 0, 2 * sizeof(std::uint32_t), stream);
@@ -340,7 +344,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   DeviceBuffers partition_buffers{stream};
   if (ands >= kPartitionMinAnds) {
     auto* mask = partition_buffers.alloc<std::uint8_t>(g.node_count);
-    if (!mask) return std::unexpected("cudaMalloc");
+    if (!mask) return detail::check(partition_buffers.allocation_error, "allocate GPU refactor root mask");
     if (auto status = partition_roots(view, g, max_leaves, active, mask, partition_buffers, stream,
                                       mffc_cut, similar ? nullptr : &mask_roots);
         !status) return status;
