@@ -1,3 +1,5 @@
+#include <vector>
+
 #include "gpu/rewrite.hpp"
 #include "refactor/options.hpp"
 #include "test_util.hpp"
@@ -102,6 +104,40 @@ void wide_cut(gpu::RewriteEngine& engine) {
   CHECK(current && test::truth_tables(*current) == test::truth_tables(*original));
 }
 
+void reuses_existing_product(gpu::RewriteEngine& engine) {
+  // The root is x ? s : (s xnor a). Its off-set holds the product s & !a & !x, and both
+  // steps of that product exist outside the removed cone, as do held and load.
+  Aig g = Aig::with_inputs(3);
+  const auto x = g.pi_lit(0), s = g.pi_lit(1), a = g.pi_lit(2);
+  const auto pair = g.add_and(s, lit_not(a));
+  const auto triple = g.add_and(pair, lit_not(x));
+  const auto both = g.add_and(s, a), held = g.add_and(lit_not(s), lit_not(a));
+  const auto differ = g.add_and(lit_not(both), lit_not(held));
+  const auto low = g.add_and(differ, lit_not(x)), load = g.add_and(lit_not(s), x);
+  g.pos = {g.add_and(lit_not(low), lit_not(load)), pair, triple, held, load};
+  auto original = canonicalize(g);
+  CHECK_OK(original);
+  if (!original) return;
+
+  const auto summary = engine.refactor(&*original, depth(*original), kRefactorDefaultLeaves, false);
+  CHECK_OK(summary);
+  if (!summary) return;
+  CHECK(summary->ands + 1 == original->num_ands());
+  auto current = engine.download();
+  CHECK(current && test::truth_tables(*current) == test::truth_tables(*original));
+  if (!current) return;
+  // The new root is built on the existing three-literal product, which keeps its first step.
+  const auto shared = lit_id(current->pos[2]);
+  std::vector<bool> cone(current->num_nodes());
+  cone[lit_id(current->pos[0])] = true;
+  for (NodeId id = current->num_nodes(); id-- > current->first_and();) {
+    if (!cone[id]) continue;
+    cone[lit_id(current->fanin0[id])] = true;
+    cone[lit_id(current->fanin1[id])] = true;
+  }
+  CHECK(shared != lit_id(current->pos[0]) && cone[shared] && cone[lit_id(current->pos[1])]);
+}
+
 }  // namespace
 
 int main() {
@@ -109,5 +145,6 @@ int main() {
   refactor_snapshot(device);
   wide_cut(device);
   equal_area_shorter_mux(device);
+  reuses_existing_product(device);
   return aig::test::finish("test_gpu_refactor");
 }

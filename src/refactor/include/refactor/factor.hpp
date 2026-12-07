@@ -7,8 +7,10 @@
 
 #ifdef __CUDACC__
 #define AIG_REFACTOR_HD __host__ __device__
+#define AIG_REFACTOR_NOINLINE __host__ __device__ __noinline__
 #else
 #define AIG_REFACTOR_HD
+#define AIG_REFACTOR_NOINLINE
 #endif
 
 namespace aig::refactor_detail {
@@ -348,21 +350,32 @@ class Factor {
       items[count++] = leaf;
     }
     if constexpr (requires(Lit lit) { builder_.level(lit); }) {
+      // After a scan finds nothing, only pairs with the next merged item (slot 0) are new.
+      bool rescan = true;
       while (count > 1) {
-        // Combine the two earliest arrivals. This minimizes the final level
-        // of a pure AND or OR tree without assuming equal leaf levels.
-        for (unsigned slot = 0; slot < 2; ++slot) {
-          unsigned best = slot;
-          for (unsigned i = slot + 1; i < count; ++i) {
-            if (builder_.level(items[i]) < builder_.level(items[best])) best = i;
-          }
-          const Lit item = items[slot];
-          items[slot] = items[best];
-          items[best] = item;
+        unsigned left = count, right = count;
+        if constexpr (requires(Lit lit, std::uint32_t& out) { builder_.existing_level(lit, lit, out); }) {
+          if (count > 2) existing_pair(items, count, disjunction, rescan, left, right);
+          rescan = left != count;
         }
-        items[0] = combine(items[0], items[1], disjunction);
-        if (items[0] == kLitInvalid) return kLitInvalid;
-        items[1] = items[--count];
+        if (left == count) {
+          // Combine the two earliest arrivals. This minimizes the final level
+          // of a pure AND or OR tree without assuming equal leaf levels.
+          for (unsigned slot = 0; slot < 2; ++slot) {
+            unsigned best = slot;
+            for (unsigned i = slot + 1; i < count; ++i) {
+              if (builder_.level(items[i]) < builder_.level(items[best])) best = i;
+            }
+            const Lit item = items[slot];
+            items[slot] = items[best];
+            items[best] = item;
+          }
+          left = 0;
+          right = 1;
+        }
+        items[left] = combine(items[left], items[right], disjunction);
+        if (items[left] == kLitInvalid) return kLitInvalid;
+        items[right] = items[--count];
       }
     } else {
       while (count > 1) {
@@ -376,6 +389,25 @@ class Factor {
       }
     }
     return items[0];
+  }
+
+  // A pair whose AND is already in the graph costs no node, so it goes first, earliest
+  // level first. Kept out of line: inlined into each literals() it widens the device frame.
+  AIG_REFACTOR_NOINLINE void existing_pair(const Lit* items, unsigned count, bool disjunction,
+                                           bool all, unsigned& left, unsigned& right) const {
+    const Lit inv = static_cast<Lit>(disjunction);
+    std::uint32_t best = 0;
+    for (unsigned i = 0; i < (all ? count - 1 : 1u); ++i) {
+      for (unsigned j = i + 1; j < count; ++j) {
+        std::uint32_t level;
+        if (!builder_.existing_level(items[i] ^ inv, items[j] ^ inv, level)) continue;
+        if (left == count || level < best) {
+          left = i;
+          right = j;
+          best = level;
+        }
+      }
+    }
   }
 
   AIG_REFACTOR_HD Lit sum(const Cube* cubes, unsigned size) {
@@ -531,3 +563,4 @@ AIG_REFACTOR_HD Lit factor_truth(const sop::Word* truth, unsigned leaves, unsign
 }  // namespace aig::refactor_detail
 
 #undef AIG_REFACTOR_HD
+#undef AIG_REFACTOR_NOINLINE
