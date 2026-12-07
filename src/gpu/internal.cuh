@@ -21,9 +21,8 @@ inline Status copy_and_wait(void* to, const void* from, std::size_t bytes,
 inline constexpr std::uint32_t kBlockSize = 128;
 // Above this size, the candidate-count readback avoids gigabytes of unused slots.
 inline constexpr std::uint32_t kSparseCandidateAnds = 1u << 23;
+inline constexpr std::uint32_t kCutWarpWidth = 16;
 inline constexpr std::uint32_t kMaxNarrowLevels = 256;
-
-inline constexpr std::uint32_t kVeryNarrowWidth = 8;
 
 inline bool narrow_deep(AigView graph, std::uint32_t depth, std::uint32_t max_width = 64) {
   return depth >= 1024 && (graph.node_count - graph.first_and) / depth < max_width;

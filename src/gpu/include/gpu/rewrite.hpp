@@ -110,11 +110,6 @@ class RewriteEngine {
     return run(true);
   }
 
-  bool medium_cpu(Snapshot shape) const {
-    return !min_gpu_ands_ && shape.ands >= 20480 && shape.ands < 32768 &&
-           shape.depth >= 128 && shape.depth < 320;
-  }
-
   std::array<DeviceAig, 3> graphs_;
   int published_ = -1;
   std::optional<Aig> host_;
@@ -122,12 +117,8 @@ class RewriteEngine {
   DeviceAnalysis analysis_;
   DeviceCutSet cuts_;
   std::uint64_t cut_revision_ = 0;
-  CutSeedPeriod cut_seeds_ = CutSeedPeriod::none;
-  bool cut_layered_ = false;
   CandidateEvaluator evaluator_;
-  AffectedRoots affected_;
   detail::WordBuffer frontier_device_;
-  std::vector<std::uint8_t> cut_required_;
   detail::WordBuffer commit_scratch_, scan_scratch_;
   detail::BalanceUpload balance_upload_;
   CpuExecutor balance_cpu_{1};
