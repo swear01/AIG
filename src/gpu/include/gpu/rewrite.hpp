@@ -89,6 +89,8 @@ class RewriteEngine {
 
   // Set once. rewrite() does not consult the environment on each round.
   struct CutControls {
+    // Mutually exclusive. The CLI rejects setting both. force_alap applies only
+    // to graphs that already use layered enumeration.
     bool force_alap = false;
     bool force_asap = false;
     bool recycle = true;
@@ -152,6 +154,7 @@ class RewriteEngine {
   static constexpr std::uint32_t kMinGpuAnds = 1024;
   std::optional<std::uint32_t> min_gpu_ands_;
   CutControls cut_controls_;
+  std::uint64_t alap_rejected_revision_ = 0;
 };
 
 }  // namespace aig::gpu

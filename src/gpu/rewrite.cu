@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdlib>
 
 #include "commit.cuh"
 #include "internal.cuh"
@@ -386,14 +385,19 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
            (previous.depth <= 32 && previous.ands >= kMinGpuAnds) ||
            (allow_zero_gain && previous.ands >= 4096 && medium_narrow));
       bool alap = layered && !roots && !cut_controls_.force_asap &&
+          graph.revision_ != alap_rejected_revision_ &&
           (previous.ands >= detail::kAlapMinAnds || cut_controls_.force_alap);
       if (alap) {
         cut_revision_ = 0;
         // A dead cone makes the ALAP schedule reject the graph. The layered
-        // enumeration still rewrites it, so that failure is not fatal.
+        // enumeration still rewrites it, so that failure is not fatal. The
+        // rejection sticks until the device snapshot changes.
         if (auto status = evaluator_.run_alap_device(graph, analysis_, cuts_, max_depth,
                                                     allow_zero_gain);
-            !status) alap = false;
+            !status) {
+          alap = false;
+          alap_rejected_revision_ = graph.revision_;
+        }
       }
       if (!alap) {
         if (roots || cut_revision_ != graph.revision_ ||

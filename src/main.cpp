@@ -82,15 +82,26 @@ int main(int argc, char** argv) {
   else {
     gpu.emplace(threads);
     aig::gpu::RewriteEngine::CutControls controls;
-    const auto enabled = [](const char* name) {
+    bool controls_ok = true;
+    const auto flag = [&](const char* name) {
       const char* value = std::getenv(name);
-      return value && *value && *value != '0';
+      if (!value) return false;
+      if (value[0] == '0' && value[1] == '\0') return false;
+      if (value[0] == '1' && value[1] == '\0') return true;
+      std::cerr << "aig: error: " << name << " must be 0 or 1\n";
+      controls_ok = false;
+      return false;
     };
-    controls.force_alap = enabled("AIG_CUT_ALAP_FORCE");
-    controls.force_asap = enabled("AIG_CUT_ASAP");
-    controls.recycle = !enabled("AIG_NO_RECYCLE");
-    controls.pool_stats = enabled("AIG_CUT_POOL_STATS");
-    controls.match_hash = enabled("AIG_CUT_MATCH_HASH");
+    controls.force_alap = flag("AIG_CUT_ALAP_FORCE");
+    controls.force_asap = flag("AIG_CUT_ASAP");
+    controls.recycle = !flag("AIG_NO_RECYCLE");
+    controls.pool_stats = flag("AIG_CUT_POOL_STATS");
+    controls.match_hash = flag("AIG_CUT_MATCH_HASH");
+    if (controls.force_alap && controls.force_asap) {
+      std::cerr << "aig: error: AIG_CUT_ALAP_FORCE and AIG_CUT_ASAP cannot both be 1\n";
+      controls_ok = false;
+    }
+    if (!controls_ok) return 1;
     gpu->set_cut_controls(controls);
     engine = GraphEngine(GraphEngine::ResidentBackend{
         .rewrite = [&](const aig::Aig* g, std::uint32_t max_depth, std::uint32_t rounds,

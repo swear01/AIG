@@ -21,8 +21,8 @@ inline Status copy_and_wait(void* to, const void* from, std::size_t bytes,
 inline constexpr std::uint32_t kBlockSize = 128;
 // Above this size, the candidate-count readback avoids gigabytes of unused slots.
 inline constexpr std::uint32_t kSparseCandidateAnds = 1u << 23;
-// Same size today as the sparse-candidate cutoff, but a separate knob.
-inline constexpr std::uint32_t kAlapMinAnds = kSparseCandidateAnds;
+// 8M ANDs. Independent of the sparse-candidate cutoff.
+inline constexpr std::uint32_t kAlapMinAnds = 1u << 23;
 inline constexpr std::uint32_t kMaxNarrowLevels = 256;
 
 inline constexpr std::uint32_t kVeryNarrowWidth = 8;
