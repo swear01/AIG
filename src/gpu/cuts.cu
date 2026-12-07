@@ -717,7 +717,9 @@ Status detail::AlapCuts::prepare(AigView g, AnalysisView a, unsigned depth, bool
     };
     if (auto status = clear(); !status) return status;
     init_last_layer<<<blocks(ands), kBlockSize, 0, stream>>>(g, a, depth, last);
+    if (auto status = check(cudaGetLastError(), "init ALAP last layers"); !status) return status;
     find_last_layer<<<blocks(ands), kBlockSize, 0, stream>>>(g, a, depth, last);
+    if (auto status = check(cudaGetLastError(), "find ALAP last layers"); !status) return status;
     bucket_layers<false><<<blocks(ands), kBlockSize, 0, stream>>>(g, a, depth, last,
                                                                 counts, nullptr, nullptr);
     if (auto status = check(cudaGetLastError(), "count ALAP schedule buckets"); !status) return status;
@@ -740,10 +742,15 @@ Status detail::AlapCuts::prepare(AigView g, AnalysisView a, unsigned depth, bool
     end.assign(host_offsets.begin() + depth + 1, host_offsets.end());
     if (auto status = scratch.discard(); !status) return status;
   }
-  if (begin.back() != ands || end.front() != 0 || end.back() != ands)
+  if (begin.back() != ands || end.front() != 0 || end.back() != ands) {
+    reset_views();
     return std::unexpected("GPU ALAP schedule does not cover every AND");
+  }
   for (unsigned l = 0; l < depth; ++l) {
-    if (end[l] > begin[l]) return std::unexpected("GPU ALAP slot released before enumeration");
+    if (end[l] > begin[l]) {
+      reset_views();
+      return std::unexpected("GPU ALAP slot released before enumeration");
+    }
     peak_live = std::max(peak_live, begin[l + 1] - end[l]);
   }
   capacity = recycle ? peak_live : ands;
@@ -788,7 +795,7 @@ void detail::AlapCuts::release_slots(unsigned layer, cudaStream_t stream) {
 }
 
 Status detail::AlapCuts::discard() {
-  cuts = {};
+  reset_views();
   if (auto status = pool.discard(); !status) return status;
   return schedule.discard();
 }

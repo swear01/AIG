@@ -385,14 +385,17 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
           (previous.ands >= 8192 ||
            (previous.depth <= 32 && previous.ands >= kMinGpuAnds) ||
            (allow_zero_gain && previous.ands >= 4096 && medium_narrow));
-      const bool alap = layered && !roots && !std::getenv("AIG_CUT_ASAP") &&
-          (previous.ands >= detail::kAlapMinAnds || std::getenv("AIG_CUT_ALAP_FORCE"));
+      bool alap = layered && !roots && !cut_controls_.force_asap &&
+          (previous.ands >= detail::kAlapMinAnds || cut_controls_.force_alap);
       if (alap) {
         cut_revision_ = 0;
+        // A dead cone makes the ALAP schedule reject the graph. The layered
+        // enumeration still rewrites it, so that failure is not fatal.
         if (auto status = evaluator_.run_alap_device(graph, analysis_, cuts_, max_depth,
                                                     allow_zero_gain);
-            !status) return backend_error(status);
-      } else {
+            !status) alap = false;
+      }
+      if (!alap) {
         if (roots || cut_revision_ != graph.revision_ ||
             cut_seeds_ != seeds || cut_layered_ != layered) {
           cut_revision_ = 0;

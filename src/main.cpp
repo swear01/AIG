@@ -2,6 +2,7 @@
 #include <CLI/CLI.hpp>
 
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <optional>
@@ -80,6 +81,17 @@ int main(int argc, char** argv) {
 #ifdef AIG_ENABLE_CUDA
   else {
     gpu.emplace(threads);
+    aig::gpu::RewriteEngine::CutControls controls;
+    const auto enabled = [](const char* name) {
+      const char* value = std::getenv(name);
+      return value && *value && *value != '0';
+    };
+    controls.force_alap = enabled("AIG_CUT_ALAP_FORCE");
+    controls.force_asap = enabled("AIG_CUT_ASAP");
+    controls.recycle = !enabled("AIG_NO_RECYCLE");
+    controls.pool_stats = enabled("AIG_CUT_POOL_STATS");
+    controls.match_hash = enabled("AIG_CUT_MATCH_HASH");
+    gpu->set_cut_controls(controls);
     engine = GraphEngine(GraphEngine::ResidentBackend{
         .rewrite = [&](const aig::Aig* g, std::uint32_t max_depth, std::uint32_t rounds,
                        bool zero_gain) -> aig::cli::Result<GraphEngine::RewriteSummary> {

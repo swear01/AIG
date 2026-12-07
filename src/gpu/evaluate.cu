@@ -710,10 +710,9 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       cuts.revision_ = 0;
       if (auto status = cuts.storage_.discard(); !status) return status;
       detail::AlapCuts plan;
-      if (auto status = plan.prepare(g, analysis.view(), graph.depth(),
-                                     !std::getenv("AIG_NO_RECYCLE"), stream);
+      if (auto status = plan.prepare(g, analysis.view(), graph.depth(), recycle_cuts_, stream);
           !status) return status;
-      if (std::getenv("AIG_CUT_POOL_STATS"))
+      if (pool_stats_)
         std::fprintf(stderr, "CUT_POOL ands=%u live=%u slots=%u\n", n, plan.peak_live, plan.capacity);
       if (auto status = winner_cuts.reserve(std::size_t{capacity} * sizeof(WinnerCut) / sizeof(*count));
           !status) return status;
@@ -772,7 +771,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       return {};
     }
   }
-  if (std::getenv("AIG_CUT_MATCH_HASH")) {
+  if (match_hash_) {
     detail::WordBuffer digest;
     if (auto status = digest.reserve(4); !status) return status;
     if (auto status = detail::check(cudaMemsetAsync(digest.data(), 0, 16, stream),

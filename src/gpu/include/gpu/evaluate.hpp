@@ -51,6 +51,13 @@ class CandidateEvaluator {
                           cudaStream_t stream = nullptr);
   SelectedView selected_view() const { return selected_view_; }
 
+  // Debug knobs are fixed for the process. The rewrite loop does not read the environment.
+  void set_cut_debug(bool recycle, bool pool_stats, bool match_hash) {
+    recycle_cuts_ = recycle;
+    pool_stats_ = pool_stats;
+    match_hash_ = match_hash;
+  }
+
   // Commit has finished reading this pass. Drop the candidate, claim, and winner
   // buffers so the next operator does not keep their high-water allocation.
   // Each release waits for the whole device, so no stream is needed.
@@ -79,6 +86,9 @@ class CandidateEvaluator {
 
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
   detail::WordBuffer resub_fanouts_, resub_scan_;
+  bool recycle_cuts_ = true;
+  bool pool_stats_ = false;
+  bool match_hash_ = false;
   std::uint32_t library_graphs_ = 0;
   std::uint64_t hash_revision_ = 0;
   SelectedView selected_view_;

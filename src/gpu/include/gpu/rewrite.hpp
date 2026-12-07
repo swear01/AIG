@@ -87,6 +87,19 @@ class RewriteEngine {
   Result<Aig> round(const Aig& graph, std::uint32_t max_depth, RoundStats* stats = nullptr,
                     bool allow_zero_gain = false);
 
+  // Set once. rewrite() does not consult the environment on each round.
+  struct CutControls {
+    bool force_alap = false;
+    bool force_asap = false;
+    bool recycle = true;
+    bool pool_stats = false;
+    bool match_hash = false;
+  };
+  void set_cut_controls(CutControls controls) {
+    cut_controls_ = controls;
+    evaluator_.set_cut_debug(controls.recycle, controls.pool_stats, controls.match_hash);
+  }
+
  private:
   Result<Snapshot> rewrite_impl(const Aig* input, std::uint32_t max_depth,
                                 std::uint32_t rounds, bool allow_zero_gain,
@@ -138,6 +151,7 @@ class RewriteEngine {
   aig::ResubEngine cpu_resub_;
   static constexpr std::uint32_t kMinGpuAnds = 1024;
   std::optional<std::uint32_t> min_gpu_ands_;
+  CutControls cut_controls_;
 };
 
 }  // namespace aig::gpu

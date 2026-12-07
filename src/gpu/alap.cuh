@@ -16,8 +16,21 @@ struct AlapCuts {
   void release_slots(unsigned layer, cudaStream_t stream);
   Status discard();
 
-  const NodeId* nodes(unsigned layer) const { return order + begin[layer]; }
-  unsigned width(unsigned layer) const { return begin[layer + 1] - begin[layer]; }
+  const NodeId* nodes(unsigned layer) const {
+    return layer < begin.size() && order ? order + begin[layer] : nullptr;
+  }
+  unsigned width(unsigned layer) const {
+    return layer + 1 < begin.size() ? begin[layer + 1] - begin[layer] : 0;
+  }
+  void reset_views() {
+    order = expired = place = free_slots = nullptr;
+    begin.clear();
+    end.clear();
+    capacity = 0;
+    peak_live = 0;
+    recycle = false;
+    cuts = {};
+  }
 
   WordBuffer schedule, pool;
   std::vector<unsigned> begin, end;
