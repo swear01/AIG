@@ -124,13 +124,14 @@ int main() {
   // steps of that product exist outside the removed cone, as do held and load.
   auto reuse = aig::Aig::with_inputs(3);
   {
-    const auto s = reuse.pi_lit(1), a = reuse.pi_lit(2);
-    const auto pair = reuse.add_and(s, lit_not(a));
-    const auto triple = reuse.add_and(pair, lit_not(x));
+    const auto select = reuse.pi_lit(0), s = reuse.pi_lit(1), a = reuse.pi_lit(2);
+    const auto first = reuse.add_and(s, lit_not(a));
+    const auto product = reuse.add_and(first, lit_not(select));
     const auto both = reuse.add_and(s, a), held = reuse.add_and(lit_not(s), lit_not(a));
     const auto differ = reuse.add_and(lit_not(both), lit_not(held));
-    const auto low = reuse.add_and(differ, lit_not(x)), load = reuse.add_and(lit_not(s), x);
-    reuse.pos = {reuse.add_and(lit_not(low), lit_not(load)), pair, triple, held, load};
+    const auto low = reuse.add_and(differ, lit_not(select));
+    const auto load = reuse.add_and(lit_not(s), select);
+    reuse.pos = {reuse.add_and(lit_not(low), lit_not(load)), first, product, held, load};
   }
   CHECK_OK(aig::write_aiger_file(reuse, "refactor_reuse.aig"));
   const auto shared = run("1",
