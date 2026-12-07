@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+
 #include "gpu/evaluate.hpp"
 #include "internal.cuh"
 #include "selection.cuh"
@@ -18,6 +20,15 @@ struct SelectionCandidate {
 using Rank = unsigned long long;
 constexpr unsigned kOwn = 1, kOwnNonRoot = 2, kProt = 4;
 
+// Waves over every candidate before the still-open ones are listed.
+constexpr unsigned kFullWaves = 3;
+// Listed waves are cheap and a wave past the fixpoint changes nothing, so the host
+// reads the progress back after batches that double up to this size.
+constexpr unsigned kMaxWaveBatch = 16;
+// A wave with an open, unblocked candidate always selects the best-ranked one, so the
+// loop ends on its own. This only bounds the cost of a pathological blocking chain.
+constexpr unsigned kMaxSelectionWaves = 4096;
+
 struct Claims {
   Rank* own;
   Rank* own_nonroot;
@@ -25,6 +36,19 @@ struct Claims {
   unsigned* taken;
   unsigned* closed;
 };
+
+// The candidates one wave visits: all of them, or the open ones listed backwards from `end`.
+struct Wave {
+  const std::uint32_t* count;
+  const std::uint32_t* end;
+};
+
+__device__ inline bool wave_candidate(Wave wave, std::uint32_t& i) {
+  i = thread_index();
+  if (i >= *wave.count) return false;
+  if (wave.end) i = *(wave.end - 1 - i);
+  return true;
+}
 
 template <class Candidate>
 __device__ inline Rank priority(const Candidate& candidate) {
@@ -43,9 +67,9 @@ __device__ inline Rank priority(const Candidate& candidate) {
 }
 
 template <class Candidate>
-__global__ void claim(const Candidate* candidates, const std::uint32_t* count, Claims claims) {
-  const auto i = thread_index();
-  if (i >= *count || claims.closed[i]) return;
+__global__ void claim(const Candidate* candidates, Wave wave, Claims claims) {
+  std::uint32_t i;
+  if (!wave_candidate(wave, i) || claims.closed[i]) return;
   const auto& c = candidates[i];
   if (c.replacement.match.gain < 0) return;
   const auto root = c.replacement.match.root;
@@ -72,11 +96,12 @@ __global__ void claim(const Candidate* candidates, const std::uint32_t* count, C
 }
 
 template <class Candidate>
-__global__ void select_winners(const Candidate* candidates, const std::uint32_t* count,
-                               Claims claims, std::uint32_t* selected, std::uint32_t* winner_slot,
-                               std::uint32_t* winner_by_root) {
-  const auto i = thread_index();
-  if (i >= *count || claims.closed[i]) return;
+__global__ void select_winners(const Candidate* candidates, Wave wave, Claims claims,
+                               std::uint32_t* selected, std::uint32_t* winner_slot,
+                               std::uint32_t* winner_by_root, std::uint32_t number,
+                               std::uint32_t* last_winning) {
+  std::uint32_t i;
+  if (!wave_candidate(wave, i) || claims.closed[i]) return;
   const auto& c = candidates[i];
   if (c.replacement.match.gain < 0) return;
   const auto root = c.replacement.match.root;
@@ -94,9 +119,33 @@ __global__ void select_winners(const Candidate* candidates, const std::uint32_t*
     atomicOr(claims.taken + v, v == root ? kOwn : kOwn | kOwnNonRoot);
   }
   for (unsigned k = 0; k < c.prot_count; ++k) atomicOr(claims.taken + c.prot[k], kProt);
+  *last_winning = number;
   const auto index = atomicAdd(selected, 1u);
   winner_slot[index] = i;
   if (winner_by_root) winner_by_root[root] = index + 1;
+}
+
+// Lists the candidates that neither won nor were blocked. Their order does not matter.
+template <class Candidate>
+__global__ void list_open(const Candidate* candidates, const std::uint32_t* count,
+                          const unsigned* closed, std::uint32_t* open, std::uint32_t* end) {
+  const auto i = thread_index();
+  if (i >= *count || closed[i] || candidates[i].replacement.match.gain < 0) return;
+  *(end - 1 - atomicAdd(open, 1u)) = i;
+}
+
+// A listed wave reads ranks only at the nodes of its own open candidates, so it resets
+// those instead of the whole table.
+template <class Candidate>
+__global__ void reset_claims(const Candidate* candidates, Wave wave, Claims claims) {
+  std::uint32_t i;
+  if (!wave_candidate(wave, i) || claims.closed[i]) return;
+  const auto& c = candidates[i];
+  const auto reset = [&](NodeId v) {
+    claims.own[v] = claims.own_nonroot[v] = claims.prot[v] = ~Rank{0};
+  };
+  for (unsigned k = 0; k < c.own_count; ++k) reset(c.own[k]);
+  for (unsigned k = 0; k < c.prot_count; ++k) reset(c.prot[k]);
 }
 
 template <class Candidate>
@@ -128,10 +177,13 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
   };
   const auto rank_bytes = 3 * nodes * sizeof(Rank);
   const auto rank_words = rank_bytes / sizeof(std::uint32_t);
-  if (auto status = reserve_table(claims_buffer, rank_words + nodes + size); !status) return status;
+  if (auto status = reserve_table(claims_buffer, rank_words + nodes + size + 2); !status)
+    return status;
   auto* ranks = reinterpret_cast<Rank*>(claims_buffer.data());
   auto* taken = claims_buffer.data() + rank_words;
   const Claims claims{ranks, ranks + nodes, ranks + 2 * nodes, taken, taken + nodes};
+  auto* open_count = taken + nodes + size;
+  auto* last_winning = open_count + 1;
 
   const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
   const auto root_words = resident ? nodes : 0;
@@ -145,26 +197,63 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
         !status) return status;
   }
   if (auto status = check(cudaMemsetAsync(taken, 0,
-          (nodes + size) * sizeof(*taken), stream), "initialize GPU selection state");
+          (nodes + size + 2) * sizeof(*taken), stream), "initialize GPU selection state");
       !status) return status;
 
-  // Later waves reconsider candidates that only lost to rejected claims.
-  for (unsigned wave = 0; wave < kSelectionWaves; ++wave) {
-    if (auto status = check(cudaMemsetAsync(ranks, 0xff,
-            rank_bytes, stream), "reset GPU claims"); !status) return status;
-    claim<<<blocks(size), kBlockSize, 0, stream>>>(result, count, claims);
+  std::uint32_t waves = 0;
+  const auto run_wave = [&](Wave wave, std::uint32_t threads) -> Status {
+    if (wave.end) {
+      reset_claims<<<blocks(threads), kBlockSize, 0, stream>>>(result, wave, claims);
+      if (auto status = check(cudaGetLastError(), "reset_claims"); !status) return status;
+    } else if (auto status = check(cudaMemsetAsync(ranks, 0xff, rank_bytes, stream),
+                                   "reset GPU claims"); !status) {
+      return status;
+    }
+    claim<<<blocks(threads), kBlockSize, 0, stream>>>(result, wave, claims);
     if (auto status = check(cudaGetLastError(), "claim"); !status) return status;
-    select_winners<<<blocks(size), kBlockSize, 0, stream>>>(result, count, claims, selected,
-                                                           winner_slot, winner_by_root);
-    if (auto status = check(cudaGetLastError(), "select_winners"); !status) return status;
+    select_winners<<<blocks(threads), kBlockSize, 0, stream>>>(
+        result, wave, claims, selected, winner_slot, winner_by_root, ++waves, last_winning);
+    return check(cudaGetLastError(), "select_winners");
+  };
+  // A candidate that only lost to a rejected claim stays open for the next wave, so a
+  // chain of candidates that block each other in turn resolves two links per wave.
+  while (waves < kFullWaves) {
+    if (auto status = run_wave({count, nullptr}, size); !status) return status;
+  }
+  list_open<<<blocks(size), kBlockSize, 0, stream>>>(result, count, claims.closed, open_count,
+                                                    winner_slot + size);
+  if (auto status = check(cudaGetLastError(), "list_open"); !status) return status;
+  std::uint32_t winners = 0, progress[2] = {};  // open candidates, last winning wave
+  const auto read_progress = [&]() -> Status {
+    if (auto status = check(cudaMemcpyAsync(progress, open_count, sizeof(progress),
+            cudaMemcpyDeviceToHost, stream), "cudaMemcpyAsync"); !status) return status;
+    return copy_and_wait(&winners, selected, sizeof(winners), cudaMemcpyDeviceToHost, stream);
+  };
+  if (auto status = read_progress(); !status) return status;
+  const auto open = progress[0];
+  // Winners fill winner_slot from the front and the open list sits at its back. The
+  // list stays intact when every open candidate could still win without reaching it.
+  const bool listed = std::uint64_t{winners} + 2 * std::uint64_t{open} <= size;
+  const Wave tail = listed ? Wave{open_count, winner_slot + size} : Wave{count, nullptr};
+  // The winners of a wave are the only thing that changes the next one, so a wave
+  // that adds none has reached the fixpoint.
+  for (unsigned batch = 1; open != 0 && waves < kMaxSelectionWaves;
+       batch = std::min(2 * batch, kMaxWaveBatch)) {
+    const auto first = waves + 1;
+    while (waves < first + batch - 1) {
+      if (auto status = run_wave(tail, listed ? open : size); !status) return status;
+    }
+    if (auto status = read_progress(); !status) return status;
+    if (progress[1] < waves) {
+      // Report the waves up to the first one that added nothing.
+      waves = std::max(progress[1] + 1, kFullWaves);
+      break;
+    }
   }
   if constexpr (Candidate::kDeferRecords) {
-    view = {count, selected, nullptr, winner_by_root};
+    view = {count, selected, nullptr, winner_by_root, waves};
     return {};
   }
-  std::uint32_t winners = 0;
-  if (auto status = copy_and_wait(&winners, selected, sizeof(winners), cudaMemcpyDeviceToHost, stream);
-      !status) return status;
   const auto saved_words = root_words + winners;
   // Selection is finished with the claim ranks. That buffer is larger than the
   // winner index table and stays allocated, so park the table there instead of
@@ -193,7 +282,7 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
       }
     }
   }
-  view = {count, selected, winners == 0 ? nullptr : records, winner_by_root};
+  view = {count, selected, winners == 0 ? nullptr : records, winner_by_root, waves};
   return {};
 }
 
