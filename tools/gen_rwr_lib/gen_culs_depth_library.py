@@ -145,6 +145,7 @@ def main():
     for cls in range(222):
         class_offsets.append(len(records))
         for root, graph in graphs[cls]:
+            # rwr::kMaxSubgraphNodes is 16. The CULS source converter has a separate limit.
             if len(edges) > 0xffff or len(graph) > 16:
                 raise ValueError(f"Packed library limits exceeded in class {cls}: "
                                  f"{len(edges)} edge pairs, {len(graph)} ANDs")
@@ -163,7 +164,13 @@ def main():
         edges.extend((6 | (8 << 8), 7 | (9 << 8), 11 | (13 << 8)))
     license_text = (args.culs / "LICENSE").read_text().strip()
     digest = sha256(culs_library.read_bytes()).hexdigest()
-    abc_notice = aig[aig.index("// ABC: System"):aig.index("// Included by")].rstrip()
+    abc_notice = ""
+    if args.merge_abc:
+        start = aig.find("// ABC: System")
+        end = aig.find("// Included by", start) if start >= 0 else -1
+        if end < 0:
+            parser.error("ABC license notice is missing from src/rwr/rwr_lib.inc")
+        abc_notice = aig[start:end].rstrip()
     words = class_offsets + records + edges
     args.output.write_text(
         f"// Generated from CULS src/algorithms/rewrite_library.inc (SHA-256 {digest}).\n"
