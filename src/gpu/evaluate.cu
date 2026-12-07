@@ -35,7 +35,7 @@ constexpr rwr::SubgraphNode kXorNodes[] = {
     {kXorA, kXorB}, {kXorA ^ 1u, kXorB ^ 1u}, {kXorAnd ^ 1u, (kXorAnd + 2u) ^ 1u}};
 constexpr rwr::Subgraph kXorVariant{kXorNodes, kXorAnd + 4u};
 
-// These data come from the BSD-3-Clause CULS rewrite library.
+// The resident table merges the ABC and CULS rewrite libraries.
 #include "depth_library.inc"
 
 template <bool Expanded>
@@ -49,11 +49,11 @@ struct LibraryView {
   }
 
   __device__ const std::uint32_t* class_offsets() const {
-    return Expanded ? kCulsDeviceGraphs : table + kClassOffset;
+    return Expanded ? kResidentDeviceGraphs : table + kClassOffset;
   }
 
   __device__ const std::uint32_t* edges() const {
-    return Expanded ? kCulsDeviceGraphs + rwr::kNumClasses + 1 + kCulsGraphCount : nodes;
+    return Expanded ? kResidentDeviceGraphs + rwr::kNumClasses + 1 + kResidentGraphCount : nodes;
   }
 };
 
@@ -302,7 +302,7 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
     const auto cls = cut.info & 0xffu;
     const auto* classes = lib.class_offsets();
     const auto subs = classes[cls + 1] - classes[cls] -
-                      (!narrow_deep && cls == kXorClass);
+                      (!Expanded && !narrow_deep && cls == kXorClass);
     bool skip = (cut.size >= 2 && subs == 0) ||
                 (cut.size == 0 && cut.truth != 0 && cut.truth != 0xffffu) ||
                 (cut.size == 1 && cut.truth != 0xaaaau && cut.truth != 0x5555u);
@@ -420,8 +420,8 @@ __device__ void materialize_one(AigView g, AnalysisView a, CutView cuts, HashVie
                         kMaxLocal, &out).output;
 }
 
-template <class Stored>
-__global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView<false> lib,
+template <class Stored, bool Expanded>
+__global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView<Expanded> lib,
                             const Match* matches, const std::uint32_t* count, Stored* result) {
   const auto i = detail::thread_index();
   if (i >= *count) return;
@@ -634,7 +634,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
           g, analysis.view(), cuts.view(), hash, library, max_depth, allow_zero_gain ? 0 : 1,
           narrow, preserve_zero_gain_levels, prefer_later_ties, capacity, count, matches, active);
     };
-    if (sparse) launch(expanded_lib);
+    if (resident) launch(expanded_lib);
     else launch(lib);
     return detail::check(cudaGetLastError(), "evaluate_roots");
   };
@@ -663,20 +663,25 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   const auto bytes = sparse ? std::size_t{size} * sizeof(SparseClaim)
                             : std::size_t{size} * sizeof(PackedCandidate);
   const auto words = bytes / sizeof(std::uint32_t);
-  if (auto status = sparse ? results_.reserve_released(words) : results_.reserve(words);
-      !status) return status;
+  // These records belong to the previous pass and can be discarded before growth.
+  if (auto status = results_.reserve_released(words); !status) return status;
   auto* result = results_.data();
   // Only the full candidate test API copies the unused own and prot tails.
   if (!resident && !selection) {
     if (auto status = detail::check(cudaMemsetAsync(result, 0, bytes, stream),
                                     "initialize GPU candidate records"); !status) return status;
   }
-  if (sparse)
+  if (sparse) {
     materialize_sparse<<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(),
         hash, expanded_lib, matches, count, reinterpret_cast<SparseClaim*>(result));
-  else
-    materialize<PackedCandidate><<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(),
-        cuts.view(), hash, lib, matches, count, reinterpret_cast<PackedCandidate*>(result));
+  } else {
+    const auto launch = [&](auto library) {
+      materialize<PackedCandidate><<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(),
+          cuts.view(), hash, library, matches, count, reinterpret_cast<PackedCandidate*>(result));
+    };
+    if (resident) launch(expanded_lib);
+    else launch(lib);
+  }
   if (auto status = detail::check(cudaGetLastError(), "materialize"); !status) return status;
   if (resident || selection) {
     using Clock = std::chrono::steady_clock;

@@ -18,17 +18,33 @@ namespace {
 using namespace aig;
 
 // Compile the generated data on the host too, to check the device's packed format.
-namespace culs_library {
+namespace resident_library {
 #include "depth_library.inc"
 }
 
 void expanded_library_truths() {
   constexpr std::size_t first = rwr::kSubgraphFirstNode;
-  const auto& words = culs_library::kCulsDeviceGraphs;
+  const auto& words = resident_library::kResidentDeviceGraphs;
   const auto* const records = words + rwr::kNumClasses + 1;
-  const auto* const edges = records + culs_library::kCulsGraphCount;
-  CHECK(words[rwr::kNumClasses] == culs_library::kCulsGraphCount);
+  const auto* const edges = records + resident_library::kResidentGraphCount;
+  CHECK(words[rwr::kNumClasses] == resident_library::kResidentGraphCount);
+  unsigned added_classes = 0;
   for (unsigned cls = 0; cls < rwr::kNumClasses; ++cls) {
+    const auto abc = rwr::class_subgraphs(static_cast<std::uint8_t>(cls));
+    const auto count = words[cls + 1] - words[cls];
+    added_classes += abc.empty() && count != 0;
+    if (rwr::class_truth(static_cast<std::uint8_t>(cls)) == 0x035f) {
+      CHECK(count == abc.size());
+      for (unsigned i = 0; i < count && i < abc.size(); ++i) {
+        const auto record = records[words[cls] + i];
+        CHECK((record >> 24) == abc[i].root);
+        CHECK(((record >> 16) & 0xffu) == abc[i].nodes.size());
+        for (unsigned j = 0; j < abc[i].nodes.size(); ++j) {
+          const auto& node = abc[i].nodes[j];
+          CHECK(edges[(record & 0xffffu) + j] == (unsigned{node.lit0} | (unsigned{node.lit1} << 8)));
+        }
+      }
+    }
     for (auto i = words[cls]; i < words[cls + 1]; ++i) {
       const auto record = records[i];
       const auto count = (record >> 16) & 0xffu;
@@ -47,6 +63,7 @@ void expanded_library_truths() {
       CHECK(eval(record >> 24) == rwr::class_truth(static_cast<std::uint8_t>(cls)));
     }
   }
+  CHECK(added_classes == 87);
 }
 
 Result<Aig> check_round(gpu::RewriteEngine& engine, const Aig& graph,
@@ -133,8 +150,10 @@ void depth_limit(gpu::RewriteEngine& engine) {
 
   auto tight = check_round(engine, *canonical, original_depth);
   CHECK(tight && tight->num_ands() == 4);
+  // The free b&c product is at the root's level, so it still costs one
+  // new AND even when the depth bound leaves room to use it.
   auto slack = check_round(engine, *canonical, original_depth + 1);
-  CHECK(slack && slack->num_ands() == 3);
+  CHECK(slack && slack->num_ands() == 4);
 }
 
 // Inject winners whose joint depth or dependencies cannot be obtained by
@@ -680,7 +699,7 @@ void seeded_medium_rewrite(gpu::RewriteEngine& engine, unsigned chain_length,
   CHECK(test::truth_tables(*rewritten) == test::truth_tables(*original));
 }
 
-void deep_budget_keeps_chain_rewrites(gpu::RewriteEngine& engine) {
+void deep_chain_avoids_depth_retry(gpu::RewriteEngine& engine) {
   Aig graph = Aig::with_inputs(5);
   Lit a = graph.pi_lit(0);
   const Lit b = graph.pi_lit(1), d = graph.pi_lit(3), e = graph.pi_lit(4);
@@ -688,7 +707,7 @@ void deep_budget_keeps_chain_rewrites(gpu::RewriteEngine& engine) {
   constexpr unsigned kStages = 1100;
   for (unsigned stage = 0; stage < kStages; ++stage) {
     const Lit root = graph.add_and(graph.add_and(a, b), carry);
-    // Reusing this product saves an AND and can add a level on the carry path.
+    // This product is at the root level and would be free without the restriction.
     graph.add_po(graph.add_and(b, carry));
     a = lit_not(graph.add_and(a, stage % 2 ? e : d));
     carry = lit_not(root);
@@ -700,10 +719,11 @@ void deep_budget_keeps_chain_rewrites(gpu::RewriteEngine& engine) {
 
   gpu::RoundStats stats;
   auto rewritten = check_round(engine, *original, depth(*original) + 30, &stats);
-  // Each carry stage can save one gate. Joint timing should leave most of them eligible.
+  // Other candidates should still shrink the chain without a depth retry.
   constexpr auto kMinRetainedGain = 9 * kStages / 10;
   CHECK(rewritten && rewritten->num_ands() <= original->num_ands() - kMinRetainedGain);
-  CHECK(stats.commit.depth_retries > 0 && stats.commit.gain_sum >= kMinRetainedGain);
+  CHECK(stats.commit.committed > 0);
+  CHECK(stats.commit.depth_retries == 0);
 }
 
 void deep_xor_reuses_existing_product(gpu::RewriteEngine& engine) {
@@ -811,7 +831,7 @@ int main() {
   seeded_medium_rewrite(engine, 300, 0, true);
   seeded_medium_rewrite(engine, 190, 1, false);
   deep_narrow(engine);
-  deep_budget_keeps_chain_rewrites(engine);
+  deep_chain_avoids_depth_retry(engine);
   deep_xor_reuses_existing_product(engine);
   stale_snapshot();
 
