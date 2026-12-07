@@ -107,7 +107,8 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
   if (auto status = detail::check(cudaGetLastError(), "scatter resub fanouts"); !status) return status;
 
   constexpr auto candidate_words = sizeof(ResubCandidate) / sizeof(std::uint32_t);
-  if (auto status = results_.reserve(std::size_t{ands} * candidate_words); !status) return status;
+  if (auto status = results_.reserve_released(std::size_t{ands} * candidate_words); !status)
+    return status;
   auto* candidates = reinterpret_cast<ResubCandidate*>(results_.data());
   const auto a = analysis.view();
   const resub_detail::GraphView input{g.fanin0, g.fanin1, a.fanout, a.level, a.rev_level,
