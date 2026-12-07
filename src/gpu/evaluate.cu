@@ -673,8 +673,12 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     return detail::check(cudaMemsetAsync(count, 0, 2 * sizeof(*count), stream),
                          "initialize GPU candidate and winner counts");
   };
-  // Large graphs already read the exact match count before materializing.
-  std::uint32_t capacity = sparse ? n / 4 : n;
+  // Large graphs read the exact match count before materializing. The first
+  // buffer is a quarter of the ANDs and the evaluate kernel runs again when
+  // the count does not fit. ALAP recycles cut slots during that kernel, so a
+  // second pass would have to enumerate the whole schedule again. One match
+  // per AND fits exactly, and that buffer is much smaller than the cut pool.
+  std::uint32_t capacity = sparse && !alap ? n / 4 : n;
   if (auto status = allocate_matches(capacity); !status) return status;
   if (!n) {
     selected_view_ = {count, selected, nullptr, nullptr};
