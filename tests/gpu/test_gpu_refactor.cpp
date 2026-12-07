@@ -49,6 +49,32 @@ void refactor_snapshot(gpu::RewriteEngine& engine) {
         test::truth_tables(*next) == test::truth_tables(*original));
 }
 
+void equal_area_shorter_mux(gpu::RewriteEngine& engine) {
+  Aig g = Aig::with_inputs(8);
+  const auto late = g.add_and(g.add_and(g.pi_lit(0), g.pi_lit(1)), g.pi_lit(2));
+  const auto mux = [&](Lit prev, unsigned input) {
+    const auto select = g.pi_lit(input);
+    const auto hold = g.add_and(lit_not(prev), lit_not(select));
+    const auto load = g.add_and(select, g.pi_lit(input + 1));
+    return g.add_and(lit_not(hold), lit_not(load));
+  };
+  const auto last = mux(mux(late, 3), 5);
+  g.pos = {g.add_and(lit_not(last), lit_not(g.pi_lit(7))), late, late};
+  auto original = canonicalize(g);
+  CHECK_OK(original);
+  if (!original) return;
+
+  const auto before = depth(*original);
+  const auto summary = engine.refactor(&*original, before + 1, 6, false);
+  CHECK_OK(summary);
+  if (!summary) return;
+  CHECK(summary->ands == original->num_ands());
+  CHECK(summary->depth + 1 == before);
+  auto current = engine.download();
+  CHECK(current && depth(*current) == summary->depth &&
+        test::truth_tables(*current) == test::truth_tables(*original));
+}
+
 void wide_cut(gpu::RewriteEngine& engine) {
   // Each product uses seven inputs and they share two. Their 12-leaf
   // union uses all truth-table words supported by the refactor kernel.
@@ -82,6 +108,7 @@ int main() {
   aig::gpu::RewriteEngine device(1, 0);
   refactor_snapshot(device);
   wide_cut(device);
+  equal_area_shorter_mux(device);
   aig::gpu::RewriteEngine small;
   refactor_snapshot(small);
   return aig::test::finish("test_gpu_refactor");

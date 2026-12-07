@@ -38,6 +38,7 @@ struct PackedReplacement {
   unsigned n_own;
   unsigned n_prot;
   unsigned n_local;
+  bool timing;
   NodeId own[kMaxWindow];
   NodeId prot[kMaxWindow + kMaxLeaves];
   Lit ands[LocalCapacity][2];
@@ -344,7 +345,13 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
   PackedReplacement<LocalCapacity> trial;
   trial.root = root;
   cone.own(g, window, trial, covered);
-  const unsigned min_gain = found ? out.gain : unsigned(!zero_gain);
+#ifdef __CUDA_ARCH__
+  // Keep timing-only edits inside the removable cone to preserve shared interiors.
+  const bool timing = trial.n_own == cone.n_internal;
+#else
+  constexpr bool timing = false;
+#endif
+  const unsigned min_gain = found ? out.gain : unsigned(!zero_gain && !timing);
   if (trial.n_own < min_gain) return found;
   unsigned budget = trial.n_own - min_gain;
   if (budget > max_local) budget = max_local;
@@ -366,8 +373,12 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
     if (std::uint64_t{level} + g.rev_level[root] > std::uint64_t{max_depth} + 1) continue;
     builder.finish(output);
     const unsigned gain = trial.n_own - trial.n_local;
+    if (gain == 0 && !zero_gain && (!timing || level >= g.level[root])) continue;
     if (found && gain < out.gain) continue;
-    if (found && gain == out.gain && level >= out.new_level) continue;
+    if (found && gain == out.gain) {
+      const bool wider_timing = timing && gain == 0 && level < g.level[root] && trial.n_own > out.n_own;
+      if (level > out.new_level || (level == out.new_level && !wider_timing)) continue;
+    }
     budget = trial.n_local;
     out.root = root;
     out.gain = gain;
@@ -375,6 +386,7 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
     out.n_own = trial.n_own;
     out.n_prot = trial.n_prot;
     out.n_local = trial.n_local;
+    out.timing = timing && gain == 0 && level < g.level[root];
     out.output = trial.output;
     for (unsigned i = 0; i < out.n_own; ++i) out.own[i] = trial.own[i];
     for (unsigned i = 0; i < out.n_prot; ++i) out.prot[i] = trial.prot[i];
