@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <numeric>
 
 #include "commit.cuh"
 #include "internal.cuh"
@@ -81,7 +82,9 @@ bool use_layered_cuts(std::span<const std::uint32_t> offsets) {
     }
     if (batches >= kMaxCutBatches) return false;
   }
-  return true;
+  // Batches with little independent work spend most of their time dispatching.
+  constexpr auto kMinCutsPerBatch = 4 * detail::kBlockSize;
+  return offsets.empty() || offsets.back() >= std::uint64_t{batches} * kMinCutsPerBatch;
 }
 
 Snapshot snapshot(const DeviceAig& g) {
@@ -349,10 +352,23 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     } else {
       if (roots || cut_revision_ != graph.revision_) {
         cut_revision_ = 0;
+        bool layered = false;
         if (!roots) {
-          if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
+          if (detail::narrow_deep(graph.view(), graph.depth())) {
+            // Resident analysis already has these levels on the host.
+            std::vector<std::uint32_t> offsets(std::size_t{graph.depth()} + 1);
+            const auto& level = analysis_.host_analysis_.level;
+            for (NodeId id = graph.view().first_and; id < graph.view().node_count; ++id)
+              ++offsets[level[id]];
+            std::inclusive_scan(offsets.begin(), offsets.end(), offsets.begin());
+            layered = use_layered_cuts(offsets);
+          } else {
+            if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
+            layered = use_layered_cuts(graph.level_begin_);
+          }
         }
-        if (!roots && use_layered_cuts(graph.level_begin_)) {
+        if (layered) {
+          if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
           if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
         } else {
           if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr,

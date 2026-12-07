@@ -278,7 +278,7 @@ __device__ bool better(const Best& x, const Best& y, bool prefer_later) {
 template <bool Expanded>
 __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                LibraryView<Expanded> lib, std::uint32_t max_depth, std::int32_t min_gain,
-                               bool prefer_later_ties,
+                               bool preserve_zero_gain_levels, bool prefer_later_ties,
                                std::uint32_t capacity, std::uint32_t* count,
                                Match* matches, const std::uint8_t* active) {
   __shared__ WarpCut shared_cuts[kEvalWarps][kMaxCutsPerNode];
@@ -341,8 +341,10 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
                                static_cast<std::int32_t>(w.nown) - warp_gain, nullptr);
       if (trial.output != kLitInvalid && std::uint64_t{trial.level} + a.rev_level[root] <= limit) {
         const auto gain = static_cast<std::int32_t>(w.nown) - trial.cost;
-        const Best cand{gain, trial.level, c, sub, t};
-        if (better(cand, mine, prefer_later_ties)) mine = cand;
+        if (!(gain == 0 && preserve_zero_gain_levels && trial.level > a.level[root])) {
+          const Best cand{gain, trial.level, c, sub, t};
+          if (better(cand, mine, prefer_later_ties)) mine = cand;
+        }
       }
     }
     warp_gain = __reduce_max_sync(kAll, mine.gain);
@@ -618,13 +620,16 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   hash_revision_ = graph.revision_;
   using detail::blocks;
   using detail::kBlockSize;
+  const bool narrow_deep = detail::narrow_deep(g, graph.depth());
+  const bool preserve_zero_gain_levels = narrow_deep &&
+      (n >= 65'536 || detail::narrow_deep(g, graph.depth(), 8));
   // Later matches expose more sharing across rounds on shallow scheduled cuts.
   const bool prefer_later_ties = allow_zero_gain && n >= 8192 && graph.depth() <= 128;
   const auto evaluate = [&] {
     const auto launch = [&](auto library) {
       evaluate_roots<<<(n + kEvalWarps - 1) / kEvalWarps, kBlockSize, 0, stream>>>(
           g, analysis.view(), cuts.view(), hash, library, max_depth, allow_zero_gain ? 0 : 1,
-          prefer_later_ties, capacity, count, matches, active);
+          preserve_zero_gain_levels, prefer_later_ties, capacity, count, matches, active);
     };
     if (resident) launch(expanded_lib);
     else launch(lib);
