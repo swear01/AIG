@@ -117,6 +117,7 @@ class RewriteEngine {
   DeviceAnalysis analysis_;
   DeviceCutSet cuts_;
   std::uint64_t cut_revision_ = 0;
+  bool cut_zero_gain_ = false;
   CandidateEvaluator evaluator_;
   detail::WordBuffer frontier_device_;
   detail::WordBuffer commit_scratch_, scan_scratch_;

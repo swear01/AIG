@@ -128,6 +128,7 @@ __global__ void init_resident_analysis(AigView g, std::uint32_t* data) {
     data[3 * n] = 0;  // depth
     data[3 * n + 1] = 0;  // forward tile counter
     data[3 * n + 2] = 0;  // reverse tile counter
+    data[4 * n + 3] = 0;  // fallback request
   }
 }
 
@@ -170,14 +171,16 @@ struct ReverseLevel {
   }
 };
 
-__global__ void forward_levels(AigView g, std::uint32_t* level, std::uint32_t* next_tile) {
-  detail::tile_traverse<false>(g.node_count, g.first_and, next_tile, ForwardLevel{g, level});
+__global__ void forward_levels(AigView g, std::uint32_t* level, std::uint32_t* next_tile,
+                               std::uint32_t* fallback) {
+  detail::tile_traverse<false, 512>(g.node_count, g.first_and, next_tile,
+                                   ForwardLevel{g, level}, fallback);
 }
 
 __global__ void reverse_levels(AigView g, std::uint32_t* level, std::uint32_t* pending,
-                               std::uint32_t* next_tile) {
-  detail::tile_traverse<true>(g.node_count, g.first_and, next_tile,
-                             ReverseLevel{g, level, pending});
+                               std::uint32_t* next_tile, std::uint32_t* fallback) {
+  detail::tile_traverse<true, 512>(g.node_count, g.first_and, next_tile,
+                                  ReverseLevel{g, level, pending}, fallback);
 }
 
 __global__ void count_levels(AigView g, const std::uint32_t* level, std::uint32_t max_level,
@@ -328,7 +331,7 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
   const std::size_t n = graph.node_count;
   if (!n) return std::unexpected("GPU graph is unavailable");
   out.view_ = {};
-  if (detail::narrow_deep(graph, g.depth())) {
+  const auto analyze_on_host = [&]() -> Status {
     // Narrow critical paths move faster through a linear host sweep than through
     // the cross-block fanout dependencies of the resident kernels.
     auto& host = out.host_graph_;
@@ -354,9 +357,11 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
       out.host_revision_ = g.revision_;
     }
     aig::analyze(host, out.host_analysis_);
+    out.host_timing_revision_ = g.revision_;
     return upload_analysis(g, out.host_analysis_, out, stream);
-  }
-  if (auto status = out.storage_.reserve(4 * n + 3); !status) return status;
+  };
+  if (out.host_revision_ == g.revision_) return analyze_on_host();
+  if (auto status = out.storage_.reserve(4 * n + 4); !status) return status;
   auto* data = out.storage_.data();
   using detail::blocks;
   using detail::kBlockSize;
@@ -371,12 +376,16 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
                                     cudaMemcpyDeviceToDevice, stream), "copy GPU AND uses");
         !status) return status;
     const auto tiles = detail::tile_blocks(ands);
-    forward_levels<<<tiles, kBlockSize, 0, stream>>>(graph, data + n, data + 3 * n + 1);
+    forward_levels<<<tiles, kBlockSize, 0, stream>>>(graph, data + n, data + 3 * n + 1, data + 4 * n + 3);
     if (auto status = detail::check(cudaGetLastError(), "forward_levels"); !status) return status;
     reverse_levels<<<detail::scaled_tile_blocks(ands), kBlockSize, 0, stream>>>(
-        graph, data + 2 * n, pending, data + 3 * n + 2);
+        graph, data + 2 * n, pending, data + 3 * n + 2, data + 4 * n + 3);
     if (auto status = detail::check(cudaGetLastError(), "reverse_levels"); !status) return status;
   }
+  std::uint32_t fallback;
+  if (auto status = detail::copy_and_wait(&fallback, data + 4 * n + 3, sizeof(fallback),
+                                          cudaMemcpyDeviceToHost, stream); !status) return status;
+  if (fallback) return analyze_on_host();
   if (graph.po_count) {
     count_outputs<<<blocks(graph.po_count), kBlockSize, 0, stream>>>(graph, data);
     if (auto status = detail::check(cudaGetLastError(), "count_outputs"); !status) return status;

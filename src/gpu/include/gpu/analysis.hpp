@@ -137,6 +137,7 @@ class DeviceAnalysis {
   Aig host_graph_;
   std::uint64_t host_revision_ = 0;
   Analysis host_analysis_;
+  std::uint64_t host_timing_revision_ = 0;
   AnalysisView view_;
   std::uint64_t revision_ = 0;
 };
