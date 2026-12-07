@@ -981,7 +981,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       if (auto status = detail::copy_and_wait(&winners, selected, sizeof(winners),
               cudaMemcpyDeviceToHost, stream); !status) return status;
       selection->candidates = size;
-      selection->rounds = kSelectionWaves;
+      selection->rounds = view.waves;
       selection->time_ns =
           std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
       return download_replacements(view.records, winners, g.node_count, *out, stream);

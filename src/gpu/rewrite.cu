@@ -367,7 +367,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.commit.total_ns = stats.commit.canon_ns = ns_since(commit_start);
       stats.candidates = result.candidates;
       stats.select.selected = result.winners;
-      stats.select.rounds = result.candidates ? kSelectionWaves : 0;
+      stats.select.rounds = result.candidates ? selected.waves : 0;
       record_batch();
     }
     if (device_active) {

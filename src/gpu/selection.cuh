@@ -5,8 +5,6 @@
 
 namespace aig::gpu {
 
-inline constexpr std::uint32_t kSelectionWaves = 3;
-
 struct Match {
   NodeId root;
   std::int32_t gain;

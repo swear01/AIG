@@ -19,6 +19,7 @@ struct SelectedView {
   const std::uint32_t* count = nullptr;
   const ReplacementRecord* records = nullptr;
   const std::uint32_t* winner_by_root = nullptr;  // record index + 1, or zero
+  std::uint32_t waves = 0;  // claim/win waves the selection ran
 };
 
 // Owns the uploaded NPN library and shared candidate and selection scratch.
