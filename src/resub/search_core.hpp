@@ -153,7 +153,7 @@ AIG_RESUB_HD bool all_rows(bool condition) {
 #if defined(__CUDA_ARCH__)
   if constexpr (Lanes > 1) {
     // Each subgroup shares a root and takes the same branches at every vote.
-    static_assert(Lanes == 4 || Lanes == 8);
+    static_assert(Lanes == 4 || Lanes == 16);
     constexpr auto mask = (1u << Lanes) - 1;
     const auto first_lane = (threadIdx.x % 32) & ~(Lanes - 1);
     return __all_sync(mask << first_lane, condition);
