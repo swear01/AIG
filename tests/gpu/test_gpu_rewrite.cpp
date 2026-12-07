@@ -11,6 +11,7 @@
 #include "gpu/rewrite.hpp"
 #include "rwr/rwr.hpp"
 #include "commit.cuh"
+#include "internal.cuh"
 #include "test_util.hpp"
 
 namespace {
@@ -162,19 +163,13 @@ void device_commit_policy() {
   const auto run = [](const Aig& graph, std::span<const gpu::ReplacementRecord> records,
                       unsigned bound, gpu::detail::DepthRetry mode,
                       std::string_view expected_error = {}, gpu::detail::HostCommit* host = nullptr,
-                      bool track_changes = false, std::vector<std::uint8_t>* frontier = nullptr) {
+                      bool track_changes = false, std::vector<std::uint8_t>* frontier = nullptr,
+                      bool require_sharing = false) {
     gpu::DeviceAig source;
     gpu::DeviceAnalysis analysis;
     gpu::detail::WordBuffer selected, scratch, scan, output, device_frontier;
     gpu::detail::CommitResult result;
-    if (frontier) {
-      frontier->clear();
-      const auto words = (graph.num_nodes() + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t);
-      if (!device_frontier.reserve(words)) {
-        CHECK(false);
-        return std::pair{result, Aig{}};
-      }
-    }
+    if (frontier) frontier->clear();
     if (!gpu::upload_resident(graph, source) || !gpu::analyze_resident(source, analysis)) {
       CHECK(false);
       return std::pair{result, Aig{}};
@@ -198,8 +193,7 @@ void device_commit_policy() {
     gpu::AigView view;
     auto status = gpu::detail::commit_device(source.view(), analysis.view(),
         {data, data + 1, replacements, data + 2}, source.depth(), bound, mode, scratch, scan, output,
-        view, result, host, track_changes, nullptr,
-        reinterpret_cast<std::uint8_t*>(device_frontier.data()));
+        view, result, host, track_changes, nullptr, {frontier ? &device_frontier : nullptr, require_sharing});
     if (!expected_error.empty()) {
       CHECK(!status && status.error() == expected_error);
       return std::pair{result, Aig{}};
@@ -260,6 +254,12 @@ void device_commit_policy() {
     const auto [result, next] =
         run(frontier_graph, std::span{&simplify, 1}, bound, DepthRetry::none,
             {}, nullptr, false, &frontier);
+    std::vector<std::uint8_t> skipped;
+    const auto [unprofitable, unchanged_policy] =
+        run(frontier_graph, std::span{&simplify, 1}, bound, DepthRetry::none,
+            {}, nullptr, false, &skipped, true);
+    CHECK(!unprofitable.has_frontier && skipped.empty());
+    CHECK(unchanged_policy.num_ands() == next.num_ands());
     CHECK(result.has_frontier && result.committed == 1 && result.depth <= bound);
     CHECK(next.num_ands() == 3 && next.num_pos() == 3 && frontier.size() == next.num_nodes());
     if (next.num_pos() == 3 && frontier.size() == next.num_nodes()) {
@@ -747,14 +747,27 @@ void deep_xor_reuses_existing_product(gpu::RewriteEngine& engine) {
         lit_id(result->fanin1[root]) == lit_id(result->pos[1]));
 }
 
+void rewrite_cut_schedule() {
+  using gpu::detail::use_layered_cuts;
+  constexpr auto narrow = gpu::detail::kMaxNarrowLevels;
+  std::array<std::uint32_t, narrow + 3> offsets{};
+  offsets[1] = 1024;
+  for (unsigned i = 2; i <= narrow + 1; ++i) offsets[i] = offsets[i - 1] + 1;
+  offsets.back() = offsets[narrow + 1] + 1024;
+  CHECK(!use_layered_cuts(offsets, false));
+  CHECK(use_layered_cuts(offsets, true));
+  for (unsigned i = 1; i < offsets.size(); ++i) offsets[i] = i;
+  CHECK(!use_layered_cuts(offsets, true));
+}
+
 void zero_gain_ties_share_a_product(gpu::RewriteEngine& engine) {
-  constexpr std::uint32_t kScheduledAnds = 8192;
-  Aig graph = Aig::with_inputs(133);
+  constexpr std::uint32_t kScheduledAnds = 1024;
+  Aig graph = Aig::with_inputs(50);
   const auto a = graph.pi_lit(0), b = graph.pi_lit(1);
   const auto c = graph.pi_lit(2), d = graph.pi_lit(3);
   graph.add_po(graph.add_and(graph.add_and(a, c), d));
   graph.add_po(graph.add_and(graph.add_and(b, c), d));
-  // Test the first eligible graph size using distinct two-leaf functions.
+  // Give both layers enough work to use bottom-up cuts.
   for (unsigned i = 4; i < graph.num_pis && graph.num_ands() < kScheduledAnds; ++i) {
     for (unsigned j = i + 1; j < graph.num_pis && graph.num_ands() < kScheduledAnds; ++j) {
       graph.add_po(graph.add_and(graph.pi_lit(i), graph.pi_lit(j)));
@@ -824,6 +837,7 @@ int main() {
   reuse_later_node(engine);
   depth_limit(engine);
   zero_gain(engine);
+  rewrite_cut_schedule();
   zero_gain_ties_share_a_product(engine);
   factor_shared_disjunction(engine);
   rewrite_medium_depth(engine, 340, 0, true);

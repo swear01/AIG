@@ -48,10 +48,6 @@ Result<Aig> read_graph(const DeviceAig& graph) {
   return out;
 }
 
-std::size_t mask_words(std::size_t nodes) {
-  return (nodes + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t);
-}
-
 void add_batch(RoundStats& total, const RoundStats& batch) {
   total.select += batch.select;
   total.commit += batch.commit;
@@ -63,28 +59,6 @@ void add_batch(RoundStats& total, const RoundStats& batch) {
   total.select_ns += batch.select_ns;
   total.total_ns += batch.total_ns;
   total.device_bytes = batch.device_bytes;
-}
-
-bool use_layered_cuts(std::span<const std::uint32_t> offsets) {
-  constexpr std::uint32_t kMaxCutBatches = 1024;
-  std::uint32_t batches = 0;
-  std::uint32_t narrow_run = 0;
-  for (std::size_t i = 1; i < offsets.size(); ++i) {
-    const auto width = offsets[i] - offsets[i - 1];
-    if (width >= detail::kCutWarpWidth) {
-      ++batches;
-      narrow_run = 0;
-    } else {
-      batches += narrow_run == 0;
-      ++narrow_run;
-      // One block would perform this entire run of dependent cut merges.
-      if (narrow_run >= detail::kMaxNarrowLevels) return false;
-    }
-    if (batches >= kMaxCutBatches) return false;
-  }
-  // Batches with little independent work spend most of their time dispatching.
-  constexpr auto kMinCutsPerBatch = 4 * detail::kBlockSize;
-  return offsets.empty() || offsets.back() >= std::uint64_t{batches} * kMinCutsPerBatch;
 }
 
 Snapshot snapshot(const DeviceAig& g) {
@@ -289,9 +263,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     downloaded = host = *snapshot;
     current = -1;
   }
-  const bool revisit_on_device = rounds == 1 && !allow_zero_gain && ands >= 262144 &&
-      ((refactor_leaves && old_depth <= 32) ||
-       (rewrite_cuts && old_depth >= 320 && old_depth < 1024));
+  const bool revisit_on_device = rounds == 1 && !allow_zero_gain && !resub_options;
   unsigned batch = 0;
   std::uint32_t round_start_ands = ands;
   bool device_active = false;
@@ -350,21 +322,25 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       if (auto status = evaluator_.run_refactor_device(graph, analysis_, max_depth,
               *refactor_leaves, allow_zero_gain, nullptr, roots); !status) return backend_error(status);
     } else {
-      if (roots || cut_revision_ != graph.revision_) {
+      if (roots || cut_revision_ != graph.revision_ || cut_zero_gain_ != allow_zero_gain) {
         cut_revision_ = 0;
         bool layered = false;
         if (!roots) {
-          if (detail::narrow_deep(graph.view(), graph.depth())) {
+          if (analysis_.host_revision_ == graph.revision_ &&
+              analysis_.host_timing_revision_ == graph.revision_) {
             // Resident analysis already has these levels on the host.
             std::vector<std::uint32_t> offsets(std::size_t{graph.depth()} + 1);
             const auto& level = analysis_.host_analysis_.level;
-            for (NodeId id = graph.view().first_and; id < graph.view().node_count; ++id)
+            for (NodeId id = graph.view().first_and; id < graph.view().node_count; ++id) {
+              if (level[id] >= offsets.size())
+                return invalid("GPU schedule found an AND beyond the graph depth");
               ++offsets[level[id]];
+            }
             std::inclusive_scan(offsets.begin(), offsets.end(), offsets.begin());
-            layered = use_layered_cuts(offsets);
+            layered = detail::use_layered_cuts(offsets, allow_zero_gain);
           } else {
             if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
-            layered = use_layered_cuts(graph.level_begin_);
+            layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain);
           }
         }
         if (layered) {
@@ -376,6 +352,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
             return backend_error(status);
         }
         cut_revision_ = roots ? 0 : graph.revision_;
+        cut_zero_gain_ = allow_zero_gain;
       }
       if (profile) {
         if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU cuts"); !status)
@@ -417,17 +394,14 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const int next_slot = free_slot();
     auto& next = graphs_[next_slot];
     const auto commit_start = Clock::now();
-    host_commit_.graph = &analysis_.host_graph_;
-    host_commit_.timing = &analysis_.host_analysis_;
+    const bool host_current = analysis_.host_revision_ == graph.revision_ &&
+                              analysis_.host_timing_revision_ == graph.revision_;
+    host_commit_.graph = host_current ? &analysis_.host_graph_ : nullptr;
+    host_commit_.timing = host_current ? &analysis_.host_analysis_ : nullptr;
     AigView view;
     detail::CommitResult result;
     using detail::DepthRetry;
-    std::uint8_t* followup = nullptr;
-    if (revisit_on_device && batch == 0) {
-      if (auto status = frontier_device_.reserve(mask_words(graph.view().node_count)); !status)
-        return backend_error(status);
-      followup = reinterpret_cast<std::uint8_t*>(frontier_device_.data());
-    }
+    auto* followup = revisit_on_device && batch == 0 ? &frontier_device_ : nullptr;
     host_commit_.pruned.clear();
     host_commit_.rejected.clear();
     constexpr std::array retries{DepthRetry::none, DepthRetry::budget, DepthRetry::prune,
@@ -443,6 +417,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
           !status) return backend_error(status);
       cuts_.view_ = {};
       cuts_.revision_ = 0;
+      cut_revision_ = 0;
       if (auto status = cuts_.storage_.discard(); !status) return backend_error(status);
     }
     for (const auto retry : retries) {
@@ -452,7 +427,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
               selected, previous.depth, max_depth, retry, commit_scratch,
               scan_scratch_, next.storage_, view, result, &host_commit_,
-              false, nullptr, followup); !status)
+              false, nullptr, {followup, true}); !status)
         return backend_error(status);
       if (result.unresolved || result.depth <= max_depth) break;
     }

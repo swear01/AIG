@@ -28,11 +28,16 @@ struct BalanceView {
   bool prefer_sharing = false;
 };
 
+struct DeviceFrontier {
+  WordBuffer* storage = nullptr;
+  bool require_sharing = false;
+};
+
 Status commit_device(AigView graph, AnalysisView analysis, SelectedView selection,
                      std::uint32_t old_depth, std::uint32_t max_depth, DepthRetry retry,
                      WordBuffer& scratch, WordBuffer& scan, WordBuffer& output, AigView& view,
                      CommitResult& result, HostCommit* host = nullptr,
                      bool track_changes = false, const BalanceView* balance = nullptr,
-                     std::uint8_t* device_frontier = nullptr);
+                     DeviceFrontier device_frontier = {});
 
 }  // namespace aig::gpu::detail

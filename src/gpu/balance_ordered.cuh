@@ -60,7 +60,7 @@ struct OrderedBalanceWalk {
 };
 
 __global__ void count_ordered_balance_leaves(AigView graph, const Lit* parents,
-                                              std::uint32_t* counts) {
+                                              std::uint32_t* counts, std::uint32_t* oversized) {
   const auto node = thread_index();
   if (node > graph.node_count) return;
   std::uint32_t count = 0;
@@ -70,6 +70,7 @@ __global__ void count_ordered_balance_leaves(AigView graph, const Lit* parents,
     OrderedBalanceWalk walk{graph, parents, node, node};
     while (walk.next_leaf() != kLitInvalid) ++count;
   }
+  if (count > rwr::kMaxSubgraphNodes + 1) atomicExch(oversized, 1u);
   counts[node] = count;
 }
 
@@ -78,7 +79,17 @@ __global__ void collect_ordered_balance_leaves(AigView graph, const Lit* parents
   const auto root = graph.first_and + thread_index();
   if (root >= graph.node_count || offsets[root] == offsets[root + 1]) return;
   OrderedBalanceWalk walk{graph, parents, root, root};
-  for (auto i = offsets[root]; i < offsets[root + 1]; ++i) leaves[i] = walk.next_leaf();
+  const auto begin = offsets[root];
+  auto latest = begin;
+  for (auto i = begin; i < offsets[root + 1]; ++i) {
+    const auto leaf = walk.next_leaf();
+    leaves[i] = leaf;
+    if (leaf > leaves[latest]) latest = i;
+  }
+  // Check the latest boundary first so waiting trees avoid reloading ready leaves.
+  const auto first = leaves[begin];
+  leaves[begin] = leaves[latest];
+  leaves[latest] = first;
 }
 
 }  // namespace
@@ -94,9 +105,10 @@ inline Status link_balance_range(AigView graph, Lit* parents, NodeId begin,
 
 template <typename LinkParents>
 Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
-                        BalanceView& plan, std::uint32_t& leaf_count, LinkParents link) {
+                        BalanceView& plan, std::uint32_t& leaf_count, std::uint32_t& oversized, LinkParents link) {
   plan = {};
   leaf_count = 0;
+  oversized = 0;
   if (!graph.first_and || graph.first_and > graph.node_count)
     return std::unexpected("GPU balance requires a valid device graph");
   const auto ands = graph.node_count - graph.first_and;
@@ -108,17 +120,20 @@ Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
   const auto offset_count = graph.node_count + 1;
   // The recorded trees partition their ANDs. Each owns at least two ANDs
   // and contributes one more leaf than owned ANDs.
-  if (auto status = scratch.reserve(nodes + 2 * std::size_t{offset_count} + 3 * std::size_t{ands});
+  if (auto status = scratch.reserve(nodes + 2 * std::size_t{offset_count} + 3 * std::size_t{ands} + 1);
       !status) return status;
   auto* parents = scratch.data();
   auto* counts = parents + nodes;
   auto* offsets = counts + offset_count;
-  auto* leaves = offsets + offset_count;
+  auto* flag = offsets + offset_count;
+  auto* leaves = flag + 1;
 
   if (auto status = check(cudaMemsetAsync(parents, 0, nodes * sizeof(Lit)),
                           "clear GPU balance parents"); !status) return status;
   if (auto status = link(parents); !status) return status;
-  count_ordered_balance_leaves<<<blocks(offset_count), kBlockSize>>>(graph, parents, counts);
+  if (auto status = check(cudaMemsetAsync(flag, 0, sizeof(*flag)), "clear oversized balance flag");
+      !status) return status;
+  count_ordered_balance_leaves<<<blocks(offset_count), kBlockSize>>>(graph, parents, counts, flag);
   if (auto status = check(cudaGetLastError(), "count GPU balance leaves"); !status) return status;
 
   std::size_t bytes = 0;
@@ -128,9 +143,13 @@ Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
   if (auto status = check(cub::DeviceScan::ExclusiveSum(scan.data(), bytes, counts, offsets,
                                                       offset_count),
                           "scan GPU balance leaves"); !status) return status;
-  if (auto status = copy_and_wait(&leaf_count, offsets + nodes, sizeof(leaf_count),
-                                  cudaMemcpyDeviceToHost, nullptr); !status || !leaf_count)
+  std::uint32_t tree_stats[2];
+  if (auto status = copy_and_wait(tree_stats, offsets + nodes, sizeof(tree_stats),
+                                  cudaMemcpyDeviceToHost, nullptr); !status)
     return status;
+  leaf_count = tree_stats[0];
+  oversized = tree_stats[1];
+  if (!leaf_count) return {};
   plan = {parents, offsets, leaves, leaves + leaf_count};
   collect_ordered_balance_leaves<<<blocks(ands), kBlockSize>>>(graph, parents, offsets, leaves);
   return check(cudaGetLastError(), "collect GPU balance leaves");

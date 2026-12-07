@@ -17,7 +17,6 @@ using Atomic = cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device>;
 constexpr Lit kWaiting = kLitInvalid;
 constexpr Lit kParked = kLitInvalid - 1;
 constexpr unsigned kBuildPasses = 8;
-constexpr std::uint32_t kDeepCommit = 1024;
 constexpr std::uint32_t kBudgetRejected = 2;
 constexpr std::uint32_t kSingleCycleChild = 1u << 31;
 
@@ -25,7 +24,7 @@ struct State {
   CommitResult result;
   NodeId allocated;
   std::uint32_t next_tile[kBuildPasses];
-  std::uint32_t depth_tile, live_tile;
+  std::uint32_t depth_tile;
   std::uint32_t parked[kBuildPasses];
   std::uint32_t edge_tail, ready_read, ready_write, active, changed, forward;
 };
@@ -253,11 +252,22 @@ __device__ Lit balance_resolved(Build b, Lit* work, std::uint32_t count, bool pr
   };
   if (count > 64) {
     const auto sift = [&](std::uint32_t size, std::uint32_t at, Lit lit) {
+      const auto arrival = level(lit);
       while (at < size / 2) {
         auto child = 2 * at + 1;
-        if (child + 1 < size && later(work[child], work[child + 1])) ++child;
-        if (!later(lit, work[child])) break;
-        work[at] = work[child];
+        auto next = work[child];
+        auto next_level = level(next);
+        if (child + 1 < size) {
+          const auto right = work[child + 1];
+          const auto right_level = level(right);
+          if (right_level < next_level || (right_level == next_level && right < next)) {
+            ++child;
+            next = right;
+            next_level = right_level;
+          }
+        }
+        if (arrival < next_level || (arrival == next_level && lit <= next)) break;
+        work[at] = next;
         at = child;
       }
       work[at] = lit;
@@ -817,30 +827,6 @@ __global__ void mark_outputs(Build b) {
   if (id >= b.graph.first_and) atomicExch(b.live + id, 1);
 }
 
-struct MarkLive {
-  Build b;
-
-  __device__ bool operator()(NodeId node) const {
-    const auto a = b.first[node];
-    if (a == kLitInvalid) return true;
-    if (Atomic(b.pending[node]).load(cuda::memory_order_acquire)) return false;
-    const auto left = a >> 1, right = b.second[node] >> 1;
-    if (b.live[node]) {
-      if (left >= b.graph.first_and) atomicExch(b.live + left, 1);
-      if (right >= b.graph.first_and) atomicExch(b.live + right, 1);
-    }
-    if (left >= b.graph.first_and) Atomic(b.pending[left]).fetch_sub(1, cuda::memory_order_acq_rel);
-    if (right >= b.graph.first_and) Atomic(b.pending[right]).fetch_sub(1, cuda::memory_order_acq_rel);
-    return true;
-  }
-};
-
-__global__ void mark_live(Build b) {
-  if (*b.selected.count && !b.state->result.unresolved && b.state->result.depth <= b.bound) {
-    tile_traverse<true>(b.state->allocated, b.graph.first_and, &b.state->live_tile, MarkLive{b});
-  }
-}
-
 // A node outside every PO cone eventually loses all fanout in the rebuilt DAG.
 // Peel just those nodes and use dense as an intrusive stack until the scan.
 __global__ void peel_dead(Build b) {
@@ -1025,7 +1011,22 @@ __global__ void spread_frontier(Build b, AigView after, std::uint8_t* frontier) 
                        SpreadFrontier{after, b.parked_at, b.next_edge, frontier});
 }
 
+__global__ void record_frontier_mapping(Build b) {
+  const auto node = b.graph.first_and + thread_index();
+  if (node >= b.graph.node_count) return;
+  const auto mapped = b.mapping[node];
+  const auto id = mapped >> 1;
+  if (mapped == kLitInvalid || (id >= b.graph.first_and && !b.live[id])) {
+    b.level[node] = kLitInvalid;
+  } else {
+    b.level[node] = id < b.graph.first_and ? mapped
+        : ((b.graph.first_and + b.dense[id]) << 1) ^ (mapped & 1u);
+  }
+}
+
 Status mark_device_frontier(Build b, AigView after, std::uint8_t* frontier) {
+  record_frontier_mapping<<<blocks(b.graph.node_count - b.graph.first_and), kBlockSize>>>(b);
+  if (auto status = check(cudaGetLastError(), "record frontier mapping"); !status) return status;
   // The compacted graph shrank, so both old-node scratch arrays fit its nodes.
   if (auto status = check(cudaMemsetAsync(b.parked_at, 0,
                 std::size_t{after.node_count} * sizeof(*b.parked_at)), "clear GPU frontier");
@@ -1044,7 +1045,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
                      std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
                      WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result,
                      HostCommit* host, bool track_changes,
-                     const BalanceView* balance, std::uint8_t* device_frontier) {
+                     const BalanceView* balance, DeviceFrontier device_frontier) {
   if (host) {
     host->has_ordered = false;
     host->old_to_new.clear();
@@ -1055,11 +1056,10 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     return std::unexpected("GPU commit requires a device selection");
   }
   if (balance && (!balance->parents || !balance->offsets || !balance->leaves ||
-                  !balance->work || retry != DepthRetry::none || track_changes || device_frontier))
+                  !balance->work || retry != DepthRetry::none || track_changes || device_frontier.storage))
     return std::unexpected("GPU balance requires complete trees and a full rebuild");
   // A local AND costs one unit of MFFC, and selected MFFCs are disjoint.
   const auto ands = g.node_count - g.first_and;
-  const bool deep = old_depth >= kDeepCommit;
   if (!balance && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
     return std::unexpected("GPU commit exceeds dependency index capacity");
   }
@@ -1099,8 +1099,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
           first, second, level, pending, live, dense,
           hash, hash_size - 1, capacity, max_depth};
   const auto tiles = tile_blocks(g.node_count - g.first_and);
-  const bool narrow = narrow_deep(g, old_depth);
-  const bool use_parallel = !balance && host && narrow;
+  const bool use_parallel = !balance && host && (host->graph || track_changes);
   if (retry == DepthRetry::prune && (!host || host->pruned.size() != g.node_count))
     return std::unexpected("GPU pruning requires a mask for the current graph");
   const auto prepare = [&](bool parallel) -> Status {
@@ -1143,17 +1142,24 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   const auto finalize = [&] {
     prepare_compact<<<1, 1>>>(b);
     if (g.po_count) mark_outputs<<<blocks(g.po_count), kBlockSize>>>(b);
-    if (deep && ands) {
-      peel_dead<<<blocks(capacity - g.first_and), kBlockSize>>>(b);
-      flag_retained<<<blocks(capacity - g.first_and), kBlockSize>>>(b);
-    } else {
-      mark_live<<<scaled_tile_blocks(capacity - g.first_and), kBlockSize>>>(b);
+    if (capacity > g.first_and) {
+      const auto width = blocks(capacity - g.first_and);
+      peel_dead<<<width, kBlockSize>>>(b);
+      flag_retained<<<width, kBlockSize>>>(b);
     }
-    if (auto status = compact_graph(b, scan, output, view, result, device_frontier != nullptr);
-        !status) return status;
-    if (device_frontier && !result.unresolved && result.depth <= max_depth &&
+    if (auto status = compact_graph(b, scan, output, view, result); !status) return status;
+    if (device_frontier.storage && !result.unresolved && result.depth <= max_depth &&
         result.nodes < g.node_count && result.nodes > g.first_and) {
-      if (auto status = mark_device_frontier(b, view, device_frontier); !status) return status;
+      // Extra savings come from structural changes that isolated estimates miss.
+      // Revisit only when the batch found enough of this sharing to amortize a pass.
+      const auto extra = std::int64_t{g.node_count - result.nodes} - result.gain;
+      if (device_frontier.require_sharing && (extra < kBlockSize || 2 * extra < result.committed))
+        return Status{};
+      const auto words = (std::size_t{view.node_count} + sizeof(std::uint32_t) - 1) /
+                         sizeof(std::uint32_t);
+      if (auto status = device_frontier.storage->reserve(words); !status) return status;
+      auto* mask = reinterpret_cast<std::uint8_t*>(device_frontier.storage->data());
+      if (auto status = mark_device_frontier(b, view, mask); !status) return status;
       result.has_frontier = true;
     }
     return Status{};
@@ -1169,7 +1175,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   const auto drain_ready = [&] {
     prepare_ready<<<blocks(ands), kBlockSize>>>(b, ready, retry);
     // Narrow graphs have little ready work and benefit from fewer polling lanes.
-    if (narrow) {
+    if (use_parallel) {
       finish_ready<<<std::min(tiles, 64u), 1>>>(b, ready, retry);
     } else {
       // More SMs can drain the wide frontier after cycle recovery.

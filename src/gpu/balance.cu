@@ -165,7 +165,6 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     }
     std::unreachable();
   };
-  constexpr std::uint32_t kOrderedBalanceAnds = 1u << 19;
   constexpr std::uint32_t kPrefetchBalanceAnds = 1u << 23;
   const Aig* prefetch = nullptr;
   if (current < 0) {
@@ -189,90 +188,72 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       if (auto status = upload_resident(*host, graph); !status) return backend_error(status);
     }
   }
-  bool revisit_sharing = false;
-  for (unsigned round = 0; round < 2; ++round) {
-    auto& graph = graphs_[current];
-    const auto g = graph.view();
-    const auto graph_ands = g.node_count - g.first_and;
-    if (!graph_ands) break;
-    bool use_ordered = !revisit_sharing && graph_ands >= kOrderedBalanceAnds;
+  auto& graph = graphs_[current];
+  const auto g = graph.view();
+  const auto graph_ands = g.node_count - g.first_and;
+  if (graph_ands) {
+    evaluator_.selected_view_ = {};
+    detail::BalanceView ordered;
+    std::uint32_t leaves = 0, oversized = 0;
+    const auto link = [&](Lit* parents) {
+      if (prefetch) return balance_upload_.link(*prefetch, g, graph.storage_.data(), parents);
+      return detail::link_balance_range(g, parents, g.first_and, graph_ands, g.po_count);
+    };
+    const auto prepared = detail::prepare_balance(g, evaluator_.selected_, scan_scratch_, ordered,
+                                                  leaves, oversized, link);
+    if (prefetch) {
+      // Drain even when preparation failed before attaching a dependency for every copy.
+      if (auto status = balance_upload_.finish(); !status) return backend_error(status);
+    }
+    if (!prepared) return backend_error(prepared);
+
     SelectedView selection;
     AnalysisView timing;
-    detail::BalanceView ordered;
     detail::HostCommit* host_commit = nullptr;
-    evaluator_.selected_view_ = {};
-    if (!use_ordered) {
+    bool should_rebuild = leaves != 0;
+    if (oversized) {
+      // The leaf total signals a nonempty rebuild to shared compaction.
+      selection = {nullptr, ordered.offsets + g.node_count, nullptr, nullptr};
+      ordered.prefer_sharing = prefer_sharing;
+    } else if (should_rebuild) {
       if (auto status = analyze_current(graph); !status) return backend_error(status);
       timing = analysis_.view();
       detail::BalanceSelectionStats selected;
       if (auto status = detail::prepare_balance_candidates(g, timing, prefer_sharing,
-                evaluator_.selected_, selection, selected, revisit_sharing); !status)
-        return backend_error(status);
-      // A profitable local revisit can interact with oversized trees, which
-      // the replacement planner cannot represent.
-      use_ordered = selected.oversized != 0 && (!revisit_sharing || selected.winners != 0);
-      if (!use_ordered) {
-        if (!selected.winners) break;
+            evaluator_.selected_, selection, selected); !status) return backend_error(status);
+      should_rebuild = selected.winners != 0;
+      if (analysis_.host_revision_ == graph.revision_ &&
+          analysis_.host_timing_revision_ == graph.revision_) {
         host_commit_.graph = &analysis_.host_graph_;
         host_commit_.timing = &analysis_.host_analysis_;
         host_commit = &host_commit_;
       }
     }
-    if (use_ordered) {
-      std::uint32_t leaves = 0;
-      const auto link = [&](Lit* parents) {
-        if (prefetch) return balance_upload_.link(*prefetch, g, graph.storage_.data(), parents);
-        return detail::link_balance_range(g, parents, g.first_and, graph_ands, g.po_count);
-      };
-      const auto prepared = detail::prepare_balance(g, evaluator_.selected_, scan_scratch_, ordered,
-                                                    leaves, link);
-      if (prefetch) {
-        // Drain even when preparation failed before attaching a dependency for every copy.
-        if (auto status = balance_upload_.finish(); !status) return backend_error(status);
-        prefetch = nullptr;
-      }
-      if (!prepared) return backend_error(prepared);
-      if (!leaves) break;
-      // The leaf total signals a nonempty rebuild to shared compaction.
-      selection = {nullptr, ordered.offsets + g.node_count, nullptr, nullptr};
-      ordered.prefer_sharing = prefer_sharing;
-    }
 
-    const auto slot = free_slot();
-    auto& next = graphs_[slot];
-    AigView view;
-    detail::CommitResult stats;
-    auto& commit_scratch =
-        graph_ands >= detail::kSparseCandidateAnds ? evaluator_.results_ : commit_scratch_;
-    const auto rebuild = [&] {
-      return detail::commit_device(g, timing, selection, graph.depth(), max_depth,
-              detail::DepthRetry::none, commit_scratch, scan_scratch_, next.storage_, view, stats,
-              host_commit, false, use_ordered ? &ordered : nullptr);
-    };
-    if (auto status = rebuild(); !status) return backend_error(status);
-    if (use_ordered && prefer_sharing && stats.depth > max_depth) {
-      ordered.prefer_sharing = false;
+    if (should_rebuild) {
+      const auto slot = free_slot();
+      auto& next = graphs_[slot];
+      AigView view;
+      detail::CommitResult stats;
+      auto& scratch = graph_ands >= detail::kSparseCandidateAnds ? evaluator_.results_ : commit_scratch_;
+      const auto rebuild = [&] {
+        return detail::commit_device(g, timing, selection, graph.depth(), max_depth,
+            detail::DepthRetry::none, scratch, scan_scratch_, next.storage_, view, stats,
+            host_commit, false, oversized ? &ordered : nullptr);
+      };
       if (auto status = rebuild(); !status) return backend_error(status);
-    }
-    if (revisit_sharing && !use_ordered &&
-        (stats.unresolved || stats.depth > graph.depth() || view.node_count > g.node_count ||
-         (stats.depth == graph.depth() && view.node_count == g.node_count)))
-      break;
-    if (stats.unresolved || stats.depth > max_depth)
-      return invalid("GPU balance could not commit within --max-depth");
-    next.set_resident(view, stats.depth);
-    if (host_commit && host_commit->has_ordered) {
-      std::swap(analysis_.host_graph_, host_commit->ordered);
-      analysis_.host_revision_ = next.revision_;
-    }
-    current = slot;
-    if (use_ordered) {
-      // The first rebuild can expose new pairs. Revisit only trees with a
-      // locally better plan and use ordinary replacement commit for those roots.
-      revisit_sharing = !prefer_sharing && graph_ands >= kOrderedBalanceAnds &&
-                       graph_ands < 2 * kOrderedBalanceAnds &&
-                       graph.depth() >= 128 && graph.depth() < 1024;
-      if (!revisit_sharing) break;
+      if (oversized && prefer_sharing && stats.depth > max_depth) {
+        ordered.prefer_sharing = false;
+        if (auto status = rebuild(); !status) return backend_error(status);
+      }
+      if (stats.unresolved || stats.depth > max_depth)
+        return invalid("GPU balance could not commit within --max-depth");
+      next.set_resident(view, stats.depth);
+      if (host_commit && host_commit->has_ordered) {
+        std::swap(analysis_.host_graph_, host_commit->ordered);
+        analysis_.host_revision_ = next.revision_;
+      }
+      current = slot;
     }
   }
 

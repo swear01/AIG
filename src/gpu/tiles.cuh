@@ -29,22 +29,50 @@ inline std::uint32_t scaled_tile_blocks(std::uint32_t count) {
 
 // A block claims its tile only once it is running. A dependency in an older
 // tile therefore cannot wait on a block that has yet to be scheduled.
-template <bool Reverse, class Step>
+template <bool Reverse, unsigned SweepWindow = 0, class Step>
 __device__ void tile_traverse(NodeId node_count, NodeId first_and,
-                              std::uint32_t* next_tile, Step step) {
+                              std::uint32_t* next_tile, Step step, std::uint32_t* fallback = nullptr) {
   __shared__ std::uint32_t tile;
+  std::uint32_t observed = 0;
+  __shared__ bool stalled;
   const auto count = node_count - first_and;
   const auto tiles = blocks(count);
   for (;;) {
-    if (threadIdx.x == 0) tile = atomicAdd(next_tile, 1u);
+    if (threadIdx.x == 0) {
+      if constexpr (SweepWindow) {
+        tile = DeviceAtomic(*fallback).load(cuda::memory_order_relaxed)
+            ? tiles : atomicAdd(next_tile, 1u);
+        observed = tile;
+      } else {
+        tile = atomicAdd(next_tile, 1u);
+      }
+    }
     __syncthreads();
     if (tile >= tiles) return;
     const auto offset = tile * kBlockSize + threadIdx.x;
     bool done = offset >= count;
+    unsigned sweeps = 0;
     do {
       if (!done) {
         const NodeId node = Reverse ? node_count - 1 - offset : first_and + offset;
         done = step(node);
+      }
+      if constexpr (SweepWindow) {
+        if (++sweeps == SweepWindow) {
+          if (threadIdx.x == 0) {
+            // Allow a waiting tile to continue as long as other workers
+            // keep claiming work. Once all tiles are claimed, let them drain.
+            constexpr unsigned kTilesPerWindow = kBlockSize / 4;
+            const auto progress = DeviceAtomic(*next_tile).load(cuda::memory_order_relaxed);
+            stalled = DeviceAtomic(*fallback).load(cuda::memory_order_relaxed) ||
+                      (progress < tiles && progress - observed < kTilesPerWindow);
+            if (stalled) atomicExch(fallback, 1u);
+            observed = progress;
+          }
+          __syncthreads();
+          if (stalled) return;
+          sweeps = 0;
+        }
       }
     } while (__syncthreads_or(!done));
   }
