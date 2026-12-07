@@ -7,10 +7,8 @@
 
 #ifdef __CUDACC__
 #define AIG_REFACTOR_HD __host__ __device__
-#define AIG_REFACTOR_NOINLINE __host__ __device__ __noinline__
 #else
 #define AIG_REFACTOR_HD
-#define AIG_REFACTOR_NOINLINE
 #endif
 
 namespace aig::refactor_detail {
@@ -38,6 +36,24 @@ struct Cover {
   }
 
   AIG_REFACTOR_HD bool overflow() const { return size > kMaxCubes; }
+};
+
+// A pending join of Factor::run.
+struct Join {
+  Lit left;
+  unsigned offset;
+  unsigned remainder;
+  bool disjunction;
+};
+inline constexpr unsigned kMaxJoins = 2 * kMaxLeaves;
+
+// Working storage for factoring one truth table of up to Words words.
+template <unsigned Words = kMaxWords>
+struct FactorScratch {
+  Cover cover;
+  Cube cubes[kMaxCubes];
+  Join joins[kMaxJoins];
+  Word inverse[Words], result[Words], words[3 * (Words - 1)];
 };
 
 AIG_REFACTOR_HD inline unsigned first_bit(Cube bits) {
@@ -218,19 +234,19 @@ AIG_REFACTOR_HD inline void isop_words(const Word* on, const Word* allowed, Word
 }
 
 template <unsigned Words = kMaxWords>
-AIG_REFACTOR_HD inline void isop(const Word* truth, unsigned vars, bool complement, Cover& cover) {
+AIG_REFACTOR_HD inline void isop(const Word* truth, unsigned vars, bool complement,
+                                 FactorScratch<Words>& scratch) {
   if (vars <= 6) {
     const Word on = truth[0] ^ (complement ? ~Word{0} : Word{0});
-    isop_word(on, on, vars, 0, cover);
+    isop_word(on, on, vars, 0, scratch.cover);
     return;
   }
-  Word inverse[Words], result[Words], scratch[3 * (Words - 1)];
   if (complement) {
     const unsigned words = 1u << (vars - 6);
-    for (unsigned i = 0; i < words; ++i) inverse[i] = ~truth[i];
-    truth = inverse;
+    for (unsigned i = 0; i < words; ++i) scratch.inverse[i] = ~truth[i];
+    truth = scratch.inverse;
   }
-  isop_words(truth, truth, result, vars, 0, cover, scratch);
+  isop_words(truth, truth, scratch.result, vars, 0, scratch.cover, scratch.words);
 }
 
 AIG_REFACTOR_HD inline void sort_cubes(Cube* cubes, unsigned size) {
@@ -248,18 +264,14 @@ AIG_REFACTOR_HD inline void sort_cubes(Cube* cubes, unsigned size) {
 template <class Builder>
 class Factor {
  public:
-  AIG_REFACTOR_HD explicit Factor(Builder& builder) : builder_(builder) {}
+  // The scratch holds kMaxCubes cubes and joins kMaxJoins entries.
+  AIG_REFACTOR_HD Factor(Builder& builder, Cube* scratch, Join* joins)
+      : builder_(builder), scratch_(scratch), joins_(joins) {}
 
   AIG_REFACTOR_HD Lit run(Cube* cubes, unsigned size) {
     // Each descent removes at least one signed literal from its subcover.
     // Keep these continuations in bounded scratch on the GPU.
-    struct Join {
-      Lit left;
-      unsigned offset;
-      unsigned remainder;
-      bool disjunction;
-    };
-    Join stack[2 * kMaxLeaves];
+    Join* stack = joins_;
     unsigned pending = 0;
     unsigned first = 0;
     while (true) {
@@ -392,9 +404,9 @@ class Factor {
   }
 
   // A pair whose AND is already in the graph costs no node, so it goes first, earliest
-  // level first. Kept out of line: inlined into each literals() it widens the device frame.
-  AIG_REFACTOR_NOINLINE void existing_pair(const Lit* items, unsigned count, bool disjunction,
-                                           bool all, unsigned& left, unsigned& right) const {
+  // level first.
+  AIG_REFACTOR_HD void existing_pair(const Lit* items, unsigned count, bool disjunction,
+                                     bool all, unsigned& left, unsigned& right) const {
     const Lit inv = static_cast<Lit>(disjunction);
     std::uint32_t best = 0;
     for (unsigned i = 0; i < (all ? count - 1 : 1u); ++i) {
@@ -456,7 +468,8 @@ class Factor {
   }
 
   Builder& builder_;
-  Cube scratch_[kMaxCubes];
+  Cube* scratch_;
+  Join* joins_;
 };
 
 // Each variable with complementary cofactors contributes one XOR. Their
@@ -550,12 +563,14 @@ AIG_REFACTOR_HD inline const sop::Word* affine_base(const sop::Word* truth, unsi
 
 template <unsigned Words = kMaxWords, class Builder>
 AIG_REFACTOR_HD Lit factor_truth(const sop::Word* truth, unsigned leaves, unsigned affine,
-                               bool complement, Builder& builder) {
-  sop::Cover cover;
-  sop::isop<Words>(truth, leaves, complement, cover);
+                               bool complement, Builder& builder,
+                               sop::FactorScratch<Words>& scratch) {
+  auto& cover = scratch.cover;
+  cover.size = 0;
+  sop::isop<Words>(truth, leaves, complement, scratch);
   if (cover.overflow()) return kLitInvalid;
   sop::sort_cubes(cover.cubes, cover.size);
-  const Lit lit = sop::Factor<Builder>(builder).run(cover.cubes, cover.size);
+  const Lit lit = sop::Factor<Builder>(builder, scratch.cubes, scratch.joins).run(cover.cubes, cover.size);
   if (lit == kLitInvalid) return kLitInvalid;
   return sop::combine_affine(builder, lit ^ static_cast<Lit>(complement), affine);
 }
@@ -563,4 +578,3 @@ AIG_REFACTOR_HD Lit factor_truth(const sop::Word* truth, unsigned leaves, unsign
 }  // namespace aig::refactor_detail
 
 #undef AIG_REFACTOR_HD
-#undef AIG_REFACTOR_NOINLINE

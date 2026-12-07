@@ -202,14 +202,14 @@ struct Cone {
     }
   }
 
-  AIG_RF_HD void truth(const Window& w, std::uint64_t* result) const {
+  // value holds kMaxWindow + 1 words of scratch.
+  AIG_RF_HD void truth(const Window& w, std::uint64_t* result, std::uint64_t* value) const {
     constexpr std::uint64_t patterns[] = {
         0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL, 0xf0f0f0f0f0f0f0f0ULL,
         0xff00ff00ff00ff00ULL, 0xffff0000ffff0000ULL, 0xffffffff00000000ULL,
     };
     const unsigned words = w.n_leaves <= 6 ? 1 : 1u << (w.n_leaves - 6);
     for (unsigned word = 0; word < words; ++word) {
-      std::uint64_t value[kMaxWindow + 1];
       value[w.n_nodes] = 0;  // the constant is outside the window
       for (unsigned var = 0; var < w.n_leaves; ++var) {
         value[w.leaves[var]] = var < 6 ? patterns[var]
@@ -227,12 +227,29 @@ struct Cone {
   }
 };
 
+// The large arrays evaluate_root works in. Device kernels hold one per launched thread in a
+// device buffer: a kernel that keeps them in its frame makes the CUDA runtime reserve that
+// frame for every thread the device can hold. The window and cone stay in the frame, where
+// the compiler knows their fields cannot alias the graph.
+template <unsigned LocalCapacity, unsigned Words = kMaxWords>
+struct Workspace {
+  PackedReplacement<LocalCapacity> trial;
+  std::uint64_t value[kMaxWindow + 1];
+  sop::Word truth[Words], base[Words];
+  sop::FactorScratch<Words> factor;
+  std::uint32_t levels[LocalCapacity];
+  unsigned remap[LocalCapacity];
+};
+
 template <class Lookup, unsigned LocalCapacity>
 class Builder {
  public:
+  // levels and remap each hold LocalCapacity entries.
   AIG_RF_HD Builder(const View& g, const Window& w, Lookup lookup,
-                    PackedReplacement<LocalCapacity>& packed, unsigned budget)
-      : g_(g), w_(w), lookup_(lookup), packed_(packed), budget_(budget) {
+                    PackedReplacement<LocalCapacity>& packed, unsigned budget,
+                    std::uint32_t* levels, unsigned* remap)
+      : g_(g), w_(w), lookup_(lookup), packed_(packed), budget_(budget), levels_(levels),
+        remap_(remap) {
     packed_.n_local = 0;
     packed_.n_prot = 0;
   }
@@ -303,7 +320,7 @@ class Builder {
         mark(packed_.ands[i][1], live);
       }
     }
-    unsigned remap[LocalCapacity];
+    unsigned* remap = remap_;
     unsigned size = 0;
     for (unsigned i = 0; i < packed_.n_local; ++i) {
       if (((live >> i) & 1u) == 0) continue;
@@ -347,17 +364,19 @@ class Builder {
   Lookup lookup_;
   PackedReplacement<LocalCapacity>& packed_;
   unsigned budget_;
-  std::uint32_t levels_[LocalCapacity];
+  std::uint32_t* levels_;
+  unsigned* remap_;
 };
 
 template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords>
-AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
+AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
+                               Workspace<LocalCapacity, Words>& ws, NodeId root,
                                std::uint32_t max_depth, bool zero_gain, unsigned max_local,
                                Lookup lookup, PackedReplacement<LocalCapacity>& out, bool found,
                                bool* covered = nullptr) {
   if (window.n_nodes <= 1 + window.n_leaves) return found;
   const Cone cone(g, window);
-  PackedReplacement<LocalCapacity> trial;
+  auto& trial = ws.trial;
   trial.root = root;
   cone.own(g, window, trial, covered);
 #ifdef __CUDA_ARCH__
@@ -375,14 +394,14 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window, NodeId root,
   static_assert(Words <= kMaxWords);
   // Callers bound the window by max_leaves; keep release builds from overrunning truth[].
   if (window.n_leaves > 6 && (1u << (window.n_leaves - 6)) > Words) return found;
-  std::uint64_t truth[Words];
-  cone.truth(window, truth);
+  auto* truth = ws.truth;
+  cone.truth(window, truth, ws.value);
   const unsigned affine = window.n_leaves > 3 ? sop::affine_support(truth, window.n_leaves) : 0;
-  sop::Word base[Words];
-  const auto* reduced = affine_base(truth, window.n_leaves, affine, base);
+  const auto* reduced = affine_base(truth, window.n_leaves, affine, ws.base);
   for (unsigned polarity = 0; polarity < 2; ++polarity) {
-    Builder builder(g, window, lookup, trial, budget);
-    const Lit output = factor_truth<Words>(reduced, window.n_leaves, affine, polarity != 0, builder);
+    Builder builder(g, window, lookup, trial, budget, ws.levels, ws.remap);
+    const Lit output = factor_truth<Words>(reduced, window.n_leaves, affine, polarity != 0, builder,
+                                           ws.factor);
     if (output == kLitInvalid) continue;
     const auto level = builder.level(output);
     if (std::uint64_t{level} + g.rev_level[root] > std::uint64_t{max_depth} + 1) continue;
@@ -421,6 +440,7 @@ template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords>
 AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
                              std::uint32_t max_depth, bool zero_gain, unsigned max_local,
                              Lookup lookup, PackedReplacement<LocalCapacity>& out,
+                             Workspace<LocalCapacity, Words>& ws,
                              unsigned first_cut_leaves = kRefactorFirstCutLeaves,
                              bool mffc_cut = false) {
   if (g.fanout[root] == 0) return false;
@@ -429,13 +449,13 @@ AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
     window.mffc = true;
     window.start(g, root);
     window.grow_mffc(g, max_leaves);
-    return evaluate_window<Lookup, LocalCapacity, Words>(g, window, root, max_depth, zero_gain,
+    return evaluate_window<Lookup, LocalCapacity, Words>(g, window, ws, root, max_depth, zero_gain,
                                                          max_local, lookup, out, false);
   }
   window.start(g, root);
   window.grow(g, max_leaves < first_cut_leaves ? max_leaves : first_cut_leaves);
   bool covered = false;
-  const bool found = evaluate_window<Lookup, LocalCapacity, Words>(g, window, root, max_depth, zero_gain,
+  const bool found = evaluate_window<Lookup, LocalCapacity, Words>(g, window, ws, root, max_depth, zero_gain,
                                      max_local, lookup, out, false, &covered);
   if (max_leaves <= first_cut_leaves) return found;
   // The first window already holds the whole MFFC, so a wider cut cannot own more nodes.
@@ -443,7 +463,7 @@ AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
   const unsigned size = window.n_nodes - window.n_leaves;
   window.grow(g, max_leaves);
   if (window.n_nodes - window.n_leaves == size) return found;
-  return evaluate_window<Lookup, LocalCapacity, Words>(g, window, root, max_depth, zero_gain,
+  return evaluate_window<Lookup, LocalCapacity, Words>(g, window, ws, root, max_depth, zero_gain,
                                                        max_local, lookup, out, found);
 }
 

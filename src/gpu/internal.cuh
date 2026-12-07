@@ -23,6 +23,14 @@ inline Status copy_and_wait(void* to, const void* from, std::size_t bytes,
 inline constexpr std::uint32_t kBlockSize = 128;
 // Above this size, the candidate-count readback avoids gigabytes of unused slots.
 inline constexpr std::uint32_t kSparseCandidateAnds = 1u << 23;
+// The refactor root kernels keep their large per-thread arrays in a device buffer and launch at
+// most this many blocks per multiprocessor, each thread walking its share of the roots. On a
+// 4090 three blocks evaluate as fast as one thread per root; two are slower on graphs of
+// millions of ANDs and six are slower everywhere.
+inline constexpr std::uint32_t kScratchBlocksPerProcessor = 3;
+// Graphs of at least this many ANDs return that buffer as soon as it is idle. Smaller ones
+// keep it for the next pass: allocating it again costs more than a small evaluation.
+inline constexpr std::uint32_t kReleaseScratchAnds = 1u << 20;
 inline constexpr std::uint32_t kCutWarpWidth = 16;
 inline constexpr std::uint32_t kMaxNarrowLevels = 256;
 
@@ -49,6 +57,19 @@ inline bool use_layered_cuts(std::span<const std::uint32_t> offsets, bool allow_
   // Batches with little independent work spend most of their time dispatching.
   constexpr auto kMinCutsPerBatch = 4 * kBlockSize;
   return offsets.empty() || offsets.back() >= std::uint64_t{batches} * kMinCutsPerBatch;
+}
+
+// The most threads a root kernel with per-thread scratch launches. Zero in cap asks the device.
+inline Status scratch_thread_cap(std::uint32_t& cap) {
+  if (cap) return {};
+  int device = 0, processors = 0;
+  if (auto status = check(cudaGetDevice(&device), "cudaGetDevice"); !status) return status;
+  if (auto status = check(
+          cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device),
+          "cudaDeviceGetAttribute");
+      !status) return status;
+  cap = static_cast<std::uint32_t>(processors) * kScratchBlocksPerProcessor * kBlockSize;
+  return {};
 }
 
 __host__ __device__ constexpr std::uint32_t blocks(std::uint32_t count) {
