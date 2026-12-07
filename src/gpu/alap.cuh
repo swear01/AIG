@@ -4,6 +4,12 @@
 
 namespace aig::gpu::detail {
 
+struct PackedCut {
+  NodeId leaves[kMaxCutLeaves];
+  std::uint32_t meta;
+};
+static_assert(sizeof(PackedCut) == (kMaxCutLeaves + 1) * sizeof(std::uint32_t));
+
 struct AlapCuts {
   Status prepare(AigView g, AnalysisView a, unsigned depth, bool recycle, cudaStream_t stream);
   void enumerate(AigView g, AnalysisView a, unsigned layer, cudaStream_t stream);

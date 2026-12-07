@@ -16,11 +16,7 @@ constexpr std::size_t kLeafPlanes = kStoredCutsPerNode * kMaxCutLeaves;
 constexpr std::size_t kCutPlanes = kLeafPlanes + kStoredCutsPerNode + 1;
 static_assert(kMaxCutLeaves == 4 && kMaxCutsPerNode > 1);
 
-struct LocalCut {
-  NodeId leaves[kMaxCutLeaves];
-  std::uint32_t meta;
-};
-static_assert(sizeof(LocalCut) == (kMaxCutLeaves + 1) * sizeof(std::uint32_t));
+using LocalCut = detail::PackedCut;
 
 __host__ __device__ constexpr std::uint32_t pack(unsigned size, unsigned value,
                                                   unsigned truth) {
@@ -615,16 +611,23 @@ __global__ void enumerate_seeded_tiles(AigView graph, const std::uint32_t* fanou
 }
 constexpr unsigned kScheduleShards = 64;
 
+// A reverse level outside the PO depth leaves the AND out of both histograms.
+__device__ unsigned alap_layer(AnalysisView a, NodeId node, unsigned depth) {
+  const auto reverse = a.rev_level[node];
+  return reverse && reverse <= depth ? depth - reverse : depth;
+}
+
 __global__ void init_last_layer(AigView g, AnalysisView a, unsigned depth, unsigned* last) {
   const auto i = detail::thread_index();
   const auto node = i + g.first_and;
-  if (node < g.node_count) last[i] = depth - a.rev_level[node];
+  if (node < g.node_count) last[i] = alap_layer(a, node, depth);
 }
 
 __global__ void find_last_layer(AigView g, AnalysisView a, unsigned depth, unsigned* last) {
   const auto node = detail::thread_index() + g.first_and;
   if (node >= g.node_count) return;
-  const auto layer = depth - a.rev_level[node];
+  const auto layer = alap_layer(a, node, depth);
+  if (layer == depth) return;
   const NodeId left = g.fanin0[node] >> 1, right = g.fanin1[node] >> 1;
   if (left >= g.first_and) atomicMax(last + (left - g.first_and), layer);
   if (right >= g.first_and) atomicMax(last + (right - g.first_and), layer);
@@ -645,8 +648,10 @@ __global__ void bucket_layers(AigView g, AnalysisView a, unsigned depth, const u
   const auto i = detail::thread_index();
   const auto node = i + g.first_and;
   if (node >= g.node_count) return;
+  const auto layer = alap_layer(a, node, depth);
+  if (layer == depth) return;
   const auto shard = blockIdx.x / (gridDim.x / kScheduleShards + 1);
-  const auto first_bucket = (depth - a.rev_level[node]) * kScheduleShards + shard;
+  const auto first_bucket = layer * kScheduleShards + shard;
   const auto last_bucket = (depth + last[i]) * kScheduleShards + shard;
   const auto first = bucket_add(counts, first_bucket);
   const auto end = bucket_add(counts, last_bucket);
@@ -684,6 +689,8 @@ Status detail::AlapCuts::prepare(AigView g, AnalysisView a, unsigned depth, bool
                                  cudaStream_t stream) {
   recycle = use_recycling;
   const auto ands = g.node_count - g.first_and;
+  if (!depth || !ands) return std::unexpected("GPU ALAP schedule needs nonempty AND layers");
+  peak_live = 0;
   const auto buckets = 2 * depth * kScheduleShards;
   if (auto status = schedule.reserve(2 * std::size_t{ands} + g.node_count); !status) return status;
   order = schedule.data();

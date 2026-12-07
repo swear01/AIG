@@ -110,14 +110,14 @@ __device__ EvalCut load_cut(CutView cuts, LibraryView lib, NodeId root, std::uin
   EvalCut cut{};
   const std::size_t plane = slot - 1;
   const auto index = plane * cuts.node_count + root;
-  const auto* packed = kPacked ? cuts.leaves +
-      (std::size_t{root} * (kMaxCutsPerNode - 1) + plane) * (kMaxCutLeaves + 1) : nullptr;
-  const auto meta = kPacked ? packed[kMaxCutLeaves] : cuts.metadata[index];
+  const auto* packed = kPacked ? reinterpret_cast<const detail::PackedCut*>(cuts.leaves) +
+      (std::size_t{root} * (kMaxCutsPerNode - 1) + plane) : nullptr;
+  const auto meta = kPacked ? packed->meta : cuts.metadata[index];
   cut.truth = meta & 0xffffu;
-  cut.size = (meta >> 26) & 7u;
+  cut.size = min((meta >> 26) & 7u, static_cast<unsigned>(kMaxCutLeaves));
   cut.info = lib.table[cut.truth];
   for (std::uint32_t i = 0; i < cut.size; ++i) {
-    cut.leaves[i] = kPacked ? packed[i]
+    cut.leaves[i] = kPacked ? packed->leaves[i]
         : cuts.leaves[(plane * kMaxCutLeaves + i) * cuts.node_count + root];
   }
   return cut;
