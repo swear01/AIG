@@ -180,8 +180,9 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
       evaluate_resub_roots<MaxLeaves, Lanes><<<grid, kBlockSize, 0, stream>>>(
           input, max_depth, options, capacity, count, candidates, pending, survivors, nullptr);
     };
+    // Both exact kernels keep at most four 64-bit truth words per lane.
     if (options.max_leaves <= 10) launch.template operator()<10, 4>();
-    else launch.template operator()<12, 8>();
+    else launch.template operator()<12, 16>();
     return detail::check(cudaGetLastError(), "verify wide resub roots");
   };
   // These bounds size scratch only. Replay the same snapshot if more roots
