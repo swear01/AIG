@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 
+#include "alap.cuh"
 #include "eval/factor.hpp"
 #include "choose.cuh"
 #include "hash.cuh"
@@ -79,16 +82,43 @@ struct EvalCut {
   std::uint32_t truth;
 };
 
+// One selected cut: four leaf ids plus the truth table and the leaf count.
+// info is looked up from the library, and the other six stored cuts are not read.
+struct WinnerCut {
+  NodeId leaves[kMaxCutLeaves];
+  std::uint32_t meta;
+};
+
+__device__ WinnerCut pack_cut(const EvalCut& cut) {
+  WinnerCut stored{};
+  for (unsigned k = 0; k < cut.size; ++k) stored.leaves[k] = cut.leaves[k];
+  stored.meta = cut.truth | (cut.size << 16);
+  return stored;
+}
+
+__device__ EvalCut unpack_cut(const WinnerCut& stored, LibraryView lib) {
+  EvalCut cut{};
+  cut.truth = stored.meta & 0xffffu;
+  cut.size = min(stored.meta >> 16, static_cast<unsigned>(kMaxCutLeaves));
+  cut.info = lib.table[cut.truth];
+  for (unsigned k = 0; k < kMaxCutLeaves; ++k) cut.leaves[k] = stored.leaves[k];
+  return cut;
+}
+
+template <bool kPacked = false>
 __device__ EvalCut load_cut(CutView cuts, LibraryView lib, NodeId root, std::uint32_t slot) {
   EvalCut cut{};
   const std::size_t plane = slot - 1;
   const auto index = plane * cuts.node_count + root;
-  const auto meta = cuts.metadata[index];
+  const auto* packed = kPacked ? cuts.leaves +
+      (std::size_t{root} * (kMaxCutsPerNode - 1) + plane) * (kMaxCutLeaves + 1) : nullptr;
+  const auto meta = kPacked ? packed[kMaxCutLeaves] : cuts.metadata[index];
   cut.truth = meta & 0xffffu;
   cut.size = (meta >> 26) & 7u;
   cut.info = lib.table[cut.truth];
   for (std::uint32_t i = 0; i < cut.size; ++i) {
-    cut.leaves[i] = cuts.leaves[(plane * kMaxCutLeaves + i) * cuts.node_count + root];
+    cut.leaves[i] = kPacked ? packed[i]
+        : cuts.leaves[(plane * kMaxCutLeaves + i) * cuts.node_count + root];
   }
   return cut;
 }
@@ -251,28 +281,32 @@ __device__ bool better(const Best& x, const Best& y, bool prefer_later) {
   return prefer_later ? x.index > y.index : x.index < y.index;
 }
 
+template <bool kAlap = false>
 __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                LibraryView lib, std::uint32_t max_depth, std::int32_t min_gain,
                                bool narrow_deep, bool preserve_zero_gain_levels, bool prefer_later_ties,
                                std::uint32_t* count,
-                               Match* matches, const std::uint8_t* active) {
+                               Match* matches, const std::uint8_t* active,
+                               const NodeId* nodes = nullptr, const NodeId* place = nullptr,
+                               unsigned width = 0, WinnerCut* saved = nullptr) {
   __shared__ WarpCut shared_cuts[kEvalWarps][kMaxCutsPerNode];
   constexpr unsigned kAll = 0xffffffffu;
   if (*a.depth > max_depth) return;
   const auto lane = threadIdx.x & 31u;
   const auto warp = threadIdx.x >> 5;
   const auto i = blockIdx.x * kEvalWarps + warp;
-  if (i >= g.node_count - g.first_and) return;
-  const auto root = g.first_and + i;
+  if (i >= (kAlap ? width : g.node_count - g.first_and)) return;
+  const auto root = kAlap ? nodes[i] : g.first_and + i;
   if ((active && !active[root]) || a.fanout[root] == 0) return;
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
   WarpCut* const wc = shared_cuts[warp];
-  const std::uint32_t ncuts = cuts.count[root];
+  const NodeId physical = kAlap ? place[root] : root;
+  const std::uint32_t ncuts = cuts.count[physical];
 
   std::uint32_t trials = 0;
   if (lane >= 1 && lane < ncuts) {
     WarpCut& w = wc[lane];
-    w.cut = load_cut(cuts, lib, root, lane);
+    w.cut = load_cut<kAlap>(cuts, lib, physical, lane);
     const auto& cut = w.cut;
     const auto cls = cut.info & 0xffu;
     const auto subs = lib.table[kClassOffset + cls + 1] - lib.table[kClassOffset + cls] -
@@ -347,7 +381,37 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
               kFactoredSlotBit | factor.common, factor.alternatives};
     }
   }
-  if (best.level != 0xffffffffu) matches[atomicAdd(count, 1u)] = best;
+  if (best.level != 0xffffffffu) {
+    const auto index = atomicAdd(count, 1u);
+    matches[index] = best;
+    if constexpr (kAlap) {
+      if (!(best.slot & kFactoredSlotBit)) saved[index] = pack_cut(wc[best.slot].cut);
+    }
+  }
+}
+
+__global__ void match_digest(const Match* matches, const unsigned* count,
+                             unsigned long long* digest) {
+  const auto i = detail::thread_index();
+  const auto lane = threadIdx.x & 31u;
+  unsigned long long sum = 0;
+  if (i < *count) {
+    const auto m = matches[i];
+    sum = m.root;
+    for (auto value : {static_cast<unsigned>(m.gain), m.level, m.slot, m.sub}) {
+      sum = (sum ^ value) * 0x9e3779b97f4a7c15ull;
+      sum ^= sum >> 29;
+    }
+  }
+  auto x = sum;
+  for (unsigned d = 16; d; d >>= 1) {
+    sum += __shfl_down_sync(0xffffffffu, sum, d);
+    x ^= __shfl_down_sync(0xffffffffu, x, d);
+  }
+  if (!lane) {
+    atomicAdd(digest, sum);
+    atomicXor(digest + 1, x);
+  }
 }
 
 template <class Stored>
@@ -393,19 +457,28 @@ __device__ void materialize_one(AigView g, AnalysisView a, CutView cuts, HashVie
 
 template <class Stored>
 __global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView lib,
-                            const Match* matches, const std::uint32_t* count, Stored* result) {
+                            const Match* matches, const std::uint32_t* count, Stored* result,
+                            const WinnerCut* saved = nullptr) {
   const auto i = detail::thread_index();
   if (i >= *count) return;
-  materialize_one(g, a, cuts, hash, lib, matches[i], result[i]);
+  const auto match = matches[i];
+  EvalCut cut;
+  const bool prepared = saved && !(match.slot & kFactoredSlotBit);
+  if (prepared) cut = unpack_cut(saved[i], lib);
+  materialize_one(g, a, cuts, hash, lib, match, result[i], prepared ? &cut : nullptr);
 }
 
 __global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                    LibraryView lib, const Match* matches, const std::uint32_t* count,
-                                   SparseClaim* result) {
+                                   SparseClaim* result, const WinnerCut* saved = nullptr) {
   const auto i = detail::thread_index();
   if (i >= *count) return;
   SlimCandidate local{};
-  materialize_one(g, a, cuts, hash, lib, matches[i], local);
+  const auto match = matches[i];
+  EvalCut cut;
+  const bool prepared = saved && !(match.slot & kFactoredSlotBit);
+  if (prepared) cut = unpack_cut(saved[i], lib);
+  materialize_one(g, a, cuts, hash, lib, match, local, prepared ? &cut : nullptr);
   auto& dst = result[i];
   dst.replacement.match = matches[i];
   if (local.replacement.match.gain < 0 || local.own_count > kStoredOwn ||
@@ -421,16 +494,9 @@ __global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, Hash
   for (std::uint32_t k = 0; k < local.prot_count; ++k) dst.prot[k] = local.prot[k];
 }
 
-// One selected cut: four leaf ids plus the truth table and the leaf count.
-// info is looked up from the library, and the other six stored cuts are not read.
-struct WinnerCut {
-  NodeId leaves[kMaxCutLeaves];
-  std::uint32_t meta;
-};
-
 __global__ void gather_winner_cuts(CutView cuts, LibraryView lib, const SparseClaim* claims,
                                    const std::uint32_t* slots, std::uint32_t winners,
-                                   WinnerCut* packed) {
+                                   WinnerCut* packed, const WinnerCut* saved = nullptr) {
   const auto i = detail::thread_index();
   if (i >= winners) return;
   const auto match = claims[slots[i]].replacement.match;
@@ -438,13 +504,7 @@ __global__ void gather_winner_cuts(CutView cuts, LibraryView lib, const SparseCl
     packed[i] = {};
     return;
   }
-  const auto cut = load_cut(cuts, lib, match.root, match.slot);
-  // load_cut masks the stored size to 3 bits. Only four leaves are packed.
-  const auto leaves = cut.size < kMaxCutLeaves ? cut.size : kMaxCutLeaves;
-  WinnerCut dst{};
-  for (std::uint32_t k = 0; k < leaves; ++k) dst.leaves[k] = cut.leaves[k];
-  dst.meta = cut.truth | (leaves << 16);
-  packed[i] = dst;
+  packed[i] = saved ? saved[slots[i]] : pack_cut(load_cut(cuts, lib, match.root, match.slot));
 }
 
 __global__ void rebuild_winners(AigView g, AnalysisView a, HashView hash, LibraryView lib,
@@ -454,15 +514,8 @@ __global__ void rebuild_winners(AigView g, AnalysisView a, HashView hash, Librar
   const auto i = detail::thread_index();
   if (i >= winners) return;
   const auto match = claims[slots[i]].replacement.match;
-  EvalCut cut{};
-  if (!(match.slot & kFactoredSlotBit)) {
-    const auto stored = packed[i];
-    cut.truth = stored.meta & 0xffffu;
-    const auto stored_size = stored.meta >> 16;
-    cut.size = stored_size < kMaxCutLeaves ? stored_size : kMaxCutLeaves;
-    cut.info = lib.table[cut.truth];
-    for (std::uint32_t k = 0; k < kMaxCutLeaves; ++k) cut.leaves[k] = stored.leaves[k];
-  }
+  EvalCut cut;
+  if (!(match.slot & kFactoredSlotBit)) cut = unpack_cut(packed[i], lib);
   SlimCandidate local{};
   materialize_one(g, a, {}, hash, lib, match, local,
                   (match.slot & kFactoredSlotBit) ? nullptr : &cut);
@@ -538,16 +591,23 @@ Status CandidateEvaluator::run_device(const DeviceAig& graph, const DeviceAnalys
   return run_impl(graph, analysis, cuts, max_depth, nullptr, nullptr, allow_zero_gain, stream, active);
 }
 
+Status CandidateEvaluator::run_alap_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
+                                           DeviceCutSet& cuts, std::uint32_t max_depth,
+                                           bool allow_zero_gain) {
+  return run_impl(graph, analysis, cuts, max_depth, nullptr, nullptr, allow_zero_gain,
+                  nullptr, nullptr, true);
+}
+
 Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis& analysis,
                                     DeviceCutSet& cuts, std::uint32_t max_depth,
                                     std::vector<Candidate>* out, SelectionStats* selection,
                                     bool allow_zero_gain, cudaStream_t stream,
-                                    const std::uint8_t* active) {
+                                    const std::uint8_t* active, bool alap) {
   selected_view_ = {};
   const auto g = graph.view();
   if (!g.node_count || analysis.revision_ != graph.revision_ ||
-      cuts.revision_ != graph.revision_ ||
-      !analysis.view().node_count || !cuts.view().node_count) {
+      !analysis.view().node_count ||
+      (!alap && (cuts.revision_ != graph.revision_ || !cuts.view().node_count))) {
     return std::unexpected("GPU evaluation requires analysis and cuts of the current graph");
   }
   const auto n = g.node_count - g.first_and;
@@ -592,10 +652,57 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       (n >= 65'536 || detail::narrow_deep(g, graph.depth(), detail::kVeryNarrowWidth));
   // Later matches expose more sharing across rounds on shallow scheduled cuts.
   const bool prefer_later_ties = allow_zero_gain && n >= 8192 && graph.depth() <= 128;
-  evaluate_roots<<<(n + kEvalWarps - 1) / kEvalWarps, kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(), hash, lib,
-      max_depth, allow_zero_gain ? 0 : 1, narrow, preserve_zero_gain_levels, prefer_later_ties,
-      count, matches, active);
-  if (auto status = detail::check(cudaGetLastError(), "evaluate_roots"); !status) return status;
+  detail::WordBuffer winner_cuts;
+  WinnerCut* saved_cuts = nullptr;
+  if (alap) {
+    cuts.view_ = {};
+    cuts.revision_ = 0;
+    if (auto status = cuts.storage_.discard(); !status) return status;
+    detail::AlapCuts plan;
+    if (auto status = plan.prepare(g, analysis.view(), graph.depth(),
+                                   !std::getenv("AIG_NO_RECYCLE"), stream);
+        !status) return status;
+    if (std::getenv("AIG_CUT_POOL_STATS"))
+      std::fprintf(stderr, "CUT_POOL ands=%u live=%u slots=%u\n",
+                   n, plan.peak_live, plan.capacity);
+    if (auto status = winner_cuts.reserve(std::size_t{n} * sizeof(WinnerCut) / sizeof(*count));
+        !status) return status;
+    saved_cuts = reinterpret_cast<WinnerCut*>(winner_cuts.data());
+    for (unsigned layer = 0; layer < graph.depth(); ++layer) {
+      const auto width = plan.width(layer);
+      if (width) {
+        plan.enumerate(g, analysis.view(), layer, stream);
+        evaluate_roots<true><<<(width + kEvalWarps - 1) / kEvalWarps, kBlockSize, 0, stream>>>(
+            g, analysis.view(), plan.cuts, hash, lib, max_depth, allow_zero_gain ? 0 : 1,
+            narrow, preserve_zero_gain_levels, prefer_later_ties, count, matches, active,
+            plan.nodes(layer), plan.place, width, saved_cuts);
+      }
+      plan.release_slots(layer, stream);
+      if (auto status = detail::check(cudaGetLastError(), "enumerate and evaluate ALAP layer");
+          !status) return status;
+    }
+    if (auto status = plan.discard(); !status) return status;
+  } else {
+    evaluate_roots<><<<(n + kEvalWarps - 1) / kEvalWarps, kBlockSize, 0, stream>>>(
+        g, analysis.view(), cuts.view(), hash, lib, max_depth, allow_zero_gain ? 0 : 1,
+        narrow, preserve_zero_gain_levels, prefer_later_ties, count, matches, active);
+    if (auto status = detail::check(cudaGetLastError(), "evaluate_roots"); !status) return status;
+  }
+  if (std::getenv("AIG_CUT_MATCH_HASH")) {
+    detail::WordBuffer digest;
+    if (auto status = digest.reserve(4); !status) return status;
+    if (auto status = detail::check(cudaMemsetAsync(digest.data(), 0, 16, stream),
+                                    "initialize match hash"); !status) return status;
+    match_digest<<<blocks(n), kBlockSize, 0, stream>>>(matches, count,
+        reinterpret_cast<unsigned long long*>(digest.data()));
+    unsigned long long host[2];
+    if (auto status = detail::copy_and_wait(host, digest.data(), sizeof(host),
+                                           cudaMemcpyDeviceToHost, stream); !status) return status;
+    unsigned size;
+    if (auto status = detail::copy_and_wait(&size, count, sizeof(size),
+                                           cudaMemcpyDeviceToHost, stream); !status) return status;
+    std::fprintf(stderr, "MATCHES n=%u sum=%016llx xor=%016llx\n", size, host[0], host[1]);
+  }
 
   const bool sparse = resident && n >= detail::kSparseCandidateAnds;
   std::uint32_t size = n;
@@ -621,11 +728,14 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   }
   if (sparse)
     materialize_sparse<<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(),
-        hash, lib, matches, count, reinterpret_cast<SparseClaim*>(result));
+        hash, lib, matches, count, reinterpret_cast<SparseClaim*>(result), saved_cuts);
   else
     materialize<PackedCandidate><<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(),
-        cuts.view(), hash, lib, matches, count, reinterpret_cast<PackedCandidate*>(result));
+        cuts.view(), hash, lib, matches, count, reinterpret_cast<PackedCandidate*>(result), saved_cuts);
   if (auto status = detail::check(cudaGetLastError(), "materialize"); !status) return status;
+  if (!sparse) {
+    if (auto status = winner_cuts.discard(); !status) return status;
+  }
   if (resident || selection) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
@@ -674,7 +784,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
           return status;
         }
         gather_winner_cuts<<<blocks(winners), kBlockSize, 0, stream>>>(cuts.view(), lib,
-            reinterpret_cast<SparseClaim*>(result), saved + nodes, winners, packed);
+            reinterpret_cast<SparseClaim*>(result), saved + nodes, winners, packed, saved_cuts);
         if (auto status = detail::check(cudaGetLastError(), "gather_winner_cuts"); !status) {
           cudaStreamSynchronize(stream);
           cudaFree(packed);
@@ -687,6 +797,11 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       if (auto status = detail::check(cudaStreamSynchronize(stream), "GPU winner cuts");
           !status) {
         cudaStreamSynchronize(stream);
+        cudaFree(packed);
+        cudaFree(saved);
+        return status;
+      }
+      if (auto status = winner_cuts.discard(); !status) {
         cudaFree(packed);
         cudaFree(saved);
         return status;

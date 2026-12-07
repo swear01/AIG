@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 
 #include "commit.cuh"
 #include "internal.cuh"
@@ -384,48 +385,57 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
           (previous.ands >= 8192 ||
            (previous.depth <= 32 && previous.ands >= kMinGpuAnds) ||
            (allow_zero_gain && previous.ands >= 4096 && medium_narrow));
-      if (roots || cut_revision_ != graph.revision_ ||
-          cut_seeds_ != seeds || cut_layered_ != layered) {
+      const bool alap = layered && !roots && !std::getenv("AIG_CUT_ASAP") &&
+          (previous.ands >= detail::kSparseCandidateAnds || std::getenv("AIG_CUT_ALAP_FORCE"));
+      if (alap) {
         cut_revision_ = 0;
-        if (layered) {
-          if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
-          if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
-        } else {
-          const std::uint8_t* required = device_active ? roots : nullptr;
-          if (!active.empty()) {
-            const auto& host = analysis_.host_graph_;
-            const auto& level = analysis_.host_analysis_.level;
-            cut_required_.assign(active.begin(), active.end());
-            if (seeds == CutSeedPeriod::four) {
-              // Non-seed cuts depend on their fanin cuts up to the next seed.
-              for (NodeId id = host.num_nodes(); id-- > host.first_and();) {
-                if (!cut_required_[id] || level[id] % 4 == 0) continue;
-                cut_required_[lit_id(host.fanin0[id])] = 1;
-                cut_required_[lit_id(host.fanin1[id])] = 1;
+        if (auto status = evaluator_.run_alap_device(graph, analysis_, cuts_, max_depth,
+                                                    allow_zero_gain);
+            !status) return backend_error(status);
+      } else {
+        if (roots || cut_revision_ != graph.revision_ ||
+            cut_seeds_ != seeds || cut_layered_ != layered) {
+          cut_revision_ = 0;
+          if (layered) {
+            if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
+            if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
+          } else {
+            const std::uint8_t* required = device_active ? roots : nullptr;
+            if (!active.empty()) {
+              const auto& host = analysis_.host_graph_;
+              const auto& level = analysis_.host_analysis_.level;
+              cut_required_.assign(active.begin(), active.end());
+              if (seeds == CutSeedPeriod::four) {
+                // Non-seed cuts depend on their fanin cuts up to the next seed.
+                for (NodeId id = host.num_nodes(); id-- > host.first_and();) {
+                  if (!cut_required_[id] || level[id] % 4 == 0) continue;
+                  cut_required_[lit_id(host.fanin0[id])] = 1;
+                  cut_required_[lit_id(host.fanin1[id])] = 1;
+                }
               }
+              const auto offset = mask_words(active.size());
+              if (auto status = upload_mask(frontier_device_, offset, cut_required_); !status)
+                return backend_error(status);
+              required = reinterpret_cast<const std::uint8_t*>(frontier_device_.data() + offset);
             }
-            const auto offset = mask_words(active.size());
-            if (auto status = upload_mask(frontier_device_, offset, cut_required_); !status)
+            if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeds, required);
+                !status)
               return backend_error(status);
-            required = reinterpret_cast<const std::uint8_t*>(frontier_device_.data() + offset);
           }
-          if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr, seeds, required);
-              !status)
-            return backend_error(status);
+          cut_revision_ = roots ? 0 : graph.revision_;
+          cut_seeds_ = seeds;
+          cut_layered_ = layered;
         }
-        cut_revision_ = roots ? 0 : graph.revision_;
-        cut_seeds_ = seeds;
-        cut_layered_ = layered;
+        if (profile) {
+          if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU cuts"); !status)
+            return backend_error(status);
+          stats.cuts_ns = ns_since(phase);
+          phase = Clock::now();
+        }
+        if (auto status = evaluator_.run_device(graph, analysis_, cuts_, max_depth,
+                                                 allow_zero_gain, nullptr, roots);
+            !status) return backend_error(status);
       }
-      if (profile) {
-        if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU cuts"); !status)
-          return backend_error(status);
-        stats.cuts_ns = ns_since(phase);
-        phase = Clock::now();
-      }
-      if (auto status = evaluator_.run_device(graph, analysis_, cuts_, max_depth,
-                                               allow_zero_gain, nullptr, roots);
-          !status) return backend_error(status);
     }
     if (profile) {
       if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU evaluation and selection");

@@ -15,6 +15,7 @@ struct RoundStats {
   SelectStats select;
   CommitStats commit;
   std::uint32_t candidates = 0;
+  // For interleaved ALAP passes, eval_ns includes cut enumeration.
   std::uint64_t upload_ns = 0, analyze_ns = 0, cuts_ns = 0, eval_ns = 0;
   std::uint64_t select_ns = 0, total_ns = 0;
   std::size_t device_bytes = 0;  // buffers retained after a device round
