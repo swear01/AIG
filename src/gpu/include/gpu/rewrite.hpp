@@ -6,6 +6,7 @@
 #include "gpu/evaluate.hpp"
 #include "resub/resub.hpp"
 #include "rewrite/commit.hpp"
+#include "rewrite/select.hpp"
 
 namespace aig::gpu {
 

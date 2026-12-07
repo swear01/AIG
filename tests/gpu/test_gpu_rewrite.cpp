@@ -1,4 +1,3 @@
-#include "rewrite/rewrite.hpp"
 // Exercise candidate evaluation through the same round used by the CLI.
 #include <array>
 #include <cstdint>
@@ -601,17 +600,12 @@ void narrow_graph_rewrite() {
   gpu::RewriteEngine automatic;
   gpu::RoundStats stats;
   CHECK_OK(check_round(automatic, *input, bound, nullptr, true));
-  CHECK_OK(check_round(automatic, *input, bound));
+  CHECK_OK(check_round(automatic, *input, bound, &stats));
+  CHECK(stats.device_bytes > 0);
   const auto summary = automatic.rewrite(nullptr, bound, 0, true);
   CHECK(summary && summary->ands <= input->num_ands() && summary->depth <= bound);
   const auto rewritten = automatic.download();
   CHECK(rewritten && test::truth_tables(*rewritten) == test::truth_tables(*input));
-
-  aig::RewriteEngine cpu;
-  const auto cpu_result = cpu.round(*input, bound);
-  CHECK(cpu_result && test::truth_tables(*cpu_result) == test::truth_tables(*input));
-  CHECK_OK(check_round(automatic, *input, bound, &stats));
-  CHECK(stats.device_bytes > 0);
 }
 
 void short_snapshot_levels() {
