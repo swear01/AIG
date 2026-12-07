@@ -275,12 +275,36 @@ __device__ bool better(const Best& x, const Best& y, bool prefer_later) {
   return prefer_later ? x.index > y.index : x.index < y.index;
 }
 
+// Ordinary cut matches fit the gain and cut slot in the same word. A
+// factored match keeps both literals and its fixed gain needs no storage.
+struct StoredMatch {
+  NodeId root;
+  std::uint32_t level, slot_and_gain, sub;
+  static constexpr auto kSlotBits = 3u;
+  static constexpr auto kSlotMask = (1u << kSlotBits) - 1;
+  static_assert(kMaxCutsPerNode <= kSlotMask + 1);
+  static_assert(kMffcCap < (kFactoredSlotBit >> kSlotBits));
+
+  __device__ explicit StoredMatch(Match match)
+      : root(match.root), level(match.level),
+        slot_and_gain((match.slot & kFactoredSlotBit) ? match.slot
+                           : match.slot | (static_cast<std::uint32_t>(match.gain) << kSlotBits)),
+        sub(match.sub) {}
+
+  __device__ Match unpack() const {
+    if (slot_and_gain & kFactoredSlotBit)
+      return {root, kProductFactoringGain, level, slot_and_gain, sub};
+    return {root, static_cast<std::int32_t>(slot_and_gain >> kSlotBits),
+            level, slot_and_gain & kSlotMask, sub};
+  }
+};
+
 template <bool Expanded>
 __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                LibraryView<Expanded> lib, std::uint32_t max_depth, std::int32_t min_gain,
                                bool preserve_zero_gain_levels, bool prefer_later_ties,
                                std::uint32_t capacity, std::uint32_t* count,
-                               Match* matches, const std::uint8_t* active) {
+                               StoredMatch* matches, const std::uint8_t* active) {
   __shared__ WarpCut shared_cuts[kEvalWarps][kMaxCutsPerNode];
   constexpr unsigned kAll = 0xffffffffu;
   if (*a.depth > max_depth) return;
@@ -374,7 +398,7 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
   }
   if (best.level != 0xffffffffu) {
     const auto index = atomicAdd(count, 1u);
-    if (!Expanded || index < capacity) matches[index] = best;
+    if (!Expanded || index < capacity) matches[index] = StoredMatch(best);
   }
 }
 
@@ -421,21 +445,22 @@ __device__ void materialize_one(AigView g, AnalysisView a, CutView cuts, HashVie
 
 template <class Stored, bool Expanded>
 __global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView<Expanded> lib,
-                            const Match* matches, const std::uint32_t* count, Stored* result) {
+                            const StoredMatch* matches, const std::uint32_t* count, Stored* result) {
   const auto i = detail::thread_index();
   if (i >= *count) return;
-  materialize_one(g, a, cuts, hash, lib, matches[i], result[i]);
+  materialize_one(g, a, cuts, hash, lib, matches[i].unpack(), result[i]);
 }
 
 __global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, HashView hash,
-                                   LibraryView<true> lib, const Match* matches, const std::uint32_t* count,
+                                   LibraryView<true> lib, const StoredMatch* matches, const std::uint32_t* count,
                                    SparseClaim* result, std::uint32_t* overflow) {
   const auto i = detail::thread_index();
   if (i >= *count) return;
+  const auto match = matches[i].unpack();
   SlimCandidate local{};
-  materialize_one(g, a, cuts, hash, lib, matches[i], local);
+  materialize_one(g, a, cuts, hash, lib, match, local);
   auto& dst = result[i];
-  dst.replacement.match = matches[i];
+  dst.replacement.match = match;
   if (local.replacement.match.gain < 0 || local.own_count > kStoredOwn ||
       local.prot_count > kStoredProt) {
     atomicExch(overflow, 1u);
@@ -588,21 +613,35 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   const bool sparse = resident && n >= detail::kSparseCandidateAnds;
   std::uint32_t* count = nullptr;
   std::uint32_t* selected = nullptr;
-  Match* matches = nullptr;
+  StoredMatch* matches = nullptr;
+  constexpr auto header_words = 2;
+  constexpr auto match_words = sizeof(StoredMatch) / sizeof(std::uint32_t);
   const auto allocate_matches = [&](std::uint32_t capacity) -> Status {
-    const auto words = 2 + std::size_t{capacity} * (sizeof(Match) / sizeof(std::uint32_t));
+    const auto words = header_words + std::size_t{capacity} * match_words;
     const auto status = sparse ? matches_.reserve_released(words) : matches_.reserve(words);
     if (!status) return status;
     // Adjacent counts let an exceptional readback fetch both in one transfer.
     count = matches_.data();
     selected = count + 1;
-    matches = reinterpret_cast<Match*>(count + 2);
+    matches = reinterpret_cast<StoredMatch*>(count + 2);
     return detail::check(cudaMemsetAsync(count, 0, 2 * sizeof(*count), stream),
                          "initialize GPU candidate and winner counts");
   };
-  // Large graphs already read the exact match count before materializing.
-  std::uint32_t capacity = sparse ? n / 4 : n;
-  if (auto status = allocate_matches(capacity); !status) return status;
+  // Zero-gain passes can match most roots. Use the slots already allocated
+  // before asking for growth, including after an overflow on an earlier pass.
+  constexpr auto header_bytes = header_words * sizeof(std::uint32_t);
+  const auto reserved = (std::max(matches_.bytes(), header_bytes) - header_bytes) / sizeof(StoredMatch);
+  const auto initial = allow_zero_gain ? n - n / 3 : n / 4;
+  auto capacity = sparse ? static_cast<std::uint32_t>(std::clamp<std::size_t>(reserved, initial, n)) : n;
+  if (auto status = allocate_matches(capacity); !status) {
+    if (!sparse || !allow_zero_gain || capacity <= n / 4 ||
+        status.error() != std::string("cudaMalloc: ") + cudaGetErrorString(cudaErrorMemoryAllocation))
+      return status;
+    // A smaller first allocation can still fit when the actual batch is sparse.
+    cudaGetLastError();
+    capacity = n / 4;
+    if (auto fallback = allocate_matches(capacity); !fallback) return fallback;
+  }
   if (!n) {
     selected_view_ = {count, selected, nullptr, nullptr};
     return {};
