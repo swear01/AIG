@@ -19,7 +19,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫或檔案無法解析時回報錯誤，原圖與佇列保留。 |
 | `rewrite` | `[--max-depth N] [--rounds N] [-z]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
-| `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。預設正增益，最多 10 葉。 |
+| `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。GPU 也接受能縮短根的零增益 MFFC cut，最多 10 葉。 |
 | `resub` | `[-K K] [-N N] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
@@ -176,13 +176,13 @@ CUDA 後端依前述分派選用 CPU 單核重建，或在裝置上記錄各 AND
 
 ### `refactor`
 
-`refactor [-N N] [-z] [-l] [--max-depth N]` 執行一個單根因式分解 pass。葉子數上限預設 10，可設為 2 到 12。預設只收正增益，`-z` 也收零增益。預設全圖深度不得超過本輪開始時的深度。與 ABC 一樣，`-l` 關閉這項額外的保層限制，仍受 `--max-depth` 與其省略時的全圖上限約束。 [ABC refactor](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcRefactor.c)
+`refactor [-N N] [-z] [-l] [--max-depth N]` 執行一個單根因式分解 pass。葉子數上限預設 10，可設為 2 到 12。預設收正增益。GPU 對內部 AND 全部在根的 MFFC 內的 cut，也接受零增益且新根層數較低的替換。`-z` 允許一般零增益替換。預設全圖深度不得超過本輪開始時的深度。與 ABC 一樣，`-l` 關閉這項額外的保層限制，仍受 `--max-depth` 與其省略時的全圖上限約束。 [ABC refactor](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcRefactor.c)
 
 每個根從兩個 fanin 開始擴張 cut，優先展開引入最少新葉子的 AND。遇到已收進 cut 的節點時共用它，沿 reconvergence 往回收。擴張以 48 個節點為上限，包含根與葉子。預設先評估最多 6 葉的 cut。CUDA 在深度至多 32 層、至少有 8,192 個 AND 的快照上先評估最多 5 葉，以保留較小 cut 的因式分解機會。接著繼續擴張到指定上限，有新展開的 AND 才評估第二個 cut。依拓撲順序計算帶極性的真值表，7 到 12 葉時依序使用多個 64-bit word。 [ABC cut](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcReconv.c)
 
 若變數的兩個 cofactor 互補，先把該變數提為 XOR，再對剩餘函數的兩個相位求 ISOP。每相位最多 256 個 cube。提取共同 literal 與相同的代數商，最後和 XOR 一起組成 AIG。超出搜尋預算的相位捨棄。 [ABC Kit](https://github.com/berkeley-abc/abc/tree/master/src/bool/kit)
 
-Gain 是 cut 內的 MFFC 大小減去替換需要的相異新 AND。MFFC 的 fanout 包含 PO 引用。替換只重用 MFFC 外且 ID 小於根的舊節點，讓整批替換維持拓撲方向。各根依 gain 與新層數選一個候選，再用共用規則選擇和提交。ABC 逐根立即更新圖。本指令在每批唯讀快照上並行評估不同的根，符合共用框架的正增益 pass 在提交後重評受影響的根。
+Gain 是 cut 內的 MFFC 大小減去替換需要的相異新 AND。MFFC 的 fanout 包含 PO 引用。替換只重用 MFFC 外且 ID 小於根的舊節點，讓整批替換維持拓撲方向。各根優先選 gain 較高的候選，同 gain 時選新根較淺者。GPU 的零增益縮深候選在新根層數相同時，可用擁有更多 AND 的 cut。批次選擇先依 gain 排序。在零增益中優先選縮深的 MFFC cut，用固定的根 ID 置換打散平手，讓路徑上相隔的候選能在同一輪獲選。ABC 逐根立即更新圖。本指令在每批唯讀快照上並行評估不同的根，符合共用框架的正增益 pass 在提交後重評受影響的根。
 
 CUDA 以每個執行緒處理一個根，留在裝置上計算 cut、真值表、因式分解與 gain。勝出者沿用裝置選擇、提交與深度修復，供後續 GPU 指令直接讀取已發布的快照。裝置的替換描述每筆最多容納 16 個新 AND。依前述分派使用 CPU 時，只在缺少當前主機快照時回讀。
 

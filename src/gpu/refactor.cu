@@ -20,8 +20,10 @@ using refactor_detail::View;
 constexpr unsigned kLocalAndCapacity = std::extent_v<decltype(ReplacementRecord::ands)> / 2;
 // Every retained local AND reaches the output, so L ANDs have at most L + 1
 // old fanins. The replacement can also protect the original cut leaves.
-using RefactorCandidate = detail::SelectionCandidate<std::extent_v<decltype(Packed::own)>,
-                                                     std::extent_v<decltype(Packed::prot)>>;
+struct RefactorCandidate : detail::SelectionCandidate<std::extent_v<decltype(Packed::own)>,
+                                                       std::extent_v<decltype(Packed::prot)>> {
+  static constexpr bool kTimingPriority = true;
+};
 // sixteen, twenty, and twentythree never exceed 16 own nodes or 14 protected
 // nodes. Keep that measured bound instead of the window maximum.
 constexpr unsigned kSparseList = 16;
@@ -32,6 +34,7 @@ constexpr unsigned kSmallWords = 1u << (kSmallLeaves - 6);
 
 
 struct RefactorClaim {
+  static constexpr bool kTimingPriority = true;
   static constexpr bool kDeferRecords = true;
   struct MatchOnly { Match match; } replacement;
   std::uint32_t own_count = 0, prot_count = 0;
@@ -171,7 +174,9 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
   const auto slot = atomicAdd(count, 1u);
   if (slot >= capacity) return;
   auto& candidate = candidates[slot];
-  candidate.replacement.match = {root, static_cast<std::int32_t>(packed.gain), packed.new_level, 0, 0};
+  // Refactor uses the otherwise spare cut slot to mark depth-reducing zero-gain candidates.
+  candidate.replacement.match = {root, static_cast<std::int32_t>(packed.gain), packed.new_level,
+                                 packed.timing, 0};
   if constexpr (!Candidate::kDeferRecords) {
     auto& replacement = candidate.replacement;
     replacement.output = packed.output;

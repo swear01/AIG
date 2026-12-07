@@ -26,9 +26,20 @@ struct Claims {
   unsigned* closed;
 };
 
-__device__ inline Rank priority(Match m) {
+template <class Candidate>
+__device__ inline Rank priority(const Candidate& candidate) {
+  const auto m = candidate.replacement.match;
   // Reverse the signed gain order for atomicMin.
-  return (Rank{static_cast<std::uint32_t>(m.gain) ^ 0x7fffffffu} << 32) | m.root;
+  const auto gain = Rank{static_cast<std::uint32_t>(m.gain) ^ 0x7fffffffu} << 32;
+  if constexpr (requires { Candidate::kTimingPriority; }) {
+    if (Candidate::kTimingPriority && m.gain == 0) {
+      if (!m.slot) return gain | 0x80000000u | m.root;
+      // Spread overlapping timing edits across a wave instead of walking ID order.
+      const auto order = (m.root ^ (m.root >> 16)) * 0x9e3779b9u;
+      return gain | (order & 0x7fffffffu);
+    }
+  }
+  return gain | m.root;
 }
 
 template <class Candidate>
@@ -51,7 +62,7 @@ __global__ void claim(const Candidate* candidates, const std::uint32_t* count, C
       return;
     }
   }
-  const auto rank = priority(c.replacement.match);
+  const auto rank = priority(c);
   for (unsigned k = 0; k < c.own_count; ++k) {
     const auto v = c.own[k];
     atomicMin(claims.own + v, rank);
@@ -69,7 +80,7 @@ __global__ void select_winners(const Candidate* candidates, const std::uint32_t*
   const auto& c = candidates[i];
   if (c.replacement.match.gain < 0) return;
   const auto root = c.replacement.match.root;
-  const auto rank = priority(c.replacement.match);
+  const auto rank = priority(c);
   for (unsigned k = 0; k < c.own_count; ++k) {
     const auto v = c.own[k];
     if (claims.own[v] < rank || (v != root && claims.prot[v] < rank)) return;
