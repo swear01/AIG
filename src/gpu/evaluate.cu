@@ -23,6 +23,8 @@ constexpr NodeId kNone = 0xffffffffu;
 // GPU evaluation caps old IDs at 30 bits. The free slot bit tags
 // a match carrying two old literals instead of a cut and subgraph index.
 constexpr std::uint32_t kFactoredSlotBit = 1u << 31;
+constexpr std::uint32_t kCascadeSlotBit = 1u << 30;
+constexpr std::uint32_t kCascadeSlot = 254;
 constexpr std::size_t kPermOffset = rwr::kNumTruths;
 constexpr std::size_t kClassOffset = kPermOffset + rwr::kNumPerms;
 constexpr std::size_t kGraphOffset = kClassOffset + rwr::kNumClasses + 1;
@@ -275,27 +277,104 @@ __device__ bool better(const Best& x, const Best& y, bool prefer_later) {
   return prefer_later ? x.index > y.index : x.index < y.index;
 }
 
-// Ordinary cut matches fit the gain and cut slot in the same word. A
-// factored match keeps both literals and its fixed gain needs no storage.
+struct MuxStage {
+  Lit select, take, hold;
+  NodeId root, on, off;
+};
+
+__device__ bool mux_stage(AigView g, Lit value, Lit hold, MuxStage& stage) {
+  const NodeId root = value >> 1;
+  if (root < g.first_and) return false;
+  // The OR of the two product arms is represented by a complemented AND.
+  const Lit a = g.fanin0[root], b = g.fanin1[root];
+  if (!(a & b & 1u) || (a >> 1) < g.first_and || (b >> 1) < g.first_and) return false;
+  const NodeId arms[] = {a >> 1, b >> 1};
+  const Lit edges[][2] = {{g.fanin0[arms[0]], g.fanin1[arms[0]]},
+                          {g.fanin0[arms[1]], g.fanin1[arms[1]]}};
+  const Lit phase = (value & 1u) ^ 1u;
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto on = i >> 1, off = on ^ 1u;
+    const Lit select = edges[on][i & 1u];
+    if ((select ^ 1u) != edges[off][0] && (select ^ 1u) != edges[off][1]) continue;
+    const Lit fallback = edges[off][(select ^ 1u) == edges[off][0]] ^ phase;
+    if (hold != kLitInvalid && hold != fallback) continue;
+    stage = {select, edges[on][(i & 1u) ^ 1u] ^ phase, fallback,
+             root, arms[on], arms[off]};
+    return true;
+  }
+  return false;
+}
+
+constexpr unsigned kMaxMuxStages = 8;
+constexpr unsigned kMinMuxStages = 3;
+static_assert(kMaxMuxStages + 2 <= kMaxLocal && kMaxMuxStages + 2 <= kStoredProt);
+static_assert(3 * kMaxMuxStages <= kMffcCap);
+
+struct Cascade {
+  MuxStage outer;
+  unsigned count, own_count;
+  std::uint32_t level;
+};
+
+__device__ bool find_cascade(AigView g, AnalysisView a, NodeId root, Cascade& out) {
+  auto& outer = out.outer;
+  if (!mux_stage(g, (root << 1) | 1u, kLitInvalid, outer))
+    return false;
+  for (unsigned i = 0; i < 2; ++i) {
+    auto inner = outer;
+    unsigned count = 1;
+    unsigned own = 1 + (a.fanout[outer.on] == 1) + (a.fanout[outer.off] == 1);
+    auto control = a.level[outer.select >> 1];
+    // Every traversed multiplexer and the arm leading to it must be removable.
+    for (; count < kMaxMuxStages; ++count) {
+      MuxStage next;
+      if (a.fanout[inner.on] != 1 || a.fanout[inner.take >> 1] != 1 ||
+          !mux_stage(g, inner.take, outer.hold, next)) break;
+      own += 1 + (a.fanout[next.on] == 1) + (a.fanout[next.off] == 1);
+      control = max(control, a.level[next.select >> 1]);
+      inner = next;
+    }
+    if (count >= kMinMuxStages) {
+      out.count = count;
+      out.own_count = own;
+      // The longest path through the sorted selector chain uses count - 1 ANDs.
+      out.level = 2 + max(control + count - 1,
+                          max(a.level[inner.take >> 1], a.level[inner.hold >> 1]));
+      return true;
+    }
+    outer.select ^= 1u;
+    auto temp = outer.take;
+    outer.take = outer.hold;
+    outer.hold = temp;
+    temp = outer.on;
+    outer.on = outer.off;
+    outer.off = temp;
+  }
+  return false;
+}
+
+// A cut or mux cascade stores gain in the slot word. Product factoring
+// stores both old literals because its gain is fixed.
 struct StoredMatch {
   NodeId root;
   std::uint32_t level, slot_and_gain, sub;
   static constexpr auto kSlotBits = 3u;
   static constexpr auto kSlotMask = (1u << kSlotBits) - 1;
   static_assert(kMaxCutsPerNode <= kSlotMask + 1);
-  static_assert(kMffcCap < (kFactoredSlotBit >> kSlotBits));
+  static_assert(kMffcCap < (kCascadeSlotBit >> kSlotBits));
 
   __device__ explicit StoredMatch(Match match)
       : root(match.root), level(match.level),
         slot_and_gain((match.slot & kFactoredSlotBit) ? match.slot
-                           : match.slot | (static_cast<std::uint32_t>(match.gain) << kSlotBits)),
+                         : (match.slot == kCascadeSlot ? kCascadeSlotBit : match.slot) |
+                             (static_cast<std::uint32_t>(match.gain) << kSlotBits)),
         sub(match.sub) {}
 
   __device__ Match unpack() const {
     if (slot_and_gain & kFactoredSlotBit)
       return {root, kProductFactoringGain, level, slot_and_gain, sub};
-    return {root, static_cast<std::int32_t>(slot_and_gain >> kSlotBits),
-            level, slot_and_gain & kSlotMask, sub};
+    return {root, static_cast<std::int32_t>((slot_and_gain & ~kCascadeSlotBit) >> kSlotBits),
+            level, slot_and_gain & kCascadeSlotBit ? kCascadeSlot : slot_and_gain & kSlotMask, sub};
   }
 };
 
@@ -398,6 +477,18 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
               kFactoredSlotBit | factor.common, factor.alternatives};
     }
   }
+  if (a.level[root] >= 2 * kMinMuxStages &&
+      best.gain <= 2 * static_cast<std::int32_t>(kMaxMuxStages - 1)) {
+    Cascade cascade;
+    if (find_cascade(g, a, root, cascade) && cascade.own_count >= cascade.count + 2) {
+      const auto gain = static_cast<std::int32_t>(cascade.own_count - cascade.count - 2);
+      if ((gain > best.gain || (gain == best.gain && cascade.level < best.level)) &&
+          std::uint64_t{cascade.level} + a.rev_level[root] <= limit &&
+          (gain || cascade.level <= a.level[root] ||
+           std::uint64_t{cascade.level} + a.rev_level[root] <= std::uint64_t{depth} + 1))
+        best = {root, gain, cascade.level, kCascadeSlot, 0};
+    }
+  }
   if (best.level != 0xffffffffu) {
     const auto index = atomicAdd(count, 1u);
     if (!Expanded || index < capacity) matches[index] = StoredMatch(best);
@@ -425,6 +516,51 @@ __device__ void materialize_one(AigView g, AnalysisView a, CutView cuts, HashVie
     out.replacement.ands[0] = common;
     out.replacement.ands[1] = alternatives;
     out.replacement.output = (g.node_count << 1) | 1u;
+    return;
+  }
+  if (best.slot == kCascadeSlot) {
+    Cascade cascade;
+    if (!find_cascade(g, a, best.root, cascade) ||
+        cascade.own_count > std::extent_v<decltype(Stored::own)>) {
+      out.replacement.match.gain = -0x7fffffff;
+      return;
+    }
+    auto stage = cascade.outer;
+    out.own_count = 0;
+    out.prot_count = 0;
+    // The same signed-literal order gives independent roots identical prefixes.
+    Lit controls[kMaxMuxStages];
+    for (unsigned j = 0; j < cascade.count; ++j) {
+      out.own[out.own_count++] = stage.root;
+      if (a.fanout[stage.on] == 1) out.own[out.own_count++] = stage.on;
+      if (a.fanout[stage.off] == 1) out.own[out.own_count++] = stage.off;
+      out.prot[out.prot_count++] = stage.select >> 1;
+      unsigned k = j;
+      while (k && stage.select < controls[k - 1]) {
+        controls[k] = controls[k - 1];
+        --k;
+      }
+      controls[k] = stage.select;
+      if (j + 1 < cascade.count && !mux_stage(g, stage.take, stage.hold, stage)) {
+        out.replacement.match.gain = -0x7fffffff;
+        return;
+      }
+    }
+    out.prot[out.prot_count++] = stage.take >> 1;
+    out.prot[out.prot_count++] = stage.hold >> 1;
+    auto* ands = out.replacement.ands;
+    unsigned count = 0;
+    const auto add = [&](Lit x, Lit y) {
+      ands[2 * count] = x;
+      ands[2 * count + 1] = y;
+      return (g.node_count + count++) << 1;
+    };
+    Lit select = controls[0];
+    for (unsigned j = 1; j < cascade.count; ++j) select = add(select, controls[j]);
+    const Lit on = add(select, stage.take);
+    const Lit off = add(select ^ 1u, stage.hold);
+    out.replacement.output = add(on ^ 1u, off ^ 1u);
+    out.replacement.and_count = count;
     return;
   }
   const auto cut = prepared ? *prepared : load_cut(cuts, lib, best.root, best.slot);
@@ -487,7 +623,7 @@ __global__ void gather_winner_cuts(CutView cuts, LibraryView<true> lib, const Sp
   const auto i = detail::thread_index();
   if (i >= winners) return;
   const auto match = claims[slots[i]].replacement.match;
-  if (match.slot & kFactoredSlotBit) {
+  if ((match.slot & kFactoredSlotBit) || match.slot == kCascadeSlot) {
     packed[i] = {};
     return;
   }
@@ -508,7 +644,7 @@ __global__ void rebuild_winners(AigView g, AnalysisView a, HashView hash, Librar
   if (i >= winners) return;
   const auto match = claims[slots[i]].replacement.match;
   EvalCut cut{};
-  if (!(match.slot & kFactoredSlotBit)) {
+  if (!(match.slot & kFactoredSlotBit) && match.slot != kCascadeSlot) {
     const auto stored = packed[i];
     cut.truth = stored.meta & 0xffffu;
     const auto stored_size = stored.meta >> 16;
