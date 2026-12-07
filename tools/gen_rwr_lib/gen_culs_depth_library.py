@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Convert the CULS rewrite library to AIG GPU descriptor arrays."""
+import argparse
+from collections import defaultdict
+from hashlib import sha256
+from pathlib import Path
+import re
+
+AIG = Path(__file__).resolve().parents[2] / "src/rwr/rwr_lib.inc"
+
+
+def array(source, name):
+    return re.search(r"\b" + name + r"\b[^=]*=\s*\{(.*?)\};", source, re.S)[1]
+
+def literals(array_text):
+    return [int(x, 0) for x in re.findall(r"0[xX][0-9a-fA-F]+|-?\d+", array_text)]
+
+def truth(edges, root):
+    values = [0, 0xaaaa, 0xcccc, 0xf0f0, 0xff00]
+
+    def evaluate(lit):
+        return values[lit >> 1] ^ (0xffff if lit & 1 else 0)
+
+    for a, b in edges:
+        values.append(evaluate(a) & evaluate(b))
+    return evaluate(root)
+
+def culs_subgraphs(data, offset, sizes, counts, expected_truths):
+    graphs = defaultdict(list)
+    for cls, (size, count) in enumerate(zip(sizes, counts)):
+        edges = []
+        for _ in range(size):
+            a, b, ia, ib = data[offset:offset + 4]
+            offset += 4
+            edges.append((2 * (a + 1) + ia, 2 * (b + 1) + ib))
+        for root in data[offset:offset + count]:
+            remap = {i: i for i in range(5)}
+            result = []
+
+            def recurse(node):
+                if node not in remap:
+                    a, b = edges[node - 5]
+                    pair = tuple(2 * recurse(lit >> 1) + (lit & 1) for lit in (a, b))
+                    remap[node] = len(result) + 5
+                    result.append(pair)
+                return remap[node]
+
+            out = 2 * recurse(root + 1)
+            assert len(result) <= 15, (cls, len(result))
+            actual_truth = truth(result, out)
+            if actual_truth ^ 0xffff == expected_truths[cls]:
+                out ^= 1
+            else:
+                assert actual_truth == expected_truths[cls], (cls, root, result)
+            graphs[cls].append((out, result))
+        offset += count
+    assert offset == len(data)
+    return graphs
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("culs", type=Path, help="Path to the CULS source checkout")
+    parser.add_argument("output", type=Path, help="Path to the generated C++ include")
+    args = parser.parse_args()
+    culs_library = args.culs / "src/algorithms/rewrite_library.inc"
+    culs = literals(array(culs_library.read_text(), "LIBRARY"))
+    aig = AIG.read_text()
+    npn = literals(array(aig, "kNpnTable"))
+    aig_perm = literals(array(aig, "kPerms4"))
+    first = literals(array(aig, "kClassFirst"))
+    truths = literals(array(aig, "kClassTruth"))
+    phases = culs[:65536]
+    permutations = culs[65536:2 * 65536]
+    permutation_rows = culs[2 * 65536:2 * 65536 + 96]
+    assert permutation_rows == aig_perm
+    clmap = culs[2 * 65536 + 96:3 * 65536 + 96]
+    offset = 3 * 65536 + 96
+    sizes = culs[offset:offset + 222]
+    counts = culs[offset + 222:offset + 444]
+    exact_map = [(phases[i] << 16) | (permutations[i] << 8) | clmap[i] for i in range(65536)]
+    differences = [i for i in range(65536) if exact_map[i] != npn[i]]
+    assert all(npn[i] & 255 == 0 and exact_map[i] == (npn[i] | (npn[i ^ 0xffff] & 255))
+               for i in differences)
+    graphs = culs_subgraphs(culs, offset + 444, sizes, counts, truths)
+    abc_counts = [b - a for a, b in zip(first, first[1:])]
+    print(f"NPN map differs on {len(differences)} complementary truths")
+    print(f"ABC/AIG {sum(abc_counts)} subgraphs across {sum(n > 0 for n in abc_counts)} classes")
+    print(f"CULS    {sum(counts)} subgraphs across {sum(n > 0 for n in counts)} classes")
+    print(f"Maximum class entries ABC/AIG {max(abc_counts)} vs CULS {max(counts)}")
+    print(f"CULS has {sum(not a and b > 0 for a, b in zip(abc_counts, counts))} classes missing from ABC/AIG")
+    print(f"Largest reachable CULS subgraph after expansion has {max(len(e) for g in graphs.values() for _, e in g)} ANDs")
+    # Emit offsets separately from edges to match the device library layout.
+    class_offsets, edges, records = [], [], []
+    for cls in range(222):
+        class_offsets.append(len(records))
+        for root, graph in graphs[cls]:
+            records.append((root << 24) | (len(graph) << 16) | len(edges))
+            edges.extend(a | (b << 8) for a, b in graph)
+    class_offsets.append(len(records))
+    # The evaluator reserves a final XOR trial on selected graph shapes.
+    xor_class = 180
+    index = class_offsets[xor_class + 1]
+    for i in range(xor_class + 1, len(class_offsets)):
+        class_offsets[i] += 1
+    records.insert(index, (14 << 24) | (3 << 16) | len(edges))
+    edges.extend((6 | (8 << 8), 7 | (9 << 8), 11 | (13 << 8)))
+    license_text = (args.culs / "LICENSE").read_text().strip()
+    digest = sha256(culs_library.read_bytes()).hexdigest()
+    words = class_offsets + records + edges
+    args.output.write_text(
+        f"// Generated from CULS src/algorithms/rewrite_library.inc (SHA-256 {digest}).\n"
+        + "// Regenerate with tools/gen_rwr_lib/gen_culs_depth_library.py.\n"
+        + f"/*\n{license_text}\n*/\n"
+        + f"constexpr std::uint32_t kCulsGraphCount = {len(records)};\n"
+        + "#ifdef __CUDACC__\n__device__\n#endif\n"
+        + "const std::uint32_t kCulsDeviceGraphs[] = {\n"
+        + ",\n".join("    " + ", ".join(hex(v) for v in words[i:i + 12])
+                     for i in range(0, len(words), 12))
+        + "\n};\n")
+
+if __name__ == "__main__":
+    main()

@@ -17,3 +17,14 @@ cmake --build build-gen && ctest --test-dir build-gen -R rwr
 
 `-DFETCHCONTENT_SOURCE_DIR_AIG_ABC=<checkout>` uses a local ABC checkout of the
 same commit instead of cloning.
+
+
+## Regenerating the CULS GPU library
+
+Run the converter against a CULS checkout. It validates the NPN mapping against
+the ABC table and checks every packed graph's canonical truth table, including
+its output polarity.
+
+```sh
+python3 tools/gen_rwr_lib/gen_culs_depth_library.py /path/to/CULS src/gpu/depth_library.inc
+```

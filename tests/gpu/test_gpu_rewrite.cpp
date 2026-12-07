@@ -9,12 +9,45 @@
 
 #include "aig/canon.hpp"
 #include "gpu/rewrite.hpp"
+#include "rwr/rwr.hpp"
 #include "commit.cuh"
 #include "test_util.hpp"
 
 namespace {
 
 using namespace aig;
+
+// Compile the generated data on the host too, to check the device's packed format.
+namespace culs_library {
+#include "depth_library.inc"
+}
+
+void expanded_library_truths() {
+  constexpr std::size_t first = rwr::kSubgraphFirstNode;
+  const auto& words = culs_library::kCulsDeviceGraphs;
+  const auto* const records = words + rwr::kNumClasses + 1;
+  const auto* const edges = records + culs_library::kCulsGraphCount;
+  CHECK(words[rwr::kNumClasses] == culs_library::kCulsGraphCount);
+  for (unsigned cls = 0; cls < rwr::kNumClasses; ++cls) {
+    for (auto i = words[cls]; i < words[cls + 1]; ++i) {
+      const auto record = records[i];
+      const auto count = (record >> 16) & 0xffu;
+      CHECK(count <= rwr::kMaxSubgraphNodes);
+      std::array<unsigned, first + rwr::kMaxSubgraphNodes> values{};
+      for (unsigned j = 0; j < rwr::kVarTruth.size(); ++j) values[j + 1] = rwr::kVarTruth[j];
+      const auto eval = [&](unsigned lit) {
+        return values[lit >> 1] ^ ((lit & 1u) ? 0xffffu : 0u);
+      };
+      for (unsigned j = 0; j < count; ++j) {
+        const auto edge = edges[(record & 0xffffu) + j];
+        const auto a = edge & 0xffu, b = edge >> 8;
+        CHECK((a >> 1) < first + j && (b >> 1) < first + j);
+        values[first + j] = eval(a) & eval(b);
+      }
+      CHECK(eval(record >> 24) == rwr::class_truth(static_cast<std::uint8_t>(cls)));
+    }
+  }
+}
 
 Result<Aig> check_round(gpu::RewriteEngine& engine, const Aig& graph,
                         std::uint32_t max_depth, gpu::RoundStats* stats = nullptr,
@@ -757,6 +790,7 @@ void factor_shared_disjunction(gpu::RewriteEngine& engine) {
 }  // namespace
 
 int main() {
+  expanded_library_truths();
   gpu::RewriteEngine engine(1, 0);
   small_graph_fallback();
   narrow_graph_fallback();
