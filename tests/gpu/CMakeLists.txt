@@ -17,3 +17,7 @@ target_link_libraries(test_gpu_resub PRIVATE aig_gpu)
 aig_add_test(test_gpu_selection test_gpu_selection.cu)
 target_include_directories(test_gpu_selection PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_gpu_selection PRIVATE aig_gpu aig_rwr)
+
+aig_add_test(test_alap_schedule test_alap_schedule.cu)
+target_include_directories(test_alap_schedule PRIVATE ../aig ../../src/gpu)
+target_link_libraries(test_alap_schedule PRIVATE aig_gpu)

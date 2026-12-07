@@ -1,8 +1,12 @@
+#include "alap.cuh"
 #include "internal.cuh"
 #include "tiles.cuh"
 
+#include <algorithm>
 #include <limits>
 #include <utility>
+
+#include <cub/device/device_scan.cuh>
 
 namespace aig::gpu {
 namespace {
@@ -11,11 +15,10 @@ constexpr std::size_t kStoredCutsPerNode = kMaxCutsPerNode - 1;
 constexpr std::size_t kLeafPlanes = kStoredCutsPerNode * kMaxCutLeaves;
 constexpr std::size_t kCutPlanes = kLeafPlanes + kStoredCutsPerNode + 1;
 static_assert(kMaxCutLeaves == 4 && kMaxCutsPerNode > 1);
+// One block enumerates a whole narrow level, one thread per node.
+static_assert(detail::kCutWarpWidth <= detail::kBlockSize);
 
-struct LocalCut {
-  NodeId leaves[kMaxCutLeaves];
-  std::uint32_t meta;
-};
+using LocalCut = detail::PackedCut;
 
 __host__ __device__ constexpr std::uint32_t pack(unsigned size, unsigned value,
                                                   unsigned truth) {
@@ -38,22 +41,37 @@ struct CutArrays {
   std::uint32_t n;
 
   __host__ __device__ LocalCut load(NodeId node, unsigned slot) const {
-    if (slot == 0) return trivial(node);
-    const std::size_t plane = slot - 1;
-    LocalCut cut;
-    for (unsigned i = 0; i < kMaxCutLeaves; ++i) {
-      cut.leaves[i] = leaves[(plane * kMaxCutLeaves + i) * n + node];
-    }
-    cut.meta = metadata[plane * n + node];
-    return cut;
+    return load_at(node, slot, node);
   }
 
+  template <bool kPacked = false>
+  __host__ __device__ LocalCut load_at(NodeId node, unsigned slot, NodeId physical) const {
+    if (slot == 0) return trivial(node);
+    const std::size_t plane = slot - 1;
+    if constexpr (kPacked) {
+      return reinterpret_cast<const LocalCut*>(leaves)[
+          std::size_t{physical} * kStoredCutsPerNode + plane];
+    } else {
+      LocalCut cut;
+      for (unsigned i = 0; i < kMaxCutLeaves; ++i) {
+        cut.leaves[i] = leaves[(plane * kMaxCutLeaves + i) * n + physical];
+      }
+      cut.meta = metadata[plane * n + physical];
+      return cut;
+    }
+  }
+
+  template <bool kPacked = false>
   __host__ __device__ void store(NodeId node, unsigned slot, const LocalCut& cut) const {
     const std::size_t plane = slot - 1;
-    for (unsigned i = 0; i < kMaxCutLeaves; ++i) {
-      leaves[(plane * kMaxCutLeaves + i) * n + node] = cut.leaves[i];
+    if constexpr (kPacked) {
+      reinterpret_cast<LocalCut*>(leaves)[std::size_t{node} * kStoredCutsPerNode + plane] = cut;
+    } else {
+      for (unsigned i = 0; i < kMaxCutLeaves; ++i) {
+        leaves[(plane * kMaxCutLeaves + i) * n + node] = cut.leaves[i];
+      }
+      metadata[plane * n + node] = cut.meta;
     }
-    metadata[plane * n + node] = cut.meta;
   }
 };
 
@@ -284,30 +302,32 @@ __device__ void save_cut_warp(LocalCut* cuts, unsigned& count, const LocalCut& c
 
 #include "top_down.cuh"
 
+template <bool Remap = false>
 __device__ unsigned enumerate_node(const std::uint32_t* fanout, CutArrays cuts,
                                    NodeId node, Lit l0, Lit l1,
-                                   unsigned left_count, unsigned right_count) {
+                                   unsigned left_count, unsigned right_count,
+                                   const NodeId* place = nullptr) {
   const NodeId left = l0 >> 1, right = l1 >> 1;
   const unsigned inv0 = l0 & 1u ? 0xFFFFu : 0;
   const unsigned inv1 = l1 & 1u ? 0xFFFFu : 0;
   LocalCut stored[kMaxCutsPerNode - 1];
   unsigned count = 0;
   for (unsigned p = 0; p < left_count; ++p) {
-    const LocalCut a = cuts.load(left, p);
+    const LocalCut a = cuts.load_at<Remap>(left, p, Remap ? place[left] : left);
     const unsigned sign_a = signature(a);
     for (unsigned q = 0; q < right_count; ++q) {
-      const LocalCut b = cuts.load(right, q);
+      const LocalCut b = cuts.load_at<Remap>(right, q, Remap ? place[right] : right);
       if (__popc(sign_a | signature(b)) > 4) continue;
       LocalCut candidate;
       if (!merge(a, b, inv0, inv1, fanout, candidate)) continue;
       if (size_of(candidate.meta) == 0) {
-        cuts.store(node, 1, candidate);
+        cuts.store<Remap>(node, 1, candidate);
         return 2;
       }
       save_cut(stored, count, candidate);
     }
   }
-  for (unsigned slot = 0; slot < count; ++slot) cuts.store(node, slot + 1, stored[slot]);
+  for (unsigned slot = 0; slot < count; ++slot) cuts.store<Remap>(node, slot + 1, stored[slot]);
   return count + 1;
 }
 
@@ -392,9 +412,17 @@ constexpr unsigned kPairedLanes = 16;
 // Levels narrower than this keep one node per warp so that enough blocks still fill the GPU.
 constexpr std::uint32_t kPairedMinWidth = 8192;
 
-template <unsigned kHalfLanes>
+struct CutSlots {
+  NodeId* place;
+  const NodeId* free_slots;
+  unsigned begin;
+  unsigned capacity;
+};
+
+template <unsigned kHalfLanes, bool kRemap = false>
 __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays cuts,
-                               const NodeId* nodes, std::uint32_t node_count) {
+                               const NodeId* nodes, std::uint32_t node_count,
+                               CutSlots slots = {}) {
   constexpr unsigned mask = 0xffffffffu;
   constexpr unsigned kHalfRows = kHalfLanes / kMaxCutsPerNode;
   constexpr unsigned kNodesPerWarp = 32 / kHalfLanes;
@@ -416,9 +444,17 @@ __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays
   const NodeId left = l0 >> 1, right = l1 >> 1;
   const unsigned inv0 = l0 & 1u ? 0xFFFFu : 0;
   const unsigned inv1 = l1 & 1u ? 0xFFFFu : 0;
-  const unsigned left_count = has_node ? cuts.count[left] : 0;
-  const unsigned right_count = has_node ? cuts.count[right] : 0;
-  const LocalCut b = pair_col < right_count ? cuts.load(right, pair_col) : LocalCut{};
+  NodeId left_slot = left, right_slot = right;
+  if constexpr (kRemap) {
+    if (has_node) {
+      left_slot = slots.place[left];
+      right_slot = slots.place[right];
+    }
+  }
+  const unsigned left_count = has_node ? cuts.count[left_slot] : 0;
+  const unsigned right_count = has_node ? cuts.count[right_slot] : 0;
+  const LocalCut b = pair_col < right_count
+      ? cuts.load_at<kRemap>(right, pair_col, right_slot) : LocalCut{};
   const unsigned sign_b = signature(b);
   unsigned count = 0;
   bool constant = false;
@@ -426,7 +462,7 @@ __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays
   for (unsigned p = 0; p < rounds; p += kHalfRows) {
     LocalCut candidate;
     const bool in_range = !constant && pair_col < right_count && p + pair_row < left_count;
-    const LocalCut a = in_range ? cuts.load(left, p + pair_row) : LocalCut{};
+    const LocalCut a = in_range ? cuts.load_at<kRemap>(left, p + pair_row, left_slot) : LocalCut{};
     const bool valid = in_range && __popc(signature(a) | sign_b) <= 4 &&
                        merge(a, b, inv0, inv1, fanout, candidate);
     if (valid) scratch[threadIdx.x] = candidate;
@@ -497,8 +533,14 @@ __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays
     __syncwarp(mask);
   }
   if (half_lane == 0 && has_node) {
-    for (unsigned slot = 0; slot < count; ++slot) cuts.store(node, slot + 1, stored[slot]);
-    cuts.count[node] = count + 1;
+    NodeId physical = node;
+    if constexpr (kRemap) {
+      const auto at = slots.begin + index;
+      physical = slots.free_slots[at < slots.capacity ? at : at - slots.capacity];
+      slots.place[node] = physical;
+    }
+    for (unsigned slot = 0; slot < count; ++slot) cuts.store<kRemap>(physical, slot + 1, stored[slot]);
+    cuts.count[physical] = count + 1;
   }
 }
 
@@ -571,7 +613,245 @@ __global__ void enumerate_seeded_tiles(AigView graph, const std::uint32_t* fanou
     }
   }
 }
+constexpr unsigned kScheduleShards = 64;
+
+// A reverse level outside the PO depth leaves the AND out of both histograms.
+__device__ unsigned alap_layer(AnalysisView a, NodeId node, unsigned depth) {
+  const auto reverse = a.rev_level[node];
+  return reverse && reverse <= depth ? depth - reverse : depth;
+}
+
+__global__ void init_last_layer(AigView g, AnalysisView a, unsigned depth, unsigned* last) {
+  const auto i = detail::thread_index();
+  const auto node = i + g.first_and;
+  if (node < g.node_count) last[i] = alap_layer(a, node, depth);
+}
+
+__global__ void find_last_layer(AigView g, AnalysisView a, unsigned depth, unsigned* last) {
+  const auto node = detail::thread_index() + g.first_and;
+  if (node >= g.node_count) return;
+  const auto layer = alap_layer(a, node, depth);
+  if (layer == depth) return;
+  const NodeId left = g.fanin0[node] >> 1, right = g.fanin1[node] >> 1;
+  if (left >= g.first_and) atomicMax(last + (left - g.first_and), layer);
+  if (right >= g.first_and) atomicMax(last + (right - g.first_and), layer);
+}
+
+// Reserve one consecutive range per group of warp lanes using the same bucket.
+__device__ unsigned bucket_add(unsigned* counts, unsigned bucket) {
+  const unsigned group = __match_any_sync(__activemask(), bucket);
+  const unsigned lane = threadIdx.x & 31u;
+  const unsigned leader = __ffs(group) - 1;
+  const unsigned base = lane == leader ? atomicAdd(counts + bucket, __popc(group)) : 0;
+  return __shfl_sync(group, base, leader) + __popc(group & ((1u << lane) - 1));
+}
+
+template <bool kScatter>
+__global__ void bucket_layers(AigView g, AnalysisView a, unsigned depth, const unsigned* last,
+                              unsigned* counts, const unsigned* prefix, NodeId* schedule) {
+  const auto i = detail::thread_index();
+  const auto node = i + g.first_and;
+  if (node >= g.node_count) return;
+  const auto layer = alap_layer(a, node, depth);
+  if (layer == depth) return;
+  const auto shard = blockIdx.x / (gridDim.x / kScheduleShards + 1);
+  const auto first_bucket = layer * kScheduleShards + shard;
+  const auto last_bucket = (depth + last[i]) * kScheduleShards + shard;
+  const auto first = bucket_add(counts, first_bucket);
+  const auto end = bucket_add(counts, last_bucket);
+  if constexpr (kScatter) {
+    schedule[(first_bucket ? prefix[first_bucket - 1] : 0) + first] = node;
+    schedule[prefix[last_bucket - 1] + end] = node;
+  }
+}
+
+__global__ void layer_offsets(const unsigned* prefix, unsigned depth, unsigned ands,
+                              unsigned* offsets) {
+  const auto i = detail::thread_index();
+  if (i > depth) return;
+  offsets[i] = i ? prefix[i * kScheduleShards - 1] : 0;
+  offsets[depth + 1 + i] = prefix[(depth + i) * kScheduleShards - 1] - ands;
+}
+
+__global__ void init_slot_ring(NodeId* free_slots, unsigned capacity, unsigned* counts) {
+  const auto i = detail::thread_index();
+  if (i < capacity) free_slots[i] = i + 1;
+  if (!i) counts[0] = 1;
+}
+
+__global__ void enumerate_alap_narrow(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                                      const NodeId* order, const unsigned* begin,
+                                      unsigned first, unsigned next, CutSlots slots) {
+  const auto start = begin[first];
+  for (auto layer = first; layer < next; ++layer) {
+    const auto i = begin[layer] + threadIdx.x;
+    if (i < begin[layer + 1]) {
+      const auto root = order[i];
+      const auto at = slots.begin + i - start;
+      const auto physical = slots.free_slots[at < slots.capacity ? at : at - slots.capacity];
+      const auto l = g.fanin0[root], r = g.fanin1[root];
+      const auto nl = cuts.count[slots.place[l >> 1]], nr = cuts.count[slots.place[r >> 1]];
+      cuts.count[physical] = enumerate_node<true>(fanout, cuts, physical, l, r, nl, nr, slots.place);
+      slots.place[root] = physical;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void recycle_layer(NodeId* free_slots, unsigned capacity, unsigned offset,
+                              const NodeId* expired, unsigned size, const NodeId* place) {
+  const auto i = detail::thread_index();
+  if (i >= size) return;
+  const auto at = offset + i;
+  free_slots[at < capacity ? at : at - capacity] = place[expired[i]];
+}
+
 }  // namespace
+
+std::expected<bool, std::string> detail::AlapCuts::prepare(AigView g, AnalysisView a,
+                                                      unsigned depth, cudaStream_t stream,
+                                                      bool keep) {
+  reset_views();
+  retain = keep;
+  const auto ands = g.node_count - g.first_and;
+  if (!depth || !ands) return false;
+  if (depth > std::numeric_limits<int>::max() / (2 * kScheduleShards)) return false;
+  const auto buckets = 2 * depth * kScheduleShards;
+  const auto offset_words = 2 * (depth + 1);
+  if (auto status = reserve(schedule, 2 * std::size_t{ands} + g.node_count + offset_words); !status)
+    return std::unexpected(status.error());
+  order = schedule.data();
+  expired = order + ands;
+  place = expired + ands;
+  auto* offsets = place + g.node_count;
+  device_begin = offsets;
+  {
+    std::size_t scan_bytes = 0;
+    auto scan_error = cub::DeviceScan::InclusiveSum(nullptr, scan_bytes,
+        static_cast<unsigned*>(nullptr), static_cast<unsigned*>(nullptr), buckets, stream);
+    if (auto status = check(scan_error, "size ALAP histogram scan"); !status) return std::unexpected(status.error());
+    // Keep the CUB workspace aligned. The other temporary arrays only store words.
+    const auto scan_words = (scan_bytes + 255) / 256 * 64;
+    if (auto status = reserve(scratch, scan_words + ands + 2 * buckets); !status)
+      return std::unexpected(status.error());
+    auto* last = scratch.data() + scan_words;
+    auto* counts = last + ands;
+    auto* prefix = counts + buckets;
+    const auto clear = [&] {
+      return check(cudaMemsetAsync(counts, 0, buckets * sizeof(*counts), stream),
+                   "clear ALAP schedule buckets");
+    };
+    if (auto status = clear(); !status) return std::unexpected(status.error());
+    init_last_layer<<<blocks(ands), kBlockSize, 0, stream>>>(g, a, depth, last);
+    if (auto status = check(cudaGetLastError(), "init ALAP last layers"); !status) return std::unexpected(status.error());
+    find_last_layer<<<blocks(ands), kBlockSize, 0, stream>>>(g, a, depth, last);
+    if (auto status = check(cudaGetLastError(), "find ALAP last layers"); !status) return std::unexpected(status.error());
+    bucket_layers<false><<<blocks(ands), kBlockSize, 0, stream>>>(g, a, depth, last,
+                                                                counts, nullptr, nullptr);
+    if (auto status = check(cudaGetLastError(), "count ALAP schedule buckets"); !status) return std::unexpected(status.error());
+    scan_error = cub::DeviceScan::InclusiveSum(scratch.data(), scan_bytes, counts, prefix,
+                                              buckets, stream);
+    if (auto status = check(scan_error, "scan ALAP schedule buckets"); !status) return std::unexpected(status.error());
+    if (auto status = clear(); !status) return std::unexpected(status.error());
+    bucket_layers<true><<<blocks(ands), kBlockSize, 0, stream>>>(g, a, depth, last,
+                                                               counts, prefix, order);
+    layer_offsets<<<blocks(depth + 1), kBlockSize, 0, stream>>>(prefix, depth, ands, offsets);
+    if (auto status = check(cudaGetLastError(), "scatter ALAP schedule"); !status) return std::unexpected(status.error());
+    std::vector<unsigned> host_offsets(offset_words);
+    if (auto status = copy_and_wait(host_offsets.data(), offsets, offset_words * sizeof(*offsets),
+                                   cudaMemcpyDeviceToHost, stream);
+        !status) {
+      cudaStreamSynchronize(stream);
+      return std::unexpected(status.error());
+    }
+    begin.assign(host_offsets.begin(), host_offsets.begin() + depth + 1);
+    end.assign(host_offsets.begin() + depth + 1, host_offsets.end());
+    if (!retain) {
+      if (auto status = scratch.discard(); !status) return std::unexpected(status.error());
+    }
+  }
+  if (begin.back() != ands || end.front() != 0 || end.back() != ands) {
+    reset_views();
+    return false;
+  }
+  // Accumulate enough small levels for a single evaluator launch. Holding
+  // their slots until the end of the batch is reflected in its live count.
+  constexpr unsigned kEvalBatchWidth = 16384;
+  batches.push_back(0);
+  for (unsigned first = 0; first < depth;) {
+    unsigned next = first + 1;
+    while (next < depth && next - first < kMaxNarrowLevels &&
+           begin[next] - begin[first] < kEvalBatchWidth && width(next) < kEvalBatchWidth)
+      ++next;
+    if (end[first] > begin[first])
+      return std::unexpected("GPU ALAP slot released before enumeration");
+    capacity = std::max(capacity, begin[next] - end[first]);
+    batches.push_back(next);
+    first = next;
+  }
+  const auto stride = capacity + 1;  // All PIs share the implicit-cut slot at zero.
+  if (auto status = reserve(pool, kCutPlanes * stride + capacity); !status) return std::unexpected(status.error());
+  auto* data = pool.data();
+  auto* counts = data + (kCutPlanes - 1) * stride;
+  free_slots = counts + stride;
+  cuts = {data, nullptr, counts, stride};
+  if (auto status = check(cudaMemsetAsync(place, 0, g.first_and * sizeof(*place), stream),
+                          "initialize ALAP PI slots"); !status) return std::unexpected(status.error());
+  init_slot_ring<<<blocks(capacity), kBlockSize, 0, stream>>>(free_slots, capacity, counts);
+  if (auto status = check(cudaGetLastError(), "initialize ALAP slot ring"); !status)
+    return std::unexpected(status.error());
+  return true;
+}
+
+Status detail::AlapCuts::enumerate(AigView g, AnalysisView a, unsigned first, unsigned next,
+                                   cudaStream_t stream) {
+  const auto stride = cuts.node_count;
+  const CutArrays arrays{pool.data(), nullptr, pool.data() + (kCutPlanes - 1) * stride, stride};
+  for (auto layer = first; layer < next;) {
+    const auto count = width(layer);
+    const CutSlots slots{place, free_slots, begin[layer] % capacity, capacity};
+    if (count < kCutWarpWidth) {
+      auto stop = layer + 1;
+      while (stop < next && width(stop) < kCutWarpWidth) ++stop;
+      if (begin[layer] != begin[stop]) {
+        enumerate_alap_narrow<<<1, kBlockSize, 0, stream>>>(
+            g, a.fanout, arrays, order, device_begin, layer, stop, slots);
+      }
+      layer = stop;
+    } else {
+      if (count >= kPairedMinWidth) {
+        constexpr auto per_block = kBlockSize / kPairedLanes;
+        enumerate_wide<kPairedLanes, true><<<(count + per_block - 1) / per_block, kBlockSize, 0, stream>>>(
+            g, a.fanout, arrays, nodes(layer), count, slots);
+      } else {
+        constexpr auto per_block = kBlockSize / 32;
+        enumerate_wide<32, true><<<(count + per_block - 1) / per_block, kBlockSize, 0, stream>>>(
+            g, a.fanout, arrays, nodes(layer), count, slots);
+      }
+      ++layer;
+    }
+    if (auto status = check(cudaGetLastError(), "enumerate ALAP cuts"); !status) return status;
+  }
+  return {};
+}
+
+Status detail::AlapCuts::release_slots(unsigned first, unsigned next, cudaStream_t stream) {
+  const auto count = end[next] - end[first];
+  if (!count || next + 1 == end.size()) return {};
+  // The FIFO starts with capacity unused slots. Releases append in expiration
+  // order, and the next batch consumes slots in enumeration order.
+  recycle_layer<<<blocks(count), kBlockSize, 0, stream>>>(free_slots, capacity,
+      end[first] % capacity, expired + end[first], count, place);
+  return check(cudaGetLastError(), "recycle ALAP slots");
+}
+
+Status detail::AlapCuts::discard() {
+  reset_views();
+  if (auto status = pool.discard(); !status) return status;
+  if (auto status = scratch.discard(); !status) return status;
+  if (auto status = winners.discard(); !status) return status;
+  return schedule.discard();
+}
 
 bool DeviceAig::prefer_host_cuts() const {
   // Long runs of narrow layers leave most GPU lanes idle through dependent merges.
@@ -586,7 +866,8 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
                       cudaStream_t stream) {
   const auto graph = g.view();
   if (!graph.node_count || !a.view().node_count || a.revision_ != g.revision_ ||
-      g.level_begin_.empty()) {
+      g.level_begin_.empty() ||
+      (!g.and_by_level_ && graph.node_count > graph.first_and)) {
     return std::unexpected("GPU cuts require analysis of the uploaded graph");
   }
   const std::size_t n = graph.node_count;

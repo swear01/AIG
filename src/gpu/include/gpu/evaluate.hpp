@@ -6,6 +6,8 @@
 
 namespace aig::gpu {
 
+namespace detail { struct AlapCuts; }
+
 struct SelectionStats {
   std::uint32_t candidates = 0;
   std::uint32_t rounds = 0;
@@ -73,7 +75,7 @@ class CandidateEvaluator {
   Status run_impl(const DeviceAig& graph, const DeviceAnalysis& analysis,
                   DeviceCutSet& cuts, std::uint32_t max_depth, std::vector<Candidate>* out,
                   SelectionStats* selection, bool allow_zero_gain, cudaStream_t stream,
-                  const std::uint8_t* active = nullptr);
+                  const std::uint8_t* active = nullptr, detail::AlapCuts* plan = nullptr);
 
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
   detail::WordBuffer resub_fanouts_, resub_scan_;
