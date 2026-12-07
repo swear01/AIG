@@ -613,7 +613,7 @@ template <bool Expanded>
 __device__ EvalCut restore_cut(const WinnerCut& packed, LibraryView<Expanded> lib) {
   const auto truth = packed.meta & 0xffffu;
   return {{packed.leaves[0], packed.leaves[1], packed.leaves[2], packed.leaves[3]},
-          packed.meta >> 16, lib.npn(truth), truth};
+          min(packed.meta >> 16, kMaxCutLeaves), lib.npn(truth), truth};
 }
 
 template <class Stored, bool Expanded>
@@ -777,6 +777,8 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   }
   const auto n = g.node_count - g.first_and;
   const bool resident = out == nullptr;
+  // Recycled cuts are scored and rebuilt against the expanded library.
+  if (plan && !resident) return std::unexpected("GPU cut recycling requires a resident pass");
   if (!n && !resident) {
     out->clear();
     return {};

@@ -284,7 +284,9 @@ Status upload_resident(const Aig& g, DeviceAig& out, cudaStream_t stream) {
 Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
   const auto graph = g.view();
   const std::size_t n = graph.node_count;
-  if (!n || g.level_begin_.empty() || (!g.and_by_level_ && g.level_begin_.back())) return std::unexpected("GPU graph has no uploaded schedule");
+  // A widths-only schedule has no node order for the level kernels.
+  if (!n || g.level_begin_.empty() || (!g.and_by_level_ && n > graph.first_and))
+    return std::unexpected("GPU graph has no uploaded schedule");
   out.view_ = {};
   if (auto status = out.storage_.reserve(3 * n + 1); !status) return status;
   auto* data = out.storage_.data();

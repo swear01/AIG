@@ -15,6 +15,8 @@ constexpr std::size_t kStoredCutsPerNode = kMaxCutsPerNode - 1;
 constexpr std::size_t kLeafPlanes = kStoredCutsPerNode * kMaxCutLeaves;
 constexpr std::size_t kCutPlanes = kLeafPlanes + kStoredCutsPerNode + 1;
 static_assert(kMaxCutLeaves == 4 && kMaxCutsPerNode > 1);
+// One block enumerates a whole narrow level, one thread per node.
+static_assert(detail::kCutWarpWidth <= detail::kBlockSize);
 
 using LocalCut = detail::PackedCut;
 
@@ -774,7 +776,7 @@ std::expected<bool, std::string> detail::AlapCuts::prepare(AigView g, AnalysisVi
   }
   // Accumulate enough small levels for a single evaluator launch. Holding
   // their slots until the end of the batch is reflected in its live count.
-  constexpr auto kEvalBatchWidth = 32 * kBlockSize;
+  constexpr unsigned kEvalBatchWidth = 16384;
   batches.push_back(0);
   for (unsigned first = 0; first < depth;) {
     unsigned next = first + 1;
@@ -864,7 +866,8 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
                       cudaStream_t stream) {
   const auto graph = g.view();
   if (!graph.node_count || !a.view().node_count || a.revision_ != g.revision_ ||
-      g.level_begin_.empty() || (!g.and_by_level_ && g.level_begin_.back())) {
+      g.level_begin_.empty() ||
+      (!g.and_by_level_ && graph.node_count > graph.first_and)) {
     return std::unexpected("GPU cuts require analysis of the uploaded graph");
   }
   const std::size_t n = graph.node_count;
