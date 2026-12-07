@@ -20,6 +20,7 @@ constexpr unsigned kBuildPasses = 8;
 constexpr std::uint32_t kDeepCommit = 1024;
 constexpr std::uint32_t kLargeCommit = 500'000;
 constexpr std::uint32_t kBudgetRejected = 2;
+constexpr std::uint32_t kSingleCycleChild = 1u << 31;
 
 struct State {
   CommitResult result;
@@ -658,6 +659,9 @@ __global__ void prepare_cycle_edges(Build b, Ready ready, DepthRetry retry) {
   };
   ready.links[2 * i] = child(b.graph.fanin0[root]);
   ready.links[2 * i + 1] = child(b.graph.fanin1[root]);
+  // A zero descriptor restores the original fanins.
+  auto& descriptor = ready.dependencies[root];
+  descriptor = 0;
   if (rep) {
     const auto begin = 2 * ready.ands + slot - 1;
     auto end = begin;
@@ -666,8 +670,9 @@ __global__ void prepare_cycle_edges(Build b, Ready ready, DepthRetry retry) {
     };
     for (unsigned edge = 0; edge < 2 * rep->and_count; ++edge) append(rep->ands[edge]);
     append(rep->output);
-    // Reuse the drained users array. A complemented count can't be an old NodeId.
-    ready.users[slot - 1] = ~(end - begin);
+    const auto count = end - begin;
+    // Old-node IDs come from literals, leaving their high bit free.
+    descriptor = count == 1 ? kSingleCycleChild | ready.links[begin] : count + 1;
   }
 }
 
@@ -685,82 +690,91 @@ __global__ void finish_unresolved(Build b, DepthRetry retry, Ready ready) {
   const Rebuild step{b, retry, kBuildPasses - 1};
   const auto chosen = [&](NodeId node) {
     if constexpr (RebuildNodes) return step.chosen(node) != nullptr;
-    return ready.cycle_offsets[node] != 0;
+    return ready.dependencies[node] != 0;
   };
+  unsigned dropped = 0;
   for (NodeId root = b.component_head[component]; root; root = b.next_member[root]) {
-    if (b.mapping[root] != kWaiting || (!RebuildNodes && b.next_edge[root] == completed))
-      continue;
+    if constexpr (RebuildNodes) {
+      if (b.mapping[root] != kWaiting) continue;
+    } else {
+      if (b.next_edge[root] == completed) continue;
+    }
     b.parent[root] = 0;
     b.next_edge[root] = 0;
+    std::uint32_t edge = 0;
     for (NodeId node = root; node;) {
       const ReplacementRecord* rep = nullptr;
       std::uint32_t begin = 0, edge_count = 2;
+      NodeId single_child = 0;
       if constexpr (RebuildNodes) {
         rep = step.chosen(node);
         if (rep) edge_count = 2 * rep->and_count + 1;
       } else {
-        const auto slot = ready.cycle_offsets[node];
-        begin = slot ? 2 * ready.ands + slot - 1 : 2 * (node - b.graph.first_and);
-        if (slot) {
-          const auto tail = b.state->edge_tail;
-          if (slot > tail) {
-            atomicAdd(&b.state->result.unresolved, 1u);
-            return;
-          }
-          edge_count = ~ready.users[slot - 1];
-          if (edge_count > 2 * rwr::kMaxSubgraphNodes + 1 || edge_count > tail - (slot - 1)) {
-            atomicAdd(&b.state->result.unresolved, 1u);
-            return;
-          }
+        const auto descriptor = ready.dependencies[node];
+        if (descriptor & kSingleCycleChild) {
+          single_child = descriptor & ~kSingleCycleChild;
+          edge_count = 1;
+        } else if (descriptor) {
+          begin = 2 * ready.ands + ready.cycle_offsets[node] - 1;
+          edge_count = descriptor - 1;
+        } else {
+          begin = 2 * (node - b.graph.first_and);
         }
       }
-      auto& next = b.next_edge[node];
-      if (next == edge_count) {
+      NodeId child = 0;
+      for (; edge < edge_count; ++edge) {
+        if constexpr (RebuildNodes) {
+          const Lit lit = rep ? (edge + 1 == edge_count ? rep->output : rep->ands[edge]) :
+                                (edge ? b.graph.fanin1[node] : b.graph.fanin0[node]);
+          const auto id = lit >> 1;
+          if (id < b.graph.first_and || id >= b.graph.node_count || b.mapping[id] != kWaiting)
+            continue;
+          child = id;
+        } else {
+          const auto id = single_child ? single_child : ready.links[begin + edge];
+          if (!id || b.next_edge[id] == completed) continue;
+          child = id;
+        }
+        break;
+      }
+      if (!child) {
         if constexpr (RebuildNodes) {
           if (!step(node) || b.mapping[node] == kWaiting) {
             atomicAdd(&b.state->result.unresolved, 1u);
             return;
           }
         }
-        next = RebuildNodes ? kWaiting : completed;
+        b.next_edge[node] = RebuildNodes ? kWaiting : completed;
         node = b.parent[node];
+        if (node) edge = b.next_edge[node];
         continue;
       }
-      const auto edge = next++;
-      NodeId child;
-      if constexpr (RebuildNodes) {
-        const Lit lit = rep ? (edge + 1 == edge_count ? rep->output : rep->ands[edge]) :
-                              (edge ? b.graph.fanin1[node] : b.graph.fanin0[node]);
-        child = lit >> 1;
-        if (child < b.graph.first_and || child >= b.graph.node_count ||
-            b.mapping[child] != kWaiting) continue;
-      } else {
-        child = ready.links[begin + edge];
-        if (!child || b.next_edge[child] == completed) continue;
-      }
       if (b.next_edge[child] == kWaiting) {
+        b.next_edge[node] = edge + 1;
         b.parent[child] = node;
         b.next_edge[child] = 0;
         node = child;
-        continue;
+      } else {
+        // Rewind the open path to the last replaced root on the cycle.
+        NodeId drop = node;
+        while (drop != child && !chosen(drop)) drop = b.parent[drop];
+        if (!chosen(drop)) {
+          atomicAdd(&b.state->result.unresolved, 1u);
+          return;
+        }
+        while (node != drop) {
+          b.next_edge[node] = kWaiting;
+          node = b.parent[node];
+        }
+        b.next_edge[drop] = 0;
+        b.parked_at[drop] = kWaiting;
+        if constexpr (!RebuildNodes) ready.dependencies[drop] = 0;
+        ++dropped;
       }
-      // Rewind the open path to the last replaced root on the cycle.
-      NodeId drop = node;
-      while (drop != child && !chosen(drop)) drop = b.parent[drop];
-      if (!chosen(drop)) {
-        atomicAdd(&b.state->result.unresolved, 1u);
-        return;
-      }
-      while (node != drop) {
-        b.next_edge[node] = kWaiting;
-        node = b.parent[node];
-      }
-      b.next_edge[drop] = 0;
-      b.parked_at[drop] = kWaiting;
-      if constexpr (!RebuildNodes) ready.cycle_offsets[drop] = 0;
-      atomicAdd(&b.state->result.dropped, 1u);
+      edge = 0;
     }
   }
+  if (dropped) atomicAdd(&b.state->result.dropped, dropped);
 }
 
 // Restored fanins change the waiting edges. Reuse the buffers for the new DAG.

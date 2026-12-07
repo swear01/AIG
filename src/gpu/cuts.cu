@@ -760,11 +760,12 @@ Status detail::AlapCuts::prepare(AigView g, AnalysisView a, unsigned depth, bool
 }
 
 void detail::AlapCuts::enumerate(AigView g, AnalysisView a, unsigned layer, cudaStream_t stream) {
+  const auto count = width(layer);
+  if (!count) return;
   const auto stride = cuts.node_count;
   auto* data = pool.data();
   const CutArrays arrays{data, nullptr,
                          data + (kCutPlanes - 1) * stride, stride};
-  const auto count = width(layer);
   const CutSlots slots{place, free_slots, begin[layer] % capacity, capacity};
   if (count >= kPairedMinWidth) {
     constexpr auto per_block = kBlockSize / kPairedLanes;

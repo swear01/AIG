@@ -386,7 +386,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
            (previous.depth <= 32 && previous.ands >= kMinGpuAnds) ||
            (allow_zero_gain && previous.ands >= 4096 && medium_narrow));
       const bool alap = layered && !roots && !std::getenv("AIG_CUT_ASAP") &&
-          (previous.ands >= detail::kSparseCandidateAnds || std::getenv("AIG_CUT_ALAP_FORCE"));
+          (previous.ands >= detail::kAlapMinAnds || std::getenv("AIG_CUT_ALAP_FORCE"));
       if (alap) {
         cut_revision_ = 0;
         if (auto status = evaluator_.run_alap_device(graph, analysis_, cuts_, max_depth,

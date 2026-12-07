@@ -17,7 +17,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | 指令 | 參數 | 用途 |
 | --- | --- | --- |
 | `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫或檔案無法解析時回報錯誤，原圖與佇列保留。 |
-| `rewrite` | `[--max-depth N] [--rounds N] [-z]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 ABC 的 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
+| `rewrite` | `[--max-depth N] [--rounds N] [-z]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。預設正增益，最多 10 葉。 |
 | `resub` | `[-K K] [-N N] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。 |
@@ -87,7 +87,7 @@ AIG 的 fanout count、level、拓撲與 cut 是針對快照計算的資料。�
 
 ## 第一階段：`rewrite`
 
-候選與 gain 照搬 ABC `rewrite`，平行選擇照搬 CULS-fast `rw`。ABC 逐節點立即套用，後面的節點看得到前面的修改。本實作每批讀取同一份快照，提交後可再評估受影響的根。以 AND 數、深度和時間對照 ABC。 [DAG-aware AIG rewriting](https://people.eecs.berkeley.edu/~alanmi/publications/2006/dac06_rwr.pdf) · [ABC `src/opt/rwr`](https://github.com/berkeley-abc/abc/tree/master/src/opt/rwr)
+以 ABC `rewrite` 的 4-leaf cut 和 gain 定義評估候選，平行選擇參考 CULS-fast `rw`。ABC 逐節點立即套用，後面的節點看得到前面的修改。本實作每批讀取同一份快照，提交後可再評估受影響的根。以 AND 數、深度和時間對照 ABC。 [DAG-aware AIG rewriting](https://people.eecs.berkeley.edu/~alanmi/publications/2006/dac06_rwr.pdf) · [ABC `src/opt/rwr`](https://github.com/berkeley-abc/abc/tree/master/src/opt/rwr)
 
 | 步驟 | 規則 |
 | --- | --- |
@@ -145,6 +145,8 @@ CUDA 常駐路徑的單輪正增益 `rewrite` 在起始快照至少有 262,144 �
 
 
 至少 8,388,608 個 AND 的裝置快照會按候選數配置替換與選擇空間。`rewrite` 讀回評估完成的候選數，依實數展開替換描述。`refactor` 在尚無記錄時只計數、不儲存候選；記錄是引擎層級的猜值，不隨圖失效，猜小會依實數重評，猜大只多佔空間；之後依上一次的候選密度（正增益與零增益分別記錄）加 25% 配置，容量不足時依實數重新評估同一快照。候選空間用一般 CUDA 配置，成長時先釋放已用完的區域；記憶體池的重新映射在每個 pass 約多 35–40 ms，已不使用。完整快照、衝突選擇和深度驗證仍在裝置上進行。
+
+至少 8,388,608 個 AND 的常駐 GPU 快照用 CULS 的 NPN 子圖庫評估 `rewrite`。該路徑把層數等於或高於替換根的重用節點算作新 AND，讓替換引用的舊節點先於替換根。候選仍按 gain、同 gain 按新根層數比較，提交後驗證 `--max-depth`。match 表先按 AND 數的四分之一配置並計算完整候選數，若容量不足，就按實際候選數配置並重評同一快照。子圖資料由 `tools/gen_rwr_lib/gen_culs_depth_library.py` 轉換，生成時驗證每個子圖的真值表和輸出相位。
 
 至少 8,388,608 個 AND 的裝置 cut 表（分層列舉與常駐列舉），以及同一門檻下常駐 `rewrite` 的 match 表、`rewrite` 與 `refactor` 的 claims、selected，在內容已失效且容量不足時，先釋放一般 CUDA 配置，再配置新容量。容量足夠則沿用同一塊。同一圖的有效 cut 仍依原條件重用。較小的圖、主機 cut 上傳、非常駐路徑與 `resub` 仍先配置新區再釋放舊區。這條路徑不另建記憶體池。配置失敗時沿用既有復原：清除可重建的工作區，上一份已發布的圖仍可讀、可重試。
 
@@ -247,7 +249,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 建置用 CMake，測試用 CTest。每個測試是一支小型 C++ 執行檔，失敗時回傳非零值，不引入測試框架。CPU 改寫用 C++ 執行緒池，依工作量決定每批啟用的執行緒數。工具鏈 smoke test 仍需 GCC 的 OpenMP 支援。CLI11 以 FetchContent 固定在 v2.7.2 的 tag 與雜湊。CEC 測試呼叫外部 `abc` 執行檔，路徑由 CMake 變數 `ABC_EXECUTABLE` 指定，版本固定在第一次接入時記錄的 commit。找不到 ABC 時 CEC 測試算失敗，不算略過。
 
-開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。所有 C++ 程式與 CUDA host code 都用 GCC 16.2，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。CPU 和 GPU 共用候選格式與 NPN 子圖庫，kernel 介面使用定寬索引、長度及可直接搬運的資料。
+開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。所有 C++ 程式與 CUDA host code 都用 GCC 16.2，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。CPU 和 GPU 共用候選格式，kernel 介面使用定寬索引、長度及可直接搬運的資料。
 
 - **CPU-only 建置**固定採用 **GCC 16.2** 和 C++23。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/)
 - **CUDA 建置**採用 GCC 16.2 + CUDA Toolkit 13.5。athena 上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在 CPU 和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
