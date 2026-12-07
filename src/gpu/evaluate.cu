@@ -420,8 +420,8 @@ __device__ void materialize_one(AigView g, AnalysisView a, CutView cuts, HashVie
                         kMaxLocal, &out).output;
 }
 
-template <class Stored>
-__global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView<false> lib,
+template <class Stored, bool Expanded>
+__global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView<Expanded> lib,
                             const Match* matches, const std::uint32_t* count, Stored* result) {
   const auto i = detail::thread_index();
   if (i >= *count) return;
@@ -634,7 +634,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
           g, analysis.view(), cuts.view(), hash, library, max_depth, allow_zero_gain ? 0 : 1,
           narrow, preserve_zero_gain_levels, prefer_later_ties, capacity, count, matches, active);
     };
-    if (sparse) launch(expanded_lib);
+    if (resident) launch(expanded_lib);
     else launch(lib);
     return detail::check(cudaGetLastError(), "evaluate_roots");
   };
@@ -671,12 +671,17 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     if (auto status = detail::check(cudaMemsetAsync(result, 0, bytes, stream),
                                     "initialize GPU candidate records"); !status) return status;
   }
-  if (sparse)
+  if (sparse) {
     materialize_sparse<<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(), cuts.view(),
         hash, expanded_lib, matches, count, reinterpret_cast<SparseClaim*>(result));
-  else
-    materialize<PackedCandidate><<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(),
-        cuts.view(), hash, lib, matches, count, reinterpret_cast<PackedCandidate*>(result));
+  } else {
+    const auto launch = [&](auto library) {
+      materialize<PackedCandidate><<<blocks(size), kBlockSize, 0, stream>>>(g, analysis.view(),
+          cuts.view(), hash, library, matches, count, reinterpret_cast<PackedCandidate*>(result));
+    };
+    if (resident) launch(expanded_lib);
+    else launch(lib);
+  }
   if (auto status = detail::check(cudaGetLastError(), "materialize"); !status) return status;
   if (resident || selection) {
     using Clock = std::chrono::steady_clock;
