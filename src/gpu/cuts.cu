@@ -725,7 +725,10 @@ Status detail::AlapCuts::prepare(AigView g, AnalysisView a, unsigned depth, bool
     std::vector<unsigned> host_offsets(offset_words);
     if (auto status = copy_and_wait(host_offsets.data(), offsets, offset_words * sizeof(*offsets),
                                    cudaMemcpyDeviceToHost, stream);
-        !status) return status;
+        !status) {
+      cudaStreamSynchronize(stream);
+      return status;
+    }
     begin.assign(host_offsets.begin(), host_offsets.begin() + depth + 1);
     end.assign(host_offsets.begin() + depth + 1, host_offsets.end());
     if (auto status = scratch.discard(); !status) return status;

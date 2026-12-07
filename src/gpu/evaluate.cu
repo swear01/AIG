@@ -695,12 +695,20 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
                                     "initialize match hash"); !status) return status;
     match_digest<<<blocks(n), kBlockSize, 0, stream>>>(matches, count,
         reinterpret_cast<unsigned long long*>(digest.data()));
+    if (auto status = detail::check(cudaGetLastError(), "compute match hash"); !status)
+      return status;
     unsigned long long host[2];
     if (auto status = detail::copy_and_wait(host, digest.data(), sizeof(host),
-                                           cudaMemcpyDeviceToHost, stream); !status) return status;
+                                           cudaMemcpyDeviceToHost, stream); !status) {
+      cudaStreamSynchronize(stream);
+      return status;
+    }
     unsigned size;
     if (auto status = detail::copy_and_wait(&size, count, sizeof(size),
-                                           cudaMemcpyDeviceToHost, stream); !status) return status;
+                                           cudaMemcpyDeviceToHost, stream); !status) {
+      cudaStreamSynchronize(stream);
+      return status;
+    }
     std::fprintf(stderr, "MATCHES n=%u sum=%016llx xor=%016llx\n", size, host[0], host[1]);
   }
 
