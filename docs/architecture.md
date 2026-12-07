@@ -185,7 +185,7 @@ GPU 先建立 AND 的唯一正相使用者連結，循連結計算各樹的葉�
 
 每個根從兩個 fanin 開始擴張 cut，優先展開引入最少新葉子的 AND。遇到已收進 cut 的節點時共用它，沿 reconvergence 往回收。擴張以 48 個節點為上限，包含根與葉子。預設先評估最多 6 葉的 cut。CUDA 在深度至多 32 層、至少有 8,192 個 AND 的快照上先評估最多 5 葉，以保留較小 cut 的因式分解機會。接著繼續擴張到指定上限，有新展開的 AND 才評估第二個 cut。依拓撲順序計算帶極性的真值表，7 到 12 葉時依序使用多個 64-bit word。 [ABC cut](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcReconv.c)
 
-若變數的兩個 cofactor 互補，先把該變數提為 XOR，再對剩餘函數的兩個相位求 ISOP。每相位最多 256 個 cube。提取共同 literal 與相同的代數商，最後和 XOR 一起組成 AIG。超出搜尋預算的相位捨棄。 [ABC Kit](https://github.com/berkeley-abc/abc/tree/master/src/bool/kit)
+若變數的兩個 cofactor 互補，先把該變數提為 XOR，再對剩餘函數的兩個相位求 ISOP。每相位最多 256 個 cube。提取共同 literal 與相同的代數商，最後和 XOR 一起組成 AIG。三個以上 literal 的乘積或和，先合併 AND 已是 MFFC 外舊節點的一對，層數最低的優先；沒有這種配對時，合併最早到達的兩個。超出搜尋預算的相位捨棄。 [ABC Kit](https://github.com/berkeley-abc/abc/tree/master/src/bool/kit)
 
 Gain 是 cut 內的 MFFC 大小減去替換需要的相異新 AND。MFFC 的 fanout 包含 PO 引用。替換只重用 MFFC 外且 ID 小於根的舊節點，讓整批替換維持拓撲方向。各根優先選 gain 較高的候選，同 gain 時選新根較淺者。GPU 的零增益縮深候選在新根層數相同時，可用擁有更多 AND 的 cut。批次選擇先依 gain 排序。在零增益中優先選縮深的 MFFC cut，用固定的根 ID 置換打散平手，讓路徑上相隔的候選能在同一輪獲選。ABC 逐根立即更新圖。本指令在每批唯讀快照上並行評估不同的根，符合共用框架的正增益 pass 在提交後重評受影響的根。
 

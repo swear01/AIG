@@ -269,6 +269,21 @@ class Builder {
     return (g_.num_nodes + i) << 1;
   }
 
+  // Lookup only: true when a & b is an old node that and_lit would return without adding
+  // one, and reports that node's level.
+  AIG_RF_HD bool existing_level(Lit a, Lit b, std::uint32_t& out) const {
+    if (a > b) {
+      const Lit tmp = a;
+      a = b;
+      b = tmp;
+    }
+    if (a < 2 || (a >> 1) == (b >> 1) || (b >> 1) >= g_.num_nodes) return false;
+    const NodeId hit = lookup_(a, b);
+    if (hit >= packed_.root || owns(hit)) return false;
+    out = g_.level[hit];
+    return true;
+  }
+
   AIG_RF_HD std::uint32_t level(Lit lit) const {
     const NodeId id = lit >> 1;
     return id < g_.num_nodes ? g_.level[id] : levels_[id - g_.num_nodes];

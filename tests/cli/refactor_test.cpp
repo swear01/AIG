@@ -3,6 +3,7 @@
 #include <iterator>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "aig/aiger.hpp"
 #include "aig/canon.hpp"
@@ -118,6 +119,41 @@ int main() {
   CHECK(read_bytes("refactor_chain.aig") == read_bytes("refactor_chain_positive.aig"));
   CHECK(read_bytes("refactor_chain_positive.aig") != read_bytes("refactor_chain_zero.aig"));
   verify_snapshot("refactor_chain_zero.aig", chain, 3, false);
+
+  // The root is x ? s : (s xnor a). Its off-set holds the product s & !a & !x, and both
+  // steps of that product exist outside the removed cone, as do held and load.
+  auto reuse = aig::Aig::with_inputs(3);
+  {
+    const auto select = reuse.pi_lit(0), s = reuse.pi_lit(1), a = reuse.pi_lit(2);
+    const auto first = reuse.add_and(s, lit_not(a));
+    const auto product = reuse.add_and(first, lit_not(select));
+    const auto both = reuse.add_and(s, a), held = reuse.add_and(lit_not(s), lit_not(a));
+    const auto differ = reuse.add_and(lit_not(both), lit_not(held));
+    const auto low = reuse.add_and(differ, lit_not(select));
+    const auto load = reuse.add_and(lit_not(s), select);
+    reuse.pos = {reuse.add_and(lit_not(low), lit_not(load)), first, product, held, load};
+  }
+  CHECK_OK(aig::write_aiger_file(reuse, "refactor_reuse.aig"));
+  const auto shared = run("1",
+      "read refactor_reuse.aig\n"
+      "refactor\n"
+      "write refactor_reuse_out.aig\n");
+  CHECK(shared.exit_code == 0);
+  verify_snapshot("refactor_reuse_out.aig", reuse, 4, true);
+  if (const auto output = aig::parse_aiger(read_bytes("refactor_reuse_out.aig"))) {
+    CHECK(output->num_ands() + 1 == reuse.num_ands());
+    // The new root is built on the existing three-literal product, which keeps its first step.
+    const auto product = aig::lit_id(output->pos[2]);
+    std::vector<bool> cone(output->num_nodes());
+    cone[aig::lit_id(output->pos[0])] = true;
+    for (aig::NodeId id = output->num_nodes(); id-- > output->first_and();) {
+      if (!cone[id]) continue;
+      cone[aig::lit_id(output->fanin0[id])] = true;
+      cone[aig::lit_id(output->fanin1[id])] = true;
+    }
+    CHECK(product != aig::lit_id(output->pos[0]) && cone[product] &&
+          cone[aig::lit_id(output->pos[1])]);
+  }
 
   return aig::test::finish("refactor_test");
 }
