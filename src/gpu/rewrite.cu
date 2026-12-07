@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 
+#include "alap.cuh"
 #include "commit.cuh"
 #include "internal.cuh"
 #include "refactor/options.hpp"
@@ -67,6 +68,8 @@ Snapshot snapshot(const DeviceAig& g) {
 
 }  // namespace
 
+void RewriteEngine::AlapDeleter::operator()(detail::AlapCuts* plan) const { delete plan; }
+
 Status RewriteEngine::analyze_current(const DeviceAig& graph) {
   if (analysis_.revision_ == graph.revision_ && analysis_.view().node_count) return {};
   return analyze_resident(graph, analysis_);
@@ -97,6 +100,9 @@ bool RewriteEngine::recover_device_memory(const Error& error) {
                        &evaluator_.resub_scan_, &frontier_device_, &commit_scratch_,
                        &scan_scratch_}) {
     if (auto status = buffer->discard(); !status) return false;
+  }
+  if (alap_) {
+    if (auto status = alap_->discard(); !status) return false;
   }
   for (int slot = 0; slot < static_cast<int>(graphs_.size()); ++slot) {
     auto& graph = graphs_[slot];
@@ -210,6 +216,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   unsigned batch = 0;
   std::uint32_t round_start_ands = 0;
   bool device_active = false;
+  bool recycled = false;
   RoundStats total;
   for (std::uint32_t round = 0; rounds == 0 || round < rounds;) {
     const auto start = Clock::now();
@@ -240,21 +247,45 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       if (auto status = evaluator_.run_refactor_device(graph, analysis_, max_depth,
               *refactor_leaves, allow_zero_gain, nullptr, roots); !status) return backend_error(status);
     } else {
+      if (!alap_) alap_.reset(new detail::AlapCuts);
+      auto& plan = *alap_;
+      bool recycle = false;
       if (roots || cut_revision_ != graph.revision_ || cut_zero_gain_ != allow_zero_gain) {
         cut_revision_ = 0;
         bool layered = false;
         if (!roots) {
-          if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
+          if (auto status = prepare_schedule(graph, analysis_, nullptr, false); !status)
+            return backend_error(status);
           layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain);
         }
         if (layered) {
-          if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
+          const bool retain = graph.view().node_count - graph.view().first_and <
+                              detail::kSparseCandidateAnds;
+          auto prepared = plan.prepare(graph.view(), analysis_.view(), graph.depth(), nullptr,
+                                       retain);
+          if (!prepared) return std::unexpected(Error{ErrorCode::kUnsupported, prepared.error()});
+          recycle = *prepared;
+          recycled |= recycle;
+          if (recycle) {
+            cuts_.view_ = {};
+            cuts_.revision_ = 0;
+            if (auto status = cuts_.storage_.discard(); !status) return backend_error(status);
+          } else {
+            if (auto status = plan.discard(); !status) return backend_error(status);
+            if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
+            if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
+          }
         } else {
+          // A pass on the full table does not also hold the recycling buffers.
+          // A follow-up batch keeps them for the next pass.
+          if (!roots) {
+            if (auto status = plan.discard(); !status) return backend_error(status);
+          }
           if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr,
                                               CutSeedPeriod::one, roots); !status)
             return backend_error(status);
         }
-        cut_revision_ = roots ? 0 : graph.revision_;
+        cut_revision_ = (roots || recycle) ? 0 : graph.revision_;
         cut_zero_gain_ = allow_zero_gain;
       }
       if (profile) {
@@ -263,8 +294,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         stats.cuts_ns = ns_since(phase);
         phase = Clock::now();
       }
-      if (auto status = evaluator_.run_device(graph, analysis_, cuts_, max_depth,
-                                               allow_zero_gain, nullptr, roots);
+      if (auto status = evaluator_.run_impl(graph, analysis_, cuts_, max_depth, nullptr, nullptr,
+                                            allow_zero_gain, nullptr, roots, recycle ? &plan : nullptr);
           !status) return backend_error(status);
     }
     if (profile) {
@@ -275,6 +306,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
 
     const auto record_batch = [&] {
       stats.device_bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() +
+                           (alap_ ? alap_->bytes() : 0) +
                            frontier_device_.bytes() + commit_scratch_.bytes() + scan_scratch_.bytes();
       for (const auto& slot : graphs_) stats.device_bytes += slot.bytes();
       stats.total_ns = ns_since(start);
@@ -381,6 +413,13 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     ++round;
   }
 
+  if (recycled) {
+    // Only a follow-up batch filled the full table, and the next pass enumerates again.
+    cuts_.view_ = {};
+    cuts_.revision_ = 0;
+    cut_revision_ = 0;
+    if (auto status = cuts_.storage_.discard(); !status) return backend_error(status);
+  }
   published_ = current;
   return snapshot(graphs_[current]);
 }

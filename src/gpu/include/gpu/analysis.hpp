@@ -90,7 +90,7 @@ class DeviceAig {
   friend Status upload_resident(const Aig&, DeviceAig&, cudaStream_t);
   friend Status analyze(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
   friend Status analyze_resident(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
-  friend Status prepare_schedule(DeviceAig&, const DeviceAnalysis&, cudaStream_t);
+  friend Status prepare_schedule(DeviceAig&, const DeviceAnalysis&, cudaStream_t, bool);
   friend Status upload_analysis(const DeviceAig&, const Analysis&, DeviceAnalysis&,
                                 cudaStream_t);
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
@@ -122,7 +122,7 @@ class DeviceAnalysis {
  private:
   friend Status analyze(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
   friend Status analyze_resident(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
-  friend Status prepare_schedule(DeviceAig&, const DeviceAnalysis&, cudaStream_t);
+  friend Status prepare_schedule(DeviceAig&, const DeviceAnalysis&, cudaStream_t, bool);
   friend Status upload_analysis(const DeviceAig&, const Analysis&, DeviceAnalysis&,
                                 cudaStream_t);
   friend Status enumerate_cuts(const DeviceAig&, const DeviceAnalysis&, DeviceCutSet&,
@@ -184,7 +184,9 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
 
 // Build a level schedule for a canonical resident graph. Only the per-level
 // offsets are read back, so scheduled cut kernels can launch from the host.
-Status prepare_schedule(DeviceAig& g, const DeviceAnalysis& a, cudaStream_t stream = nullptr);
+// Callers that only need layer widths can skip allocation and scattering of the node order.
+Status prepare_schedule(DeviceAig& g, const DeviceAnalysis& a, cudaStream_t stream = nullptr,
+                        bool build_order = true);
 
 // Uploads host analysis for the same graph snapshot and waits for the copies.
 Status upload_analysis(const DeviceAig& g, const Analysis& analysis, DeviceAnalysis& out,

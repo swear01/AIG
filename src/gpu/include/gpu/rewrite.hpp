@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <optional>
 
 #include "gpu/evaluate.hpp"
@@ -104,6 +105,8 @@ class RewriteEngine {
   int published_ = -1;
   DeviceAnalysis analysis_;
   DeviceCutSet cuts_;
+  struct AlapDeleter { void operator()(detail::AlapCuts*) const; };
+  std::unique_ptr<detail::AlapCuts, AlapDeleter> alap_;
   std::uint64_t cut_revision_ = 0;
   bool cut_zero_gain_ = false;
   CandidateEvaluator evaluator_;

@@ -284,7 +284,7 @@ Status upload_resident(const Aig& g, DeviceAig& out, cudaStream_t stream) {
 Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
   const auto graph = g.view();
   const std::size_t n = graph.node_count;
-  if (!n || g.level_begin_.empty()) return std::unexpected("GPU graph has no uploaded schedule");
+  if (!n || g.level_begin_.empty() || (!g.and_by_level_ && g.level_begin_.back())) return std::unexpected("GPU graph has no uploaded schedule");
   out.view_ = {};
   if (auto status = out.storage_.reserve(3 * n + 1); !status) return status;
   auto* data = out.storage_.data();
@@ -395,22 +395,25 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
   return {};
 }
 
-Status prepare_schedule(DeviceAig& g, const DeviceAnalysis& a, cudaStream_t stream) {
+Status prepare_schedule(DeviceAig& g, const DeviceAnalysis& a, cudaStream_t stream,
+                        bool build_order) {
   const auto graph = g.view();
   if (!graph.node_count || !a.view().node_count || a.revision_ != g.revision_) {
     return std::unexpected("GPU schedule requires analysis of the current graph");
   }
-  if (!g.level_begin_.empty()) return {};
+  if (!g.level_begin_.empty() && (!build_order || g.and_by_level_)) return {};
   const auto ands = graph.node_count - graph.first_and;
   if (ands == 0) {
     g.level_begin_.assign(1, 0);
     return {};
   }
   const std::size_t levels = std::size_t{g.depth()} + 1;
-  if (auto status = g.schedule_.reserve(ands + 2 * levels); !status) return status;
+  if (auto status = g.schedule_.reserve(build_order ? ands + 2 * levels : levels); !status)
+    return status;
   auto* nodes = g.schedule_.data();
-  auto* offsets = nodes + ands;
+  auto* offsets = nodes + (build_order ? ands : 0);
   auto* next = offsets + levels;
+  const auto count_words = build_order ? 2 * levels : levels;
   std::size_t temp_bytes = 0;
   const auto scan = [&](void* temp) {
     return detail::check(cub::DeviceScan::InclusiveSum(temp, temp_bytes, offsets, offsets,
@@ -419,7 +422,7 @@ Status prepare_schedule(DeviceAig& g, const DeviceAnalysis& a, cudaStream_t stre
   };
   if (auto status = scan(nullptr); !status) return status;
   if (auto status = g.schedule_scan_.reserve((temp_bytes + 3) / 4); !status) return status;
-  if (auto status = detail::check(cudaMemsetAsync(offsets, 0, 2 * levels * sizeof(*offsets),
+  if (auto status = detail::check(cudaMemsetAsync(offsets, 0, count_words * sizeof(*offsets),
                                                  stream), "initialize GPU level counts");
       !status) return status;
   using detail::blocks;
@@ -427,9 +430,11 @@ Status prepare_schedule(DeviceAig& g, const DeviceAnalysis& a, cudaStream_t stre
   count_levels<<<blocks(ands), kBlockSize, 0, stream>>>(graph, a.view().level, g.depth(), offsets);
   if (auto status = detail::check(cudaGetLastError(), "count_levels"); !status) return status;
   if (auto status = scan(g.schedule_scan_.data()); !status) return status;
-  place_nodes<<<blocks(ands), kBlockSize, 0, stream>>>(graph, a.view().level, g.depth(),
-                                                     offsets, next, nodes);
-  if (auto status = detail::check(cudaGetLastError(), "place_nodes"); !status) return status;
+  if (build_order) {
+    place_nodes<<<blocks(ands), kBlockSize, 0, stream>>>(graph, a.view().level, g.depth(),
+                                                       offsets, next, nodes);
+    if (auto status = detail::check(cudaGetLastError(), "place_nodes"); !status) return status;
+  }
   g.level_begin_.resize(levels);
   if (auto status = detail::copy_and_wait(g.level_begin_.data(), offsets, levels * sizeof(*offsets),
                                           cudaMemcpyDeviceToHost, stream);
@@ -441,8 +446,10 @@ Status prepare_schedule(DeviceAig& g, const DeviceAnalysis& a, cudaStream_t stre
     g.level_begin_.clear();
     return std::unexpected("GPU schedule found an AND beyond the graph depth");
   }
-  g.and_by_level_ = nodes;
-  g.device_level_begin_ = offsets;
+  if (build_order) {
+    g.and_by_level_ = nodes;
+    g.device_level_begin_ = offsets;
+  }
   return {};
 }
 
