@@ -516,12 +516,12 @@ __global__ void gather_winner_cuts(CutView cuts, LibraryView<true> lib, const Sp
   packed[i] = saved ? saved[slots[i]] : pack_cut(load_cut(cuts, lib, match.root, match.slot));
 }
 
-__global__ void match_digest(const Match* matches, const unsigned* count,
+__global__ void match_digest(const Match* matches, const unsigned* count, unsigned capacity,
                              unsigned long long* digest) {
   const auto i = detail::thread_index();
   const auto lane = threadIdx.x & 31u;
   unsigned long long sum = 0;
-  if (i < *count) {
+  if (i < *count && i < capacity) {
     const auto m = matches[i];
     sum = m.root;
     for (auto value : {static_cast<unsigned>(m.gain), m.level, m.slot, m.sub}) {
@@ -747,28 +747,6 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     return detail::check(cudaGetLastError(), "evaluate_roots");
   };
   if (auto status = evaluate(); !status) return status;
-  if (std::getenv("AIG_CUT_MATCH_HASH")) {
-    detail::WordBuffer digest;
-    if (auto status = digest.reserve(4); !status) return status;
-    if (auto status = detail::check(cudaMemsetAsync(digest.data(), 0, 16, stream),
-                                    "initialize match hash"); !status) return status;
-    match_digest<<<blocks(n), kBlockSize, 0, stream>>>(matches, count,
-        reinterpret_cast<unsigned long long*>(digest.data()));
-    if (auto status = detail::check(cudaGetLastError(), "compute match hash"); !status) return status;
-    unsigned long long host[2];
-    if (auto status = detail::copy_and_wait(host, digest.data(), sizeof(host),
-                                           cudaMemcpyDeviceToHost, stream); !status) {
-      cudaStreamSynchronize(stream);
-      return status;
-    }
-    unsigned hashed = 0;
-    if (auto status = detail::copy_and_wait(&hashed, count, sizeof(hashed),
-                                           cudaMemcpyDeviceToHost, stream); !status) {
-      cudaStreamSynchronize(stream);
-      return status;
-    }
-    std::fprintf(stderr, "MATCHES n=%u sum=%016llx xor=%016llx\n", hashed, host[0], host[1]);
-  }
 
   std::uint32_t size = n;
   if (!resident || sparse) {
@@ -789,6 +767,29 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       else out->clear();
       return {};
     }
+  }
+  if (std::getenv("AIG_CUT_MATCH_HASH")) {
+    detail::WordBuffer digest;
+    if (auto status = digest.reserve(4); !status) return status;
+    if (auto status = detail::check(cudaMemsetAsync(digest.data(), 0, 16, stream),
+                                    "initialize match hash"); !status) return status;
+    // Hash only stored rows. Sparse graphs may count more matches than the first buffer holds.
+    match_digest<<<blocks(capacity), kBlockSize, 0, stream>>>(matches, count, capacity,
+        reinterpret_cast<unsigned long long*>(digest.data()));
+    if (auto status = detail::check(cudaGetLastError(), "compute match hash"); !status) return status;
+    unsigned long long host[2];
+    if (auto status = detail::copy_and_wait(host, digest.data(), sizeof(host),
+                                           cudaMemcpyDeviceToHost, stream); !status) {
+      cudaStreamSynchronize(stream);
+      return status;
+    }
+    unsigned hashed = 0;
+    if (auto status = detail::copy_and_wait(&hashed, count, sizeof(hashed),
+                                           cudaMemcpyDeviceToHost, stream); !status) {
+      cudaStreamSynchronize(stream);
+      return status;
+    }
+    std::fprintf(stderr, "MATCHES n=%u sum=%016llx xor=%016llx\n", hashed, host[0], host[1]);
   }
   const auto bytes = sparse ? std::size_t{size} * sizeof(SparseClaim)
                             : std::size_t{size} * sizeof(PackedCandidate);
