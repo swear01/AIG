@@ -809,6 +809,31 @@ void zero_gain(gpu::RewriteEngine& engine) {
   CHECK(zero.commit.committed == 1 && zero.commit.gain_sum == 0);
 }
 
+void fold_mux_cascades(gpu::RewriteEngine& engine) {
+  Aig g = Aig::with_inputs(8);
+  const auto mux = [&](Lit select, Lit take, Lit hold) {
+    const auto on = g.add_and(select, take);
+    const auto off = g.add_and(lit_not(select), hold);
+    return lit_not(g.add_and(lit_not(on), lit_not(off)));
+  };
+  const auto cascade = [&](const std::array<Lit, 4>& selects, Lit take, Lit hold) {
+    for (const auto select : selects) take = mux(select, take, hold);
+    return take;
+  };
+  const Lit a = g.pi_lit(0), b = lit_not(g.pi_lit(1)), c = g.pi_lit(2), d = g.pi_lit(3);
+  // Both selectors contain the same three literals, in different cascade orders.
+  const Lit left = cascade({a, c, d, b}, g.pi_lit(4), g.pi_lit(5));
+  const Lit right = cascade({lit_not(d), b, a, c}, lit_not(g.pi_lit(6)), g.pi_lit(7));
+  g.pos = {left, lit_not(right)};
+  const auto original = canonicalize(g);
+  CHECK_OK(original);
+  if (!original) return;
+  CHECK(original->num_ands() == 24);
+  const auto rewritten = check_round(engine, *original, depth(*original));
+  // Two four-literal selectors share two ANDs and each drives a three-AND mux.
+  CHECK(rewritten && rewritten->num_ands() == 10 && depth(*rewritten) == 5);
+}
+
 void factor_shared_disjunction(gpu::RewriteEngine& engine) {
   auto original = canonicalize(test::disjunction_with_shared_factors());
   CHECK_OK(original);
@@ -840,6 +865,7 @@ int main() {
   rewrite_cut_schedule();
   zero_gain_ties_share_a_product(engine);
   factor_shared_disjunction(engine);
+  fold_mux_cascades(engine);
   rewrite_medium_depth(engine, 340, 0, true);
   rewrite_medium_depth(engine, 300, 0, true);
   rewrite_medium_depth(engine, 190, 1, false);
