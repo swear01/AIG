@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <numeric>
 
 #include "commit.cuh"
 #include "internal.cuh"
@@ -245,25 +244,10 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         cut_revision_ = 0;
         bool layered = false;
         if (!roots) {
-          if (analysis_.host_revision_ == graph.revision_ &&
-              analysis_.host_timing_revision_ == graph.revision_) {
-            // Resident analysis already has these levels on the host.
-            std::vector<std::uint32_t> offsets(std::size_t{graph.depth()} + 1);
-            const auto& level = analysis_.host_analysis_.level;
-            for (NodeId id = graph.view().first_and; id < graph.view().node_count; ++id) {
-              if (level[id] >= offsets.size())
-                return invalid("GPU schedule found an AND beyond the graph depth");
-              ++offsets[level[id]];
-            }
-            std::inclusive_scan(offsets.begin(), offsets.end(), offsets.begin());
-            layered = detail::use_layered_cuts(offsets, allow_zero_gain);
-          } else {
-            if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
-            layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain);
-          }
+          if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
+          layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain);
         }
         if (layered) {
-          if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
           if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
         } else {
           if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr,
