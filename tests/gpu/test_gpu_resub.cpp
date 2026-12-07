@@ -70,13 +70,17 @@ void two_new_ands(std::uint32_t leaves) {
 }
 
 void leaf_window(std::uint32_t leaves) {
-  Aig input = Aig::with_inputs(leaves);
+  Aig input = Aig::with_inputs(leaves + 1);
   Lit base = input.pi_lit(0);
   for (std::uint32_t i = 1; i + 1 < leaves; ++i) base = input.add_and(base, input.pi_lit(i));
-  const auto x = input.pi_lit(leaves - 1);
-  const auto a = input.add_and(base, x), b = input.add_and(base, lit_not(x));
   input.add_po(base);
-  input.add_po(lit_not(input.add_and(lit_not(a), lit_not(b))));
+  // Two independent absorption roots exceed the fresh buffer's one slot
+  // for up to 11 leaves, so the device must replay candidate collection.
+  for (auto i = leaves - 1; i <= leaves; ++i) {
+    const auto x = input.pi_lit(i);
+    const auto a = input.add_and(base, x), b = input.add_and(base, lit_not(x));
+    input.add_po(lit_not(input.add_and(lit_not(a), lit_not(b))));
+  }
   auto graph = canonicalize(input);
   CHECK_OK(graph);
   if (!graph) return;
@@ -86,7 +90,8 @@ void leaf_window(std::uint32_t leaves) {
   gpu::RoundStats stats;
   const auto result = engine.resub(&*graph, bound, {.max_leaves = leaves, .max_new_nodes = 0}, &stats);
   CHECK(result && result->ands == leaves - 2);
-  CHECK(stats.commit.gain_sum == 3);
+  CHECK(stats.candidates == 2);
+  CHECK(stats.commit.gain_sum == 6);
   check_snapshot(engine, input, bound, leaves - 2);
 }
 
