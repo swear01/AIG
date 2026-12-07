@@ -663,8 +663,8 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   const auto bytes = sparse ? std::size_t{size} * sizeof(SparseClaim)
                             : std::size_t{size} * sizeof(PackedCandidate);
   const auto words = bytes / sizeof(std::uint32_t);
-  if (auto status = sparse ? results_.reserve_released(words) : results_.reserve(words);
-      !status) return status;
+  // These records belong to the previous pass and can be discarded before growth.
+  if (auto status = results_.reserve_released(words); !status) return status;
   auto* result = results_.data();
   // Only the full candidate test API copies the unused own and prot tails.
   if (!resident && !selection) {
