@@ -149,7 +149,7 @@ __device__ bool same_tree(BalanceGraph input, NodeId root, BalancePlan plan,
   return resolve(plan.result.lit) == (root << 1);
 }
 
-__global__ void find_balance_candidates(BalanceGraph input, bool prefer_sharing,
+__global__ void find_balance_candidates(BalanceGraph input, bool prefer_sharing, bool require_improvement,
                                          std::uint32_t* counts, std::uint32_t* winner_by_root,
                                          ReplacementRecord* records) {
   const auto i = thread_index();
@@ -199,9 +199,9 @@ __global__ void find_balance_candidates(BalanceGraph input, bool prefer_sharing,
                             : plan_balance(input, root, leaves, unique, prefer_sharing, pairs);
   if (prefer_sharing && plan.result.level > old_level)
     plan = plan_balance(input, root, leaves, unique, false, pairs);
-  if (plan.result.level > old_level ||
-      (plan.result.level == old_level && plan.and_count == owned &&
-       same_tree(input, root, plan, pairs, leaves))) return;
+  if (plan.result.level > old_level) return;
+  if (plan.result.level == old_level && plan.and_count == owned &&
+      (require_improvement || same_tree(input, root, plan, pairs, leaves))) return;
 
   // Every recorded tree owns at least two ANDs and the trees partition the graph.
   const auto index = atomicAdd(counts, 1u);
@@ -220,7 +220,8 @@ __global__ void find_balance_candidates(BalanceGraph input, bool prefer_sharing,
 // reported to the caller for an ordered device rebuild.
 inline Status prepare_balance_candidates(AigView graph, AnalysisView analysis, bool prefer_sharing,
                                          WordBuffer& scratch, SelectedView& selected,
-                                         BalanceSelectionStats& stats) {
+                                         BalanceSelectionStats& stats,
+                                         bool require_improvement = false) {
   selected = {};
   stats = {};
   if (!graph.first_and || graph.first_and > graph.node_count ||
@@ -246,7 +247,8 @@ inline Status prepare_balance_candidates(AigView graph, AnalysisView analysis, b
   const BalanceGraph input{graph, analysis, blocked, hash, slots - 1};
   prepare_balance_graph<<<blocks(std::max(ands, graph.po_count)), kBlockSize>>>(input);
   if (auto status = check(cudaGetLastError(), "prepare GPU balance graph"); !status) return status;
-  find_balance_candidates<<<blocks(ands), kBlockSize>>>(input, prefer_sharing, counts, winners, records);
+  find_balance_candidates<<<blocks(ands), kBlockSize>>>(input, prefer_sharing, require_improvement,
+                                                             counts, winners, records);
   if (auto status = check(cudaGetLastError(), "find GPU balance candidates"); !status) return status;
   static_assert(sizeof(BalanceSelectionStats) == 2 * sizeof(*counts));
   return copy_and_wait(&stats, counts, sizeof(stats), cudaMemcpyDeviceToHost, nullptr);

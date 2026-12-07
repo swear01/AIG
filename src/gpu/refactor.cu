@@ -352,9 +352,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     constexpr auto candidate_words = sizeof(Candidate) / sizeof(std::uint32_t);
     const auto evaluate = [&](std::uint32_t capacity) {
       const auto words = std::size_t{capacity} * candidate_words;
-      const auto status = Sparse
-          ? results_.reserve_released(words) : results_.reserve(words);
-      if (!status) return status;
+      if (auto status = results_.reserve_released(words); !status) return status;
       auto* records = reinterpret_cast<Candidate*>(results_.data());
       const auto launch = [&]<unsigned Words>() {
         evaluate_refactor_roots<Words, Evaluation><<<detail::blocks(ands), detail::kBlockSize, 0, stream>>>(

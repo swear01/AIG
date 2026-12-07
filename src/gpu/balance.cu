@@ -189,12 +189,13 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       if (auto status = upload_resident(*host, graph); !status) return backend_error(status);
     }
   }
+  bool revisit_sharing = false;
   for (unsigned round = 0; round < 2; ++round) {
     auto& graph = graphs_[current];
     const auto g = graph.view();
     const auto graph_ands = g.node_count - g.first_and;
     if (!graph_ands) break;
-    bool use_ordered = graph_ands >= kOrderedBalanceAnds;
+    bool use_ordered = !revisit_sharing && graph_ands >= kOrderedBalanceAnds;
     SelectedView selection;
     AnalysisView timing;
     detail::BalanceView ordered;
@@ -205,8 +206,11 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       timing = analysis_.view();
       detail::BalanceSelectionStats selected;
       if (auto status = detail::prepare_balance_candidates(g, timing, prefer_sharing,
-                evaluator_.selected_, selection, selected); !status) return backend_error(status);
-      use_ordered = selected.oversized != 0;
+                evaluator_.selected_, selection, selected, revisit_sharing); !status)
+        return backend_error(status);
+      // A profitable local revisit can interact with oversized trees, which
+      // the replacement planner cannot represent.
+      use_ordered = selected.oversized != 0 && (!revisit_sharing || selected.winners != 0);
       if (!use_ordered) {
         if (!selected.winners) break;
         host_commit_.graph = &analysis_.host_graph_;
@@ -250,6 +254,10 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       ordered.prefer_sharing = false;
       if (auto status = rebuild(); !status) return backend_error(status);
     }
+    if (revisit_sharing && !use_ordered &&
+        (stats.unresolved || stats.depth > graph.depth() || view.node_count > g.node_count ||
+         (stats.depth == graph.depth() && view.node_count == g.node_count)))
+      break;
     if (stats.unresolved || stats.depth > max_depth)
       return invalid("GPU balance could not commit within --max-depth");
     next.set_resident(view, stats.depth);
@@ -259,12 +267,12 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     }
     current = slot;
     if (use_ordered) {
-      // Revisit sharing once on midsize graphs with enough levels for more
-      // shared pairs to become visible after the first rebuild.
-      const bool revisit = !prefer_sharing && graph_ands >= kOrderedBalanceAnds &&
-                           graph_ands < 2 * kOrderedBalanceAnds &&
-                           graph.depth() >= 128 && graph.depth() < 1024;
-      if (!revisit) break;
+      // The first rebuild can expose new pairs. Revisit only trees with a
+      // locally better plan and use ordinary replacement commit for those roots.
+      revisit_sharing = !prefer_sharing && graph_ands >= kOrderedBalanceAnds &&
+                       graph_ands < 2 * kOrderedBalanceAnds &&
+                       graph.depth() >= 128 && graph.depth() < 1024;
+      if (!revisit_sharing) break;
     }
   }
 
