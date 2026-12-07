@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert the CULS rewrite library to AIG GPU descriptor arrays."""
+"""Generate AIG GPU descriptors from the ABC and CULS rewrite libraries."""
 import argparse
 from collections import defaultdict
 from hashlib import sha256
@@ -57,10 +57,42 @@ def culs_subgraphs(data, offset, sizes, counts, expected_truths):
     assert offset == len(data)
     return graphs
 
+def abc_subgraphs(source):
+    nodes = literals(array(source, "kSubgraphNodes"))
+    records = literals(re.sub(r"//[^\n]*", "", array(source, "kSubgraphRecs")))
+    offsets = literals(array(source, "kClassFirst"))
+    assert len(nodes) % 2 == len(records) % 3 == 0
+    edges = list(zip(nodes[::2], nodes[1::2], strict=True))
+    graphs = [(root, edges[start:start + count])
+              for start, count, root in zip(records[::3], records[1::3], records[2::3], strict=True)]
+    assert offsets[-1] == len(graphs)
+    return [graphs[start:end] for start, end in zip(offsets, offsets[1:])]
+
+
+def structure(graph):
+    root, edges = graph
+    nodes = [(0, i) for i in range(5)]
+
+    def literal(lit):
+        return lit & 1, nodes[lit >> 1]
+
+    for a, b in edges:
+        nodes.append((1, *sorted((literal(a), literal(b)))))
+    return literal(root)
+
+
+def merge_class(abc, culs):
+    unique = {}
+    for graph in (*abc, *culs):
+        unique.setdefault(structure(graph), graph)
+    return list(unique.values())
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("culs", type=Path, help="Path to the CULS source checkout")
     parser.add_argument("output", type=Path, help="Path to the generated C++ include")
+    parser.add_argument("--merge-abc", action="store_true", help="Include ABC structures in the resident library")
     args = parser.parse_args()
     culs_library = args.culs / "src/algorithms/rewrite_library.inc"
     culs = literals(array(culs_library.read_text(), "LIBRARY"))
@@ -89,31 +121,48 @@ def main():
     print(f"Maximum class entries ABC/AIG {max(abc_counts)} vs CULS {max(counts)}")
     print(f"CULS has {sum(not a and b > 0 for a, b in zip(abc_counts, counts))} classes missing from ABC/AIG")
     print(f"Largest reachable CULS subgraph after expansion has {max(len(e) for g in graphs.values() for _, e in g)} ANDs")
+    if args.merge_abc:
+        abc = abc_subgraphs(aig)
+        assert len(abc) == len(truths)
+        for cls, equivalents in enumerate(abc):
+            assert all(truth(edges, root) == truths[cls] for root, edges in equivalents)
+            # CULS-only 0x035f variants reduce sharing in zero-gain batches.
+            alternatives = () if truths[cls] == 0x035f else graphs[cls]
+            graphs[cls] = merge_class(equivalents, alternatives)
+        print(f"Merged {sum(map(len, graphs.values()))} subgraphs, maximum {max(map(len, graphs.values()))} per class")
     # Emit offsets separately from edges to match the device library layout.
     class_offsets, edges, records = [], [], []
     for cls in range(222):
         class_offsets.append(len(records))
         for root, graph in graphs[cls]:
+            assert len(edges) <= 0xffff and len(graph) <= 16
             records.append((root << 24) | (len(graph) << 16) | len(edges))
             edges.extend(a | (b << 8) for a, b in graph)
     class_offsets.append(len(records))
-    # The evaluator reserves a final XOR trial on selected graph shapes.
-    xor_class = 180
-    index = class_offsets[xor_class + 1]
-    for i in range(xor_class + 1, len(class_offsets)):
-        class_offsets[i] += 1
-    records.insert(index, (14 << 24) | (3 << 16) | len(edges))
-    edges.extend((6 | (8 << 8), 7 | (9 << 8), 11 | (13 << 8)))
+    if not args.merge_abc:
+        # The legacy CULS table reserves a final XOR trial on selected shapes.
+        xor_class = 180
+        index = class_offsets[xor_class + 1]
+        for i in range(xor_class + 1, len(class_offsets)):
+            class_offsets[i] += 1
+        records.insert(index, (14 << 24) | (3 << 16) | len(edges))
+        edges.extend((6 | (8 << 8), 7 | (9 << 8), 11 | (13 << 8)))
     license_text = (args.culs / "LICENSE").read_text().strip()
     digest = sha256(culs_library.read_bytes()).hexdigest()
+    abc_notice = aig[aig.index("// ABC: System"):aig.index("// Included by")].rstrip()
     words = class_offsets + records + edges
     args.output.write_text(
         f"// Generated from CULS src/algorithms/rewrite_library.inc (SHA-256 {digest}).\n"
-        + "// Regenerate with tools/gen_rwr_lib/gen_culs_depth_library.py.\n"
+        + (f"// Includes ABC src/rwr/rwr_lib.inc (SHA-256 {sha256(AIG.read_bytes()).hexdigest()}).\n"
+           if args.merge_abc else "")
+        + "// Regenerate with tools/gen_rwr_lib/gen_culs_depth_library.py"
+        + (" --merge-abc" if args.merge_abc else "")
+        + ".\n"
+        + (abc_notice + "\n" if args.merge_abc else "")
         + f"/*\n{license_text}\n*/\n"
-        + f"constexpr std::uint32_t kCulsGraphCount = {len(records)};\n"
+        + f"constexpr std::uint32_t kResidentGraphCount = {len(records)};\n"
         + "#ifdef __CUDACC__\n__device__\n#endif\n"
-        + "const std::uint32_t kCulsDeviceGraphs[] = {\n"
+        + "const std::uint32_t kResidentDeviceGraphs[] = {\n"
         + ",\n".join("    " + ", ".join(hex(v) for v in words[i:i + 12])
                      for i in range(0, len(words), 12))
         + "\n};\n")

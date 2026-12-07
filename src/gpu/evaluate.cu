@@ -35,7 +35,7 @@ constexpr rwr::SubgraphNode kXorNodes[] = {
     {kXorA, kXorB}, {kXorA ^ 1u, kXorB ^ 1u}, {kXorAnd ^ 1u, (kXorAnd + 2u) ^ 1u}};
 constexpr rwr::Subgraph kXorVariant{kXorNodes, kXorAnd + 4u};
 
-// These data come from the BSD-3-Clause CULS rewrite library.
+// The resident table merges the ABC and CULS rewrite libraries.
 #include "depth_library.inc"
 
 template <bool Expanded>
@@ -49,11 +49,11 @@ struct LibraryView {
   }
 
   __device__ const std::uint32_t* class_offsets() const {
-    return Expanded ? kCulsDeviceGraphs : table + kClassOffset;
+    return Expanded ? kResidentDeviceGraphs : table + kClassOffset;
   }
 
   __device__ const std::uint32_t* edges() const {
-    return Expanded ? kCulsDeviceGraphs + rwr::kNumClasses + 1 + kCulsGraphCount : nodes;
+    return Expanded ? kResidentDeviceGraphs + rwr::kNumClasses + 1 + kResidentGraphCount : nodes;
   }
 };
 
@@ -302,7 +302,7 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
     const auto cls = cut.info & 0xffu;
     const auto* classes = lib.class_offsets();
     const auto subs = classes[cls + 1] - classes[cls] -
-                      (!narrow_deep && cls == kXorClass);
+                      (!Expanded && !narrow_deep && cls == kXorClass);
     bool skip = (cut.size >= 2 && subs == 0) ||
                 (cut.size == 0 && cut.truth != 0 && cut.truth != 0xffffu) ||
                 (cut.size == 1 && cut.truth != 0xaaaau && cut.truth != 0x5555u);
