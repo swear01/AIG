@@ -32,7 +32,7 @@ __device__ inline Rank priority(const Candidate& candidate) {
   // Reverse the signed gain order for atomicMin.
   const auto gain = Rank{static_cast<std::uint32_t>(m.gain) ^ 0x7fffffffu} << 32;
   if constexpr (requires { Candidate::kTimingPriority; }) {
-    if (m.gain == 0) {
+    if (Candidate::kTimingPriority && m.gain == 0) {
       if (!m.slot) return gain | 0x80000000u | m.root;
       // Spread overlapping timing edits across a wave instead of walking ID order.
       const auto order = (m.root ^ (m.root >> 16)) * 0x9e3779b9u;
