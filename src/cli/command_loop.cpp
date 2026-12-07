@@ -99,6 +99,48 @@ Result<> cmd_resub(Engine& engine, const std::vector<std::string>& args, std::os
   return engine.resub(options);
 }
 
+Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("Run the balance, rewrite, refactor and resubstitution sequence", "resyn2rs");
+  std::optional<std::uint32_t> max_depth;
+  app.add_option("--max-depth", max_depth, "Global logic depth limit for every pass");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+
+  enum class Pass { balance, rewrite, rewrite_zero, refactor, refactor_zero, resub };
+  using enum Pass;
+  struct Step {
+    Pass pass;
+    std::uint32_t leaves = 0;
+    std::uint32_t new_nodes = 1;
+  };
+  constexpr Step steps[] = {
+      {balance}, {resub, 6}, {rewrite}, {resub, 6, 2}, {refactor}, {resub, 8},
+      {balance}, {resub, 8, 2}, {rewrite}, {resub, 10}, {rewrite_zero}, {resub, 10, 2},
+      {balance}, {resub, 12}, {refactor_zero}, {resub, 12, 2}, {rewrite_zero}, {balance},
+  };
+  for (const auto step : steps) {
+    Result<> status;
+    switch (step.pass) {
+      case balance: status = engine.balance({.max_depth = max_depth}); break;
+      case rewrite:
+      case rewrite_zero:
+        status = engine.rewrite({.max_depth = max_depth, .zero_gain = step.pass == rewrite_zero});
+        break;
+      case refactor:
+      case refactor_zero:
+        status = engine.refactor({.max_depth = max_depth, .zero_gain = step.pass == refactor_zero});
+        break;
+      case resub:
+        status = engine.resub({.max_depth = max_depth, .max_leaves = step.leaves,
+                               .max_new_nodes = step.new_nodes});
+        break;
+    }
+    if (!status) return status;
+  }
+  return {};
+}
+
 Result<> cmd_rewrite_pair(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
   CLI::App app("One round of two-output joint rewriting", "rewrite_pair");
   RewritePairOptions options;
@@ -144,7 +186,7 @@ const Command kCommands[] = {
     {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
-    {"resub", cmd_resub},
+    {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs},
 };
 
 // The marker must stay on one line.

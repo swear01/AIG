@@ -138,7 +138,31 @@ struct Window {
   }
 };
 
-template <std::uint32_t Words>
+template <std::uint32_t Lanes>
+AIG_RESUB_HD std::uint32_t lane() {
+#if defined(__CUDA_ARCH__)
+  return threadIdx.x % Lanes;
+#else
+  static_assert(Lanes == 1);
+  return 0;
+#endif
+}
+
+template <std::uint32_t Lanes>
+AIG_RESUB_HD bool all_rows(bool condition) {
+#if defined(__CUDA_ARCH__)
+  if constexpr (Lanes > 1) {
+    // Each subgroup shares a root and takes the same branches at every vote.
+    static_assert(Lanes == 4 || Lanes == 8);
+    constexpr auto mask = (1u << Lanes) - 1;
+    const auto first_lane = (threadIdx.x % 32) & ~(Lanes - 1);
+    return __all_sync(mask << first_lane, condition);
+  }
+#endif
+  return condition;
+}
+
+template <std::uint32_t Words, std::uint32_t Lanes, bool Sampled = false>
 struct Truth {
   std::uint64_t word[Words];
 
@@ -155,15 +179,25 @@ struct Truth {
   }
 
   AIG_RESUB_HD bool operator==(const Truth& other) const {
-    std::uint64_t diff = 0;
-    for (std::uint32_t i = 0; i < Words; ++i) diff |= word[i] ^ other.word[i];
-    return diff == 0;
+    bool same = true;
+    for (std::uint32_t i = 0; i < Words; ++i) same &= word[i] == other.word[i];
+    return all_rows<Lanes>(same);
   }
 
-  AIG_RESUB_HD bool contains(const Truth& other) const {
-    std::uint64_t diff = 0;
-    for (std::uint32_t i = 0; i < Words; ++i) diff |= ~word[i] & other.word[i];
-    return diff == 0;
+  AIG_RESUB_HD bool contains(const Truth& other, bool inverted = false) const {
+    const auto phase = 0ULL - !inverted;
+    bool covers = true;
+    for (std::uint32_t i = 0; i < Words; ++i)
+      covers &= ((word[i] ^ phase) & other.word[i]) == 0;
+    return all_rows<Lanes>(covers);
+  }
+
+  AIG_RESUB_HD bool matches_and(const Truth& other, bool inverted, const Truth& expected) const {
+    const auto phase = 0ULL - inverted;
+    bool same = true;
+    for (std::uint32_t i = 0; i < Words; ++i)
+      same &= (word[i] & (other.word[i] ^ phase)) == expected.word[i];
+    return all_rows<Lanes>(same);
   }
 
   AIG_RESUB_HD static Truth variable(std::uint32_t var) {
@@ -172,23 +206,37 @@ struct Truth {
                                   0xffff0000ffff0000ULL, 0xffffffff00000000ULL};
     Truth result;
     for (std::uint32_t i = 0; i < Words; ++i) {
-      result.word[i] = var < 6 ? vars[var] : 0 - std::uint64_t{(i >> (var - 6)) & 1u};
+      if constexpr (Sampled) {
+        // Mix the leaves across rows so no group is kept at a single phase.
+        auto bits = 0x9e3779b97f4a7c15ULL * (1 + var + i * kMaxLeaves);
+        bits = (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        bits = (bits ^ (bits >> 27)) * 0x94d049bb133111ebULL;
+        bits ^= bits >> 31;
+        // Include both extreme assignments and each of their one-bit neighbors.
+        constexpr auto neighbors = (1ULL << (kMaxLeaves + 1)) - 1;
+        const auto one_flip = 2ULL << var;
+        result.word[i] = i < 2 ? (bits & ~neighbors) | (i ? neighbors ^ one_flip : one_flip) : bits;
+      } else {
+        const auto word_index = i * Lanes + lane<Lanes>();
+        result.word[i] = var < 6 ? vars[var] : 0 - std::uint64_t{(word_index >> (var - 6)) & 1u};
+      }
     }
     return result;
   }
 };
 
-template <std::uint32_t Words>
+template <std::uint32_t Words, std::uint32_t Lanes, bool Sampled>
 struct Divisors {
-  Truth<Words> truth[kMaxWindowNodes + 1];
+  Truth<Words, Lanes, Sampled> truth[kMaxWindowNodes + 1];
   std::uint8_t indices[kMaxDivisors];
   std::uint32_t count = 0;
 
-  AIG_RESUB_HD Truth<Words> phased(std::uint32_t index, bool inv) const {
+  AIG_RESUB_HD Truth<Words, Lanes, Sampled> phased(std::uint32_t index, bool inv) const {
     return inv ? ~truth[index] : truth[index];
   }
 
-  AIG_RESUB_HD std::uint32_t unates(GraphView g, const Window& w, const Truth<Words>& required_rows,
+  AIG_RESUB_HD std::uint32_t unates(GraphView g, const Window& w,
+                                   const Truth<Words, Lanes, Sampled>& required_rows,
                                    std::uint32_t max_level, std::uint32_t exclude,
                                    std::uint16_t* out) const {
     std::uint32_t n = 0;
@@ -196,7 +244,7 @@ struct Divisors {
       const auto index = indices[i];
       if (index == exclude || g.level[w.id[index]] > max_level) continue;
       if (truth[index].contains(required_rows)) out[n++] = static_cast<std::uint16_t>(index << 1);
-      else if ((~truth[index]).contains(required_rows)) {
+      else if (truth[index].contains(required_rows, true)) {
         out[n++] = static_cast<std::uint16_t>((index << 1) | 1u);
       }
     }
@@ -207,7 +255,7 @@ struct Divisors {
     truth[0] = {};
     for (std::uint32_t i = 0; i < w.nl; ++i) {
       const auto index = w.leaf[i];
-      truth[index] = Truth<Words>::variable(i);
+      truth[index] = Truth<Words, Lanes, Sampled>::variable(i);
       if (g.level[w.id[index]] <= required) indices[count++] = index;
     }
     for (std::uint32_t i = 0; i < w.ni; ++i) {
@@ -295,13 +343,14 @@ AIG_RESUB_HD inline void consider(const Trial& trial, std::uint32_t required,
   }
 }
 
-template <std::uint32_t Words>
+template <std::uint32_t Words, std::uint32_t Lanes, bool Sampled>
 AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window& w, std::uint32_t required,
-                           std::int32_t min_gain, const Divisors<Words>& divs,
-                           const Truth<Words>& target, bool complement, const std::uint16_t* outer,
-                           std::uint32_t count, bool& found, RootCandidate& best) {
+                           std::int32_t min_gain, const Divisors<Words, Lanes, Sampled>& divs,
+                           const Truth<Words, Lanes, Sampled>& target, bool complement,
+                           const std::uint16_t* outer, std::uint32_t count, bool& found,
+                           RootCandidate& best) {
   const auto opposite = ~target;
-  const Truth<Words> zero{};
+  const Truth<Words, Lanes, Sampled> zero{};
   for (std::uint32_t k = 0; k < count; ++k) {
     const auto ci = outer[k] >> 1;
     const auto c = make_lit(w.id[ci], outer[k] & 1u);
@@ -313,14 +362,24 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window& w, std::uint
       const auto& keep = invert ? missing : target;
       const auto& clear = invert ? target : missing;
       std::uint16_t factors[kMaxDivisors];
-      const auto n = divs.unates(g, w, keep, required - 2, ci, factors);
+      std::uint32_t n = 0;
+      if (invert) {
+        n = divs.unates(g, w, keep, required - 2, ci, factors);
+      } else {
+        // In AND-AND, keep is the target for every outer divisor. These
+        // same unates were already found at the outer gate's depth bound.
+        for (std::uint32_t i = 0; i < count; ++i) {
+          const auto index = outer[i] >> 1;
+          if (index != ci && g.level[w.id[index]] <= required - 2) factors[n++] = outer[i];
+        }
+      }
       for (std::uint32_t i = 0; i < n; ++i) {
         const auto ai = factors[i] >> 1;
         const auto al = make_lit(w.id[ai], factors[i] & 1u);
         const auto a = divs.phased(ai, factors[i] & 1u) & clear;
         for (std::uint32_t j = i + 1; j < n; ++j) {
           const auto bi = factors[j] >> 1;
-          if (!((a & divs.phased(bi, factors[j] & 1u)) == zero)) continue;
+          if (!a.matches_and(divs.truth[bi], factors[j] & 1u, zero)) continue;
           const auto bl = make_lit(w.id[bi], factors[j] & 1u);
           Trial trial;
           const auto inner = lit_not_cond(trial.gate(g, w, al, bl), invert);
@@ -329,19 +388,22 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window& w, std::uint
           const auto inner_level = 1 + max_level(g.level[lit_id(al)], g.level[lit_id(bl)]);
           trial.level = 1 + max_level(inner_level, g.level[lit_id(c)]);
           consider(trial, required, min_gain, found, best);
+          if constexpr (Sampled) {
+            if (found) return;
+          }
         }
       }
     }
   }
 }
 
-template <std::uint32_t Words>
+template <std::uint32_t Words, std::uint32_t Lanes, bool Sampled = false>
 AIG_RESUB_HD bool match(GraphView g, NodeId root, Window& w, std::uint32_t required,
                        std::int32_t min_gain, std::uint32_t max_new, RootCandidate& best) {
-  Divisors<Words> divs;
+  Divisors<Words, Lanes, Sampled> divs;
   divs.collect_cone(g, w, required);
   const auto target = divs.truth[w.find(root)];
-  const Truth<Words> zero{};
+  const Truth<Words, Lanes, Sampled> zero{};
   bool found = false;
   const bool is_zero = target == zero;
   if (is_zero || target == ~zero) {
@@ -361,6 +423,9 @@ AIG_RESUB_HD bool match(GraphView g, NodeId root, Window& w, std::uint32_t requi
     trial.output = make_lit(w.id[idx], inv);
     trial.level = g.level[w.id[idx]];
     consider(trial, required, min_gain, found, best);
+    if constexpr (Sampled) {
+      if (found) return true;
+    }
   }
   if (found || max_new == 0 || best.n_own < min_gain + 1) return found;
 
@@ -375,13 +440,16 @@ AIG_RESUB_HD bool match(GraphView g, NodeId root, Window& w, std::uint32_t requi
       const auto a = make_lit(w.id[unate[i] >> 1], unate[i] & 1u);
       const auto at = divs.phased(unate[i] >> 1, unate[i] & 1u);
       for (std::uint32_t j = i + 1; j < count; ++j) {
-        if (!((at & divs.phased(unate[j] >> 1, unate[j] & 1u)) == t)) continue;
+        if (!at.matches_and(divs.truth[unate[j] >> 1], unate[j] & 1u, t)) continue;
         const auto b = make_lit(w.id[unate[j] >> 1], unate[j] & 1u);
         if (Trial::matches(g, root, a, b)) continue;
         Trial trial;
         trial.output = lit_not_cond(trial.gate(g, w, a, b), phase != 0);
         trial.level = 1 + max_level(g.level[lit_id(a)], g.level[lit_id(b)]);
         consider(trial, required, min_gain, found, best);
+        if constexpr (Sampled) {
+          if (found) return true;
+        }
       }
     }
   }
@@ -390,15 +458,17 @@ AIG_RESUB_HD bool match(GraphView g, NodeId root, Window& w, std::uint32_t requi
     const auto& t = phase == 0 ? target : opposite;
     match_two(g, root, w, required, min_gain, divs, t, phase != 0, unates[phase], counts[phase],
               found, best);
+    if constexpr (Sampled) {
+      if (found) return true;
+    }
   }
   return found;
 }
 
+template <unsigned MaxLeaves = kMaxLeaves, unsigned Lanes = 1, bool Screen = false>
 AIG_RESUB_HD inline bool search_root(GraphView g, NodeId root, std::uint32_t max_depth,
-                                    const ResubSearchOptions& options, RootCandidate& out) {
-#if defined(__CUDA_ARCH__)
-  if (options.max_leaves > 8) return false;
-#endif
+                                    const ResubSearchOptions& options, RootCandidate& out,
+                                    bool* needs_exact = nullptr) {
   if (g.fanout[root] == 0 || g.node_count >= (1u << 30)) return false;
   const std::uint64_t bound = static_cast<std::uint64_t>(max_depth) + 1;
   if (g.rev_level[root] > bound) return false;
@@ -409,14 +479,27 @@ AIG_RESUB_HD inline bool search_root(GraphView g, NodeId root, std::uint32_t max
   w.build(g, root, options.max_leaves);
   out.n_own = static_cast<std::uint8_t>(w.mffc());
   const std::int32_t min_gain = options.zero_gain ? 0 : 1;
+  if constexpr (Screen) {
+    if (w.nl > 8) {
+      // Restricting truth tables to common rows can only add possible matches.
+      // Return the root for a full check without publishing the sampled candidate.
+      *needs_exact = match<4, 1, true>(g, root, w, required, min_gain, options.max_new_nodes, out);
+      return false;
+    }
+  }
   auto found = false;
-  if (w.nl <= 6) found = match<1>(g, root, w, required, min_gain, options.max_new_nodes, out);
-  else if (w.nl <= 8) found = match<4>(g, root, w, required, min_gain, options.max_new_nodes, out);
-#if !defined(__CUDA_ARCH__)
-  else if (w.nl <= 10) found = match<16>(g, root, w, required, min_gain, options.max_new_nodes, out);
-  else found = match<64>(g, root, w, required, min_gain, options.max_new_nodes, out);
-#endif
-  if (!found) return false;
+  if (w.nl <= 6) {
+    found = match<1, Lanes>(g, root, w, required, min_gain, options.max_new_nodes, out);
+  } else if (w.nl <= 8) {
+    constexpr auto words_per_lane = Lanes <= 4 ? 4 / Lanes : 1;
+    found = match<words_per_lane, Lanes>(g, root, w, required, min_gain, options.max_new_nodes, out);
+  } else if constexpr (MaxLeaves > 8 && !Screen) {
+    if (w.nl <= 10)
+      found = match<16 / Lanes, Lanes>(g, root, w, required, min_gain, options.max_new_nodes, out);
+    else if constexpr (MaxLeaves > 10)
+      found = match<64 / Lanes, Lanes>(g, root, w, required, min_gain, options.max_new_nodes, out);
+  }
+  if (!found || lane<Lanes>() != 0) return false;
 
   for (std::uint32_t i = 0, count = 0; i < w.ni; ++i) {
     const auto index = w.inside[i];
