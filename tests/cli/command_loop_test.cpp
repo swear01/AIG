@@ -28,7 +28,20 @@ struct FakeEngine final : aig::cli::Engine {
                     (o.rounds == 1 ? "" : " r" + std::to_string(o.rounds)) + (o.zero_gain ? " z" : ""));
     return {};
   }
-  Result<> balance(const aig::cli::BalanceOptions&) override { return {}; }
+  Result<> balance(const aig::cli::BalanceOptions& o) override {
+    calls.push_back("balance " + (o.max_depth ? std::to_string(*o.max_depth) : "-"));
+    return {};
+  }
+  Result<> refactor(const aig::cli::RefactorOptions& o) override {
+    calls.push_back("refactor " + (o.max_depth ? std::to_string(*o.max_depth) : "-") +
+                    (o.zero_gain ? " z" : ""));
+    return {};
+  }
+  Result<> resub(const aig::cli::ResubOptions& o) override {
+    calls.push_back("resub " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
+                    std::to_string(o.max_leaves) + " " + std::to_string(o.max_new_nodes));
+    return {};
+  }
   Result<> rewrite_pair(const aig::cli::RewritePairOptions& o) override {
     calls.push_back("rewrite_pair " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
                     (o.max_candidates ? std::to_string(*o.max_candidates) : "-"));
@@ -99,6 +112,17 @@ int main() {
               std::string("read in.aig;stats;rewrite 5;rewrite - r0;rewrite - z;rewrite_pair - 10;run;write out dir/o.aig;finish;"),
               "batch calls");
     expect_eq(r.err, std::string(), "no prompt without a terminal");
+  }
+  {
+    auto r = run("resyn2rs --max-depth 7\n", Mode::batch);
+    expect_eq(r.status, 0, "resyn2rs command succeeds");
+    expect_eq(r.out, std::string("ok\n"), "resyn2rs sends one marker");
+    expect_eq(join(r.calls),
+              std::string("balance 7;resub 7 6 1;rewrite 7;resub 7 6 2;refactor 7;resub 7 8 1;"
+                          "balance 7;resub 7 8 2;rewrite 7;resub 7 10 1;rewrite 7 z;resub 7 10 2;"
+                          "balance 7;resub 7 12 1;refactor 7 z;resub 7 12 2;rewrite 7 z;"
+                          "balance 7;finish;"),
+              "resyn2rs forwards its depth bound to every step");
   }
   // Batch: the first error stops the script, exit non-zero, no EOF flush.
   {

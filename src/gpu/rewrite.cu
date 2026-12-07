@@ -254,8 +254,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   const auto min_gpu_ands = min_gpu_ands_.value_or(kMinGpuAnds);
   const auto ands = current >= 0 ? snapshot(graphs_[current]).ands : host->num_ands();
   const bool rewrite_cuts = !refactor_leaves && !resub_options;
-  const bool use_cpu = !refactor_leaves && (force_cpu || ands < min_gpu_ands ||
-      (resub_options && resub_options->max_leaves > 8));
+  const bool use_cpu = !refactor_leaves && (force_cpu || ands < min_gpu_ands);
   const Aig* downloaded = nullptr;
   if (use_cpu && current >= 0) {
     auto snapshot = download_current();

@@ -38,18 +38,21 @@ void resident_snapshot() {
   CHECK(stats.commit.gain_sum == 2);
 
   // Reusing the device snapshot must survive a rejected command and work with
-  // both GPU rewrite and a larger-window resub that dispatches to the host.
+  // both GPU rewrite and a larger-window resub.
   CHECK_ERR(engine.resub(nullptr, bound - 1, {}), ErrorCode::kInvalidGraph);
   CHECK_OK(engine.rewrite(nullptr, bound, 1, false));
   CHECK_OK(engine.resub(nullptr, bound, {.max_leaves = 10}));
   check_snapshot(engine, input, bound, 2);
 }
 
-void two_new_ands() {
-  // (a & c) | (!a & b & c) = (a | b) & c. The four input ANDs
-  // are replaced by two local ANDs, with the output using both.
-  Aig input = Aig::with_inputs(3);
-  const auto a = input.pi_lit(0), b = input.pi_lit(1), c = input.pi_lit(2);
+void two_new_ands(std::uint32_t leaves) {
+  // (a & c) | (!a & b & c) = (a | b) & c. Keep c live as a divisor
+  // while its fanins make the cut wide.
+  Aig input = Aig::with_inputs(leaves);
+  const auto a = input.pi_lit(0), b = input.pi_lit(1);
+  auto c = input.pi_lit(2);
+  for (std::uint32_t i = 3; i < leaves; ++i) c = input.add_and(c, input.pi_lit(i));
+  input.add_po(c);
   const auto left = input.add_and(a, c);
   const auto right = input.add_and(input.add_and(lit_not(a), b), c);
   input.add_po(lit_not(input.add_and(lit_not(left), lit_not(right))));
@@ -59,16 +62,18 @@ void two_new_ands() {
 
   gpu::RewriteEngine engine(1, 0);
   const auto bound = depth(*graph);
-  const auto result = engine.resub(&*graph, bound, {.max_new_nodes = 2});
-  CHECK(result && result->ands == 2);
-  check_snapshot(engine, input, bound, 2);
+  gpu::RoundStats stats;
+  const auto result = engine.resub(&*graph, bound, {.max_leaves = leaves, .max_new_nodes = 2}, &stats);
+  CHECK(result && result->ands == leaves - 1);
+  CHECK(stats.commit.gain_sum == 2);
+  check_snapshot(engine, input, bound, leaves - 1);
 }
 
-void eight_leaf_window() {
-  Aig input = Aig::with_inputs(8);
+void leaf_window(std::uint32_t leaves) {
+  Aig input = Aig::with_inputs(leaves);
   Lit base = input.pi_lit(0);
-  for (std::uint32_t i = 1; i < 7; ++i) base = input.add_and(base, input.pi_lit(i));
-  const auto x = input.pi_lit(7);
+  for (std::uint32_t i = 1; i + 1 < leaves; ++i) base = input.add_and(base, input.pi_lit(i));
+  const auto x = input.pi_lit(leaves - 1);
   const auto a = input.add_and(base, x), b = input.add_and(base, lit_not(x));
   input.add_po(base);
   input.add_po(lit_not(input.add_and(lit_not(a), lit_not(b))));
@@ -78,16 +83,43 @@ void eight_leaf_window() {
 
   gpu::RewriteEngine engine(1, 0);
   const auto bound = depth(*graph);
-  const auto result = engine.resub(&*graph, bound, {.max_new_nodes = 0});
-  CHECK(result && result->ands == 6);
-  check_snapshot(engine, input, bound, 6);
+  gpu::RoundStats stats;
+  const auto result = engine.resub(&*graph, bound, {.max_leaves = leaves, .max_new_nodes = 0}, &stats);
+  CHECK(result && result->ands == leaves - 2);
+  CHECK(stats.commit.gain_sum == 3);
+  check_snapshot(engine, input, bound, leaves - 2);
+}
+
+void sparse_wide_truth() {
+  // This minterm is true in just one row. A sampled constant must not
+  // eliminate a literal from its full twelve-input support.
+  Aig input = Aig::with_inputs(12);
+  auto output = input.pi_lit(0);
+  for (std::uint32_t i = 1; i < 12; ++i)
+    output = input.add_and(output, lit_not_cond(input.pi_lit(i), i % 2 != 0));
+  input.add_po(output);
+  auto graph = canonicalize(input);
+  CHECK_OK(graph);
+  if (!graph) return;
+
+  gpu::RewriteEngine engine(1, 0);
+  const auto bound = depth(*graph);
+  gpu::RoundStats stats;
+  const auto result = engine.resub(&*graph, bound, {.max_leaves = 12, .max_new_nodes = 2}, &stats);
+  CHECK(result && result->ands == 11);
+  CHECK(stats.candidates == 0);
+  check_snapshot(engine, input, bound, 11);
 }
 
 }  // namespace
 
 int main() {
   resident_snapshot();
-  two_new_ands();
-  eight_leaf_window();
+  two_new_ands(4);
+  for (std::uint32_t leaves = 8; leaves <= 12; ++leaves) {
+    leaf_window(leaves);
+    two_new_ands(leaves);
+  }
+  sparse_wide_truth();
   return aig::test::finish("test_gpu_resub");
 }

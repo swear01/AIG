@@ -2,7 +2,7 @@
 
 ## 範圍與研究問題
 
-首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一階段已完成單輸出 `rewrite` 的 CPU 單核、多核與 GPU 路徑。接著加入三個單輸出指令 `balance`、`refactor`、`resub`，用 `resyn2` 驗收 `balance`、`rewrite`、`refactor`。含 `resub` 的 `resyn2rs` 只報參考數字，不計入達標。以 `resyn2` 檢驗在同一深度上限下能否達到 ABC 的 AND 品質、在 1,000 AND 以上的圖取得單執行緒 ABC 的 10× 暖跑加速（更小的圖只須不慢於 ABC），並快於 CULS-fast 的對應腳本。ABC 也提供全圖等價驗證。第二階段的 `rewrite_pair` 暫緩，研究目標仍是在相同時間與深度限制下，藉由聯合搜尋兩個輸出的接法減少更多 AND。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
+首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一階段已完成單輸出 `rewrite` 的 CPU 單核、多核與 GPU 路徑。接著加入三個單輸出指令 `balance`、`refactor`、`resub`，用 `resyn2` 驗收 `balance`、`rewrite`、`refactor`。`resyn2rs` 以同一後端執行含 `resub` 的 18 步腳本，另記時間、AND 數、深度與顯存峰值。以 `resyn2` 檢驗在同一深度上限下能否達到 ABC 的 AND 品質、在 1,000 AND 以上的圖取得單執行緒 ABC 的 10× 暖跑加速（更小的圖只須不慢於 ABC），並快於 CULS-fast 的對應腳本。ABC 也提供全圖等價驗證。第二階段的 `rewrite_pair` 暫緩，研究目標仍是在相同時間與深度限制下，藉由聯合搜尋兩個輸出的接法減少更多 AND。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
 
 CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，作為效能 baseline。聯合重合成本身已有先例，本專案要驗證的是有界候選搜尋能否在 GPU 上以低成本擴展，且收益能留到完整電路。 [CULS-fast PR #79](https://github.com/swear01/CULS-fast/pull/79) · [Boolean Rewriting Strikes Back](https://people.eecs.berkeley.edu/~alanmi/publications/2022/aspdac22_rwr.pdf) · [eSLIM](https://doi.org/10.4230/LIPICS.SAT.2024.23)
 
@@ -21,6 +21,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。GPU 也接受能縮短根的零增益 MFFC cut，最多 10 葉。 |
 | `resub` | `[-K K] [-N N] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。 |
+| `resyn2rs` | `[--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
@@ -141,7 +142,7 @@ CPU 的小圖 `rewrite -z` 與正增益 `refactor` 會比對新舊快照，找�
 
 CUDA 常駐路徑在單輪正增益 `rewrite` 與 `refactor` 首批提交後，比較實際減少的 AND 與候選的預估總增益。若多省的 AND 至少為一個裝置 block 的工作量，且每兩筆已提交替換平均多省至少一個 AND，就重評受結構合併影響的根。裝置比對壓實前後的 AND 結構，標記新增、合併或引用改變的 AND，再沿扇出延伸四跳。`rewrite` 對標記根獨立向 fanin 枚舉 cut，`refactor` 沿用原葉數上限。只有再次縮圖才採用追加批次。
 
-`--backend gpu` 在 CUDA 建置中也涵蓋這三個指令。相鄰 GPU pass 共用已提交的裝置快照，`stats` 讀提交摘要，`write` 取最新快照匯出。少於 1,024 個 AND 的輸入走 CPU。GPU `resub` 在指定位元真值表超過裝置支援的 8 葉時也走 CPU。GPU → CPU 時只在主機缺少當前版本時回讀，並保留同版本供下個 CPU 後備步驟使用。CPU 改變圖後使舊裝置版本失效，下一個 GPU pass 需要時再上傳。若 CPU 後備指令的結果與已常駐的快照完全相同，直接繼續使用裝置版本。記錄各 pass 的實際後端與搬運成本，以便和全程 GPU 常駐的結果比較。
+`--backend gpu` 在 CUDA 建置中也涵蓋這三個指令。相鄰 GPU pass 共用已提交的裝置快照，`stats` 讀提交摘要，`write` 取最新快照匯出。少於 1,024 個 AND 的輸入走 CPU。GPU `resub` 支援 `-K 4` 到 `-K 12`。GPU → CPU 時只在主機缺少當前版本時回讀，並保留同版本供下個 CPU 後備步驟使用。CPU 改變圖後使舊裝置版本失效，下一個 GPU pass 需要時再上傳。若 CPU 後備指令的結果與已常駐的快照完全相同，直接繼續使用裝置版本。記錄各 pass 的實際後端與搬運成本，以便和全程 GPU 常駐的結果比較。
 
 
 至少 8,388,608 個 AND 的裝置快照會按候選數配置替換與選擇空間。`rewrite` 讀回評估完成的候選數，依實數展開替換描述。`refactor` 在尚無記錄時只計數、不儲存候選；記錄是引擎層級的猜值，不隨圖失效，猜小會依實數重評，猜大只多佔空間；之後依上一次的候選密度（正增益與零增益分別記錄）加 25% 配置，容量不足時依實數重新評估同一快照。一般 CUDA 配置可沿用容量足夠的候選工作區。完整快照、衝突選擇和深度驗證仍在裝置上進行。
@@ -196,7 +197,9 @@ CUDA 以每個執行緒處理一個根，留在裝置上計算 cut、真值表�
 
 CPU 把根分批交給常駐執行緒，重用選擇和提交器。
 
-GPU 先在裝置上建立 AND fanout 的 CSR 索引。每個 CUDA thread 評估一個根，在同一裝置快照收集 divisor 並比對真值表。找到的候選直接交給既有的裝置選擇和提交，後續改寫可沿用已發布的快照。少於 1,024 個 AND 時分派給 CPU。指定 `-K 9` 至 `-K 12` 時也走 CPU，以控制 CUDA 每個 thread 的真值表工作空間。
+GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA thread 完成一個根的真值表搜尋。更寬的 cut 先在最多 256 列共同指派上篩選，該階段只保留可能命中的根。接著用四個 lanes（`-K 9/10`）或八個 lanes（`-K 11/12`）分攤完整真值表。每次等價或包含關係比對，都要通過組內所有 lanes 的檢查。寬 cut 沿用 CPU 的 fanout 節點順序，保持有上限的 divisor 列舉順序。
+
+候選與提交留在 GPU。Host 只讀回根和候選數量等摘要來安排後續 kernel。候選超過現有容量時依實數配置，對同一快照重跑評估再選擇。下一個 pass 可直接使用已發布的裝置快照。
 
 ## 第二階段：`rewrite_pair`
 
@@ -266,7 +269,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 | 腳本 | 本專案 | ABC 單執行緒 | CULS-fast |
 | --- | --- | --- | --- |
 | `resyn2` | `balance → rewrite → refactor → balance → rewrite → rewrite -z → balance → refactor -z → rewrite -z → balance`。各指令照列出的順序執行一次。 | 先用 `source` 載入固定版本的 `abc.rc`，讀圖並 `strash`，再計時執行 `resyn2`。 | 預設版 `abcs compress2`，保層版 `abcs resyn2`。 |
-| `resyn2rs` | 依 ABC `resyn2rs` 的展開插入 `resub`，保留各次的 `-K 6/8/10/12` 與 `-N 2`。 | 同一份 `abc.rc` 的 `resyn2rs`。 | 預設版 `abcs compress2rs`，保層版 `abcs resyn2rs`。 |
+| `resyn2rs` | `b → resub -K 6 → rewrite → resub -K 6 -N 2 → refactor → resub -K 8 → b → resub -K 8 -N 2 → rewrite → resub -K 10 → rewrite -z → resub -K 10 -N 2 → b → resub -K 12 → refactor -z → resub -K 12 -N 2 → rewrite -z → b`。也可以用內建 `resyn2rs --max-depth D`。 | 同一份 `abc.rc` 的 `resyn2rs`。 | 預設版 `abcs compress2rs`，保層版 `abcs resyn2rs`。 |
 
 固定 CULS-fast 對照版本及其 heap 設定，記錄 `abcs` 展開後的各旗標。CULS-fast 原生的 `rw/rf/rs -l` 開啟根層數限制。`abcs` 解析 ABC 腳本時，對未寫 `-l` 的 `rw/rf/rs` 加上 CULS-fast 的 `-l`，對寫了 `-l` 的則移除。這些開關都無法設定共用的絕對 D。 [ABC `abc.rc`](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/abc.rc) · [CULS-fast `abcs` 旗標轉譯](https://github.com/swear01/CULS-fast/blob/6e858eb5eecbe941674be18f550aaa70ff0c01df/src/command_manager.cpp#L313-L337)
 
@@ -284,7 +287,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 | `refactor` | 可因式分解的 fixture 確實減少 AND，並測零增益接受條件。跑完整 `resyn2`，依上節記錄品質與各基準的速度對照。 |
 | `resub` | 以 0／1／2 個新增 AND 的 fixture 驗證 divisor 重用、節點預算及等價性。跑完整 `resyn2rs` 並用 `resyn2` 回歸。 |
 
-小圖門檻已定案：小於 1,000 AND 的圖只須不慢於 ABC，10× ABC 只要求 1,000 AND 以上的圖。`resyn2rs` 只報參考數字，不計入完整腳本的達標數。
+小圖門檻已定案：小於 1,000 AND 的圖只須不慢於 ABC，10× ABC 只要求 1,000 AND 以上的圖。`resyn2rs` 另與 ABC 對照 AND 和深度，並以各圖的 `resyn2` 暖跑時間為速度基準。
 
 ### 暫緩的多輸出研究
 
