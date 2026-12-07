@@ -3,7 +3,6 @@
 #include <cstring>
 #include <limits>
 
-#include "balance/balance.hpp"
 #include "balance_device.cuh"
 #include "balance_ordered.cuh"
 #include "commit.cuh"
@@ -116,13 +115,13 @@ Status detail::BalanceUpload::finish() {
 
 Result<Snapshot> RewriteEngine::balance(const Aig* input, std::uint32_t max_depth,
                                         bool prefer_sharing) {
-  return with_memory_fallback([&](bool force_cpu) {
-    return balance_impl(input, max_depth, prefer_sharing, force_cpu);
+  return with_memory_retry([&]() {
+    return balance_impl(input, max_depth, prefer_sharing);
   });
 }
 
 Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max_depth,
-                                             bool prefer_sharing, bool force_cpu) {
+                                             bool prefer_sharing) {
   const auto invalid = [](std::string message) {
     return std::unexpected(Error{ErrorCode::kInvalidGraph, std::move(message)});
   };
@@ -130,34 +129,15 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     return std::unexpected(Error{ErrorCode::kUnsupported, status.error()});
   };
   int current = input ? -1 : published_;
-  const Aig* host = input ? input : (host_ ? &*host_ : nullptr);
-  if (current < 0 && !host) return invalid("GPU balance has no snapshot");
+  if (current < 0 && !input) return invalid("GPU balance has no snapshot");
   if (input) {
     if (auto valid = check_topological(*input); !valid) return std::unexpected(valid.error());
   }
   const auto ands = current >= 0 ? graphs_[current].view().node_count -
-                                   graphs_[current].view().first_and : host->num_ands();
+                                   graphs_[current].view().first_and : input->num_ands();
   const auto old_depth = current >= 0 ? graphs_[current].depth() :
-                         input ? depth(*input) : host_depth_;
+                         depth(*input);
   if (max_depth < old_depth) return invalid("max depth is below the current depth");
-
-  const auto on_cpu = [&]() -> Result<Snapshot> {
-    const Aig* source = host;
-    if (!source) {
-      auto snapshot = download_current();
-      if (!snapshot) return std::unexpected(snapshot.error());
-      source = *snapshot;
-    }
-    auto balanced = aig::balance(*source, max_depth, prefer_sharing, balance_cpu_);
-    if (!balanced) return std::unexpected(balanced.error());
-    if (!host && *balanced == *source) return Snapshot{ands, old_depth};
-    host_depth_ = depth(*balanced);
-    host_ = std::move(*balanced);
-    published_ = -1;
-    return Snapshot{host_->num_ands(), host_depth_};
-  };
-  if (force_cpu || ands < min_gpu_ands_.value_or(kMinGpuAnds))
-    return on_cpu();
 
   const auto free_slot = [&] {
     for (int slot = 0; slot < static_cast<int>(graphs_.size()); ++slot) {
@@ -173,19 +153,19 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     if (ands >= kPrefetchBalanceAnds) {
       if (auto status = balance_upload_.prepare(); !status) return backend_error(status);
       if (balance_upload_.ready()) {
-        if (host->pos.size() > std::numeric_limits<std::uint32_t>::max())
+        if (input->pos.size() > std::numeric_limits<std::uint32_t>::max())
           return invalid("too many primary outputs for GPU balance");
-        const auto nodes = host->num_nodes();
-        if (auto status = graph.storage_.reserve(2 * std::size_t{nodes} + host->num_pos());
+        const auto nodes = input->num_nodes();
+        if (auto status = graph.storage_.reserve(2 * std::size_t{nodes} + input->num_pos());
             !status) return backend_error(status);
         const auto* data = graph.storage_.data();
         graph.set_resident({data, data + nodes, data + 2 * std::size_t{nodes}, nodes,
-                            host->first_and(), host->num_pos()}, old_depth);
-        prefetch = host;
+                            input->first_and(), input->num_pos()}, old_depth);
+        prefetch = input;
       }
     }
     if (!prefetch) {
-      if (auto status = upload_resident(*host, graph); !status) return backend_error(status);
+      if (auto status = upload_resident(*input, graph); !status) return backend_error(status);
     }
   }
   auto& graph = graphs_[current];
@@ -262,7 +242,6 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     if (auto status = scan_scratch_.discard(); !status) return backend_error(status);
   }
   published_ = current;
-  host_.reset();
   const auto view = graphs_[current].view();
   return Snapshot{view.node_count - view.first_and, graphs_[current].depth()};
 }

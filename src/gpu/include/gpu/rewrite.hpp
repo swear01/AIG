@@ -3,11 +3,9 @@
 #include <array>
 #include <optional>
 
-#include "analysis/cpu_executor.hpp"
 #include "gpu/evaluate.hpp"
-#include "refactor/refactor.hpp"
 #include "resub/resub.hpp"
-#include "rewrite/rewrite.hpp"
+#include "rewrite/commit.hpp"
 
 namespace aig::gpu {
 
@@ -63,13 +61,6 @@ struct Snapshot {
 
 class RewriteEngine {
  public:
-  explicit RewriteEngine(std::uint32_t threads = 1,
-                         std::optional<std::uint32_t> min_gpu_ands = std::nullopt)
-      : cpu_(threads),
-        refactor_cpu_(threads),
-        cpu_resub_(threads),
-        min_gpu_ands_(min_gpu_ands) {}
-
   // Passing a canonical input starts a new graph. A null input continues the
   // last published snapshot. An error leaves that snapshot intact.
   Result<Snapshot> rewrite(const Aig* input, std::uint32_t max_depth, std::uint32_t rounds,
@@ -81,7 +72,7 @@ class RewriteEngine {
   Result<Snapshot> resub(const Aig* input, std::uint32_t max_depth,
                          const ResubSearchOptions& options, RoundStats* stats = nullptr);
   Result<Aig> download() const;
-  void reset() { published_ = -1; host_.reset(); }
+  void reset() { published_ = -1; }
 
   Result<Aig> round(const Aig& graph, std::uint32_t max_depth, RoundStats* stats = nullptr,
                     bool allow_zero_gain = false);
@@ -91,29 +82,25 @@ class RewriteEngine {
                                 std::uint32_t rounds, bool allow_zero_gain,
                                 std::vector<RoundStats>* profile,
                                 std::optional<unsigned> refactor_leaves = std::nullopt,
-                                const ResubSearchOptions* resub_options = nullptr,
-                                bool force_cpu = false);
+                                const ResubSearchOptions* resub_options = nullptr);
 
-  Result<Snapshot> balance_impl(const Aig* input, std::uint32_t max_depth, bool prefer_sharing,
-                                bool force_cpu);
+  Result<Snapshot> balance_impl(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
 
   Status analyze_current(const DeviceAig& graph);
-  Result<const Aig*> download_current();
   bool recover_device_memory(const Error& error);
 
   template <class Run>
-  Result<Snapshot> with_memory_fallback(Run run) {
-    auto result = run(false);
+  Result<Snapshot> with_memory_retry(Run run) {
+    auto result = run();
     if (result || !recover_device_memory(result.error())) return result;
-    auto retry = run(false);
-    if (retry || !recover_device_memory(retry.error())) return retry;
-    return run(true);
+    auto retry = run();
+    if (!retry && recover_device_memory(retry.error()))
+      retry.error().message += " after releasing GPU scratch and retrying";
+    return retry;
   }
 
   std::array<DeviceAig, 3> graphs_;
   int published_ = -1;
-  std::optional<Aig> host_;
-  std::uint32_t host_depth_ = 0;
   DeviceAnalysis analysis_;
   DeviceCutSet cuts_;
   std::uint64_t cut_revision_ = 0;
@@ -122,13 +109,7 @@ class RewriteEngine {
   detail::WordBuffer frontier_device_;
   detail::WordBuffer commit_scratch_, scan_scratch_;
   detail::BalanceUpload balance_upload_;
-  CpuExecutor balance_cpu_{1};
   detail::HostCommit host_commit_;
-  aig::RewriteEngine cpu_;
-  aig::RefactorEngine refactor_cpu_;
-  aig::ResubEngine cpu_resub_;
-  static constexpr std::uint32_t kMinGpuAnds = 1024;
-  std::optional<std::uint32_t> min_gpu_ands_;
 };
 
 }  // namespace aig::gpu
