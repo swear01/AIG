@@ -19,7 +19,7 @@ using RankAtomic = cuda::atomic_ref<RankWord, cuda::thread_scope_device>;
 
 inline constexpr std::uint32_t kRankWindow = kBlockSize;
 inline constexpr std::uint32_t kRankFlags = 4;  // forward, reverse, cycle, padding
-inline constexpr std::uint32_t kRankRounds = 4096;
+inline constexpr std::uint32_t kRankRounds = 4096;  // budget rounds before the tile fallback
 
 // Words of scratch behind an 8-byte aligned pointer.
 constexpr std::size_t rank_scratch_words(std::size_t nodes, bool reverse) {
@@ -188,7 +188,9 @@ inline Status rank_levels(RankView r, cudaStream_t stream, std::uint32_t& rounds
   bool forward = !r.level_known, reverse = r.rev != nullptr;
   acyclic = false;
   rank_init<<<grid, kBlockSize, 0, stream>>>(r);
-  for (rounds = 0; rounds < kRankRounds; ++rounds) {
+  // Each round makes at least one more level exact, so an acyclic graph
+  // settles within its depth and the bound below is never the reason to stop.
+  for (rounds = 0; rounds <= n; ++rounds) {
     if (reverse) {
       if (auto status = check(cudaMemsetAsync(r.rev_link, 0, std::size_t{n} * sizeof(RankWord),
                                               stream), "clear reverse rank links"); !status)

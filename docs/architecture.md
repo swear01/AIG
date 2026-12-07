@@ -203,7 +203,7 @@ CPU 把根分批交給常駐執行緒，重用選擇和提交器。
 
 GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA thread 完成一個根的真值表搜尋。更寬的 cut 先在最多 256 列共同指派上篩選，該階段只保留可能命中的根。接著用四個 lanes（`-K 9/10`）或十六個 lanes（`-K 11/12`）分攤完整真值表，每個 lane 最多保留四個 64-bit words。每次等價或包含關係比對，都要通過組內所有 lanes 的檢查。寬 cut 沿用 CPU 的 fanout 節點順序，保持有上限的 divisor 列舉順序。
 
-候選保留在裝置上，host 讀回根和候選數量等摘要來安排後續 kernel。候選超過現有容量時依實數配置，對同一快照重跑評估再選擇。提交沿用共用的裝置快照與深度修復流程。共用分析若因排程進展不足改用 host，該步仍會回讀圖並上傳分析結果。
+候選保留在裝置上，host 讀回根和候選數量等摘要來安排後續 kernel。候選超過現有容量時依實數配置，對同一快照重跑評估再選擇。提交沿用共用的裝置快照與深度修復流程。
 
 ## 第二階段：`rewrite_pair`
 
@@ -255,7 +255,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 - **CPU-only 建置**固定採用 **GCC 16.2** 和 C++23。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/)
 - **CUDA 建置**採用 GCC 16.2 + CUDA Toolkit 13.5。athena 上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在 CPU 和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 
-`-DAIG_ENABLE_CUDA=ON` 建置 `aig_gpu` 與裝置回讀測試。常駐分析按拓撲編號在裝置計算 fanout 和正反向層數。等候依賴的 tile 若在輪詢期間發現其他工作者也幾乎停止領取 tile，就中止走訪，改在裝置上以排名求層數。每個節點指向目前最深的 fanin 與 fanout，沿指標鏈做非同步 pointer jumping 得到路徑長度，再由每 128 個連續編號一組的執行緒依序鬆弛一遍。寫入的值都是實際路徑的長度，只會往正確值上升；沒有節點與其 fanin、fanout 不一致時結果即為精確值，輪數只影響時間。編號不必是拓撲序，遇到環會回報。切換只看走訪當下的實際進度，不看 AND 數或深度。由排名過的快照提交出來的新快照直接排名。分析與提交都不把圖讀回主機。GPU 提交回收從零 fanout 開始，逐步移除不被 PO 保留的節點。
+`-DAIG_ENABLE_CUDA=ON` 建置 `aig_gpu` 與裝置回讀測試。常駐分析按拓撲編號在裝置計算 fanout 和正反向層數。等候依賴的 tile 若在輪詢期間發現其他工作者也幾乎停止領取 tile，就中止走訪，改在裝置上以排名求層數。每個節點指向目前最深的 fanin 與 fanout，沿指標鏈做非同步 pointer jumping 得到路徑長度，再由每 128 個連續編號一組的執行緒依序鬆弛一遍。寫入的值都是實際路徑的長度，只會往正確值上升；沒有節點與其 fanin、fanout 不一致時結果即為精確值。每一輪至少多一層變成精確值，無環的圖必定在深度輪內結束，輪數只影響時間。編號不必是拓撲序，遇到環會回報。切換只看走訪當下的實際進度，不看 AND 數或深度。由排名過的快照提交出來的新快照直接排名。分析與提交都不把圖讀回主機。GPU 提交回收從零 fanout 開始，逐步移除不被 PO 保留的節點。
 
 常駐 rewrite 在裝置統計各層的 AND 數與順序，再將每層的 offset 讀回做 kernel 分批。至少 16 個 AND 的層用 warp 平行合併 fanin cut 對。更窄的相鄰層由一個 block 每批處理至多 256 層。`-z` 可將更長的窄層區段拆成多批，保留底向上的 cut。其他模式一遇到這種區段就改為各根獨立搜尋。預計需至少 1,024 批，或平均每批少於 512 個 AND 時，兩種模式都用各根獨立的向 fanin 搜尋。追加批次只搜尋受影響的根。兩種搜尋皆套用 support 最小化、支配過濾、4 葉與 8 cut 上限。
 

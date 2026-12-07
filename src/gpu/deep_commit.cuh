@@ -529,6 +529,7 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
   auto* level = b.pending;
   const std::size_t n = view.node_count;
   const auto compact_ands = view.node_count - view.first_and;
+  constexpr std::size_t kSortAlign = 64;  // words; the sort gets 256-byte aligned storage
   std::size_t sort_bytes = 0;
   NodeId* none = nullptr;
   if (auto status = check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, level, level, none,
@@ -538,7 +539,7 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
   // compact IDs and the other per-node slots take the sort. Only the links
   // and the staged copy of the graph need the scan buffer.
   if (auto status = scan.reserve(std::max(rank_scratch_words(n, false) + 1,
-                                          2 * n + (sort_bytes + 3) / 4)); !status)
+                                          2 * n + kSortAlign + (sort_bytes + 3) / 4)); !status)
     return fail(status);
   auto* level_guess = b.first;
   auto* above_guess = b.second;
@@ -602,6 +603,8 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
   if (auto status = ranked.seed.reserve(2 * n); !status) return fail(status);
   auto* staged = scan.data();
   auto* sort_scratch = staged + 2 * n;
+  sort_scratch += (kSortAlign - (reinterpret_cast<std::uintptr_t>(sort_scratch) / sizeof(Lit)) %
+                                    kSortAlign) % kSortAlign;
   auto* keys = b.parent;  // spans four slots of the old node count
   auto* ids = b.live;
   auto* sorted = b.dense;

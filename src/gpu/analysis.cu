@@ -441,6 +441,7 @@ Status rank_unordered(std::span<const Lit> fanin0, std::span<const Lit> fanin1, 
                       reinterpret_cast<std::uint32_t*>(links + n)};
   std::uint32_t rounds = 0;
   if (auto status = rank_levels(rank, nullptr, rounds, acyclic); !status) return status;
+  if (!acyclic) return {};  // the levels are partial
   return copy_and_wait(level.data(), data + 2 * n, n * sizeof(std::uint32_t),
                        cudaMemcpyDeviceToHost, nullptr);
 }

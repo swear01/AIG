@@ -28,7 +28,7 @@ using gpu::detail::CommitTrace;
 constexpr Lit kWaiting = kLitInvalid;
 constexpr Lit kParked = kLitInvalid - 1;
 constexpr std::uint32_t kRejected = 2;
-constexpr unsigned kRetryNone = 0, kRetryPrune = 1, kRetryBudget = 2;
+constexpr unsigned kRetryPrune = 1, kRetryBudget = 2;
 
 bool check_gpu(const gpu::Status& result, const char* step) {
   if (result) return true;
@@ -454,7 +454,13 @@ TraceCounts check_chain(const Aig& input, std::uint32_t bound, const char* name)
       return;
     }
     CHECK(result->depth <= bound);
-    for (const auto& trace : traces) check_trace(trace, name, counts);
+    const std::vector<std::uint32_t>* mask = nullptr;
+    for (const auto& trace : traces) {
+      check_trace(trace, name, counts);
+      // A prune retry must start from the mask the first attempt produced.
+      if (!trace.pruned.empty()) mask = &trace.pruned;
+      if (trace.retry == kRetryPrune) CHECK(mask && trace.rejected == *mask);
+    }
     traces.clear();
     next = nullptr;
   };
