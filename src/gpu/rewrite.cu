@@ -72,6 +72,13 @@ void RewriteEngine::AlapDeleter::operator()(detail::AlapCuts* plan) const { dele
 
 Status RewriteEngine::analyze_current(const DeviceAig& graph) {
   if (analysis_.revision_ == graph.revision_ && analysis_.view().node_count) return {};
+  analysis_.borrowed_scratch_ = &commit_scratch_;
+  // A graph numbered by the ranked commit arrives with its levels.
+  if (ranked_commit_.seed_revision == graph.revision_ && graph.revision_) {
+    const auto* seed = ranked_commit_.seed.data();
+    const RankSeed levels{seed, seed + graph.view().node_count};
+    return analyze_resident(graph, analysis_, nullptr, ResidentLevels::measured, &levels);
+  }
   return analyze_resident(graph, analysis_);
 }
 
@@ -92,13 +99,16 @@ bool RewriteEngine::recover_device_memory(const Error& error) {
   // All in-flight users have finished. The last published graph can still
   // be downloaded or used to replay the pass after discarding scratch.
   analysis_.view_ = {};
+  ranked_commit_.seed_revision = 0;
+  ranked_commit_.has_pruned = false;
   cuts_.view_ = {};
   cuts_.revision_ = 0;
   for (auto* buffer : {&analysis_.storage_, &cuts_.storage_, &evaluator_.hash_,
                        &evaluator_.matches_, &evaluator_.results_, &evaluator_.claims_,
                        &evaluator_.selected_, &evaluator_.resub_fanouts_,
                        &evaluator_.resub_scan_, &frontier_device_, &commit_scratch_,
-                       &scan_scratch_}) {
+                       &scan_scratch_, &analysis_.rank_scratch_, &ranked_commit_.pruned,
+                       &ranked_commit_.seed}) {
     if (auto status = buffer->discard(); !status) return false;
   }
   if (alap_) {
@@ -125,7 +135,6 @@ bool RewriteEngine::recover_device_memory(const Error& error) {
 Result<Aig> RewriteEngine::download() const {
   if (published_ >= 0) {
     const auto& graph = graphs_[published_];
-    if (analysis_.host_revision_ == graph.revision_) return analysis_.host_graph_;
     return read_graph(graph);
   }
   return invalid("GPU rewrite has no snapshot");
@@ -329,16 +338,12 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const int next_slot = free_slot();
     auto& next = graphs_[next_slot];
     const auto commit_start = Clock::now();
-    const bool host_current = analysis_.host_revision_ == graph.revision_ &&
-                              analysis_.host_timing_revision_ == graph.revision_;
-    host_commit_.graph = host_current ? &analysis_.host_graph_ : nullptr;
-    host_commit_.timing = host_current ? &analysis_.host_analysis_ : nullptr;
+    ranked_commit_.enabled = analysis_.ranked_revision_ == graph.revision_;
     AigView view;
     detail::CommitResult result;
     using detail::DepthRetry;
     auto* followup = revisit_on_device && batch == 0 ? &frontier_device_ : nullptr;
-    host_commit_.pruned.clear();
-    host_commit_.rejected.clear();
+    ranked_commit_.has_pruned = false;
     constexpr std::array retries{DepthRetry::none, DepthRetry::budget, DepthRetry::prune,
                                  DepthRetry::non_deepening};
     // Selection finished reading candidate records and owns its winners separately.
@@ -356,13 +361,13 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       if (auto status = cuts_.storage_.discard(); !status) return backend_error(status);
     }
     for (const auto retry : retries) {
-      if (retry == DepthRetry::prune && host_commit_.pruned.empty()) continue;
+      if (retry == DepthRetry::prune && !ranked_commit_.has_pruned) continue;
       stats.commit.depth_retries += retry != DepthRetry::none;
       stats.commit.depth_fallback = retry == DepthRetry::non_deepening;
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
               selected, previous.depth, max_depth, retry, commit_scratch,
-              scan_scratch_, next.storage_, view, result, &host_commit_,
-              false, nullptr, {followup, true}); !status)
+              scan_scratch_, next.storage_, view, result, &ranked_commit_,
+              nullptr, {followup, true}); !status)
         return backend_error(status);
       if (result.unresolved || result.depth <= max_depth) break;
     }
@@ -385,10 +390,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     device_active = accepted && result.has_frontier;
     if (accepted) {
       next.set_resident(view, result.depth);
-      if (host_commit_.has_ordered) {
-        std::swap(analysis_.host_graph_, host_commit_.ordered);
-        analysis_.host_revision_ = next.revision_;
-      }
+      if (result.ranked) ranked_commit_.seed_revision = next.revision_;
       current = next_slot;
     }
     if (profile) {

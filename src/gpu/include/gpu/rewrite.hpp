@@ -40,18 +40,38 @@ class BalanceUpload {
   Lit* staging_ = nullptr;
 };
 
-struct HostCommit {
-  Aig ordered;
-  bool has_ordered = false;
-  std::vector<Lit> old_to_new;  // final compact, ordered literals for the input graph
-  std::vector<Lit> first, second, pos;
-  std::vector<NodeId> order, stack;
-  std::vector<std::uint32_t> level, required, rejected;
-  std::vector<Lit> winner_words;
-  std::vector<NodeId> map, topological, dropped;
-  std::vector<std::uint32_t> reverse, pruned;
-  const Aig* graph = nullptr;
-  const Analysis* timing = nullptr;
+// What one ranked commit attempt read and produced. Tests attach a list of
+// these to compare each device step with a host reference. Nothing else
+// reads the graph back.
+struct CommitTrace {
+  unsigned retry = 0;
+  bool finished = false;  // false: the attempt was abandoned, see parallel_commit
+  std::uint32_t bound = 0, depth = 0;
+  NodeId first_and = 0;
+  std::vector<Lit> fanin0, fanin1, pos;        // graph before the batch
+  std::vector<std::uint32_t> level, rev_level;  // its analysis
+  std::vector<Lit> winners;                    // selected replacement records
+  std::vector<std::uint32_t> rejected;         // budget or prune decisions, by root
+  std::vector<Lit> raw0, raw1;                 // batch before any winner is dropped
+  std::uint32_t uphill = 0;                    // replacements naming a node at or above their root
+  std::vector<std::uint32_t> dropped;          // kLitInvalid for roots dropped to break a cycle
+  std::vector<Lit> trial0, trial1, trial_pos;  // compact graph before numbering
+  std::vector<std::uint32_t> trial_level;
+  std::vector<std::uint32_t> pruned;           // mask built after exceeding the bound
+  std::vector<NodeId> map;                     // old node -> compact node used for that mask
+  std::vector<Lit> final0, final1, final_pos;  // published graph
+};
+
+// Carried between the commit attempts of one batch on a ranked graph.
+struct RankedCommit {
+  bool enabled = false;     // the analysis of the current graph was ranked
+  bool has_pruned = false;  // pruned holds a mask for the current graph
+  WordBuffer pruned;
+  // Exact levels and guessed reverse levels of the snapshot seed_revision,
+  // written while its IDs were assigned.
+  WordBuffer seed;
+  std::uint64_t seed_revision = 0;
+  std::vector<CommitTrace>* trace = nullptr;
 };
 
 }  // namespace detail
@@ -75,6 +95,8 @@ class RewriteEngine {
                          const ResubSearchOptions& options, RoundStats* stats = nullptr);
   Result<Aig> download() const;
   void reset() { published_ = -1; }
+  // Tests record every ranked commit attempt here. Pass null to stop.
+  void trace_ranked_commits(std::vector<detail::CommitTrace>* out) { ranked_commit_.trace = out; }
 
   Result<Aig> round(const Aig& graph, std::uint32_t max_depth, RoundStats* stats = nullptr,
                     bool allow_zero_gain = false);
@@ -113,7 +135,7 @@ class RewriteEngine {
   detail::WordBuffer frontier_device_;
   detail::WordBuffer commit_scratch_, scan_scratch_;
   detail::BalanceUpload balance_upload_;
-  detail::HostCommit host_commit_;
+  detail::RankedCommit ranked_commit_;
 };
 
 }  // namespace aig::gpu

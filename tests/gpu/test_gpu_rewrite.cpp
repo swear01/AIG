@@ -162,8 +162,8 @@ void depth_limit(gpu::RewriteEngine& engine) {
 void device_commit_policy() {
   const auto run = [](const Aig& graph, std::span<const gpu::ReplacementRecord> records,
                       unsigned bound, gpu::detail::DepthRetry mode,
-                      std::string_view expected_error = {}, gpu::detail::HostCommit* host = nullptr,
-                      bool track_changes = false, std::vector<std::uint8_t>* frontier = nullptr,
+                      std::string_view expected_error = {}, gpu::detail::RankedCommit* ranked = nullptr,
+                      std::vector<std::uint8_t>* frontier = nullptr,
                       bool require_sharing = false) {
     gpu::DeviceAig source;
     gpu::DeviceAnalysis analysis;
@@ -193,7 +193,7 @@ void device_commit_policy() {
     gpu::AigView view;
     auto status = gpu::detail::commit_device(source.view(), analysis.view(),
         {data, data + 1, replacements, data + 2}, source.depth(), bound, mode, scratch, scan, output,
-        view, result, host, track_changes, nullptr, {frontier ? &device_frontier : nullptr, require_sharing});
+        view, result, ranked, nullptr, {frontier ? &device_frontier : nullptr, require_sharing});
     if (!expected_error.empty()) {
       CHECK(!status && status.error() == expected_error);
       return std::pair{result, Aig{}};
@@ -253,11 +253,11 @@ void device_commit_policy() {
     const auto bound = depth(frontier_graph);
     const auto [result, next] =
         run(frontier_graph, std::span{&simplify, 1}, bound, DepthRetry::none,
-            {}, nullptr, false, &frontier);
+            {}, nullptr, &frontier);
     std::vector<std::uint8_t> skipped;
     const auto [unprofitable, unchanged_policy] =
         run(frontier_graph, std::span{&simplify, 1}, bound, DepthRetry::none,
-            {}, nullptr, false, &skipped, true);
+            {}, nullptr, &skipped, true);
     CHECK(!unprofitable.has_frontier && skipped.empty());
     CHECK(unchanged_policy.num_ands() == next.num_ands());
     CHECK(result.has_frontier && result.committed == 1 && result.depth <= bound);
@@ -310,14 +310,20 @@ void device_commit_policy() {
   const auto [deep_cycle, repaired] = run(graph, cycle, depth(graph), DepthRetry::none);
   CHECK(deep_cycle.unresolved == 0 && deep_cycle.dropped == 1 && deep_cycle.committed == 1);
   CHECK(repaired.num_ands() > 1030);
-  gpu::detail::HostCommit cycle_host;
-  cycle_host.graph = &graph;
+  // The ranked commit finds the cycle when it ranks the result. Both
+  // replacements name a node above their root, so it rebuilds without them.
+  gpu::detail::RankedCommit ranked_cycle;
+  std::vector<gpu::detail::CommitTrace> cycle_trace;
+  ranked_cycle.enabled = true;
+  ranked_cycle.trace = &cycle_trace;
   const auto [parallel_cycle, parallel_repaired] =
-      run(graph, cycle, depth(graph), DepthRetry::none, {}, &cycle_host);
-  CHECK(parallel_cycle.unresolved == 0 && parallel_cycle.dropped == 1 &&
-        parallel_cycle.committed == 1);
+      run(graph, cycle, depth(graph), DepthRetry::none, {}, &ranked_cycle);
+  CHECK(parallel_cycle.unresolved == 0 && parallel_cycle.dropped == 2 &&
+        parallel_cycle.committed == 0 && parallel_cycle.ranked);
   CHECK(parallel_repaired.num_ands() > 1030);
-  CHECK(cycle_host.dropped.size() == 1);
+  CHECK(cycle_trace.size() == 2 && !cycle_trace[0].finished && cycle_trace[0].uphill == 2 &&
+        cycle_trace[1].finished);
+  CHECK_OK(check_canonical(parallel_repaired));
 
   // Forward alias chains delay both operands of a join and share one fanin.
   graph = Aig::with_inputs(6);
@@ -412,22 +418,14 @@ void device_commit_policy() {
       {{lit_id(not_a), 3, 0, 0, 0}, lit_not(a), 0, {}},
       {{lit_id(right), 0, 1, 0, 0}, make_lit(graph.num_nodes()), 1, {c, lit_not(a)}},
   }};
-  gpu::detail::HostCommit host;
-  const auto [merged, normalized] = run(graph, merge, depth(graph), DepthRetry::none, {}, &host, true);
+  gpu::detail::RankedCommit ranked;
+  ranked.enabled = true;
+  const auto [merged, normalized] = run(graph, merge, depth(graph), DepthRetry::none, {}, &ranked);
   CHECK(merged.unresolved == 0 && merged.dropped == 0 && merged.committed == merge.size());
-  CHECK(!host.order.empty() && normalized.num_ands() == 1031);
+  CHECK(merged.ranked && normalized.num_ands() == 1031);
   CHECK(normalized.num_pos() == graph.num_pos() && normalized.pos[0] == lit_not(normalized.pos[1]) &&
         normalized.pos[2] == kLitFalse && normalized.pos[3] == lit_not(a) &&
         normalized.pos[4] == normalized.pos[0]);
-  CHECK(host.old_to_new.size() == graph.num_nodes());
-  if (host.old_to_new.size() == graph.num_nodes() && normalized.num_pos() == graph.num_pos()) {
-    CHECK(host.old_to_new[lit_id(not_a)] == lit_not(a));
-    CHECK(host.old_to_new[lit_id(left)] == normalized.pos[0]);
-    CHECK(host.old_to_new[lit_id(right)] == normalized.pos[0]);
-    CHECK(host.old_to_new[lit_id(contradiction)] == kLitFalse);
-    CHECK(host.old_to_new[lit_id(positive)] == kLitInvalid);
-    CHECK(host.old_to_new[lit_id(negative)] == kLitInvalid);
-  }
   const auto again = canonicalize(normalized);
   CHECK(again && *again == normalized);
 

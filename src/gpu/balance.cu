@@ -189,7 +189,7 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
 
     SelectedView selection;
     AnalysisView timing;
-    detail::HostCommit* host_commit = nullptr;
+    detail::RankedCommit* ranked = nullptr;
     bool should_rebuild = leaves != 0;
     if (oversized) {
       // The leaf total signals a nonempty rebuild to shared compaction.
@@ -202,12 +202,9 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       if (auto status = detail::prepare_balance_candidates(g, timing, prefer_sharing,
             evaluator_.selected_, selection, selected); !status) return backend_error(status);
       should_rebuild = selected.winners != 0;
-      if (analysis_.host_revision_ == graph.revision_ &&
-          analysis_.host_timing_revision_ == graph.revision_) {
-        host_commit_.graph = &analysis_.host_graph_;
-        host_commit_.timing = &analysis_.host_analysis_;
-        host_commit = &host_commit_;
-      }
+      ranked_commit_.enabled = analysis_.ranked_revision_ == graph.revision_;
+      ranked_commit_.has_pruned = false;
+      ranked = &ranked_commit_;
     }
 
     if (should_rebuild) {
@@ -219,7 +216,7 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       const auto rebuild = [&] {
         return detail::commit_device(g, timing, selection, graph.depth(), max_depth,
             detail::DepthRetry::none, scratch, scan_scratch_, next.storage_, view, stats,
-            host_commit, false, oversized ? &ordered : nullptr);
+            ranked, oversized ? &ordered : nullptr);
       };
       if (auto status = rebuild(); !status) return backend_error(status);
       if (oversized && prefer_sharing && stats.depth > max_depth) {
@@ -229,10 +226,7 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       if (stats.unresolved || stats.depth > max_depth)
         return invalid("GPU balance could not commit within --max-depth");
       next.set_resident(view, stats.depth);
-      if (host_commit && host_commit->has_ordered) {
-        std::swap(analysis_.host_graph_, host_commit->ordered);
-        analysis_.host_revision_ = next.revision_;
-      }
+      if (stats.ranked) ranked_commit_.seed_revision = next.revision_;
       current = slot;
     }
   }
