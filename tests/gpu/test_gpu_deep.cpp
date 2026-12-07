@@ -160,20 +160,21 @@ void check_cycles() {
   std::vector<Lit> fanin1{0, 0, 0, make_lit(1), make_lit(2), make_lit(2)};
   if (check_gpu(gpu::detail::rank_unordered(fanin0, fanin1, 3, level, acyclic), "rank cycle"))
     CHECK(!acyclic);
-  // A ring through 1,000 nodes inside a longer chain.
-  const NodeId first = 2, n = first + 5000;
+  // A ring through 100,000 nodes inside a longer chain. It must be reported
+  // by the round that finds it, not after one round per node.
+  const NodeId first = 2, n = first + 500000;
   fanin0.assign(n, 0);
   fanin1.assign(n, 0);
   for (NodeId id = first; id < n; ++id) {
     fanin0[id] = make_lit(id == first ? 1 : id - 1);
     fanin1[id] = make_lit(1);
   }
-  fanin1[first + 2000] = make_lit(first + 2999);
+  fanin1[first + 200000] = make_lit(first + 299999);
   acyclic = true;
   if (check_gpu(gpu::detail::rank_unordered(fanin0, fanin1, first, level, acyclic), "rank ring"))
     CHECK(!acyclic);
   // A fanin outside the graph is reported the same way.
-  fanin1[first + 2000] = make_lit(n + 7);
+  fanin1[first + 200000] = make_lit(n + 7);
   acyclic = true;
   if (check_gpu(gpu::detail::rank_unordered(fanin0, fanin1, first, level, acyclic), "rank range"))
     CHECK(!acyclic);

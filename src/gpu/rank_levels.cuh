@@ -188,6 +188,8 @@ inline Status rank_levels(RankView r, cudaStream_t stream, std::uint32_t& rounds
   bool forward = !r.level_known, reverse = r.rev != nullptr;
   acyclic = false;
   rank_init<<<grid, kBlockSize, 0, stream>>>(r);
+  if (auto status = check(cudaMemsetAsync(r.flags, 0, kRankFlags * sizeof(*r.flags), stream),
+                          "clear rank flags"); !status) return status;
   // Each round makes at least one more level exact, so an acyclic graph
   // settles within its depth and the bound below is never the reason to stop.
   for (rounds = 0; rounds <= n; ++rounds) {
@@ -196,7 +198,8 @@ inline Status rank_levels(RankView r, cudaStream_t stream, std::uint32_t& rounds
                                               stream), "clear reverse rank links"); !status)
         return status;
     }
-    if (auto status = check(cudaMemsetAsync(r.flags, 0, kRankFlags * sizeof(*r.flags), stream),
+    // The cycle flag of the previous round's jumps and sweeps is read below.
+    if (auto status = check(cudaMemsetAsync(r.flags, 0, 2 * sizeof(*r.flags), stream),
                             "clear rank flags"); !status) return status;
     rank_select<<<grid, kBlockSize, 0, stream>>>(r, rounds == 0, forward, reverse);
     if (reverse) rank_reverse_links<<<grid, kBlockSize, 0, stream>>>(r, rounds == 0);
