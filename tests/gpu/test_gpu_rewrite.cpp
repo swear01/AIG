@@ -324,6 +324,15 @@ void device_commit_policy() {
     CHECK(shallow_depth < 8);
     check_wide_cycle(shallow_depth);
 
+    auto reciprocal = aliases;
+    reciprocal.push_back({{lit_id(cycle_left), 1, 3, 0, 0}, cycle_right, 0, {}});
+    reciprocal.push_back({{lit_id(cycle_right), 2, 3, 0, 0}, cycle_left, 0, {}});
+    const auto [pair_result, pair_rebuilt] =
+        run(wide, reciprocal, shallow_depth + 1, DepthRetry::none);
+    CHECK(pair_result.unresolved == 0 && pair_result.dropped == 1);
+    CHECK(pair_result.committed == reciprocal.size() - 1 && pair_result.gain == 1);
+    CHECK(pair_rebuilt.num_pos() == wide.num_pos());
+
     // The same cycle must resolve with an independent, deeper output.
     Lit tail = f;
     for (unsigned i = 0; i < 8; ++i) tail = lit_not(wide.add_and(tail, i % 2 ? a : b));
