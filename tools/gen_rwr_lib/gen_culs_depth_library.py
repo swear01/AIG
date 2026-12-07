@@ -65,9 +65,9 @@ def abc_subgraphs(source):
     offsets = literals(array(source, "kClassFirst"))
     if len(nodes) % 2 or len(records) % 3:
         raise ValueError("ABC subgraph data contains a partial record")
-    edges = list(zip(nodes[::2], nodes[1::2], strict=True))
+    edges = list(zip(nodes[::2], nodes[1::2]))
     graphs = [(root, edges[start:start + count])
-              for start, count, root in zip(records[::3], records[1::3], records[2::3], strict=True)]
+              for start, count, root in zip(records[::3], records[1::3], records[2::3])]
     if not offsets or offsets[0] != 0 or offsets[-1] != len(graphs) or any(
         start > end for start, end in zip(offsets, offsets[1:])
     ):
