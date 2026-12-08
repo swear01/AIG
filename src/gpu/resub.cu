@@ -213,6 +213,9 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
   evaluate_resub_root<MaxLeaves, Lanes, Screen>(graph, max_depth, options, capacity, count,
                                                 candidates, pending, pending_size, pending_count,
                                                 store);
+  // The next holder of the slot may run on another multiprocessor. Every thread makes its
+  // own writes visible to the device before the slot is returned.
+  __threadfence();
   __syncthreads();
   if (threadIdx.x == 0) atomicExch(scratch.busy + slot, 0u);
 }
