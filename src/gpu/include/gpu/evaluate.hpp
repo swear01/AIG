@@ -54,15 +54,15 @@ class CandidateEvaluator {
                           cudaStream_t stream = nullptr);
   SelectedView selected_view() const { return selected_view_; }
 
-  // Commit has finished reading this pass. Drop the claim tables and the kernel scratch so
-  // the next operator does not keep their high-water allocation; with_records also drops the
-  // candidate and winner buffers, which costs more to allocate again.
+  // Commit has finished reading this pass. Drop the claim tables so the next operator does
+  // not keep their high-water allocation; with_records also drops the candidate and winner
+  // buffers and the refactor kernel scratch, which cost more to allocate again.
   // Each release waits for the whole device, so no stream is needed.
   Status release_pass(bool with_records) {
     selected_view_ = {};
     if (auto status = claims_.discard(); !status) return status;
-    if (auto status = kernel_scratch_.discard(); !status) return status;
     if (!with_records) return {};
+    if (auto status = kernel_scratch_.discard(); !status) return status;
     if (auto status = results_.discard(); !status) return status;
     return selected_.discard();
   }
