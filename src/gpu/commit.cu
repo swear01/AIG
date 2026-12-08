@@ -245,7 +245,9 @@ __device__ Lit intern(Build b, Lit x, Lit y) {
   }
 }
 
-__device__ Lit balance_resolved(Build b, Lit* work, std::uint32_t count, bool prefer_sharing) {
+// `spare` holds `count` more words and is used when the tree has many terms.
+__device__ Lit balance_resolved(Build b, Lit* work, Lit* spare, std::uint32_t count,
+                                bool prefer_sharing) {
   const auto level = [&](Lit lit) { return b.level[lit >> 1]; };
   const auto later = [&](Lit a, Lit c) {
     const auto left = level(a), right = level(c);
@@ -264,43 +266,57 @@ __device__ Lit balance_resolved(Build b, Lit* work, std::uint32_t count, bool pr
     return unique;
   };
   if (count > 64) {
-    const auto sift = [&](std::uint32_t size, std::uint32_t at, Lit lit) {
-      const auto arrival = level(lit);
-      while (at < size / 2) {
-        auto child = 2 * at + 1;
-        auto next = work[child];
-        auto next_level = level(next);
-        if (child + 1 < size) {
-          const auto right = work[child + 1];
-          const auto right_level = level(right);
-          if (right_level < next_level || (right_level == next_level && right < next)) {
-            ++child;
-            next = right;
-            next_level = right_level;
-          }
-        }
-        if (arrival < next_level || (arrival == next_level && lit <= next)) break;
-        work[at] = next;
-        at = child;
+    // One thread builds the tree, so its cost stays linear in the terms: a radix sort by
+    // (level, literal), then a merge of two queues. Both queues stay ordered by level,
+    // because joining the two earliest terms never gives an earlier one than the last.
+    // Equal and complementary literals have one level, so they end up as neighbours.
+    unsigned long long differing = 0;
+    for (std::uint32_t i = 1; i < count; ++i) {
+      differing |= (static_cast<unsigned long long>(level(work[i]) ^ level(work[0])) << 32) |
+                   (work[i] ^ work[0]);
+    }
+    // A stable pass per 4-bit digit that differs, low digits first.
+    for (unsigned shift = 0; shift < 64; shift += 4) {
+      if (!((differing >> shift) & 15u)) continue;
+      const auto digit = [&](Lit lit) {
+        return ((shift < 32 ? lit >> shift : level(lit) >> (shift - 32))) & 15u;
+      };
+      std::uint32_t begin[16] = {};
+      for (std::uint32_t i = 0; i < count; ++i) ++begin[digit(work[i])];
+      std::uint32_t sum = 0;
+      for (auto& bucket : begin) {
+        const auto size = bucket;
+        bucket = sum;
+        sum += size;
       }
-      work[at] = lit;
-    };
-    for (auto i = count / 2; i-- > 0;) sift(count, i, work[i]);
-    for (auto i = count; --i > 0;) {
-      const auto first = work[0];
-      sift(i, 0, work[i]);
-      work[i] = first;
+      for (std::uint32_t i = 0; i < count; ++i) {
+        const Lit lit = work[i];
+        spare[begin[digit(lit)]++] = lit;
+      }
+      auto* sorted = spare;
+      spare = work;
+      work = sorted;
     }
     count = deduplicate();
     if (!count) return kLitFalse;
-    for (auto i = count / 2; i-- > 0;) sift(count, i, work[i]);
-    while (count > 1) {
-      const auto a = work[0];
-      --count;
-      sift(count, 0, work[count]);
-      sift(count, 0, intern(b, a, work[0]));
+    // `work` holds the terms in order and `spare` the joined ones.
+    std::uint32_t next = 0, head = 0, tail = 0;
+    const auto earliest = [&] {
+      if (head == tail || (next < count && level(work[next]) <= level(spare[head])))
+        return work[next++];
+      return spare[head++];
+    };
+    for (auto terms = count; terms > 1; --terms) {
+      const Lit a = earliest();
+      const Lit joined = intern(b, a, earliest());
+      if (joined == kLitFalse) return kLitFalse;
+      // An existing or simplified node can arrive earlier than the last joined term.
+      auto at = tail++;
+      for (const auto arrival = level(joined); at > head && level(spare[at - 1]) > arrival; --at)
+        spare[at] = spare[at - 1];
+      spare[at] = joined;
     }
-    return work[0];
+    return earliest();
   }
   const auto lookup = [&](Lit x, Lit y) {
     const Lit a = min(x, y), c = max(x, y);
@@ -397,7 +413,8 @@ struct RebuildBalance {
         work[i] = resolve(trees.leaves[begin + i]);
         if (work[i] == kWaiting) return false;
       }
-      output = balance_resolved(b, work, count, trees.prefer_sharing);
+      // The leaves of this root are resolved, so their words are free for the sort.
+      output = balance_resolved(b, work, trees.leaves + begin, count, trees.prefer_sharing);
     }
     Atomic(b.mapping[root]).store(output, cuda::memory_order_release);
     return true;
