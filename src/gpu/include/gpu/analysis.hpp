@@ -150,11 +150,8 @@ class DeviceAnalysis {
   friend class RewriteEngine;
 
   detail::WordBuffer storage_;
-  // Links for ranking, allocated the first time levels are ranked. An owner
-  // with scratch that is idle during analysis lends that instead.
+  // Links for ranking, allocated the first time levels are ranked.
   detail::WordBuffer rank_scratch_;
-  detail::WordBuffer* borrowed_scratch_ = nullptr;
-  detail::WordBuffer& rank_scratch() { return borrowed_scratch_ ? *borrowed_scratch_ : rank_scratch_; }
   AnalysisView view_;
   std::uint64_t revision_ = 0;
   std::uint64_t ranked_revision_ = 0;  // the snapshot whose levels were ranked

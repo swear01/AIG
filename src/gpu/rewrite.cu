@@ -72,7 +72,6 @@ void RewriteEngine::AlapDeleter::operator()(detail::AlapCuts* plan) const { dele
 
 Status RewriteEngine::analyze_current(const DeviceAig& graph) {
   if (analysis_.revision_ == graph.revision_ && analysis_.view().node_count) return {};
-  analysis_.borrowed_scratch_ = &commit_scratch_;
   // A graph numbered by the ranked commit arrives with its levels.
   if (ranked_commit_.seed_revision == graph.revision_ && graph.revision_) {
     const auto* seed = ranked_commit_.seed.data();
@@ -106,7 +105,7 @@ bool RewriteEngine::recover_device_memory(const Error& error) {
   for (auto* buffer : {&analysis_.storage_, &cuts_.storage_, &evaluator_.hash_,
                        &evaluator_.matches_, &evaluator_.results_, &evaluator_.claims_,
                        &evaluator_.selected_, &evaluator_.resub_fanouts_,
-                       &evaluator_.resub_scan_, &evaluator_.kernel_scratch_, &frontier_device_, &commit_scratch_,
+                       &evaluator_.resub_scan_, &evaluator_.kernel_scratch_, &frontier_device_,
                        &scan_scratch_, &analysis_.rank_scratch_, &ranked_commit_.pruned,
                        &ranked_commit_.seed}) {
     if (auto status = buffer->discard(); !status) return false;
@@ -268,10 +267,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
           layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain);
         }
         if (layered) {
-          const bool retain = graph.view().node_count - graph.view().first_and <
-                              detail::kSparseCandidateAnds;
-          auto prepared = plan.prepare(graph.view(), analysis_.view(), graph.depth(), nullptr,
-                                       retain);
+          auto prepared = plan.prepare(graph.view(), analysis_.view(), graph.depth(), nullptr);
           if (!prepared) return std::unexpected(Error{ErrorCode::kUnsupported, prepared.error()});
           recycle = *prepared;
           recycled |= recycle;
@@ -316,7 +312,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const auto record_batch = [&] {
       stats.device_bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() +
                            (alap_ ? alap_->bytes() : 0) +
-                           frontier_device_.bytes() + commit_scratch_.bytes() + scan_scratch_.bytes();
+                           frontier_device_.bytes() + scan_scratch_.bytes();
       for (const auto& slot : graphs_) stats.device_bytes += slot.bytes();
       stats.total_ns = ns_since(start);
       add_batch(total, stats);
@@ -327,6 +323,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         record_batch();
         profile->push_back(total);
       }
+      // Nothing was selected, so no commit follows to return the tables of this pass.
+      if (auto status = evaluator_.release_pass(false); !status) return backend_error(status);
       device_active = false;
       if (previous.ands >= round_start_ands) break;
       total = {};
@@ -347,9 +345,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     constexpr std::array retries{DepthRetry::none, DepthRetry::budget, DepthRetry::prune,
                                  DepthRetry::non_deepening};
     // Selection finished reading candidate records and owns its winners separately.
-    auto& commit_scratch =
-        previous.ands >= detail::kSparseCandidateAnds ? evaluator_.results_ : commit_scratch_;
-    if (previous.ands >= detail::kSparseCandidateAnds && !refactor_leaves && !resub_options) {
+    auto& commit_scratch = evaluator_.results_;
+    if (!refactor_leaves && !resub_options) {
       // Commit does not read the cut table. The rebuild kernel was launched on the
       // null stream and still reads the table. cudaFree of an ordinary allocation
       // is only documented to possibly synchronize, so wait before releasing it.
@@ -371,9 +368,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         return backend_error(status);
       if (result.unresolved || result.depth <= max_depth) break;
     }
-    if (previous.ands >= detail::kSparseCandidateAnds) {
-      if (auto status = evaluator_.release_pass(); !status) return backend_error(status);
-    }
+    if (auto status = evaluator_.release_pass(previous.ands >= detail::kSparseCandidateAnds);
+        !status) return backend_error(status);
 
     if (result.unresolved) return invalid("GPU commit could not resolve replacement dependencies");
     if (result.depth > max_depth)

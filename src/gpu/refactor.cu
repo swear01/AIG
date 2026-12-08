@@ -44,6 +44,7 @@ struct RefactorClaim {
 
 
 constexpr unsigned kPartitionStack = 192;
+constexpr std::uint32_t kManyRefs = 0xffff;
 constexpr std::uint32_t kPartitionMinAnds = 10u << 20;
 
 // Claim a node as a partition root once; returns true for the first claimer.
@@ -63,7 +64,15 @@ __global__ void partition_level(View g, unsigned max_leaves, const std::uint32_t
   if (t >= n) return;
   const NodeId root = frontier[t];
   NodeId ids[kPartitionStack];
-  std::uint32_t refs[kPartitionStack];
+  // A cone makes fewer than 2 * kPartitionStack references, so a count clamped above that
+  // reaches zero exactly when the full count does. The narrow type keeps this frame below
+  // the one the rewrite kernels already reserve, so the stack reservation does not grow.
+  std::uint16_t refs[kPartitionStack];
+  static_assert(2 * kPartitionStack < kManyRefs);
+  const auto other_refs = [&](NodeId id) {
+    const auto count = g.fanout[id] - 1;
+    return static_cast<std::uint16_t>(count < kManyRefs ? count : kManyRefs);
+  };
   NodeId cut[refactor_detail::kMaxLeaves];
   unsigned size = 0, leaves = 0, cone = 1;
   const auto visit = [&](NodeId id) -> int {
@@ -74,7 +83,7 @@ __global__ void partition_level(View g, unsigned max_leaves, const std::uint32_t
   for (const NodeId id : {g.fanin0[root] >> 1, g.fanin1[root] >> 1}) {
     const int at = visit(id);
     if (at >= 0) { --refs[at]; continue; }
-    ids[size] = id; refs[size++] = g.fanout[id] - 1;
+    ids[size] = id; refs[size++] = other_refs(id);
     cut[leaves++] = id;
   }
   for (;;) {
@@ -94,7 +103,7 @@ __global__ void partition_level(View g, unsigned max_leaves, const std::uint32_t
     for (const NodeId f : {g.fanin0[best_id] >> 1, g.fanin1[best_id] >> 1}) {
       const int at = visit(f);
       if (at >= 0) { --refs[at]; continue; }
-      ids[size] = f; refs[size++] = g.fanout[f] - 1;
+      ids[size] = f; refs[size++] = other_refs(f);
       cut[leaves++] = f;
     }
     ++cone;
@@ -227,27 +236,13 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
   }
 }
 
-// Kernel frames above the stack limit make the CUDA runtime keep the excess for every thread
-// the device can hold until the limit is lowered. Return what this pass added (the partition's
-// frame) once it is done by restoring the limit seen on entry; the next launch grows the
-// reservation again, which costs a few milliseconds, so only the graphs that also return the
-// kernels' scratch pay for it.
-struct StackRelease {
-  cudaStream_t stream;
-  bool enabled;
+// The stack the CUDA runtime already reserves for every thread the device can hold.
+std::size_t reserved_stack() {
   std::size_t limit = 1024;
-  StackRelease(cudaStream_t s, bool on) : stream(s), enabled(on) {
-    if (cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) {
-      cudaGetLastError();  // an advisory query must not fail a later launch check
-      enabled = false;
-    }
-  }
-  ~StackRelease() {
-    if (!enabled) return;
-    cudaStreamSynchronize(stream);
-    cudaDeviceSetLimit(cudaLimitStackSize, limit);
-  }
-};
+  // An advisory query must not fail a later launch check.
+  if (cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) cudaGetLastError();
+  return limit;
+}
 
 
 struct DeviceBuffers {
@@ -281,14 +276,12 @@ __global__ void count_partition_roots(const std::uint8_t* mask, NodeId nodes,
 }
 
 // Mark the roots to evaluate: every node whose MFFC cut is not inside another root's cut,
-// starting from the primary outputs. Sets *ok = false when it ran out of frontier space.
+// starting from the primary outputs. A node joins a frontier once, so each list holds them all.
 Status partition_roots(const View& view, const AigView& graph, unsigned max_leaves,
                        const std::uint8_t* active, std::uint8_t* mask, DeviceBuffers& buffers,
-                       cudaStream_t stream, bool& ok, std::uint32_t* mask_roots) {
-  ok = true;
+                       cudaStream_t stream, std::uint32_t* mask_roots) {
   const auto nodes = view.num_nodes;
-  const auto ands = nodes - view.first_and;
-  const std::uint32_t capacity = std::min<std::uint32_t>(ands, 1u << 22);
+  const std::uint32_t capacity = nodes - view.first_and;
   auto* claimed = buffers.alloc<std::uint32_t>(nodes / 32 + 1);
   auto* lists = buffers.alloc<std::uint32_t>(2 * std::size_t{capacity});
   auto* counts = buffers.alloc<std::uint32_t>(2);
@@ -305,7 +298,7 @@ Status partition_roots(const View& view, const AigView& graph, unsigned max_leav
   for (;;) {
     if (auto status = detail::copy_and_wait(&n, counts, sizeof(n), cudaMemcpyDeviceToHost, stream);
         !status) return status;
-    if (n > capacity) { ok = false; return {}; }
+    if (n > capacity) return std::unexpected("GPU refactor partition claimed a root twice");
     if (n == 0) break;
     cudaMemsetAsync(counts, 0, sizeof(std::uint32_t), stream);
     partition_level<<<detail::blocks(n), detail::kBlockSize, 0, stream>>>(
@@ -349,8 +342,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     return std::unexpected("GPU refactor old node IDs exceed the replacement reference limit");
   }
 
-  const bool release_scratch = ands >= detail::kReleaseScratchAnds;
-  const StackRelease release{stream, release_scratch};
+  const auto stack = reserved_stack();
   if (auto status = matches_.reserve(2); !status) return status;
   auto* count = matches_.data();
   auto* selected = count + 1;
@@ -385,9 +377,10 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     auto* mask = partition_buffers.alloc<std::uint8_t>(g.node_count);
     if (!mask) return detail::check(partition_buffers.allocation_error, "allocate GPU refactor root mask");
     if (auto status = partition_roots(view, g, max_leaves, active, mask, partition_buffers, stream,
-                                      mffc_cut, similar ? nullptr : &mask_roots);
+                                      similar ? nullptr : &mask_roots);
         !status) return status;
-    if (mffc_cut) active = mask;
+    mffc_cut = true;
+    active = mask;
   }
   // Return how many threads to launch and where their scratch goes: a null buffer means the
   // stack the device reserved before this pass already holds it.
@@ -396,7 +389,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     static_assert(sizeof(Scratch) % sizeof(std::uint32_t) == 0);
     if (auto status = detail::scratch_thread_cap(scratch_threads_); !status) return status;
     threads = std::min(work, scratch_threads_);
-    if (release.limit >= sizeof(Scratch) + kRootFrameBytes) {
+    if (stack >= sizeof(Scratch) + kRootFrameBytes) {
       scratch = nullptr;
       return kernel_scratch_.discard();
     }
@@ -468,14 +461,10 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
       seen = {(std::uint64_t{size} << 20) / ands + 1, ands, max_leaves};
       if (!size) {
         selected_view_ = {count, selected, nullptr, nullptr};
-        return release_scratch ? kernel_scratch_.discard() : Status{};
+        return {};
       }
     } else if (auto status = evaluate(size); !status) {
       return status;
-    }
-    // Selection allocates its own tables, so return the scratch first.
-    if (release_scratch) {
-      if (auto status = kernel_scratch_.discard(); !status) return status;
     }
     const auto* candidates = reinterpret_cast<const Candidate*>(results_.data());
     return detail::choose_candidates(g.node_count, size, candidates, count, selected, claims_,
@@ -543,12 +532,6 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     cudaStreamSynchronize(stream);
     cudaFree(saved);
     return status;
-  }
-  if (release_scratch) {
-    if (auto status = kernel_scratch_.discard(); !status) {
-      cudaFree(saved);
-      return status;
-    }
   }
   if (auto status = detail::check(cudaFree(saved), "cudaFree"); !status)
     return status;

@@ -786,7 +786,6 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   if (n && g.node_count > (kMaxNodeId >> 1)) {
     return std::unexpected("GPU candidate old node IDs exceed the replacement reference limit");
   }
-  const bool sparse = resident && n >= detail::kSparseCandidateAnds;
   std::uint32_t* count = nullptr;
   std::uint32_t* selected = nullptr;
   StoredMatch* matches = nullptr;
@@ -794,7 +793,8 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   constexpr auto match_words = sizeof(StoredMatch) / sizeof(std::uint32_t);
   const auto allocate_matches = [&](std::uint32_t capacity) -> Status {
     const auto words = header_words + std::size_t{capacity} * match_words;
-    const auto status = sparse ? matches_.reserve_released(words) : matches_.reserve(words);
+    // A resident pass has no reader left for the previous table.
+    const auto status = resident ? matches_.reserve_released(words) : matches_.reserve(words);
     if (!status) return status;
     // Adjacent counts let an exceptional readback fetch both in one transfer.
     count = matches_.data();
@@ -808,11 +808,12 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   constexpr auto header_bytes = header_words * sizeof(std::uint32_t);
   const auto reserved = (std::max(matches_.bytes(), header_bytes) - header_bytes) / sizeof(StoredMatch);
   const auto initial = allow_zero_gain ? n - n / 3 : n / 4;
+  // A resident pass sizes the table by the matches it expects and reads the count back.
   // Recycling would have to repeat cut enumeration on match overflow.
-  auto capacity = sparse && !plan
+  auto capacity = resident && !plan
       ? static_cast<std::uint32_t>(std::clamp<std::size_t>(reserved, initial, n)) : n;
   if (auto status = allocate_matches(capacity); !status) {
-    if (plan || !sparse || !allow_zero_gain || capacity <= n / 4 ||
+    if (plan || !resident || !allow_zero_gain || capacity <= n / 4 ||
         status.error() != std::string("cudaMalloc: ") + cudaGetErrorString(cudaErrorMemoryAllocation))
       return status;
     // A smaller first allocation can still fit when the actual batch is sparse.
@@ -869,38 +870,34 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
       }
       if (auto status = plan->release_slots(first, next, stream); !status) return status;
     }
-    // Graphs on the released-buffer path give the pool back before claims are built.
-    if (sparse) {
-      if (auto status = plan->pool.discard(); !status) return status;
-      if (auto status = plan->schedule.discard(); !status) return status;
-    }
+    // Give the pool back before claims are built.
+    if (auto status = plan->pool.discard(); !status) return status;
+    if (auto status = plan->schedule.discard(); !status) return status;
   } else if (auto status = evaluate(); !status) {
     return status;
   }
 
   std::uint32_t size = n;
-  if (!resident || sparse || plan) {
-    const auto read_count = [&] {
-      return detail::copy_and_wait(&size, count, sizeof(size), cudaMemcpyDeviceToHost, stream);
-    };
+  const auto read_count = [&] {
+    return detail::copy_and_wait(&size, count, sizeof(size), cudaMemcpyDeviceToHost, stream);
+  };
+  if (auto status = read_count(); !status) return status;
+  if (size > capacity) {
+    if (plan) return std::unexpected("GPU cut recycling exceeded one match per AND");
+    // The first pass counted all matches but stored only those that fit.
+    capacity = size;
+    if (auto status = allocate_matches(capacity); !status) return status;
+    if (auto status = evaluate(); !status) return status;
     if (auto status = read_count(); !status) return status;
-    if (size > capacity) {
-      if (plan) return std::unexpected("GPU cut recycling exceeded one match per AND");
-      // The first pass counted all matches but stored only those that fit.
-      capacity = size;
-      if (auto status = allocate_matches(capacity); !status) return status;
-      if (auto status = evaluate(); !status) return status;
-      if (auto status = read_count(); !status) return status;
-      if (size > capacity) return std::unexpected("GPU rewrite match count changed on retry");
-    }
-    if (size == 0) {
-      if (resident) selected_view_ = {count, selected, nullptr, nullptr};
-      else out->clear();
-      return {};
-    }
+    if (size > capacity) return std::unexpected("GPU rewrite match count changed on retry");
+  }
+  if (size == 0) {
+    if (resident) selected_view_ = {count, selected, nullptr, nullptr};
+    else out->clear();
+    return {};
   }
   const auto bytes = std::size_t{size} * sizeof(PackedCandidate);
-  bool compact = sparse;
+  bool compact = resident;
   if (compact) {
     const auto words = std::size_t{size} * sizeof(SparseClaim) / sizeof(std::uint32_t);
     if (auto status = results_.reserve_released(words); !status) return status;
@@ -934,7 +931,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     else launch(lib);
   }
   if (auto status = detail::check(cudaGetLastError(), "materialize"); !status) return status;
-  if (plan && sparse && !compact) {
+  if (plan && !compact) {
     if (auto status = plan->winners.discard(); !status) return status;
   }
   auto* result = results_.data();
@@ -944,7 +941,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     SelectedView view;
     const auto chosen = [&](auto* candidates) {
       return detail::choose_candidates(g.node_count, size, candidates, count, selected, claims_,
-                                       selected_, resident, view, stream, sparse);
+                                       selected_, resident, view, stream, resident);
     };
     if (auto status = compact ? chosen(reinterpret_cast<SparseClaim*>(result))
                              : chosen(reinterpret_cast<PackedCandidate*>(result));

@@ -21,16 +21,18 @@ inline Status copy_and_wait(void* to, const void* from, std::size_t bytes,
 }
 
 inline constexpr std::uint32_t kBlockSize = 128;
-// Above this size, the candidate-count readback avoids gigabytes of unused slots.
+// Two trades of time for memory apply from this many ANDs. Refactor stores compact claims
+// sized by the candidates found and evaluates the winners a second time, and every commit
+// ends by freeing the candidate and winner buffers. Measured on a 4090 (resyn2, warm):
+// applied to every graph, the first costs 4-8 ms per refactor pass and the second 6-17% of
+// the chain between 0.5M and 4M ANDs; applied to none, the peak at 15M ANDs grows from
+// 4.7 GiB to 11.5 GiB and by 0.2 GiB.
 inline constexpr std::uint32_t kSparseCandidateAnds = 1u << 23;
 // The refactor root kernels keep their large per-thread arrays in a device buffer and launch at
 // most this many blocks per multiprocessor, each thread walking its share of the roots. On a
 // 4090 three blocks evaluate as fast as one thread per root; two are slower on graphs of
 // millions of ANDs and six are slower everywhere.
 inline constexpr std::uint32_t kScratchBlocksPerProcessor = 3;
-// Graphs of at least this many ANDs return that buffer as soon as it is idle. Smaller ones
-// keep it for the next pass: allocating it again costs more than a small evaluation.
-inline constexpr std::uint32_t kReleaseScratchAnds = 1u << 20;
 inline constexpr std::uint32_t kCutWarpWidth = 16;
 inline constexpr std::uint32_t kMaxNarrowLevels = 256;
 
