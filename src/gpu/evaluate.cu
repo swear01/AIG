@@ -965,97 +965,51 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
                                               cudaMemcpyDeviceToHost, stream);
           !status) return status;
       const auto nodes = g.node_count;
-      const auto saved_words = nodes + winners;
-      auto* saved = static_cast<std::uint32_t*>(nullptr);
-      if (saved_words != 0) {
-        if (auto status = detail::check(cudaMalloc(&saved, saved_words * sizeof(*saved)),
-                                        "cudaMalloc");
-            !status) return status;
-        if (auto status = detail::copy_and_wait(saved, selected_.data(),
-                                                saved_words * sizeof(*saved),
-                                                cudaMemcpyDeviceToDevice, stream);
-            !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(saved);
-          return status;
-        }
-      }
+      const auto saved_words = std::size_t{nodes} + winners;
       const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
-      if (auto status = claims_.discard(); !status) {
-        cudaStreamSynchronize(stream);
-        cudaFree(saved);
+      constexpr auto cut_words = sizeof(WinnerCut) / sizeof(std::uint32_t);
+      // Selection is done with the claims; they go before the next allocation.
+      if (auto status = claims_.discard(); !status) return status;
+      // The index copy and the winners' cuts are sized here and released together below,
+      // so they are one allocation. Its destructor waits for the device on an early return.
+      detail::WordBuffer parked;
+      if (auto status = parked.reserve(saved_words + std::size_t{winners} * cut_words); !status)
         return status;
-      }
-      WinnerCut* packed = nullptr;
+      auto* saved = parked.data();
+      auto* packed = reinterpret_cast<WinnerCut*>(saved + saved_words);
+      if (auto status = detail::copy_and_wait(saved, selected_.data(),
+                                              saved_words * sizeof(*saved),
+                                              cudaMemcpyDeviceToDevice, stream);
+          !status) return status;
       if (winners != 0) {
-        if (auto status = detail::check(cudaMalloc(&packed, std::size_t{winners} * sizeof(WinnerCut)),
-                                        "cudaMalloc");
-            !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(saved);
-          return status;
-        }
         gather_winner_cuts<<<blocks(winners), kBlockSize, 0, stream>>>(cuts.view(), expanded_lib,
             reinterpret_cast<SparseClaim*>(result), saved + nodes, winners, packed, saved_cuts);
-        if (auto status = detail::check(cudaGetLastError(), "gather_winner_cuts"); !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(packed);
-          cudaFree(saved);
+        if (auto status = detail::check(cudaGetLastError(), "gather_winner_cuts"); !status)
           return status;
-        }
       }
       // Gather has read the table. cudaFree of an ordinary allocation is only
       // documented to possibly synchronize, so wait before releasing it.
       if (auto status = detail::check(cudaStreamSynchronize(stream), "GPU winner cuts");
-          !status) {
-        cudaStreamSynchronize(stream);
-        cudaFree(packed);
-        cudaFree(saved);
-        return status;
-      }
+          !status) return status;
       cuts.view_ = {};
       cuts.revision_ = 0;
-      const auto released = plan ? plan->winners.discard() : cuts.storage_.discard();
-      if (!released) {
-        cudaStreamSynchronize(stream);
-        cudaFree(packed);
-        cudaFree(saved);
-        return released;
-      }
-      if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words);
-          !status) {
-        cudaStreamSynchronize(stream);
-        cudaFree(packed);
-        cudaFree(saved);
+      if (auto status = plan ? plan->winners.discard() : cuts.storage_.discard(); !status)
         return status;
-      }
-      if (saved != nullptr) {
-        if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
-                                                cudaMemcpyDeviceToDevice, stream);
-            !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(packed);
-          cudaFree(saved);
-          return status;
-        }
-        auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
-        if (winners != 0)
-          rebuild_winners<<<blocks(winners), kBlockSize, 0, stream>>>(g, analysis.view(), hash, expanded_lib,
-              reinterpret_cast<SparseClaim*>(result), saved + nodes, packed, winners, records);
-        if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(packed);
-          cudaFree(saved);
-          return status;
-        }
-        // The index copy and the packed cuts are ordinary allocations.
-        const auto packed_status = detail::check(cudaFree(packed), "cudaFree");
-        const auto saved_status = detail::check(cudaFree(saved), "cudaFree");
-        if (!packed_status) return packed_status;
-        if (!saved_status) return saved_status;
-        view.records = winners == 0 ? nullptr : records;
-        view.winner_by_root = selected_.data();
-      }
+      if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words);
+          !status) return status;
+      if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
+                                              cudaMemcpyDeviceToDevice, stream);
+          !status) return status;
+      auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
+      if (winners != 0)
+        rebuild_winners<<<blocks(winners), kBlockSize, 0, stream>>>(g, analysis.view(), hash, expanded_lib,
+            reinterpret_cast<SparseClaim*>(result), saved + nodes, packed, winners, records);
+      if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status)
+        return status;
+      // The release waits for the rebuild.
+      if (auto status = parked.discard(); !status) return status;
+      view.records = winners == 0 ? nullptr : records;
+      view.winner_by_root = selected_.data();
     }
     if (resident) selected_view_ = view;
     if (selection) {

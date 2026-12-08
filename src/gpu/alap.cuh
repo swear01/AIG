@@ -21,7 +21,7 @@ struct AlapCuts {
   // Every buffer is released once its pass has read it, so none holds live contents here.
   Status reserve(WordBuffer& buffer, std::size_t words) { return buffer.reserve_released(words); }
   std::size_t bytes() const {
-    return schedule.bytes() + pool.bytes() + scratch.bytes() + winners.bytes();
+    return schedule.bytes() + pool.bytes() + winners.bytes();
   }
   const NodeId* nodes(unsigned layer) const {
     return layer < begin.size() && order ? order + begin[layer] : nullptr;
@@ -40,7 +40,7 @@ struct AlapCuts {
   }
 
   // winners holds the matched cut of each stored match.
-  WordBuffer schedule, pool, scratch, winners;
+  WordBuffer schedule, pool, winners;
   std::vector<unsigned> begin, end, batches;
   const unsigned* device_begin = nullptr;
   NodeId* order = nullptr;

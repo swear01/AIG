@@ -247,26 +247,24 @@ std::size_t reserved_stack() {
 }
 
 
-struct DeviceBuffers {
-  std::vector<void*> ptrs;
-  cudaStream_t stream;
-  cudaError_t allocation_error = cudaSuccess;
+// The root mask and the frontier arrays of the partition. Their sizes follow from the graph
+// and they are released together, so they are carved from one allocation.
+struct PartitionArrays {
+  std::uint32_t* counts = nullptr;   // 2 words
+  std::uint32_t* claimed = nullptr;  // one bit per node
+  std::uint32_t* lists = nullptr;    // two frontiers of one entry per AND
+  std::uint8_t* mask = nullptr;      // one byte per node
 
-  explicit DeviceBuffers(cudaStream_t s) : stream(s) {}
-  DeviceBuffers(const DeviceBuffers&) = delete;
-  DeviceBuffers& operator=(const DeviceBuffers&) = delete;
-  ~DeviceBuffers() {
-    if (ptrs.empty()) return;
-    cudaStreamSynchronize(stream);
-    for (auto* p : ptrs) cudaFree(p);
-  }
-  template <class T> T* alloc(std::size_t n) {
-    void* p = nullptr;
-    if (allocation_error != cudaSuccess) return nullptr;
-    allocation_error = cudaMalloc(&p, n * sizeof(T));
-    if (allocation_error != cudaSuccess) return nullptr;
-    ptrs.push_back(p);
-    return static_cast<T*>(p);
+  static std::size_t claimed_words(NodeId nodes) { return nodes / 32 + 1; }
+  Status reserve(detail::WordBuffer& storage, NodeId nodes, std::uint32_t ands) {
+    const auto list_words = 2 * std::size_t{ands};
+    if (auto status = storage.reserve(2 + claimed_words(nodes) + list_words +
+                                      (std::size_t{nodes} + 3) / 4); !status) return status;
+    counts = storage.data();
+    claimed = counts + 2;
+    lists = claimed + claimed_words(nodes);
+    mask = reinterpret_cast<std::uint8_t*>(lists + list_words);
+    return {};
   }
 };
 
@@ -280,15 +278,15 @@ __global__ void count_partition_roots(const std::uint8_t* mask, NodeId nodes,
 // Mark the roots to evaluate: every node whose MFFC cut is not inside another root's cut,
 // starting from the primary outputs. A node joins a frontier once, so each list holds them all.
 Status partition_roots(const View& view, const AigView& graph, unsigned max_leaves,
-                       const std::uint8_t* active, std::uint8_t* mask, DeviceBuffers& buffers,
+                       const std::uint8_t* active, const PartitionArrays& arrays,
                        cudaStream_t stream, std::uint32_t* mask_roots) {
   const auto nodes = view.num_nodes;
   const std::uint32_t capacity = nodes - view.first_and;
-  auto* claimed = buffers.alloc<std::uint32_t>(nodes / 32 + 1);
-  auto* lists = buffers.alloc<std::uint32_t>(2 * std::size_t{capacity});
-  auto* counts = buffers.alloc<std::uint32_t>(2);
-  if (!counts) return detail::check(buffers.allocation_error, "allocate GPU refactor partition");
-  cudaMemsetAsync(claimed, 0, (nodes / 32 + 1) * sizeof(std::uint32_t), stream);
+  auto* const claimed = arrays.claimed;
+  auto* const lists = arrays.lists;
+  auto* const counts = arrays.counts;
+  auto* const mask = arrays.mask;
+  cudaMemsetAsync(claimed, 0, PartitionArrays::claimed_words(nodes) * sizeof(std::uint32_t), stream);
   cudaMemsetAsync(mask, 0, nodes, stream);
   cudaMemsetAsync(counts, 0, 2 * sizeof(std::uint32_t), stream);
   auto* current = lists;
@@ -374,15 +372,17 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
                        std::uint64_t{seen.ands} * 2 >= ands;
   bool mffc_cut = false;
   std::uint32_t mask_roots = 0;
-  DeviceBuffers partition_buffers{stream};
+  // Released when this function returns, after waiting for the device.
+  detail::WordBuffer partition_storage;
   if (ands >= kPartitionMinAnds) {
-    auto* mask = partition_buffers.alloc<std::uint8_t>(g.node_count);
-    if (!mask) return detail::check(partition_buffers.allocation_error, "allocate GPU refactor root mask");
-    if (auto status = partition_roots(view, g, max_leaves, active, mask, partition_buffers, stream,
+    PartitionArrays partition;
+    if (auto status = partition.reserve(partition_storage, g.node_count, ands); !status)
+      return status;
+    if (auto status = partition_roots(view, g, max_leaves, active, partition, stream,
                                       similar ? nullptr : &mask_roots);
         !status) return status;
     mffc_cut = true;
-    active = mask;
+    active = partition.mask;
   }
   // Return how many threads to launch and where their scratch goes: a null buffer means the
   // stack the device reserved before this pass already holds it.

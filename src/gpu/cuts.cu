@@ -716,27 +716,30 @@ std::expected<bool, std::string> detail::AlapCuts::prepare(AigView g, AnalysisVi
   if (depth > std::numeric_limits<int>::max() / (2 * kScheduleShards)) return false;
   const auto buckets = 2 * depth * kScheduleShards;
   const auto offset_words = 2 * (depth + 1);
-  if (auto status = reserve(schedule, 2 * std::size_t{ands} + g.node_count + offset_words); !status)
+  std::size_t scan_bytes = 0;
+  auto scan_error = cub::DeviceScan::InclusiveSum(nullptr, scan_bytes,
+      static_cast<unsigned*>(nullptr), static_cast<unsigned*>(nullptr), buckets, stream);
+  if (auto status = check(scan_error, "size ALAP histogram scan"); !status) return std::unexpected(status.error());
+  // The CUB workspace comes first so it stays aligned. The other arrays only store words.
+  const auto scan_words = (scan_bytes + 255) / 256 * 64;
+  // The bucket arrays that build the schedule share its allocation: a driver call costs
+  // about a millisecond whatever the size. They hold 1 KiB per level until the schedule
+  // is released. The last layer of each AND borrows `place`, which is first written by
+  // the enumeration.
+  if (auto status = reserve(schedule, scan_words + 2 * std::size_t{buckets} + 2 * std::size_t{ands} +
+                                          g.node_count + offset_words); !status)
     return std::unexpected(status.error());
-  order = schedule.data();
+  auto* bucket_counts = schedule.data() + scan_words;
+  auto* prefix = bucket_counts + buckets;
+  order = prefix + buckets;
   expired = order + ands;
   place = expired + ands;
   auto* offsets = place + g.node_count;
   device_begin = offsets;
   {
-    std::size_t scan_bytes = 0;
-    auto scan_error = cub::DeviceScan::InclusiveSum(nullptr, scan_bytes,
-        static_cast<unsigned*>(nullptr), static_cast<unsigned*>(nullptr), buckets, stream);
-    if (auto status = check(scan_error, "size ALAP histogram scan"); !status) return std::unexpected(status.error());
-    // Keep the CUB workspace aligned. The other temporary arrays only store words.
-    const auto scan_words = (scan_bytes + 255) / 256 * 64;
-    if (auto status = reserve(scratch, scan_words + ands + 2 * buckets); !status)
-      return std::unexpected(status.error());
-    auto* last = scratch.data() + scan_words;
-    auto* counts = last + ands;
-    auto* prefix = counts + buckets;
+    auto* last = place;
     const auto clear = [&] {
-      return check(cudaMemsetAsync(counts, 0, buckets * sizeof(*counts), stream),
+      return check(cudaMemsetAsync(bucket_counts, 0, buckets * sizeof(*bucket_counts), stream),
                    "clear ALAP schedule buckets");
     };
     if (auto status = clear(); !status) return std::unexpected(status.error());
@@ -745,14 +748,14 @@ std::expected<bool, std::string> detail::AlapCuts::prepare(AigView g, AnalysisVi
     find_last_layer<<<blocks(ands), kBlockSize, 0, stream>>>(g, a, depth, last);
     if (auto status = check(cudaGetLastError(), "find ALAP last layers"); !status) return std::unexpected(status.error());
     bucket_layers<false><<<blocks(ands), kBlockSize, 0, stream>>>(g, a, depth, last,
-                                                                counts, nullptr, nullptr);
+                                                                bucket_counts, nullptr, nullptr);
     if (auto status = check(cudaGetLastError(), "count ALAP schedule buckets"); !status) return std::unexpected(status.error());
-    scan_error = cub::DeviceScan::InclusiveSum(scratch.data(), scan_bytes, counts, prefix,
+    scan_error = cub::DeviceScan::InclusiveSum(schedule.data(), scan_bytes, bucket_counts, prefix,
                                               buckets, stream);
     if (auto status = check(scan_error, "scan ALAP schedule buckets"); !status) return std::unexpected(status.error());
     if (auto status = clear(); !status) return std::unexpected(status.error());
     bucket_layers<true><<<blocks(ands), kBlockSize, 0, stream>>>(g, a, depth, last,
-                                                               counts, prefix, order);
+                                                               bucket_counts, prefix, order);
     layer_offsets<<<blocks(depth + 1), kBlockSize, 0, stream>>>(prefix, depth, ands, offsets);
     if (auto status = check(cudaGetLastError(), "scatter ALAP schedule"); !status) return std::unexpected(status.error());
     std::vector<unsigned> host_offsets(offset_words);
@@ -764,7 +767,6 @@ std::expected<bool, std::string> detail::AlapCuts::prepare(AigView g, AnalysisVi
     }
     begin.assign(host_offsets.begin(), host_offsets.begin() + depth + 1);
     end.assign(host_offsets.begin() + depth + 1, host_offsets.end());
-    if (auto status = scratch.discard(); !status) return std::unexpected(status.error());
   }
   if (begin.back() != ands || end.front() != 0 || end.back() != ands) {
     reset_views();
@@ -844,7 +846,6 @@ Status detail::AlapCuts::release_slots(unsigned first, unsigned next, cudaStream
 Status detail::AlapCuts::discard() {
   reset_views();
   if (auto status = pool.discard(); !status) return status;
-  if (auto status = scratch.discard(); !status) return status;
   if (auto status = winners.discard(); !status) return status;
   return schedule.discard();
 }
