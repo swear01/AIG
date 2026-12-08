@@ -226,12 +226,15 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     const auto prepared = detail::prepare_balance(
         g, evaluator_.selected_, scan_scratch_, ordered, leaves, oversized,
         input ? detail::depth_words(g.node_count) : 0, link);
-    if (rejected) {
-      drop_input(current);
-      static_cast<void>(evaluator_.selected_.discard());
-      return std::unexpected(*rejected);
+    if (!prepared) {
+      // An uploaded graph that did not get this far is not kept, whatever stopped it.
+      if (input) {
+        drop_input(current);
+        static_cast<void>(evaluator_.selected_.discard());
+      }
+      if (rejected) return std::unexpected(*rejected);
+      return backend_error(prepared);
     }
-    if (!prepared) return backend_error(prepared);
 
     SelectedView selection;
     AnalysisView timing;

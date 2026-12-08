@@ -43,7 +43,8 @@ Result<void> RewriteEngine::admit_analyzed_input(int slot, std::uint32_t max_dep
 }
 
 // A graph that was never published leaves nothing behind: not its arrays, and not the
-// analysis that measured it.
+// analysis that measured it. `slot` is the free slot the input was uploaded to, never the
+// published one.
 void RewriteEngine::drop_input(int slot) {
   auto& graph = graphs_[slot];
   if (analysis_.revision_ == graph.revision_) {
