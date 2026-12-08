@@ -50,12 +50,110 @@ __global__ void sort_resub_fanouts(resub_detail::GraphView graph, NodeId* fanout
   }
 }
 
-template <unsigned MaxLeaves, unsigned Lanes, bool Screen = false>
-__global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_t max_depth,
-                                     ResubSearchOptions options, std::uint32_t capacity,
-                                     std::uint32_t* count, ResubCandidate* candidates,
-                                     NodeId* pending, std::uint32_t pending_size,
-                                     std::uint32_t* pending_count) {
+// Working arrays of the root kernels, in a device buffer instead of the thread stack. The
+// runtime reserves the largest kernel frame for every thread the device can hold, while
+// their register use lets only half of those threads be resident.
+//
+// A warp owns WarpStore::kBytes rows of 32 elements, one per lane, so lanes that touch the
+// same element share a cache line. One slice per thread instead makes every access of a
+// warp touch 32 lines.
+struct WarpRows {
+  static constexpr std::uint32_t kLanes = 32;
+  std::uint8_t* rows;
+  std::uint32_t lane;
+  // The unate and factor lists stay in the kernel frame. The pair loops read them most.
+  std::uint16_t* lists;
+
+  template <class T>
+  struct Strided {
+    T* first;
+    __device__ T& operator[](std::uint32_t i) const { return first[std::size_t{i} * kLanes]; }
+  };
+  template <class T>
+  __device__ Strided<T> list(std::uint32_t offset) const {
+    return {reinterpret_cast<T*>(rows + std::size_t{offset} * kLanes + lane * sizeof(T))};
+  }
+};
+
+struct WarpStore : WarpRows {
+  // The widest lane truth table of any kernel.
+  static constexpr std::uint32_t kTruthWords = 4;
+  // Offsets inside one thread's share, widest elements first so each stays aligned.
+  static constexpr std::uint32_t kTruth = 0;
+  static constexpr std::uint32_t kSlot =
+      kTruth + (resub_detail::kMaxWindowNodes + 1) * kTruthWords * sizeof(std::uint64_t);
+  static constexpr std::uint32_t kId = kSlot + resub_detail::kSlots;
+  static constexpr std::uint32_t kInside =
+      kId + (resub_detail::kMaxWindowNodes + 1) * sizeof(NodeId);
+  static constexpr std::uint32_t kLeaf = kInside + resub_detail::kMaxWindowAnds;
+  static constexpr std::uint32_t kFanin = kLeaf + resub_detail::kMaxLeaves;
+  static constexpr std::uint32_t kRemaining = kFanin + 2 * (resub_detail::kMaxConeNodes + 1);
+  static constexpr std::uint32_t kDivisor = kRemaining + resub_detail::kMaxWindowNodes + 1;
+  static constexpr std::uint32_t kBytes = (kDivisor + resub_detail::kMaxDivisors + 7) / 8 * 8;
+  static constexpr std::size_t kWarpWords = std::size_t{kBytes} * kLanes / sizeof(std::uint32_t);
+
+  struct WindowArrays {
+    WarpRows store;
+    __device__ explicit WindowArrays(WarpRows s) : store(s) {
+      // The hash slots are grouped by eight so a lane clears them a word at a time.
+      const auto words = store.list<std::uint64_t>(kSlot);
+      for (std::uint32_t i = 0; i < resub_detail::kSlots / 8; ++i) words[i] = 0;
+    }
+    __device__ NodeId& id(std::uint32_t i) const { return store.list<NodeId>(kId)[i]; }
+    __device__ std::uint8_t& slot(std::uint32_t i) const {
+      return reinterpret_cast<std::uint8_t*>(&store.list<std::uint64_t>(kSlot)[i >> 3])[i & 7];
+    }
+    __device__ std::uint8_t& inside(std::uint32_t i) const {
+      return store.list<std::uint8_t>(kInside)[i];
+    }
+    __device__ std::uint8_t& leaf(std::uint32_t i) const {
+      return store.list<std::uint8_t>(kLeaf)[i];
+    }
+    __device__ std::uint8_t& fanin(std::uint32_t i, std::uint32_t side) const {
+      return store.list<std::uint8_t>(kFanin)[2 * i + side];
+    }
+    __device__ std::uint8_t& remaining(std::uint32_t i) const {
+      return store.list<std::uint8_t>(kRemaining)[i];
+    }
+  };
+
+  template <std::uint32_t Words>
+  struct MatchArrays {
+    static_assert(Words <= kTruthWords);
+    using List = std::uint16_t*;
+    WarpRows store;
+    __device__ explicit MatchArrays(WarpRows s) : store(s) {}
+    __device__ std::uint64_t& truth(std::uint32_t i, std::uint32_t word) const {
+      return store.list<std::uint64_t>(kTruth)[i * Words + word];
+    }
+    __device__ std::uint8_t& divisor(std::uint32_t i) const {
+      return store.list<std::uint8_t>(kDivisor)[i];
+    }
+    __device__ List unates(std::uint32_t phase) const {
+      return store.lists + phase * resub_detail::kMaxDivisors;
+    }
+    __device__ List factors() const { return store.lists + 2 * resub_detail::kMaxDivisors; }
+  };
+};
+static_assert(WarpStore::kSlot % 8 == 0 && WarpStore::kId % 4 == 0);
+
+// Each resident block holds one scratch slot. There are as many slots as blocks the device
+// can keep resident, so the search only walks past slots of blocks that have not left yet.
+struct ScratchSlots {
+  std::uint32_t* rows;
+  std::uint32_t* busy;
+  std::uint32_t count;
+};
+
+// Shared memory of a root kernel block: the index of the slot it holds.
+constexpr std::size_t kSlotBytes = sizeof(std::uint32_t);
+
+template <unsigned MaxLeaves, unsigned Lanes, bool Screen>
+__device__ void evaluate_resub_root(resub_detail::GraphView graph, std::uint32_t max_depth,
+                                    const ResubSearchOptions& options, std::uint32_t capacity,
+                                    std::uint32_t* count, ResubCandidate* candidates,
+                                    NodeId* pending, std::uint32_t pending_size,
+                                    std::uint32_t* pending_count, WarpStore store) {
   const auto index = blockIdx.x * (blockDim.x / Lanes) + threadIdx.x / Lanes;
   NodeId root;
   if constexpr (Lanes > 1) {
@@ -67,8 +165,8 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
   }
   RootCandidate candidate;
   bool needs_exact = false;
-  if (!resub_detail::search_root<MaxLeaves, Lanes, Screen>(graph, root, max_depth, options,
-                                                          candidate, &needs_exact)) {
+  if (!resub_detail::search_root<MaxLeaves, Lanes, Screen, WarpStore>(
+          graph, root, max_depth, options, candidate, &needs_exact, store)) {
     if constexpr (Screen) {
       if (needs_exact) pending[atomicAdd(pending_count, 1u)] = root;
     }
@@ -87,6 +185,36 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
   out.prot_count = candidate.n_prot;
   for (std::uint32_t i = 0; i < out.own_count; ++i) out.own[i] = candidate.own[i];
   for (std::uint32_t i = 0; i < out.prot_count; ++i) out.prot[i] = candidate.prot[i];
+}
+
+template <unsigned MaxLeaves, unsigned Lanes, bool Screen = false>
+__global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_t max_depth,
+                                     ResubSearchOptions options, std::uint32_t capacity,
+                                     std::uint32_t* count, ResubCandidate* candidates,
+                                     NodeId* pending, std::uint32_t pending_size,
+                                     std::uint32_t* pending_count, ScratchSlots scratch) {
+  extern __shared__ std::uint32_t held[];
+  if (threadIdx.x == 0) {
+    auto slot = blockIdx.x % scratch.count;
+    while (atomicCAS(scratch.busy + slot, 0u, 1u) != 0) {
+      slot = slot + 1 == scratch.count ? 0 : slot + 1;
+    }
+    held[0] = slot;
+  }
+  __syncthreads();
+  const auto slot = held[0];
+  constexpr auto warps = kBlockSize / WarpStore::kLanes;
+  std::uint16_t lists[3 * resub_detail::kMaxDivisors];
+  const WarpStore store{{reinterpret_cast<std::uint8_t*>(
+                               scratch.rows +
+                               (std::size_t{slot} * warps + threadIdx.x / WarpStore::kLanes) *
+                                   WarpStore::kWarpWords),
+                           threadIdx.x % WarpStore::kLanes, lists}};
+  evaluate_resub_root<MaxLeaves, Lanes, Screen>(graph, max_depth, options, capacity, count,
+                                                candidates, pending, pending_size, pending_count,
+                                                store);
+  __syncthreads();
+  if (threadIdx.x == 0) atomicExch(scratch.busy + slot, 0u);
 }
 
 }  // namespace
@@ -156,19 +284,45 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
     sort_resub_fanouts<<<blocks(g.node_count), kBlockSize, 0, stream>>>(input, fanouts);
     if (auto status = detail::check(cudaGetLastError(), "sort resub fanouts"); !status) return status;
   }
+  // One scratch slot per block the device can keep resident, for the kernel that fits most.
+  int device = 0, processors = 0, resident = 0;
+  if (auto status = detail::check(cudaGetDevice(&device), "cudaGetDevice"); !status) return status;
+  if (auto status = detail::check(
+          cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device),
+          "cudaDeviceGetAttribute"); !status) return status;
+  for (const auto kernel : {evaluate_resub_roots<8, 1, false>, evaluate_resub_roots<12, 1, true>,
+                            evaluate_resub_roots<10, 4, false>,
+                            evaluate_resub_roots<12, 16, false>}) {
+    int fit = 0;
+    if (auto status = detail::check(
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit, kernel, kBlockSize, kSlotBytes),
+            "cudaOccupancyMaxActiveBlocksPerMultiprocessor"); !status) return status;
+    resident = std::max(resident, fit);
+  }
+  const auto slots = static_cast<std::size_t>(processors) * static_cast<std::size_t>(resident);
+  if (slots == 0) return std::unexpected("GPU resub kernels do not fit the device");
+  constexpr auto slot_words = (kBlockSize / WarpStore::kLanes) * WarpStore::kWarpWords;
+  // The busy flags follow the rows.
+  if (auto status = kernel_scratch_.reserve_released(slots * (slot_words + 1)); !status)
+    return status;
+  const ScratchSlots scratch{kernel_scratch_.data(), kernel_scratch_.data() + slots * slot_words,
+                             static_cast<std::uint32_t>(slots)};
+  if (auto status = detail::check(
+          cudaMemsetAsync(scratch.busy, 0, slots * sizeof(*scratch.busy), stream),
+          "initialize GPU resub scratch slots"); !status) return status;
   const auto evaluate = [&](std::uint32_t capacity) -> Status {
     if (auto status = results_.reserve_released(std::size_t{capacity} * candidate_words); !status)
       return status;
     auto* candidates = reinterpret_cast<ResubCandidate*>(results_.data());
     if (!wide) {
-      evaluate_resub_roots<8, 1><<<blocks(ands), kBlockSize, 0, stream>>>(
-          input, max_depth, options, capacity, count, candidates, nullptr, 0, nullptr);
+      evaluate_resub_roots<8, 1><<<blocks(ands), kBlockSize, kSlotBytes, stream>>>(
+          input, max_depth, options, capacity, count, candidates, nullptr, 0, nullptr, scratch);
       return detail::check(cudaGetLastError(), "evaluate_resub_roots");
     }
     if (auto status = detail::check(cudaMemsetAsync(pending_count, 0, sizeof(*pending_count), stream),
                                     "reset GPU resub screen count"); !status) return status;
-    evaluate_resub_roots<12, 1, true><<<blocks(ands), kBlockSize, 0, stream>>>(
-        input, max_depth, options, capacity, count, candidates, pending, 0, pending_count);
+    evaluate_resub_roots<12, 1, true><<<blocks(ands), kBlockSize, kSlotBytes, stream>>>(
+        input, max_depth, options, capacity, count, candidates, pending, 0, pending_count, scratch);
     if (auto status = detail::check(cudaGetLastError(), "screen resub roots"); !status) return status;
     std::uint32_t survivors = 0;
     if (auto status = detail::copy_and_wait(&survivors, pending_count, sizeof(survivors),
@@ -177,8 +331,9 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
     const auto launch = [&]<unsigned MaxLeaves, unsigned Lanes>() {
       constexpr auto roots_per_block = kBlockSize / Lanes;
       const auto grid = survivors / roots_per_block + (survivors % roots_per_block != 0);
-      evaluate_resub_roots<MaxLeaves, Lanes><<<grid, kBlockSize, 0, stream>>>(
-          input, max_depth, options, capacity, count, candidates, pending, survivors, nullptr);
+      evaluate_resub_roots<MaxLeaves, Lanes><<<grid, kBlockSize, kSlotBytes, stream>>>(
+          input, max_depth, options, capacity, count, candidates, pending, survivors, nullptr,
+          scratch);
     };
     // Both exact kernels keep at most four 64-bit truth words per lane.
     if (options.max_leaves <= 10) launch.template operator()<10, 4>();
