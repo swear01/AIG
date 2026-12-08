@@ -25,7 +25,7 @@ inline constexpr std::uint32_t kBlockSize = 128;
 // sized by the candidates found and evaluates the winners a second time, and every commit
 // ends by freeing the candidate and winner buffers and the refactor kernel scratch. Measured
 // on a 4090 (resyn2, warm): applied to every graph, the first costs 5% at 3.7M ANDs and
-// 11-23% below 0.2M, the second 6-14% between 0.5M and 4M; applied to none, the peak at
+// 11-23% below 0.2M, the second 7-17% between 0.5M and 4M; applied to none, the peak at
 // 15M ANDs grows from 4.7 GiB to 11.5 GiB and by at least 0.5 GiB.
 inline constexpr std::uint32_t kSparseCandidateAnds = 1u << 23;
 // The refactor root kernels keep their large per-thread arrays in a device buffer and launch at

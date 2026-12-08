@@ -149,8 +149,12 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
   if (current < 0) {
     current = free_slot();
     auto& graph = graphs_[current];
-    if (auto status = balance_upload_.prepare(); !status) return backend_error(status);
-    if (balance_upload_.ready()) {
+    // The prefetched ranges arrive while their parents are linked. Without an AND there is
+    // nothing to link, so the outputs take the plain upload.
+    if (ands) {
+      if (auto status = balance_upload_.prepare(); !status) return backend_error(status);
+    }
+    if (ands && balance_upload_.ready()) {
       if (input->pos.size() > std::numeric_limits<std::uint32_t>::max())
         return invalid("too many primary outputs for GPU balance");
       const auto nodes = input->num_nodes();
