@@ -58,7 +58,6 @@ struct FraigOptions {
   std::uint32_t max_window = 256;  // -N: ANDs a window may expand
   std::uint32_t words = 64;        // -W: random simulation words per round
   std::uint32_t rounds = 1;        // 0 = until a round neither merges nor refutes anything new
-  bool verbose = false;            // -v: one line of counts and times per round
 };
 
 struct Stats {
@@ -144,7 +143,7 @@ class GraphEngine final : public Engine {
   Result<> refactor(const RefactorOptions& options) override;
   Result<> rewrite_pair(const RewritePairOptions& options) override;
   Result<> resub(const ResubOptions& options) override;
-  Result<> fraig(const FraigOptions& options, std::string* report = nullptr) override;
+  Result<> fraig(const FraigOptions& options, std::string* report) override;
   Result<> run() override;
   Result<Stats> stats() override;
   Result<> write(const std::filesystem::path& output) override;

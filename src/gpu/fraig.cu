@@ -713,7 +713,7 @@ __global__ void record_patterns(ProofInput in, Layout layout, std::uint8_t* scra
   if (slot >= owner_count || owners[slot] == ~0u) return;
   const auto rows = thread_rows(scratch, layout);
   Window{in, layout, rows}.clear_hash();
-  std::uint32_t record[1 + 16];
+  std::uint32_t record[1 + kFraigMaxLeaves];
   if (prove_by_window(in, layout, rows, in.candidates[owners[slot]], record) != kRefuted) return;
   auto* out = records + std::size_t{atomicAdd(stored, 1u)} * record_words;
   for (std::uint32_t k = 0; k <= record[0]; ++k) out[k] = record[k];
@@ -870,7 +870,9 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   if (auto status = work.status.reserve_released((std::size_t{candidates} + 3) / 4); !status)
     return status;
   auto* proof_status = reinterpret_cast<std::uint8_t*>(work.status.data());
-  const auto owner_count = std::min(kRoundPatterns, kMaxPatterns - work.pattern_count);
+  // record_patterns gives every pattern slot the working arrays of one proof thread.
+  const auto owner_count =
+      std::min({kRoundPatterns, kMaxPatterns - work.pattern_count, threads});
   // The counters, then the pattern owners, then the stored patterns.
   constexpr std::size_t count_words = sizeof(ProofCounts) / sizeof(std::uint32_t) + 2;
   if (auto status = work.owners.reserve(count_words + kRoundPatterns); !status) return status;

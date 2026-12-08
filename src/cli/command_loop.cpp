@@ -109,14 +109,16 @@ Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::os
   app.add_option("-W", options.words, "Random simulation words per round (1 to 4096, default 64)")
       ->check(CLI::Range(1, 4096));
   app.add_option("--rounds", options.rounds,
-                 "Rounds in this command (default 1; 0 = until a round changes nothing)");
+                 "Rounds in this command (default 1; 0 = until a round proves no merge and finds no\n"
+                 "new counterexample)");
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
-  app.add_flag("-v", options.verbose, "Print the counts and times of every round");
+  bool verbose = false;
+  app.add_flag("-v", verbose, "Print the counts and times of every round when the command ends");
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};
   std::string report;
-  auto result = engine.fraig(options, options.verbose ? &report : nullptr);
+  auto result = engine.fraig(options, verbose ? &report : nullptr);
   out << report;
   return result;
 }
