@@ -943,6 +943,8 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   if (balance && (!balance->parents || !balance->offsets || !balance->leaves ||
                   !balance->work || retry != DepthRetry::none || followup.storage))
     return std::unexpected("GPU balance requires complete trees and a full rebuild");
+  if (followup.storage && !a.fanout)
+    return std::unexpected("GPU follow-up words require fanout counts");
   // A local AND costs one unit of MFFC, and selected MFFCs are disjoint.
   const auto ands = g.node_count - g.first_and;
   if (!balance && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {

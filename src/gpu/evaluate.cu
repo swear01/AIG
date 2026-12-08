@@ -1087,6 +1087,9 @@ Status CandidateEvaluator::run_followup(const FollowupInput& in, const detail::H
   if (!in.count) return {};
   if (in.graph.node_count > (kMaxNodeId >> 1))
     return std::unexpected("GPU candidate old node IDs exceed the replacement reference limit");
+  // The selection tables are indexed by node ID and sized by the capacity.
+  if (in.capacity < in.graph.node_count || !in.analysis.fanout || !in.analysis.level)
+    return std::unexpected("GPU follow-up requires the analysis and node capacity of its graph");
   if (auto status = leaves ? refactor_followup(in, hash, max_depth, *leaves, candidates)
                            : rewrite_followup(in, hash, max_depth, candidates);
       !status) return status;

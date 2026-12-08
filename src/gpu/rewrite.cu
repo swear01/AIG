@@ -138,7 +138,9 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     }
     stats.followup_rounds += rounds.counts().rounds;
     stats.followup_committed += rounds.counts().committed;
-    stats.followup_removed += rounds.counts().removed - rounds.counts().created;
+    // The last round is kept even when it adds more ANDs than it removes.
+    const auto& counts = rounds.counts();
+    stats.followup_removed += counts.removed > counts.created ? counts.removed - counts.created : 0;
     stats.followup_restarts += again;
     if (!rounds.edited() && !again) break;
     int slot = 0;

@@ -583,7 +583,8 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
   };
   // Few roots have a candidate. A truncated attempt reports the size to retry with.
   for (auto capacity = std::min<std::uint32_t>(n, n / 16 + 1024);; capacity = candidates) {
-    if (auto status = results_.reserve(std::size_t{capacity} * candidate_words); !status)
+    if (auto status = results_.reserve_released(std::size_t{capacity} * candidate_words);
+        !status)
       return status;
     records = reinterpret_cast<RefactorCandidate*>(results_.data());
     if (auto status = max_leaves <= kSmallLeaves

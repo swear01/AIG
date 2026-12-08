@@ -53,6 +53,8 @@ struct Followup::View {
   __device__ bool is_gone(NodeId id) const { return (gone[id >> 5] >> (id & 31u)) & 1u; }
   __device__ void redirect(NodeId id, Lit to) const {
     redir[id] = to;
+    // A reader that sees the bit must also see the target.
+    __threadfence();
     atomicOr(gone + (id >> 5), 1u << (id & 31u));
     atomicAdd(&c->moved, 1u);
   }
