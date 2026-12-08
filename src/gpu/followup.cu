@@ -66,7 +66,7 @@ struct Followup::View {
   // A removed node keeps its key with an empty ID, so probes continue past it and a
   // later node with the same fanins takes the slot again.
   __device__ void forget(Lit a, Lit b, NodeId node) const {
-    const auto key = HashView::key(a, b);
+    const auto key = HashView::key(min(a, b), max(a, b));
     for (auto s = hash.slot(key);; s = (s + 1) & hash.mask) {
       const auto at = hash.keys[s];
       if (at == kEmpty) return;
@@ -78,8 +78,8 @@ struct Followup::View {
   }
 
   // The slot of (a, b), claimed if the key is new. kNoNode when the table is full.
-  __device__ std::size_t slot_of(Lit a, Lit b) const {
-    const auto key = HashView::key(a, b);
+  __device__ std::size_t slot_of(Lit x, Lit y) const {
+    const auto key = HashView::key(min(x, y), max(x, y));
     for (auto s = hash.slot(key);; s = (s + 1) & hash.mask) {
       auto at = hash.keys[s];
       if (at == kEmpty) {
@@ -136,6 +136,8 @@ struct Followup::View {
       fan[spare] = 0;
       old[spare] = 0;
       fresh[spare] = 1;
+      // Whoever finds the node in the table must also find its fields.
+      __threadfence();
       owner = atomicCAS(hash.ids + s, kNoNode, spare);
       if (owner == kNoNode) {
         owner = spare;
