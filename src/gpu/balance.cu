@@ -269,6 +269,9 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       if (auto status = rebuild(); !status) return backend_error(status);
       if (oversized && prefer_sharing && stats.depth > max_depth) {
         ordered.prefer_sharing = false;
+        // The first rebuild used the leaf segments of its wide trees as sort space.
+        if (auto status = detail::collect_balance_leaves(g, ordered); !status)
+          return backend_error(status);
         if (auto status = rebuild(); !status) return backend_error(status);
       }
       if (stats.unresolved || stats.depth > max_depth)

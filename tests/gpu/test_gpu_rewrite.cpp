@@ -1,7 +1,9 @@
 // Exercise candidate evaluation through the same round used by the CLI.
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <queue>
 #include <random>
 #include <span>
 #include <string_view>
@@ -529,6 +531,115 @@ void resident_balance() {
   CHECK(rounds.size() == 1 && rounds.front().upload_ns == 0);
 }
 
+// One tree with many leaves of unequal levels, some of them repeated, and one tree that
+// holds a literal and its complement.
+void wide_balance_tree() {
+  gpu::RewriteEngine engine;
+  constexpr unsigned kFlat = 300, kDeep = 12;
+  Aig graph = Aig::with_inputs(kFlat + 2 * kDeep);
+  std::vector<Lit> leaves;
+  std::vector<std::uint32_t> levels;
+  for (unsigned i = 0; i < kFlat; ++i) {
+    leaves.push_back(graph.pi_lit(i));
+    levels.push_back(0);
+  }
+  for (unsigned i = 0; i < kDeep; ++i) {
+    // A complemented output keeps each step of this chain out of the wide tree.
+    Lit chain = graph.pi_lit(kFlat + i);
+    for (unsigned step = 0; step <= i; ++step)
+      chain = lit_not(graph.add_and(chain, graph.pi_lit(kFlat + kDeep + step)));
+    leaves.push_back(chain);
+    levels.push_back(i + 1);
+  }
+  Lit wide = leaves.front();
+  for (std::size_t i = 1; i < leaves.size(); ++i) {
+    wide = graph.add_and(wide, leaves[i]);
+    if (i % 50 == 0) wide = graph.add_and(wide, leaves[i / 2]);  // a repeated leaf
+  }
+  Lit contradiction = lit_not(leaves.back());
+  for (const auto leaf : leaves) contradiction = graph.add_and(contradiction, leaf);
+  graph.add_po(wide);
+  graph.add_po(contradiction);
+  const auto input = canonicalize(graph);
+  CHECK_OK(input);
+  if (!input) return;
+
+  // Joining the two earliest terms until one is left gives the least depth.
+  std::priority_queue<std::uint32_t, std::vector<std::uint32_t>, std::greater<>> queue(
+      levels.begin(), levels.end());
+  while (queue.size() > 1) {
+    queue.pop();
+    const auto later = queue.top();
+    queue.pop();
+    queue.push(later + 1);
+  }
+  const auto balanced = engine.balance(&*input, depth(*input), false);
+  CHECK(balanced && balanced->depth == queue.top());
+  auto output = engine.download();
+  CHECK_OK(output);
+  if (!output) return;
+  CHECK_OK(check_canonical(*output));
+  CHECK(output->num_ands() == leaves.size() - 1 + kDeep * (kDeep + 1) / 2);
+  CHECK(output->pos.size() == 2 && output->pos[1] == kLitFalse);
+  std::uint64_t state = 0x9e3779b97f4a7c15ULL;
+  for (unsigned round = 0; round < 8; ++round) {
+    std::vector<std::uint64_t> patterns(graph.num_pis);
+    for (auto& word : patterns) {
+      // Mostly ones, so the wide AND is not always false.
+      word = ~std::uint64_t{0};
+      for (unsigned bit = 0; bit < 2; ++bit) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        if (round) word &= ~(std::uint64_t{1} << (state >> 58));
+      }
+    }
+    CHECK(test::simulate(*input, patterns) == test::simulate(*output, patterns));
+  }
+}
+
+// With -l, a pair reused across levels makes one tree a level too deep, so the whole
+// rebuild runs again on the same trees. The wide tree must come out the same.
+void wide_tree_after_sharing_retry() {
+  gpu::RewriteEngine engine;
+  constexpr unsigned kWide = 100, kChain = 20;
+  Aig graph = Aig::with_inputs(kWide + kChain + 4);
+  const auto x = graph.pi_lit(kWide), y = graph.pi_lit(kWide + 1), z = graph.pi_lit(kWide + 2);
+  Lit deep = graph.pi_lit(kWide + 3);
+  for (unsigned i = 0; i < kChain; ++i)
+    deep = lit_not(graph.add_and(deep, graph.pi_lit(kWide + 4 + i)));
+  const auto shared = graph.add_and(x, deep);
+  const auto late = graph.add_and(graph.add_and(graph.add_and(x, y), z), deep);
+  std::vector<Lit> terms;
+  for (unsigned i = 0; i < kWide; ++i) terms.push_back(graph.pi_lit(i));
+  while (terms.size() > 1) {
+    std::vector<Lit> next;
+    for (std::size_t i = 0; i + 1 < terms.size(); i += 2)
+      next.push_back(graph.add_and(terms[i], terms[i + 1]));
+    if (terms.size() % 2) next.push_back(terms.back());
+    terms = std::move(next);
+  }
+  graph.add_po(shared);
+  graph.add_po(late);
+  graph.add_po(terms.front());
+  const auto input = canonicalize(graph);
+  CHECK_OK(input);
+  if (!input) return;
+  const auto bound = depth(*input);
+  CHECK(bound == kChain + 1);
+  const auto balanced = engine.balance(&*input, bound, true);
+  CHECK(balanced && balanced->depth == bound);
+  auto output = engine.download();
+  CHECK_OK(output);
+  if (!output) return;
+  CHECK_OK(check_canonical(*output));
+  for (unsigned round = 0; round < 3; ++round) {
+    std::vector<std::uint64_t> patterns(graph.num_pis, ~std::uint64_t{0});
+    for (unsigned i = 0; i < graph.num_pis; ++i) {
+      if (round && i % 3 == round) patterns[i] ^= std::uint64_t{1} << (i % 64);
+    }
+    CHECK(test::simulate(*input, patterns) == test::simulate(*output, patterns));
+  }
+}
+
 void balance_without_ands() {
   gpu::RewriteEngine engine;
   Aig graph = Aig::with_inputs(2);
@@ -961,6 +1072,8 @@ int main() {
   short_snapshot_levels();
   resident_snapshot();
   resident_balance();
+  wide_balance_tree();
+  wide_tree_after_sharing_retry();
   balance_without_ands();
   resident_balance_tight_bound();
   rejected_inputs();

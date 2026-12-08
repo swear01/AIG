@@ -24,7 +24,9 @@ enum class DepthRetry { none, prune, budget, non_deepening };
 struct BalanceView {
   const Lit* parents = nullptr;
   const std::uint32_t* offsets = nullptr;
-  const Lit* leaves = nullptr;
+  // A root's leaves become scratch for its own tree once they are resolved, so a plan is
+  // rebuilt once per collection of its leaves.
+  Lit* leaves = nullptr;
   Lit* work = nullptr;
   bool prefer_sharing = false;
 };
