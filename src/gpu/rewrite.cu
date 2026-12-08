@@ -106,7 +106,7 @@ bool RewriteEngine::recover_device_memory(const Error& error) {
   for (auto* buffer : {&analysis_.storage_, &cuts_.storage_, &evaluator_.hash_,
                        &evaluator_.matches_, &evaluator_.results_, &evaluator_.claims_,
                        &evaluator_.selected_, &evaluator_.resub_fanouts_,
-                       &evaluator_.resub_scan_, &frontier_device_, &commit_scratch_,
+                       &evaluator_.resub_scan_, &evaluator_.kernel_scratch_, &frontier_device_, &commit_scratch_,
                        &scan_scratch_, &analysis_.rank_scratch_, &ranked_commit_.pruned,
                        &ranked_commit_.seed}) {
     if (auto status = buffer->discard(); !status) return false;

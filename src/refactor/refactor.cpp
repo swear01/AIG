@@ -43,13 +43,15 @@ void evaluate(const View& view, const StructHash& hash, NodeId first, NodeId las
               std::vector<Candidate>& candidates, std::span<const std::uint8_t> active) {
   constexpr std::size_t kBatch = 16;
   std::array<Packed, kBatch> batch;
+  refactor_detail::Workspace<refactor_detail::kMaxWindow> workspace;
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
   while (first < last) {
     std::size_t count = 0;
     for (; first < last && count < batch.size(); ++first) {
       if (!active.empty() && !active[first]) continue;
       if (refactor_detail::evaluate_root(view, first, max_leaves, max_depth, zero_gain,
-                                        refactor_detail::kMaxWindow, lookup, batch[count])) {
+                                        refactor_detail::kMaxWindow, lookup, batch[count],
+                                        workspace)) {
         ++count;
       }
     }
