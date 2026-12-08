@@ -1050,7 +1050,6 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   if (!balance && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
     return std::unexpected("GPU commit exceeds dependency index capacity");
   }
-  const bool shared_scratch = ands >= kSparseCandidateAnds;
   const NodeId capacity = balance ? g.node_count : g.node_count + ands;
   const auto hash_size = std::bit_ceil(2 * std::size_t{capacity - g.first_and} + 1);
   constexpr std::size_t state_words = sizeof(State) / sizeof(std::uint32_t);
@@ -1062,9 +1061,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
       ? 2 * std::size_t{g.node_count} + 9 * std::size_t{ands} : 0;
   // The compaction scan still uses its own small workspace.
   // Nothing in the scratch outlives a commit, so growing may free it first.
-  if (auto status = scratch.reserve_released(shared_scratch ? build_words + ready_words
-                                                            : build_words);
-      !status) return status;
+  if (auto status = scratch.reserve_released(build_words + ready_words); !status) return status;
   if (auto status = output.reserve(2 * std::size_t{capacity} + g.po_count); !status)
     return status;
   auto* state = reinterpret_cast<State*>(scratch.data());
@@ -1175,15 +1172,11 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
       finish_ready<<<std::min(tiles, 64u), 1>>>(b, ready, retry);
     } else {
       // More SMs can drain the wide frontier after cycle recovery.
-      const auto workers = shared_scratch ? tiles : std::min(tiles, 32u);
-      finish_ready<<<workers, 32>>>(b, ready, retry);
+      finish_ready<<<tiles, 32>>>(b, ready, retry);
     }
   };
   if (ready_words && ands) {
-    if (!shared_scratch) {
-      if (auto status = scan.reserve(ready_words); !status) return status;
-    }
-    auto* heads = shared_scratch ? scratch.data() + build_words : scan.data();
+    auto* heads = scratch.data() + build_words;
     auto* tasks = heads + g.node_count;
     auto* dependencies = tasks + ands;
     auto* users = dependencies + g.node_count;

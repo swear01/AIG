@@ -12,19 +12,14 @@ static_assert(sizeof(PackedCut) == (kMaxCutLeaves + 1) * sizeof(std::uint32_t));
 
 struct AlapCuts {
   // False means the output-depth schedule cannot cover this snapshot.
-  // Retained buffers stay allocated for the next snapshot.
   std::expected<bool, std::string> prepare(AigView g, AnalysisView a, unsigned depth,
-                                           cudaStream_t stream, bool retain = false);
+                                           cudaStream_t stream);
   Status enumerate(AigView g, AnalysisView a, unsigned first, unsigned next, cudaStream_t stream);
   Status release_slots(unsigned first, unsigned next, cudaStream_t stream);
   Status discard();
 
-  // Snapshot sizes drift between passes. Retained buffers grow with headroom so
-  // that a slightly larger snapshot does not reallocate all of them.
-  Status reserve(WordBuffer& buffer, std::size_t words) {
-    if (words * sizeof(std::uint32_t) <= buffer.bytes()) return {};
-    return buffer.reserve(retain ? words + words / 16 : words);
-  }
+  // Every buffer is released once its pass has read it, so none holds live contents here.
+  Status reserve(WordBuffer& buffer, std::size_t words) { return buffer.reserve_released(words); }
   std::size_t bytes() const {
     return schedule.bytes() + pool.bytes() + scratch.bytes() + winners.bytes();
   }
@@ -56,7 +51,6 @@ struct AlapCuts {
   // a physical slot, with the metadata word immediately after each cut's leaves.
   CutView cuts;
   unsigned capacity = 0;
-  bool retain = false;
 };
 
 }  // namespace aig::gpu::detail

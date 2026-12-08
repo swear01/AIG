@@ -381,7 +381,7 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
   // batch of replacements does not widen it. Ranking is exact either way.
   bool ranked = seed || levels == ResidentLevels::ranked;
   if (ranked) {
-    if (auto status = rank_analysis(graph, data, out.rank_scratch(), true, seed, stream); !status)
+    if (auto status = rank_analysis(graph, data, out.rank_scratch_, true, seed, stream); !status)
       return status;
   } else if (ands) {
     count_and_uses<<<blocks(ands), kBlockSize, 0, stream>>>(graph, data);
@@ -403,7 +403,7 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
                                             cudaMemcpyDeviceToHost, stream); !status) return status;
     if (stalled) {
       ranked = true;
-      if (auto status = rank_analysis(graph, data, out.rank_scratch(), false, nullptr, stream);
+      if (auto status = rank_analysis(graph, data, out.rank_scratch_, false, nullptr, stream);
           !status) return status;
     }
   }

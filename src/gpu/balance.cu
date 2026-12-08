@@ -145,24 +145,25 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     }
     std::unreachable();
   };
-  constexpr std::uint32_t kPrefetchBalanceAnds = 1u << 23;
   const Aig* prefetch = nullptr;
   if (current < 0) {
     current = free_slot();
     auto& graph = graphs_[current];
-    if (ands >= kPrefetchBalanceAnds) {
+    // The prefetched ranges arrive while their parents are linked. Without an AND there is
+    // nothing to link, so the outputs take the plain upload.
+    if (ands) {
       if (auto status = balance_upload_.prepare(); !status) return backend_error(status);
-      if (balance_upload_.ready()) {
-        if (input->pos.size() > std::numeric_limits<std::uint32_t>::max())
-          return invalid("too many primary outputs for GPU balance");
-        const auto nodes = input->num_nodes();
-        if (auto status = graph.storage_.reserve(2 * std::size_t{nodes} + input->num_pos());
-            !status) return backend_error(status);
-        const auto* data = graph.storage_.data();
-        graph.set_resident({data, data + nodes, data + 2 * std::size_t{nodes}, nodes,
-                            input->first_and(), input->num_pos()}, old_depth);
-        prefetch = input;
-      }
+    }
+    if (ands && balance_upload_.ready()) {
+      if (input->pos.size() > std::numeric_limits<std::uint32_t>::max())
+        return invalid("too many primary outputs for GPU balance");
+      const auto nodes = input->num_nodes();
+      if (auto status = graph.storage_.reserve(2 * std::size_t{nodes} + input->num_pos());
+          !status) return backend_error(status);
+      const auto* data = graph.storage_.data();
+      graph.set_resident({data, data + nodes, data + 2 * std::size_t{nodes}, nodes,
+                          input->first_and(), input->num_pos()}, old_depth);
+      prefetch = input;
     }
     if (!prefetch) {
       if (auto status = upload_resident(*input, graph); !status) return backend_error(status);
@@ -212,10 +213,9 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       auto& next = graphs_[slot];
       AigView view;
       detail::CommitResult stats;
-      auto& scratch = graph_ands >= detail::kSparseCandidateAnds ? evaluator_.results_ : commit_scratch_;
       const auto rebuild = [&] {
         return detail::commit_device(g, timing, selection, graph.depth(), max_depth,
-            detail::DepthRetry::none, scratch, scan_scratch_, next.storage_, view, stats,
+            detail::DepthRetry::none, evaluator_.results_, scan_scratch_, next.storage_, view, stats,
             ranked, oversized ? &ordered : nullptr);
       };
       if (auto status = rebuild(); !status) return backend_error(status);
@@ -231,10 +231,9 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     }
   }
 
-  if (ands >= detail::kSparseCandidateAnds) {
-    if (auto status = evaluator_.release_pass(); !status) return backend_error(status);
-    if (auto status = scan_scratch_.discard(); !status) return backend_error(status);
-  }
+  if (auto status = evaluator_.release_pass(ands >= detail::kSparseCandidateAnds); !status)
+    return backend_error(status);
+  if (auto status = scan_scratch_.discard(); !status) return backend_error(status);
   published_ = current;
   const auto view = graphs_[current].view();
   return Snapshot{view.node_count - view.first_and, graphs_[current].depth()};

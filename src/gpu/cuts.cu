@@ -709,10 +709,8 @@ __global__ void recycle_layer(NodeId* free_slots, unsigned capacity, unsigned of
 }  // namespace
 
 std::expected<bool, std::string> detail::AlapCuts::prepare(AigView g, AnalysisView a,
-                                                      unsigned depth, cudaStream_t stream,
-                                                      bool keep) {
+                                                      unsigned depth, cudaStream_t stream) {
   reset_views();
-  retain = keep;
   const auto ands = g.node_count - g.first_and;
   if (!depth || !ands) return false;
   if (depth > std::numeric_limits<int>::max() / (2 * kScheduleShards)) return false;
@@ -766,9 +764,7 @@ std::expected<bool, std::string> detail::AlapCuts::prepare(AigView g, AnalysisVi
     }
     begin.assign(host_offsets.begin(), host_offsets.begin() + depth + 1);
     end.assign(host_offsets.begin() + depth + 1, host_offsets.end());
-    if (!retain) {
-      if (auto status = scratch.discard(); !status) return std::unexpected(status.error());
-    }
+    if (auto status = scratch.discard(); !status) return std::unexpected(status.error());
   }
   if (begin.back() != ands || end.front() != 0 || end.back() != ands) {
     reset_views();
@@ -873,11 +869,7 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
   const std::size_t n = graph.node_count;
   out.view_ = {};
   const auto words = kCutPlanes * n;
-  const auto ands = n - graph.first_and;
-  const auto status = ands >= detail::kSparseCandidateAnds
-                          ? out.storage_.reserve_released(words)
-                          : out.storage_.reserve(words);
-  if (!status) return status;
+  if (auto status = out.storage_.reserve_released(words); !status) return status;
   auto* data = out.storage_.data();
   const CutArrays cuts{data, data + kLeafPlanes * n, data + (kCutPlanes - 1) * n,
                        graph.node_count};
@@ -932,11 +924,7 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
     return std::unexpected("GPU cut masks require independent or four-layer seeded cuts");
   out.view_ = {};
   const auto words = kCutPlanes * n + 1;
-  const auto ands = n - graph.first_and;
-  const auto status = ands >= detail::kSparseCandidateAnds
-                          ? out.storage_.reserve_released(words)
-                          : out.storage_.reserve(words);
-  if (!status) return status;
+  if (auto status = out.storage_.reserve_released(words); !status) return status;
   auto* data = out.storage_.data();
   auto* next_tile = data + kCutPlanes * n;
   const CutArrays cuts{data, data + kLeafPlanes * n, data + (kCutPlanes - 1) * n,

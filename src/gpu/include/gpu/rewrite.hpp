@@ -133,7 +133,7 @@ class RewriteEngine {
   bool cut_zero_gain_ = false;
   CandidateEvaluator evaluator_;
   detail::WordBuffer frontier_device_;
-  detail::WordBuffer commit_scratch_, scan_scratch_;
+  detail::WordBuffer scan_scratch_;
   detail::BalanceUpload balance_upload_;
   detail::RankedCommit ranked_commit_;
 };

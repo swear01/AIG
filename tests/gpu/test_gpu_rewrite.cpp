@@ -529,6 +529,17 @@ void resident_balance() {
   CHECK(rounds.size() == 1 && rounds.front().upload_ns == 0);
 }
 
+void balance_without_ands() {
+  gpu::RewriteEngine engine;
+  Aig graph = Aig::with_inputs(2);
+  graph.add_po(lit_not(graph.pi_lit(1)));
+  graph.add_po(graph.pi_lit(0));
+  const auto balanced = engine.balance(&graph, 0, false);
+  CHECK(balanced && balanced->ands == 0 && balanced->depth == 0);
+  const auto output = engine.download();
+  CHECK(output && *output == graph);
+}
+
 void resident_balance_tight_bound() {
   gpu::RewriteEngine engine;
   Aig graph = Aig::with_inputs(5);
@@ -845,6 +856,7 @@ int main() {
   short_snapshot_levels();
   resident_snapshot();
   resident_balance();
+  balance_without_ands();
   resident_balance_tight_bound();
   device_commit_policy();
   noncanonical_input(engine);
