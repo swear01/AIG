@@ -237,7 +237,10 @@ struct StackRelease {
   bool enabled;
   std::size_t limit = 1024;
   StackRelease(cudaStream_t s, bool on) : stream(s), enabled(on) {
-    if (cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) enabled = false;
+    if (cudaDeviceGetLimit(&limit, cudaLimitStackSize) != cudaSuccess) {
+      cudaGetLastError();  // an advisory query must not fail a later launch check
+      enabled = false;
+    }
   }
   ~StackRelease() {
     if (!enabled) return;
