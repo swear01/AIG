@@ -465,7 +465,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
       seen = {(std::uint64_t{size} << 20) / ands + 1, ands, max_leaves};
       if (!size) {
         selected_view_ = {count, selected, nullptr, nullptr};
-        return {};
+        return release_scratch ? kernel_scratch_.discard() : Status{};
       }
     } else if (auto status = evaluate(size); !status) {
       return status;
