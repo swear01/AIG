@@ -5,6 +5,8 @@
 
 #include "alap.cuh"
 #include "commit.cuh"
+#include "followup.cuh"
+#include "hash.cuh"
 #include "internal.cuh"
 #include "refactor/options.hpp"
 
@@ -60,6 +62,10 @@ void add_batch(RoundStats& total, const RoundStats& batch) {
   total.select_ns += batch.select_ns;
   total.total_ns += batch.total_ns;
   total.device_bytes = batch.device_bytes;
+  total.followup_rounds += batch.followup_rounds;
+  total.followup_committed += batch.followup_committed;
+  total.followup_removed += batch.followup_removed;
+  total.followup_restarts += batch.followup_restarts;
 }
 
 Snapshot snapshot(const DeviceAig& g) {
@@ -69,6 +75,89 @@ Snapshot snapshot(const DeviceAig& g) {
 }  // namespace
 
 void RewriteEngine::AlapDeleter::operator()(detail::AlapCuts* plan) const { delete plan; }
+void RewriteEngine::FollowupDeleter::operator()(detail::Followup* rounds) const { delete rounds; }
+
+Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uint32_t max_depth,
+                                const unsigned* refactor_leaves, RoundStats& stats) {
+  if (!followup_) followup_.reset(new detail::Followup);
+  auto& rounds = *followup_;
+  bool restarted = false;
+  for (bool again = true; again;) {
+    again = false;
+    auto& graph = graphs_[current];
+    const auto g = graph.view();
+    if (g.node_count == g.first_and) break;
+    if (auto status = analyze_current(graph); !status) return status;
+    // The renumbered graph keeps the kind of level analysis this one needed.
+    const auto levels = analysis_.ranked_revision_ == graph.revision_ ? ResidentLevels::ranked
+                                                                      : ResidentLevels::measured;
+    detail::HashView hash;
+    const bool reuse_hash = evaluator_.hash_revision_ == graph.revision_;
+    evaluator_.hash_revision_ = 0;
+    if (auto status = detail::prepare_hash(g, evaluator_.hash_, hash, nullptr, reuse_hash); !status)
+      return status;
+    evaluator_.hash_revision_ = graph.revision_;
+    // The graph is not published yet and its arrays belong to this slot. The first
+    // attempt uses the slots the batch freed, so every buffer of the pass still fits.
+    const auto slots = static_cast<std::uint32_t>(g.fanin1 - g.fanin0);
+    auto capacity = std::min(slots, std::max(base_nodes, g.node_count));
+    if (!restarted && followup_spare_ < capacity - g.node_count)
+      capacity = g.node_count + followup_spare_;
+    base_nodes = slots;
+    if (auto status = rounds.begin(const_cast<Lit*>(g.fanin0), const_cast<Lit*>(g.fanin1),
+                                   const_cast<Lit*>(g.pos), g, capacity, analysis_.view(),
+                                   followup_info_.data(), hash); !status) return status;
+    for (;;) {
+      std::uint32_t active = 0;
+      if (auto status = rounds.frontier(active); !status) return status;
+      if (!active) break;
+      if (auto status = rounds.make_room(); !status) return status;
+      std::uint32_t candidates = 0, winners = 0;
+      if (auto status = evaluator_.run_followup(rounds.input(), hash, max_depth, refactor_leaves,
+                                                candidates, winners); !status) return status;
+      if (!winners) break;
+      bool fits = false;
+      if (auto status = rounds.fits(evaluator_.selected_view().records, winners, fits); !status)
+        return status;
+      if (!fits) {
+        // A renumbered graph has a slot for every AND its winners can add.
+        if (restarted && !rounds.edited())
+          return std::unexpected("GPU follow-up exceeded its node capacity");
+        // The roots of this round are carried into a graph without holes.
+        again = restarted = true;
+        break;
+      }
+      // The commit edits the graph in place, so nothing derived from it stays valid.
+      analysis_.revision_ = 0;
+      evaluator_.hash_revision_ = 0;
+      cut_revision_ = 0;
+      bool shrank = false;
+      if (auto status = rounds.commit(evaluator_.selected_view().records, winners, shrank); !status)
+        return status;
+      if (!shrank) break;
+    }
+    stats.followup_rounds += rounds.counts().rounds;
+    stats.followup_committed += rounds.counts().committed;
+    stats.followup_removed += rounds.counts().removed - rounds.counts().created;
+    stats.followup_restarts += again;
+    if (!rounds.edited() && !again) break;
+    int slot = 0;
+    while (slot == published_ || slot == current) ++slot;
+    auto& next = graphs_[slot];
+    AigView view;
+    if (auto status = rounds.finish(scan_scratch_, next.storage_, view,
+                                    again ? &followup_info_ : nullptr); !status) return status;
+    // Levels only fell, so the old depth bounds the new one until it is measured.
+    next.set_resident(view, graph.depth());
+    current = slot;
+    if (auto status = analyze_resident(next, analysis_, nullptr, levels); !status) return status;
+    if (auto status = detail::copy_and_wait(&next.depth_, analysis_.view().depth,
+                                            sizeof(next.depth_), cudaMemcpyDeviceToHost, nullptr);
+        !status) return status;
+  }
+  if (auto status = evaluator_.release_pass(false); !status) return status;
+  return {};
+}
 
 Status RewriteEngine::analyze_current(const DeviceAig& graph) {
   if (analysis_.revision_ == graph.revision_ && analysis_.view().node_count) return {};
@@ -105,13 +194,17 @@ bool RewriteEngine::recover_device_memory(const Error& error) {
   for (auto* buffer : {&analysis_.storage_, &cuts_.storage_, &evaluator_.hash_,
                        &evaluator_.matches_, &evaluator_.results_, &evaluator_.claims_,
                        &evaluator_.selected_, &evaluator_.resub_fanouts_,
-                       &evaluator_.resub_scan_, &evaluator_.kernel_scratch_, &frontier_device_,
+                       &evaluator_.resub_scan_, &evaluator_.kernel_scratch_, &followup_info_,
+                       &found_device_,
                        &scan_scratch_, &analysis_.rank_scratch_, &ranked_commit_.pruned,
                        &ranked_commit_.seed}) {
     if (auto status = buffer->discard(); !status) return false;
   }
   if (alap_) {
     if (auto status = alap_->discard(); !status) return false;
+  }
+  if (followup_) {
+    if (auto status = followup_->discard(); !status) return false;
   }
   for (int slot = 0; slot < static_cast<int>(graphs_.size()); ++slot) {
     auto& graph = graphs_[slot];
@@ -220,10 +313,9 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   }
   if (max_depth < old_depth) return invalid("max depth is below the current depth");
 
-  const bool revisit_on_device = rounds == 1 && !allow_zero_gain && !resub_options;
-  unsigned batch = 0;
+  // A plain pass follows each accepted batch with rounds on the region it changed.
+  const bool with_followups = rounds == 1 && !allow_zero_gain && !resub_options;
   std::uint32_t round_start_ands = 0;
-  bool device_active = false;
   bool recycled = false;
   RoundStats total;
   for (std::uint32_t round = 0; rounds == 0 || round < rounds;) {
@@ -237,7 +329,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     }
     auto& graph = graphs_[current];
     const auto previous = snapshot(graph);
-    if (batch == 0) round_start_ands = previous.ands;
+    round_start_ands = previous.ands;
     auto phase = Clock::now();
     if (auto status = analyze_current(graph); !status) return backend_error(status);
     if (profile) {
@@ -246,26 +338,30 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.analyze_ns = ns_since(phase);
       phase = Clock::now();
     }
-    const auto* roots = device_active
-        ? reinterpret_cast<const std::uint8_t*>(frontier_device_.data()) : nullptr;
+    std::uint8_t* found = nullptr;
+    if (with_followups) {
+      const std::size_t nodes = graph.view().node_count;
+      if (auto status = found_device_.reserve((nodes + 3) / 4); !status) return backend_error(status);
+      found = reinterpret_cast<std::uint8_t*>(found_device_.data());
+      if (auto status = detail::check(cudaMemsetAsync(found, 0, nodes), "clear candidate marks");
+          !status) return backend_error(status);
+    }
     if (resub_options) {
       if (auto status = evaluator_.run_resub_device(graph, analysis_, max_depth, *resub_options);
           !status) return backend_error(status);
     } else if (refactor_leaves) {
       if (auto status = evaluator_.run_refactor_device(graph, analysis_, max_depth,
-              *refactor_leaves, allow_zero_gain, nullptr, roots); !status) return backend_error(status);
+              *refactor_leaves, allow_zero_gain, nullptr, nullptr, found); !status)
+        return backend_error(status);
     } else {
       if (!alap_) alap_.reset(new detail::AlapCuts);
       auto& plan = *alap_;
       bool recycle = false;
-      if (roots || cut_revision_ != graph.revision_ || cut_zero_gain_ != allow_zero_gain) {
+      if (cut_revision_ != graph.revision_ || cut_zero_gain_ != allow_zero_gain) {
         cut_revision_ = 0;
-        bool layered = false;
-        if (!roots) {
-          if (auto status = prepare_schedule(graph, analysis_, nullptr, false); !status)
-            return backend_error(status);
-          layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain);
-        }
+        if (auto status = prepare_schedule(graph, analysis_, nullptr, false); !status)
+          return backend_error(status);
+        const bool layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain);
         if (layered) {
           auto prepared = plan.prepare(graph.view(), analysis_.view(), graph.depth(), nullptr);
           if (!prepared) return std::unexpected(Error{ErrorCode::kUnsupported, prepared.error()});
@@ -282,15 +378,12 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
           }
         } else {
           // A pass on the full table does not also hold the recycling buffers.
-          // A follow-up batch keeps them for the next pass.
-          if (!roots) {
-            if (auto status = plan.discard(); !status) return backend_error(status);
-          }
+          if (auto status = plan.discard(); !status) return backend_error(status);
           if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr,
-                                              CutSeedPeriod::one, roots); !status)
+                                              CutSeedPeriod::one); !status)
             return backend_error(status);
         }
-        cut_revision_ = (roots || recycle) ? 0 : graph.revision_;
+        cut_revision_ = recycle ? 0 : graph.revision_;
         cut_zero_gain_ = allow_zero_gain;
       }
       if (profile) {
@@ -300,7 +393,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         phase = Clock::now();
       }
       if (auto status = evaluator_.run_impl(graph, analysis_, cuts_, max_depth, nullptr, nullptr,
-                                            allow_zero_gain, nullptr, roots, recycle ? &plan : nullptr);
+                                            allow_zero_gain, nullptr, nullptr,
+                                            recycle ? &plan : nullptr, found);
           !status) return backend_error(status);
     }
     if (profile) {
@@ -312,7 +406,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     const auto record_batch = [&] {
       stats.device_bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() +
                            (alap_ ? alap_->bytes() : 0) +
-                           frontier_device_.bytes() + scan_scratch_.bytes();
+                           followup_info_.bytes() + found_device_.bytes() +
+                           (followup_ ? followup_->bytes() : 0) + scan_scratch_.bytes();
       for (const auto& slot : graphs_) stats.device_bytes += slot.bytes();
       stats.total_ns = ns_since(start);
       add_batch(total, stats);
@@ -325,12 +420,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       }
       // Nothing was selected, so no commit follows to return the tables of this pass.
       if (auto status = evaluator_.release_pass(false); !status) return backend_error(status);
-      device_active = false;
-      if (previous.ands >= round_start_ands) break;
-      total = {};
-      batch = 0;
-      ++round;
-      continue;
+      break;
     }
 
     const int next_slot = free_slot();
@@ -340,7 +430,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     AigView view;
     detail::CommitResult result;
     using detail::DepthRetry;
-    auto* followup = revisit_on_device && batch == 0 ? &frontier_device_ : nullptr;
+    const detail::FollowupInfo followup{with_followups ? &followup_info_ : nullptr, found};
     ranked_commit_.has_pruned = false;
     constexpr std::array retries{DepthRetry::none, DepthRetry::budget, DepthRetry::prune,
                                  DepthRetry::non_deepening};
@@ -364,7 +454,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
               selected, previous.depth, max_depth, retry, commit_scratch,
               scan_scratch_, next.storage_, view, result, &ranked_commit_,
-              nullptr, {followup, true}); !status)
+              nullptr, followup); !status)
         return backend_error(status);
       if (result.unresolved || result.depth <= max_depth) break;
     }
@@ -380,14 +470,16 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     stats.commit.depth_dropped = result.winners - result.committed - result.dropped;
     if (stats.commit.depth_fallback) stats.commit.depth_fallback_dropped = stats.commit.depth_dropped;
     stats.commit.gain_sum = result.gain;
-    const bool shrank = summary.ands < previous.ands;
-    const bool accepted = result.winners &&
-                         (batch == 0 ? (!round || summary.ands <= previous.ands) : shrank);
-    device_active = accepted && result.has_frontier;
+    const bool accepted = result.winners && (!round || summary.ands <= previous.ands);
     if (accepted) {
       next.set_resident(view, result.depth);
       if (result.ranked) ranked_commit_.seed_revision = next.revision_;
       current = next_slot;
+      if (result.has_info) {
+        if (auto status = follow_up(current, graph.view().node_count, max_depth,
+                                    refactor_leaves ? &*refactor_leaves : nullptr,
+                                    stats); !status) return backend_error(status);
+      }
     }
     if (profile) {
       if (!accepted) {
@@ -400,19 +492,13 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.select.rounds = result.candidates ? selected.waves : 0;
       record_batch();
     }
-    if (device_active) {
-      ++batch;
-      continue;
-    }
     if (profile) profile->push_back(total);
     if (snapshot(graphs_[current]).ands >= round_start_ands) break;
     total = {};
-    batch = 0;
     ++round;
   }
 
   if (recycled) {
-    // Only a follow-up batch filled the full table, and the next pass enumerates again.
     cuts_.view_ = {};
     cuts_.revision_ = 0;
     cut_revision_ = 0;

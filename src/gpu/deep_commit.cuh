@@ -196,6 +196,9 @@ __global__ void materialize(Build b, DepthRetry retry) {
   auto* above_guess = b.parent;
   level_guess[root] = b.analysis.level[root];
   above_guess[root] = b.analysis.rev_level[root];
+  // The cycle recovery arrays are free on this path. One keeps which roots were rebuilt
+  // from their own fanins, for the follow-up words.
+  b.next_edge[root] = rep == nullptr;
   if (!rep) {
     b.first[root] = b.graph.fanin0[root];
     b.second[root] = b.graph.fanin1[root];
@@ -384,6 +387,26 @@ __global__ void gather_guesses(Build b, std::uint32_t* level, std::uint32_t* abo
   }
 }
 
+// Follow-up words under compact IDs. Compaction left the retained flags in live and the
+// new positions in dense.
+__global__ void mark_ranked_info(Build b, std::uint32_t* info) {
+  const NodeId root = b.graph.first_and + thread_index();
+  if (root >= b.graph.node_count) return;
+  const auto mapped = b.mapping[root];
+  const auto id = mapped >> 1;
+  if (id >= b.graph.first_and && !b.live[id]) return;
+  auto* word = info + (id < b.graph.first_and ? id : b.graph.first_and + b.dense[id]);
+  if (b.next_edge[root] != 1) add_info(word, kInfoTarget);
+  else if (!(mapped & 1u) && id >= b.graph.first_and) add_info(word, b.info_word(root));
+}
+
+__global__ void place_ranked_info(Build b, const std::uint32_t* compact, const NodeId* order,
+                                  std::uint32_t nodes, std::uint32_t* info) {
+  const auto i = thread_index();
+  if (i < b.graph.first_and) info[i] = b.info_word(i) | (compact[i] & kInfoTarget);
+  else if (i < nodes) info[order[i]] = compact[i];
+}
+
 __global__ void number_ands(NodeId* ids, NodeId first_and, std::uint32_t ands) {
   const auto i = thread_index();
   if (i < ands) ids[i] = first_and + i;
@@ -433,7 +456,8 @@ Status read_device(std::vector<T>& out, const void* from, std::size_t count) {
 std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, RankedCommit& ranked,
                                                 WordBuffer& scan, WordBuffer& output,
                                                 AigView& view, CommitResult& result,
-                                                bool drop_uphill_winners, bool& uphill) {
+                                                bool drop_uphill_winners, bool& uphill,
+                                                WordBuffer* info) {
   const auto ands = b.graph.node_count - b.graph.first_and;
   const auto width = blocks(b.capacity - b.graph.first_and);
   auto* first = output.data();
@@ -598,6 +622,16 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
     return true;
   }
 
+  // The batch is kept. Mark the nodes before the per-node slots take the sort.
+  // The words of the build IDs are unused on this path and hold the compact ones.
+  auto* compact_info = b.info;
+  if (b.info) {
+    if (auto status = check(cudaMemsetAsync(compact_info, 0, n * sizeof(*compact_info)),
+                            "clear follow-up words"); !status) return fail(status);
+    if (ands) mark_ranked_info<<<blocks(ands), kBlockSize>>>(b, compact_info);
+    if (auto status = check(cudaGetLastError(), "mark ranked follow-up words"); !status)
+      return fail(status);
+  }
   const auto bits = std::max(1, static_cast<int>(std::bit_width(result.depth)));
   ranked.seed_revision = 0;
   if (auto status = ranked.seed.reserve(2 * n); !status) return fail(status);
@@ -627,6 +661,11 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
   renumber_ranked<<<blocks(std::max(view.node_count, view.po_count)), kBlockSize>>>(
       from, sorted, order, keys, above_guess, first, second, pos, ranked.seed.data(),
       ranked.seed.data() + n);
+  if (b.info) {
+    place_ranked_info<<<blocks(view.node_count), kBlockSize>>>(b, compact_info, order,
+                                                              view.node_count, info->data());
+    result.has_info = true;
+  }
   if (auto status = check(cudaGetLastError(), "renumber ranked commit"); !status) return fail(status);
   result.ranked = true;
   if (trace) {

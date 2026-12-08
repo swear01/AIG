@@ -163,13 +163,13 @@ void device_commit_policy() {
   const auto run = [](const Aig& graph, std::span<const gpu::ReplacementRecord> records,
                       unsigned bound, gpu::detail::DepthRetry mode,
                       std::string_view expected_error = {}, gpu::detail::RankedCommit* ranked = nullptr,
-                      std::vector<std::uint8_t>* frontier = nullptr,
-                      bool require_sharing = false) {
+                      std::vector<std::uint32_t>* info = nullptr,
+                      std::span<const std::uint8_t> found = {}) {
     gpu::DeviceAig source;
     gpu::DeviceAnalysis analysis;
-    gpu::detail::WordBuffer selected, scratch, scan, output, device_frontier;
+    gpu::detail::WordBuffer selected, scratch, scan, output, device_info, device_found;
     gpu::detail::CommitResult result;
-    if (frontier) frontier->clear();
+    if (info) info->clear();
     if (!gpu::upload_resident(graph, source) || !gpu::analyze_resident(source, analysis)) {
       CHECK(false);
       return std::pair{result, Aig{}};
@@ -191,9 +191,16 @@ void device_commit_policy() {
     CHECK(cudaMemcpy(replacements, records.data(), records.size_bytes(),
                      cudaMemcpyHostToDevice) == cudaSuccess);
     gpu::AigView view;
+    const std::uint8_t* marks = nullptr;
+    if (!found.empty()) {
+      CHECK(found.size() == graph.num_nodes() && device_found.reserve((found.size() + 3) / 4));
+      CHECK(cudaMemcpy(device_found.data(), found.data(), found.size(),
+                       cudaMemcpyHostToDevice) == cudaSuccess);
+      marks = reinterpret_cast<const std::uint8_t*>(device_found.data());
+    }
     auto status = gpu::detail::commit_device(source.view(), analysis.view(),
         {data, data + 1, replacements, data + 2}, source.depth(), bound, mode, scratch, scan, output,
-        view, result, ranked, nullptr, {frontier ? &device_frontier : nullptr, require_sharing});
+        view, result, ranked, nullptr, {info ? &device_info : nullptr, marks});
     if (!expected_error.empty()) {
       CHECK(!status && status.error() == expected_error);
       return std::pair{result, Aig{}};
@@ -201,9 +208,9 @@ void device_commit_policy() {
     CHECK(status);
     if (!status || !view.node_count || result.unresolved || result.depth > bound)
       return std::pair{result, Aig{}};
-    if (frontier && result.has_frontier) {
-      frontier->resize(view.node_count);
-      CHECK(cudaMemcpy(frontier->data(), device_frontier.data(), frontier->size(),
+    if (info && result.has_info) {
+      info->resize(view.node_count);
+      CHECK(cudaMemcpy(info->data(), device_info.data(), info->size() * sizeof(std::uint32_t),
                        cudaMemcpyDeviceToHost) == cudaSuccess);
     }
     Aig next;
@@ -239,33 +246,37 @@ void device_commit_policy() {
   CHECK(filtered.depth == 2 && filtered.committed == 1 && shallow.num_ands() == 2);
 
   {
-    auto frontier_graph = Aig::with_inputs(5);
-    const auto d = frontier_graph.pi_lit(3), e = frontier_graph.pi_lit(4);
-    const auto positive = frontier_graph.add_and(a, b);
-    const auto negative = frontier_graph.add_and(a, lit_not(b));
-    const auto not_a = frontier_graph.add_and(lit_not(positive), lit_not(negative));
-    const auto changed = frontier_graph.add_and(not_a, c);
-    const auto downstream = frontier_graph.add_and(changed, d);
-    const auto independent = frontier_graph.add_and(b, e);
-    for (const auto po : {changed, downstream, independent}) frontier_graph.add_po(po);
+    // The words the first follow-up round starts from: which nodes are new, which stand
+    // for a replaced root, the fanout each kept node had, and the roots to evaluate again.
+    using namespace gpu::detail;
+    auto follow = Aig::with_inputs(5);
+    const auto d = follow.pi_lit(3), e = follow.pi_lit(4);
+    const auto positive = follow.add_and(a, b);
+    const auto negative = follow.add_and(a, lit_not(b));
+    const auto not_a = follow.add_and(lit_not(positive), lit_not(negative));
+    const auto changed = follow.add_and(not_a, c);
+    const auto downstream = follow.add_and(changed, d);
+    const auto independent = follow.add_and(b, e);
+    for (const auto po : {changed, downstream, independent}) follow.add_po(po);
     const gpu::ReplacementRecord simplify{{lit_id(not_a), 3, 0, 0, 0}, lit_not(a), 0, {}};
-    std::vector<std::uint8_t> frontier;
-    const auto bound = depth(frontier_graph);
+    std::vector<std::uint8_t> found(follow.num_nodes());
+    found[lit_id(independent)] = found[lit_id(not_a)] = 1;
+    std::vector<std::uint32_t> info;
+    const auto bound = depth(follow);
     const auto [result, next] =
-        run(frontier_graph, std::span{&simplify, 1}, bound, DepthRetry::none,
-            {}, nullptr, &frontier);
-    std::vector<std::uint8_t> skipped;
-    const auto [unprofitable, unchanged_policy] =
-        run(frontier_graph, std::span{&simplify, 1}, bound, DepthRetry::none,
-            {}, nullptr, &skipped, true);
-    CHECK(!unprofitable.has_frontier && skipped.empty());
-    CHECK(unchanged_policy.num_ands() == next.num_ands());
-    CHECK(result.has_frontier && result.committed == 1 && result.depth <= bound);
-    CHECK(next.num_ands() == 3 && next.num_pos() == 3 && frontier.size() == next.num_nodes());
-    if (next.num_pos() == 3 && frontier.size() == next.num_nodes()) {
-      CHECK(frontier[lit_id(next.pos[0])] != 0);
-      CHECK(frontier[lit_id(next.pos[1])] != 0);
-      CHECK(frontier[lit_id(next.pos[2])] == 0);
+        run(follow, std::span{&simplify, 1}, bound, DepthRetry::none, {}, nullptr, &info, found);
+    CHECK(result.has_info && result.committed == 1 && result.depth <= bound);
+    CHECK(next.num_ands() == 3 && next.num_pos() == 3 && info.size() == next.num_nodes());
+    if (next.num_pos() == 3 && info.size() == next.num_nodes()) {
+      const auto fanout = [&](Lit lit) { return info[lit_id(lit)] >> kInfoFanoutShift; };
+      const auto flags = [&](Lit lit) { return info[lit_id(lit)] & 0xffu; };
+      // The users of the replaced root read input a now.
+      CHECK(flags(a) == (kInfoSame | kInfoTarget) && fanout(a) == 2);
+      CHECK(flags(b) == kInfoSame && fanout(b) == 3);
+      CHECK(flags(next.pos[0]) == kInfoSame && fanout(next.pos[0]) == 2);
+      CHECK(flags(next.pos[1]) == kInfoSame);
+      // The root that kept its place carries its candidate; the replaced one does not.
+      CHECK(flags(next.pos[2]) == (kInfoSame | kInfoCarry) && fanout(next.pos[2]) == 1);
     }
     const auto again = canonicalize(next);
     CHECK(again && *again == next);
@@ -848,6 +859,40 @@ void factor_shared_disjunction(gpu::RewriteEngine& engine) {
 
 }  // namespace
 
+// Each stage is an XOR with a product that the stage below makes redundant, so a batch
+// leaves work that only shows once it is committed. The pass repeats on what it changed.
+void followup_rounds(gpu::RewriteEngine& engine) {
+  Aig graph = Aig::with_inputs(3);
+  const Lit d = graph.pi_lit(1), e = graph.pi_lit(2);
+  Lit carry = graph.pi_lit(0);
+  for (unsigned stage = 0; stage < 300; ++stage) {
+    const Lit in = stage % 2 ? e : d;
+    const Lit p = graph.add_and(carry, lit_not(in)), q = graph.add_and(lit_not(carry), in);
+    const Lit x = lit_not(graph.add_and(lit_not(p), lit_not(q)));
+    carry = lit_not(graph.add_and(x, lit_not(graph.add_and(carry, graph.add_and(in, carry)))));
+  }
+  graph.add_po(carry);
+  auto original = canonicalize(graph);
+  CHECK_OK(original);
+  if (!original) return;
+  gpu::RoundStats stats;
+  auto rewritten = check_round(engine, *original, depth(*original), &stats);
+  CHECK(rewritten && rewritten->num_ands() * 10 <= original->num_ands());
+  CHECK(stats.followup_rounds >= 2 && stats.followup_committed >= stats.followup_rounds);
+  CHECK(stats.followup_removed > 0);
+  // Without a spare node slot the rounds continue on a renumbered graph.
+  engine.limit_followup_slots(0);
+  gpu::RoundStats tight;
+  auto renumbered = check_round(engine, *original, depth(*original), &tight);
+  engine.limit_followup_slots(~0u);
+  CHECK(tight.followup_restarts == 1 && tight.followup_rounds >= 2);
+  CHECK(renumbered && renumbered->num_ands() * 10 <= original->num_ands());
+  // The -z variant keeps one batch per pass.
+  gpu::RoundStats zero;
+  (void)check_round(engine, *original, depth(*original), &zero, true);
+  CHECK(zero.followup_rounds == 0);
+}
+
 int main() {
   expanded_library_truths();
   gpu::RewriteEngine engine;
@@ -874,6 +919,7 @@ int main() {
   rewrite_medium_depth(engine, 190, 1, false);
   deep_narrow(engine);
   deep_chain_avoids_depth_retry(engine);
+  followup_rounds(engine);
   deep_xor_reuses_existing_product(engine);
   stale_snapshot();
 

@@ -6,7 +6,21 @@
 
 namespace aig::gpu {
 
-namespace detail { struct AlapCuts; }
+namespace detail {
+struct AlapCuts;
+struct HashView;
+}
+
+// One follow-up round: the graph as the earlier rounds of the pass left it, and the
+// roots to evaluate. Levels are upper bounds and there are no reverse levels.
+struct FollowupInput {
+  AigView graph;
+  AnalysisView analysis;
+  const NodeId* roots = nullptr;
+  std::uint32_t count = 0;
+  std::uint8_t* found = nullptr;  // one byte per node, set where a candidate was found
+  std::uint32_t capacity = 0;     // node slots; the rounds append new ANDs to the graph
+};
 
 struct SelectionStats {
   std::uint32_t candidates = 0;
@@ -46,12 +60,19 @@ class CandidateEvaluator {
                     DeviceCutSet& cuts, std::uint32_t max_depth,
                     bool allow_zero_gain = false, cudaStream_t stream = nullptr,
                     const std::uint8_t* active = nullptr);
+  // `found` takes one byte per node and is set where a positive-gain candidate was found.
   Status run_refactor_device(const DeviceAig& graph, const DeviceAnalysis& timing,
                              std::uint32_t max_depth, unsigned max_leaves, bool zero_gain,
-                             cudaStream_t stream = nullptr, const std::uint8_t* active = nullptr);
+                             cudaStream_t stream = nullptr, const std::uint8_t* active = nullptr,
+                             std::uint8_t* found = nullptr);
   Status run_resub_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
                           std::uint32_t max_depth, const ResubSearchOptions& options,
                           cudaStream_t stream = nullptr);
+  // Evaluates the listed roots and selects winners. Every candidate has positive gain and
+  // a level no higher than its root. `leaves` selects refactor.
+  Status run_followup(const FollowupInput& in, const detail::HashView& hash,
+                      std::uint32_t max_depth, const unsigned* leaves, std::uint32_t& candidates,
+                      std::uint32_t& winners);
   SelectedView selected_view() const { return selected_view_; }
 
   // Commit has finished reading this pass. Drop the claim tables so the next operator does
@@ -79,7 +100,12 @@ class CandidateEvaluator {
   Status run_impl(const DeviceAig& graph, const DeviceAnalysis& analysis,
                   DeviceCutSet& cuts, std::uint32_t max_depth, std::vector<Candidate>* out,
                   SelectionStats* selection, bool allow_zero_gain, cudaStream_t stream,
-                  const std::uint8_t* active = nullptr, detail::AlapCuts* plan = nullptr);
+                  const std::uint8_t* active = nullptr, detail::AlapCuts* plan = nullptr,
+                  std::uint8_t* found = nullptr);
+  Status rewrite_followup(const FollowupInput& in, const detail::HashView& hash,
+                          std::uint32_t max_depth, std::uint32_t& candidates);
+  Status refactor_followup(const FollowupInput& in, const detail::HashView& hash,
+                           std::uint32_t max_depth, unsigned leaves, std::uint32_t& candidates);
 
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
   detail::WordBuffer resub_fanouts_, resub_scan_;

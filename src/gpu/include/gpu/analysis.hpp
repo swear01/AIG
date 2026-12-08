@@ -200,6 +200,13 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
                           cudaStream_t stream = nullptr, CutSeedPeriod seeds = CutSeedPeriod::none,
                           const std::uint8_t* required = nullptr);
 
+// Top-down cuts of the listed roots only. The table follows the list: cut slot p of the
+// root at list position i is the packed cut i * (kMaxCutsPerNode - 1) + p, and count[i]
+// includes the implicit slot. The graph may hold removed nodes away from the roots.
+Status enumerate_listed(AigView graph, const std::uint32_t* fanout, const NodeId* roots,
+                        std::uint32_t count, detail::WordBuffer& storage, CutView& out,
+                        cudaStream_t stream = nullptr);
+
 // Build a level schedule for a canonical resident graph. Only the per-level
 // offsets are read back, so scheduled cut kernels can launch from the host.
 // Callers that only need layer widths can skip allocation and scattering of the node order.

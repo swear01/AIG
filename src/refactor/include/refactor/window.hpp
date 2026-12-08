@@ -25,6 +25,16 @@ struct View {
   const std::uint32_t* rev_level;
   NodeId first_and;
   NodeId num_nodes;
+  // A follow-up round of a device pass: IDs are no longer topological but levels still
+  // fall along every edge, there are no reverse levels, and a replacement needs positive
+  // gain and a level no higher than its root.
+  bool follow_up = false;
+
+  // Whether a precedes b in a topological order.
+  AIG_RF_HD bool before(NodeId a, NodeId b) const {
+    if (!follow_up) return a < b;
+    return level[a] != level[b] ? level[a] < level[b] : a < b;
+  }
 };
 
 template <unsigned LocalCapacity>
@@ -159,7 +169,7 @@ struct Cone {
     for (unsigned i = 0; i < w.n_nodes; ++i) {
       if ((leaves >> i) & 1u) continue;
       unsigned pos = n_internal++;
-      while (pos > 0 && w.nodes[i] < w.nodes[order[pos - 1]]) {
+      while (pos > 0 && g.before(w.nodes[i], w.nodes[order[pos - 1]])) {
         order[pos] = order[pos - 1];
         --pos;
       }
@@ -271,7 +281,7 @@ class Builder {
       const NodeId hit = lookup_(a, b);
       if (hit == packed_.root) return kLitInvalid;
       // Keeping old references below the root makes every batch acyclic.
-      if (hit < packed_.root && !owns(hit)) return hit << 1;
+      if (below_root(hit) && !owns(hit)) return hit << 1;
     }
     for (unsigned i = 0; i < packed_.n_local; ++i) {
       if (packed_.ands[i][0] == a && packed_.ands[i][1] == b)
@@ -296,7 +306,7 @@ class Builder {
     }
     if (a < 2 || (a >> 1) == (b >> 1) || (b >> 1) >= g_.num_nodes) return false;
     const NodeId hit = lookup_(a, b);
-    if (hit >= packed_.root || owns(hit)) return false;
+    if (!below_root(hit) || owns(hit)) return false;
     out = g_.level[hit];
     return true;
   }
@@ -345,6 +355,13 @@ class Builder {
     return id < g_.num_nodes ? lit : ((g_.num_nodes + remap[id - g_.num_nodes]) << 1) | (lit & 1u);
   }
 
+  // A lookup miss is the all-ones ID. In a follow-up round only a strictly lower level
+  // keeps the reference acyclic.
+  AIG_RF_HD bool below_root(NodeId hit) const {
+    if (!g_.follow_up) return hit < packed_.root;
+    return hit < g_.num_nodes && g_.level[hit] < g_.level[packed_.root];
+  }
+
   AIG_RF_HD bool owns(NodeId id) const {
     for (unsigned i = 0; i < packed_.n_own; ++i) {
       if (packed_.own[i] == id) return true;
@@ -381,7 +398,7 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
   cone.own(g, window, trial, covered);
 #ifdef __CUDA_ARCH__
   // Keep timing-only edits inside the removable cone to preserve shared interiors.
-  const bool timing = trial.n_own == cone.n_internal;
+  const bool timing = !g.follow_up && trial.n_own == cone.n_internal;
 #else
   constexpr bool timing = false;
 #endif
@@ -404,7 +421,9 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
                                            ws.factor);
     if (output == kLitInvalid) continue;
     const auto level = builder.level(output);
-    if (std::uint64_t{level} + g.rev_level[root] > std::uint64_t{max_depth} + 1) continue;
+    if (g.follow_up ? level > g.level[root]
+                    : std::uint64_t{level} + g.rev_level[root] > std::uint64_t{max_depth} + 1)
+      continue;
     builder.finish(output);
     const unsigned gain = trial.n_own - trial.n_local;
     if (gain == 0 && !zero_gain && (!timing || level >= g.level[root])) continue;
