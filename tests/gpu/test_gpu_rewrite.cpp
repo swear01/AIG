@@ -596,6 +596,50 @@ void wide_balance_tree() {
   }
 }
 
+// With -l, a pair reused across levels makes one tree a level too deep, so the whole
+// rebuild runs again on the same trees. The wide tree must come out the same.
+void wide_tree_after_sharing_retry() {
+  gpu::RewriteEngine engine;
+  constexpr unsigned kWide = 100, kChain = 20;
+  Aig graph = Aig::with_inputs(kWide + kChain + 4);
+  const auto x = graph.pi_lit(kWide), y = graph.pi_lit(kWide + 1), z = graph.pi_lit(kWide + 2);
+  Lit deep = graph.pi_lit(kWide + 3);
+  for (unsigned i = 0; i < kChain; ++i)
+    deep = lit_not(graph.add_and(deep, graph.pi_lit(kWide + 4 + i)));
+  const auto shared = graph.add_and(x, deep);
+  const auto late = graph.add_and(graph.add_and(graph.add_and(x, y), z), deep);
+  std::vector<Lit> terms;
+  for (unsigned i = 0; i < kWide; ++i) terms.push_back(graph.pi_lit(i));
+  while (terms.size() > 1) {
+    std::vector<Lit> next;
+    for (std::size_t i = 0; i + 1 < terms.size(); i += 2)
+      next.push_back(graph.add_and(terms[i], terms[i + 1]));
+    if (terms.size() % 2) next.push_back(terms.back());
+    terms = std::move(next);
+  }
+  graph.add_po(shared);
+  graph.add_po(late);
+  graph.add_po(terms.front());
+  const auto input = canonicalize(graph);
+  CHECK_OK(input);
+  if (!input) return;
+  const auto bound = depth(*input);
+  CHECK(bound == kChain + 1);
+  const auto balanced = engine.balance(&*input, bound, true);
+  CHECK(balanced && balanced->depth == bound);
+  auto output = engine.download();
+  CHECK_OK(output);
+  if (!output) return;
+  CHECK_OK(check_canonical(*output));
+  for (unsigned round = 0; round < 3; ++round) {
+    std::vector<std::uint64_t> patterns(graph.num_pis, ~std::uint64_t{0});
+    for (unsigned i = 0; i < graph.num_pis; ++i) {
+      if (round && i % 3 == round) patterns[i] ^= std::uint64_t{1} << (i % 64);
+    }
+    CHECK(test::simulate(*input, patterns) == test::simulate(*output, patterns));
+  }
+}
+
 void balance_without_ands() {
   gpu::RewriteEngine engine;
   Aig graph = Aig::with_inputs(2);
@@ -1029,6 +1073,7 @@ int main() {
   resident_snapshot();
   resident_balance();
   wide_balance_tree();
+  wide_tree_after_sharing_retry();
   balance_without_ands();
   resident_balance_tight_bound();
   rejected_inputs();
