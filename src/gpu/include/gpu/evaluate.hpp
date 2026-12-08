@@ -109,7 +109,7 @@ class CandidateEvaluator {
 
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
   detail::WordBuffer resub_fanouts_, resub_scan_;
-  // Per-thread storage of the refactor root kernels.
+  // Working arrays of the refactor and resub root kernels.
   detail::WordBuffer kernel_scratch_;
   std::uint32_t scratch_threads_ = 0;  // most threads one of them launches; 0 until asked
   std::uint32_t library_graphs_ = 0;
