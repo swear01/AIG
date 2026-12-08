@@ -363,12 +363,16 @@ int main() {
         CHECK(graph.depth() == depth(measured));
     }
     {
-      Aig unordered = chain_layers(40000);
-      unordered.fanin0[unordered.num_nodes() - 2] = make_lit(unordered.num_nodes() - 1);
-      const auto expected = check_topological(unordered);
-      const auto uploaded = gpu::upload_resident(unordered, graph, stream);
-      CHECK(!expected && !uploaded && uploaded.error() == expected.error().message);
-      CHECK(graph.view().node_count == 0);
+      std::array<Aig, 3> unordered{chain_layers(40000), tree, tree};
+      unordered[0].fanin0[unordered[0].num_nodes() - 2] = make_lit(unordered[0].num_nodes() - 1);
+      unordered[1].fanin0[1] = unordered[1].fanin0[unordered[1].first_and()];
+      unordered[2].add_po(make_lit(unordered[2].num_nodes() + 3));
+      for (const Aig& rejected : unordered) {
+        const auto expected = check_topological(rejected);
+        const auto uploaded = gpu::upload_resident(rejected, graph, stream);
+        CHECK(!expected && !uploaded && uploaded.error() == expected.error().message);
+        CHECK(graph.view().node_count == 0 && graph.depth() == 0);
+      }
     }
     if (check_gpu(gpu::upload_resident(tree, graph, stream), "replace resident graph")) {
       CHECK(!gpu::enumerate_resident(graph, analysis, cuts, stream));

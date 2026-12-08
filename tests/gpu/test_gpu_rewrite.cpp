@@ -572,6 +572,7 @@ void rejected_inputs() {
   const Aig wide = two_wide_levels();
   CHECK(wide.num_nodes() > (1u << 20) && depth(wide) == 2);
   std::vector<Aig> unordered;
+  unordered.reserve(9);  // the references below stay valid
   const auto broken = [&](const Aig& from) -> Aig& { return unordered.emplace_back(from); };
   {
     auto& self = broken(wide);  // the last AND names itself

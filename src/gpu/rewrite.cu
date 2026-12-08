@@ -232,7 +232,10 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     }
     auto& graph = graphs_[current];
     auto phase = Clock::now();
-    if (auto status = analyze_current(graph); !status) return backend_error(status);
+    if (auto status = analyze_current(graph); !status) {
+      if (fresh) drop_input(current);
+      return backend_error(status);
+    }
     if (fresh) {
       // The analysis is the first pass over the levels of an uploaded graph.
       if (auto admitted = admit_analyzed_input(current, max_depth); !admitted)

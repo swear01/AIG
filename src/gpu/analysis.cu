@@ -370,8 +370,8 @@ Result<void> upload_checked(const Aig& g, DeviceAig& out, cudaStream_t stream) {
   const auto failed = [](const Status& status) {
     return std::unexpected(Error{ErrorCode::kUnsupported, status.error()});
   };
-  out.view_ = {};
-  out.depth_ = 0;
+  // Also forgets the schedule of the graph that was here.
+  out.set_resident({}, 0);
   if (auto shape = check_shape(g); !shape) return shape;
   if (g.pos.size() > std::numeric_limits<std::uint32_t>::max())
     return std::unexpected(Error{ErrorCode::kLimit, "too many primary outputs for GPU analysis"});
@@ -386,11 +386,13 @@ Result<void> upload_checked(const Aig& g, DeviceAig& out, cudaStream_t stream) {
     return check(cudaMemcpyAsync(dst, src.data(), src.size() * sizeof(Lit),
                                  cudaMemcpyHostToDevice, stream), "upload GPU AIG");
   };
-  auto queued = copy(data, g.fanin0);
-  if (queued) queued = copy(data + n, g.fanin1);
-  if (queued) queued = copy(data + 2 * n, g.pos);
-  if (queued) queued = begin_order_check(found, stream);
-  if (queued) queued = check_order(view, 0, view.node_count, 0, view.po_count, found, stream);
+  const auto queued = [&]() -> Status {
+    if (auto status = copy(data, g.fanin0); !status) return status;
+    if (auto status = copy(data + n, g.fanin1); !status) return status;
+    if (auto status = copy(data + 2 * n, g.pos); !status) return status;
+    if (auto status = begin_order_check(found, stream); !status) return status;
+    return check_order(view, 0, view.node_count, 0, view.po_count, found, stream);
+  }();
   if (!queued) {
     // The copies read the caller's vectors.
     cudaStreamSynchronize(stream);
@@ -410,15 +412,13 @@ Status upload_resident(const Aig& g, DeviceAig& out, cudaStream_t stream) {
   if (auto uploaded = detail::upload_checked(g, out, stream); !uploaded)
     return std::unexpected(uploaded.error().message);
   detail::WordBuffer work;
-  if (auto status = work.reserve(detail::depth_words(out.view_.node_count)); !status) {
-    out.view_ = {};
-    return status;
-  }
-  if (auto status = detail::measure_depth(out.view_, work.data(), stream, out.depth_); !status) {
-    out.view_ = {};
-    return status;
-  }
-  return {};
+  const auto measured = [&]() -> Status {
+    if (auto status = work.reserve(detail::depth_words(out.view_.node_count)); !status)
+      return status;
+    return detail::measure_depth(out.view_, work.data(), stream, out.depth_);
+  }();
+  if (!measured) out.set_resident({}, 0);
+  return measured;
 }
 
 Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {

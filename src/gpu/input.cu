@@ -29,6 +29,10 @@ Result<void> RewriteEngine::admit_input(int slot, std::uint32_t depth, std::uint
 }
 
 Result<void> RewriteEngine::admit_analyzed_input(int slot, std::uint32_t max_depth) {
+  if (analysis_.revision_ != graphs_[slot].revision_ || !analysis_.view().depth) {
+    drop_input(slot);
+    return std::unexpected(Error{ErrorCode::kUnsupported, "the uploaded graph has no analysis"});
+  }
   std::uint32_t depth = 0;
   if (auto status = detail::copy_and_wait(&depth, analysis_.view().depth, sizeof(depth),
                                           cudaMemcpyDeviceToHost, nullptr); !status) {
