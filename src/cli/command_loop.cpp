@@ -99,6 +99,30 @@ Result<> cmd_resub(Engine& engine, const std::vector<std::string>& args, std::os
   return engine.resub(options);
 }
 
+Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("Merge functionally equivalent nodes, each merge proven", "fraig");
+  FraigOptions options;
+  app.add_option("-K", options.max_leaves, "Leaf limit of a proof window (2 to 16, default 16)")
+      ->check(CLI::Range(2, 16));
+  app.add_option("-N", options.max_window, "ANDs a window may expand (1 to 1024, default 256)")
+      ->check(CLI::Range(1, 1024));
+  app.add_option("-W", options.words, "Random simulation words per round (1 to 4096, default 64)")
+      ->check(CLI::Range(1, 4096));
+  app.add_option("--rounds", options.rounds,
+                 "Rounds in this command (default 1; 0 = until a round proves no merge and finds no\n"
+                 "new counterexample)");
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  bool verbose = false;
+  app.add_flag("-v", verbose, "Print the counts and times of every round when the command ends");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  std::string report;
+  auto result = engine.fraig(options, verbose ? &report : nullptr);
+  out << report;
+  return result;
+}
+
 Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
   CLI::App app("Run the balance, rewrite, refactor and resubstitution sequence", "resyn2rs");
   std::optional<std::uint32_t> max_depth;
@@ -186,7 +210,7 @@ const Command kCommands[] = {
     {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
-    {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs},
+    {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs}, {"fraig", cmd_fraig},
 };
 
 // The marker must stay on one line.

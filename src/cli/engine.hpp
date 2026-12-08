@@ -52,6 +52,14 @@ struct ResubOptions {
   bool preserve_levels = false;
 };
 
+struct FraigOptions {
+  std::optional<std::uint32_t> max_depth;
+  std::uint32_t max_leaves = 16;   // -K: leaf limit of a proof window
+  std::uint32_t max_window = 256;  // -N: ANDs a window may expand
+  std::uint32_t words = 64;        // -W: random simulation words per round
+  std::uint32_t rounds = 1;        // 0 = until a round neither merges nor refutes anything new
+};
+
 struct Stats {
   std::uint64_t ands = 0;
   std::uint64_t depth = 0;
@@ -72,6 +80,10 @@ class Engine {
   virtual Result<> rewrite_pair(const RewritePairOptions& options) = 0;
   virtual Result<> resub(const ResubOptions&) {
     return std::unexpected("resub is not available");
+  }
+  // `report` receives the lines of `-v`.
+  virtual Result<> fraig(const FraigOptions&, std::string* = nullptr) {
+    return std::unexpected("fraig is not available");
   }
   virtual Result<> run() = 0;
   virtual Result<Stats> stats() = 0;
@@ -112,6 +124,8 @@ class GraphEngine final : public Engine {
                                         bool prefer_sharing)> balance{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                          const ResubOptions&)> resub{};
+    std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
+                                         const FraigOptions&, std::string* report)> fraig{};
   };
 
   void set_threads(std::uint32_t threads) { threads_ = threads; }
@@ -129,6 +143,7 @@ class GraphEngine final : public Engine {
   Result<> refactor(const RefactorOptions& options) override;
   Result<> rewrite_pair(const RewritePairOptions& options) override;
   Result<> resub(const ResubOptions& options) override;
+  Result<> fraig(const FraigOptions& options, std::string* report) override;
   Result<> run() override;
   Result<Stats> stats() override;
   Result<> write(const std::filesystem::path& output) override;

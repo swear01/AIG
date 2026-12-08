@@ -185,6 +185,14 @@ void gpu_snapshot_commands() {
                            "ok\n" + rewritten_stats,
             "resub device commits and subsequent rewrite use the latest snapshot");
   expect_eq(resub.exit_code.value_or(-1), 0, "GPU resub pipeline exit");
+
+  auto fraig = aig_run({"--backend", "gpu", "-t", "1"},
+                       "read \"" + input.string() + "\"\nfraig -v --rounds 0\nstats\n"
+                       "rewrite\nstats\nfraig --max-depth 0\nstats\n");
+  expect_eq(fraig.out.starts_with("ok\nfraig: round=1 "), true, "GPU fraig reports its rounds");
+  expect_eq(fraig.out.ends_with(std::string("ok\n") + rewritten_stats + "ok\n" + rewritten_stats),
+            true, "rewrite and fraig use the snapshot the fraig published");
+  expect_eq(fraig.exit_code.value_or(-1), 0, "GPU fraig pipeline exit");
 }
 #endif
 
@@ -226,6 +234,14 @@ int main() {
     expect_eq(std::count(bad.out.begin(), bad.out.end(), '\n'), 6, "resub sends one marker");
     expect_eq(bad.out.ends_with("ands=1 depth=1 pis=2 pos=1\nok\n"), true,
               "rejected resub preserves the snapshot");
+  }
+  {
+    const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
+    auto r = aig_run({"-t", "1"}, "read " + fixture + "\nfraig\nstats\n");
+    expect_eq(r.out, std::string("ok\nerror: fraig requires --backend gpu\n"
+                                 "ands=1 depth=1 pis=2 pos=1\nok\n"),
+              "the CPU backend refuses fraig and keeps the graph");
+    expect_eq(r.exit_code.value_or(0), 1, "refused fraig exit");
   }
   // The global thread limit accepts positive integers.
   {

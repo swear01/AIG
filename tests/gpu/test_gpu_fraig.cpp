@@ -1,0 +1,441 @@
+// GPU fraig: classes, proofs, refutations and the depth rule, on graphs small enough to
+// compare complete truth tables.
+#include <algorithm>
+#include <map>
+
+#include "aig/canon.hpp"
+#include "gpu/rewrite.hpp"
+#include "test_util.hpp"
+
+namespace {
+
+using namespace aig;
+
+Lit make_or(Aig& g, Lit a, Lit b) { return lit_not(g.add_and(lit_not(a), lit_not(b))); }
+Lit make_xor(Aig& g, Lit a, Lit b) {
+  return make_or(g, g.add_and(a, lit_not(b)), g.add_and(lit_not(a), b));
+}
+
+struct Outcome {
+  bool ok = false;
+  Aig graph;
+  std::vector<gpu::FraigStats> rounds;
+  std::uint32_t merged = 0, refuted = 0, proved = 0;
+};
+
+// Runs fraig on the canonical form of `input` and checks what every run must keep:
+// the functions of the outputs, the depth, and a canonical result.
+Outcome run(const Aig& input, const gpu::FraigOptions& options = {}) {
+  Outcome out;
+  auto graph = canonicalize(input);
+  CHECK_OK(graph);
+  if (!graph) return out;
+  gpu::RewriteEngine engine;
+  const auto bound = depth(*graph);
+  const auto result = engine.fraig(&*graph, bound, options, &out.rounds);
+  CHECK_OK(result);
+  if (!result) return out;
+  auto snapshot = engine.download();
+  CHECK_OK(snapshot);
+  if (!snapshot) return out;
+  out.graph = std::move(*snapshot);
+  CHECK(result->ands == out.graph.num_ands());
+  CHECK(result->depth == depth(out.graph));
+  CHECK(depth(out.graph) <= bound);
+  CHECK(out.graph.num_ands() <= graph->num_ands());
+  CHECK_OK(check_canonical(out.graph));
+  const auto again = canonicalize(out.graph);
+  CHECK(again && *again == out.graph);
+  if (input.num_pis <= 16) CHECK(test::truth_tables(out.graph) == test::truth_tables(input));
+  for (const auto& round : out.rounds) {
+    CHECK(round.proved + round.refuted + round.unknown == round.candidates);
+    CHECK(round.merged == round.proved);
+    out.merged += round.merged;
+    out.refuted += round.refuted;
+    out.proved += round.proved;
+  }
+  out.ok = true;
+  return out;
+}
+
+// XNOR and XOR of the same inputs, built from different products: one class whose
+// members are complements of each other.
+void complemented_class() {
+  Aig g = Aig::with_inputs(2);
+  const auto a = g.pi_lit(0), b = g.pi_lit(1);
+  const auto equal = g.add_and(lit_not(g.add_and(a, lit_not(b))), lit_not(g.add_and(lit_not(a), b)));
+  const auto differ = g.add_and(lit_not(g.add_and(a, b)), lit_not(g.add_and(lit_not(a), lit_not(b))));
+  g.add_po(equal);
+  g.add_po(differ);
+  g.add_po(lit_not(differ));
+  const auto out = run(g);
+  if (!out.ok) return;
+  CHECK(out.merged == 1);
+  CHECK(out.graph.num_ands() == 3);
+  // The second output now reads the complement of the first.
+  CHECK(out.graph.pos[1] == lit_not(out.graph.pos[0]));
+  CHECK(out.graph.pos[2] == out.graph.pos[0]);
+}
+
+// Three structures of one function and its complement in one class.
+void class_of_several() {
+  Aig g = Aig::with_inputs(3);
+  const auto a = g.pi_lit(0), b = g.pi_lit(1), c = g.pi_lit(2);
+  // a & (b | c), (a & b) | (a & c), and !(!a | (!b & !c)).
+  const auto first = g.add_and(a, make_or(g, b, c));
+  const auto second = make_or(g, g.add_and(a, b), g.add_and(a, c));
+  const auto third = make_or(g, lit_not(a), g.add_and(lit_not(b), lit_not(c)));
+  g.add_po(first);
+  g.add_po(second);
+  g.add_po(third);
+  const auto out = run(g);
+  if (!out.ok) return;
+  CHECK(out.graph.num_ands() == 2);
+  CHECK(out.graph.pos[0] == out.graph.pos[1]);
+  CHECK(out.graph.pos[2] == lit_not(out.graph.pos[0]));
+}
+
+// (a & b) & (a & !b) is zero, a & (a | b) is a, and structural hashing sees neither.
+void constants_and_inputs() {
+  Aig g = Aig::with_inputs(3);
+  const auto a = g.pi_lit(0), b = g.pi_lit(1), c = g.pi_lit(2);
+  const auto zero = g.add_and(g.add_and(a, b), g.add_and(a, lit_not(b)));
+  const auto same = g.add_and(a, make_or(g, a, b));
+  g.add_po(zero);
+  g.add_po(lit_not(zero));
+  g.add_po(same);
+  // A user of the constant folds away with it.
+  g.add_po(make_or(g, zero, c));
+  const auto out = run(g);
+  if (!out.ok) return;
+  CHECK(out.graph.num_ands() == 0);
+  CHECK(out.graph.pos[0] == kLitFalse && out.graph.pos[1] == kLitTrue);
+  CHECK(out.graph.pos[2] == a && out.graph.pos[3] == c);
+}
+
+// x & (x | y) equals x, an AND in its own fanin cone. The merge must not make a cycle.
+void equal_to_own_fanin() {
+  Aig g = Aig::with_inputs(4);
+  const auto x = g.add_and(g.pi_lit(0), g.pi_lit(1));
+  const auto y = g.add_and(g.pi_lit(2), g.pi_lit(3));
+  const auto top = g.add_and(x, make_or(g, x, y));
+  g.add_po(top);
+  g.add_po(g.add_and(top, g.pi_lit(2)));
+  const auto out = run(g);
+  if (!out.ok) return;
+  // x and its one user remain; y and the OR are gone.
+  CHECK(out.graph.num_ands() == 2);
+}
+
+// A minterm of sixteen inputs looks like the constant under random patterns. The window
+// reaches all sixteen inputs, so the difference is a real pattern: no merge, and the
+// pattern removes the candidate from the next round.
+void refuted_pair() {
+  Aig g = Aig::with_inputs(16);
+  Lit minterm = g.pi_lit(0);
+  for (std::uint32_t i = 1; i < 16; ++i)
+    minterm = g.add_and(minterm, lit_not_cond(g.pi_lit(i), i % 3 == 0));
+  g.add_po(minterm);
+  auto out = run(g);
+  if (!out.ok) return;
+  CHECK(out.graph.num_ands() == 15);
+  CHECK(out.merged == 0);
+  CHECK(out.rounds.size() == 1 && out.rounds[0].candidates > 0);
+  CHECK(out.rounds[0].refuted > 0 && out.rounds[0].patterns > 0);
+
+  out = run(g, {.rounds = 0});
+  if (!out.ok) return;
+  CHECK(out.graph.num_ands() == 15);
+  CHECK(out.merged == 0);
+  CHECK(out.rounds.size() >= 2);
+  // Every refutation becomes a pattern, so the last round has no candidate left.
+  CHECK(out.rounds.back().candidates == 0);
+}
+
+// Two functions that differ on one of 2^16 assignments, and are not constant.
+void near_miss() {
+  Aig g = Aig::with_inputs(16);
+  Lit minterm = g.pi_lit(1);
+  for (std::uint32_t i = 2; i < 16; ++i)
+    minterm = g.add_and(minterm, lit_not_cond(g.pi_lit(i), i % 2 == 0));
+  const auto a = g.pi_lit(0);
+  // a, and a with the one minterm added: a | (!a & minterm).
+  const auto wider = make_or(g, a, g.add_and(lit_not(a), minterm));
+  g.add_po(wider);
+  g.add_po(a);
+  const auto before = canonicalize(g);
+  CHECK_OK(before);
+  if (!before) return;
+  const auto out = run(g, {.rounds = 0});
+  if (!out.ok) return;
+  CHECK(out.merged == 0);
+  CHECK(out.graph.pos[0] != out.graph.pos[1]);
+  CHECK(out.graph.num_ands() == before->num_ands());
+  CHECK(out.refuted > 0);
+}
+
+// The same parity built in two orders. No frontier inside the two structures makes them
+// equal, so the only proof is over the inputs: within the leaf limit it merges them, one
+// input more and the pair is left alone.
+Aig two_parities(std::uint32_t inputs) {
+  Aig g = Aig::with_inputs(inputs);
+  Lit up = g.pi_lit(0), down = g.pi_lit(inputs - 1);
+  for (std::uint32_t i = 1; i < inputs; ++i) {
+    up = make_xor(g, up, g.pi_lit(i));
+    down = make_xor(g, down, g.pi_lit(inputs - 1 - i));
+  }
+  g.add_po(up);
+  g.add_po(down);
+  return g;
+}
+
+void leaf_limit() {
+  {
+    const auto out = run(two_parities(16));
+    if (!out.ok) return;
+    CHECK(out.merged == 1);
+    CHECK(out.graph.num_ands() == 3 * 15);
+    CHECK(out.graph.pos[0] == out.graph.pos[1]);
+  }
+  {
+    const auto input = two_parities(17);
+    auto graph = canonicalize(input);
+    CHECK_OK(graph);
+    if (!graph) return;
+    const auto out = run(input, {.rounds = 0});
+    if (!out.ok) return;
+    CHECK(out.merged == 0 && out.refuted == 0);
+    CHECK(out.rounds.size() == 1 && out.rounds[0].candidates == 1);
+    CHECK(out.rounds[0].unknown == 1);
+    CHECK(out.graph == *graph);
+  }
+  // The limit is the option, not a constant of the kernel.
+  for (const auto leaves : {7u, 8u}) {
+    const auto out = run(two_parities(8), {.max_leaves = leaves});
+    if (!out.ok) return;
+    CHECK(out.merged == (leaves == 8 ? 1u : 0u));
+    CHECK(out.graph.num_ands() == (leaves == 8 ? 3u * 7 : 6u * 7));
+  }
+  // A window that may not expand far enough to reach the inputs proves nothing.
+  {
+    const auto out = run(two_parities(8), {.max_window = 8});
+    if (!out.ok) return;
+    CHECK(out.merged == 0);
+    CHECK(out.graph.num_ands() == 6 * 7);
+  }
+}
+
+// Equal as functions of internal nodes whose own support is far beyond the leaf limit.
+void local_proof() {
+  Aig g = Aig::with_inputs(40);
+  Lit p = g.pi_lit(0), q = g.pi_lit(20), r = g.pi_lit(10);
+  for (std::uint32_t i = 1; i < 20; ++i) {
+    p = make_xor(g, p, g.pi_lit(i));
+    q = make_xor(g, q, g.pi_lit(20 + i));
+  }
+  for (std::uint32_t i = 11; i < 30; ++i) r = make_xor(g, r, g.pi_lit(i));
+  // p & (q | r) in two forms over the shared p, q and r.
+  const auto first = g.add_and(p, make_or(g, q, r));
+  const auto second = make_or(g, g.add_and(p, q), g.add_and(p, r));
+  g.add_po(first);
+  g.add_po(second);
+  auto graph = canonicalize(g);
+  CHECK_OK(graph);
+  if (!graph) return;
+  const auto out = run(g);
+  if (!out.ok) return;
+  CHECK(out.merged == 1);
+  CHECK(out.graph.pos[0] == out.graph.pos[1]);
+  CHECK(out.graph.num_ands() == graph->num_ands() - 3);
+  // Random patterns agree with the proof on a graph too wide for a truth table.
+  std::mt19937_64 rng(7);
+  std::vector<std::uint64_t> words(40);
+  for (auto& word : words) word = rng();
+  CHECK(test::simulate(out.graph, words) == test::simulate(*graph, words));
+}
+
+// A chain and a balanced tree of one four-input AND. The chain comes first and is
+// deeper, so the representative is the later, lower node.
+void lower_level_representative() {
+  Aig g = Aig::with_inputs(9);
+  const auto a = g.pi_lit(0), b = g.pi_lit(1), c = g.pi_lit(2), d = g.pi_lit(3);
+  // Distinct functions on the way, so that only the two tops are equal.
+  const auto chain = g.add_and(g.add_and(g.add_and(a, c), b), d);
+  const auto tree = g.add_and(g.add_and(a, b), g.add_and(c, d));
+  g.add_po(chain);
+  // The tree feeds a path that ends exactly at the depth of the graph. Had the chain
+  // replaced the tree, this path would be one level longer.
+  Lit path = tree;
+  for (std::uint32_t i = 4; i < 9; ++i) path = g.add_and(path, g.pi_lit(i));
+  g.add_po(path);
+  auto graph = canonicalize(g);
+  CHECK_OK(graph);
+  if (!graph) return;
+  CHECK(depth(*graph) == 7);
+  // The deeper member has the lower ID.
+  CHECK(lit_id(graph->pos[0]) < lit_id(graph->fanin0[lit_id(graph->pos[1])]) ||
+        lit_id(graph->pos[0]) < lit_id(graph->fanin1[lit_id(graph->pos[1])]));
+  const auto out = run(g);
+  if (!out.ok) return;
+  CHECK(out.merged == 1);
+  CHECK(depth(out.graph) == 7);
+  CHECK(out.graph.num_ands() == graph->num_ands() - 3);
+  // The first output moved from level 3 to level 2.
+  const auto levels = [&](const Aig& h, Lit lit) {
+    std::vector<std::uint32_t> level(h.num_nodes(), 0);
+    for (NodeId id = h.first_and(); id < h.num_nodes(); ++id)
+      level[id] = 1 + std::max(level[lit_id(h.fanin0[id])], level[lit_id(h.fanin1[id])]);
+    return level[lit_id(lit)];
+  };
+  CHECK(levels(*graph, graph->pos[0]) == 3);
+  CHECK(levels(out.graph, out.graph.pos[0]) == 2);
+}
+
+// Every node function of a graph, for the complete input space, with the first value
+// removed so that complements compare equal.
+std::vector<std::vector<std::uint64_t>> node_functions(const Aig& g) {
+  const std::uint64_t rows = std::uint64_t{1} << g.num_pis;
+  const std::uint64_t words = (rows + 63) / 64;
+  std::vector<std::vector<std::uint64_t>> value(g.num_nodes(), std::vector<std::uint64_t>(words));
+  for (std::uint64_t w = 0; w < words; ++w) {
+    for (std::uint32_t i = 0; i < g.num_pis; ++i) {
+      std::uint64_t word = 0;
+      for (std::uint64_t bit = 0; bit < 64; ++bit) {
+        const auto row = w * 64 + bit;
+        if (row < rows && ((row >> i) & 1u)) word |= std::uint64_t{1} << bit;
+      }
+      value[i + 1][w] = word;
+    }
+    const auto mask = rows - w * 64 >= 64 ? ~std::uint64_t{0}
+                                           : (std::uint64_t{1} << (rows - w * 64)) - 1;
+    for (NodeId id = g.first_and(); id < g.num_nodes(); ++id) {
+      const auto read = [&](Lit lit) {
+        return lit_is_complement(lit) ? ~value[lit_id(lit)][w] : value[lit_id(lit)][w];
+      };
+      value[id][w] = read(g.fanin0[id]) & read(g.fanin1[id]) & mask;
+    }
+    for (NodeId id = 0; id < g.num_nodes(); ++id) value[id][w] &= mask;
+  }
+  for (auto& function : value) {
+    if (!(function[0] & 1u)) continue;
+    for (std::uint64_t w = 0; w < words; ++w) {
+      const auto mask = rows - w * 64 >= 64 ? ~std::uint64_t{0}
+                                             : (std::uint64_t{1} << (rows - w * 64)) - 1;
+      function[w] = ~function[w] & mask;
+    }
+  }
+  return value;
+}
+
+// With every input inside the window, the pass must find every equal pair: afterwards
+// no two nodes compute the same function or its complement.
+void random_graphs() {
+  std::mt19937_64 rng(20261209);
+  for (std::uint32_t trial = 0; trial < 24; ++trial) {
+    const std::uint32_t pis = 4 + trial % 7;
+    const Aig input = test::random_aig(rng, pis, 40 + 20 * (trial % 5), 6);
+    const auto out = run(input, {.max_window = 1024, .rounds = 0});
+    if (!out.ok) return;
+    std::map<std::vector<std::uint64_t>, NodeId> seen;
+    bool distinct = true;
+    for (const auto& function : node_functions(out.graph)) distinct &= seen.emplace(function, 0).second;
+    CHECK(distinct);
+  }
+}
+
+void degenerate_graphs() {
+  {
+    Aig g = Aig::with_inputs(2);
+    g.add_po(g.pi_lit(0));
+    g.add_po(lit_not(g.pi_lit(1)));
+    g.add_po(g.pi_lit(0));
+    g.add_po(kLitTrue);
+    const auto out = run(g);
+    CHECK(out.ok && out.graph.num_ands() == 0 && out.rounds.empty());
+  }
+  {
+    Aig g = Aig::with_inputs(0);
+    g.add_po(kLitFalse);
+    const auto out = run(g);
+    CHECK(out.ok && out.graph.num_ands() == 0);
+  }
+  {
+    Aig g = Aig::with_inputs(2);
+    g.add_po(g.add_and(g.pi_lit(0), g.pi_lit(1)));
+    const auto out = run(g);
+    CHECK(out.ok && out.graph.num_ands() == 1 && out.merged == 0);
+  }
+}
+
+// The snapshot hand-over to and from the other passes, a second run that finds nothing,
+// and rejected calls that leave the snapshot alone.
+void resident_snapshot() {
+  std::mt19937_64 rng(99);
+  const Aig input = test::random_aig(rng, 10, 300, 12);
+  auto graph = canonicalize(input);
+  CHECK_OK(graph);
+  if (!graph) return;
+  gpu::RewriteEngine engine;
+  const auto bound = depth(*graph);
+  CHECK_OK(engine.balance(&*graph, bound, false));
+  CHECK_OK(engine.rewrite(nullptr, bound, 1, false));
+  std::vector<gpu::FraigStats> rounds;
+  const auto first = engine.fraig(nullptr, bound, {.rounds = 0}, &rounds);
+  CHECK_OK(first);
+  if (!first) return;
+  CHECK(first->depth <= bound);
+  const auto second = engine.fraig(nullptr, bound, {.rounds = 0}, &rounds);
+  CHECK(second && second->ands == first->ands && second->depth == first->depth);
+  for (const auto& round : rounds) CHECK(round.proved == 0);
+
+  if (first->depth) CHECK_ERR(engine.fraig(nullptr, first->depth - 1, {}), ErrorCode::kInvalidGraph);
+  CHECK_ERR(engine.fraig(nullptr, bound, {.max_leaves = 17}), ErrorCode::kUnsupported);
+  CHECK_ERR(engine.fraig(nullptr, bound, {.max_leaves = 1}), ErrorCode::kUnsupported);
+  CHECK_ERR(engine.fraig(nullptr, bound, {.max_window = 0}), ErrorCode::kUnsupported);
+  CHECK_ERR(engine.fraig(nullptr, bound, {.words = 0}), ErrorCode::kUnsupported);
+  auto kept = engine.download();
+  CHECK(kept && kept->num_ands() == first->ands);
+
+  CHECK_OK(engine.refactor(nullptr, bound, 10, false));
+  CHECK_OK(engine.resub(nullptr, bound, {}));
+  auto result = engine.download();
+  CHECK_OK(result);
+  if (!result) return;
+  CHECK(depth(*result) <= bound);
+  CHECK_OK(check_canonical(*result));
+  CHECK(test::truth_tables(*result) == test::truth_tables(input));
+
+  gpu::RewriteEngine empty;
+  CHECK_ERR(empty.fraig(nullptr, 1, {}), ErrorCode::kInvalidGraph);
+  CHECK_ERR(empty.fraig(&*graph, bound - 1, {}), ErrorCode::kInvalidGraph);
+  CHECK_ERR(empty.download(), ErrorCode::kInvalidGraph);
+}
+
+// A single sweep of simulation leaves many false candidates; none of them may merge.
+void few_patterns() {
+  std::mt19937_64 rng(5);
+  for (std::uint32_t trial = 0; trial < 6; ++trial) {
+    const Aig input = test::random_aig(rng, 12, 400, 10);
+    const auto out = run(input, {.words = 1, .rounds = 3});
+    if (!out.ok) return;
+  }
+}
+
+}  // namespace
+
+int main() {
+  complemented_class();
+  class_of_several();
+  constants_and_inputs();
+  equal_to_own_fanin();
+  refuted_pair();
+  near_miss();
+  leaf_limit();
+  local_proof();
+  lower_level_representative();
+  random_graphs();
+  degenerate_graphs();
+  resident_snapshot();
+  few_patterns();
+  return aig::test::finish("test_gpu_fraig");
+}
