@@ -17,17 +17,19 @@ __global__ void link_balance_parents(AigView graph, Lit* parents, NodeId begin,
                                      std::uint32_t ands, std::uint32_t pos) {
   const auto i = thread_index();
   const auto parent = begin + i;
-  const auto link = [&](Lit lit, Lit edge) {
+  // The order check of an uploaded graph is still pending here, so a fanin can name
+  // any node. Such an edge is skipped and the check rejects the graph.
+  const auto link = [&](Lit lit, Lit edge, NodeId limit) {
     const auto child = lit >> 1;
-    if (child < graph.first_and) return;
+    if (child < graph.first_and || child >= limit) return;
     if ((lit & 1u) || edge == kLitInvalid || atomicCAS(parents + child, 0u, edge) != 0)
       atomicExch(parents + child, kLitInvalid);
   };
   if (i < ands) {
-    link(graph.fanin0[parent], parent << 1);
-    link(graph.fanin1[parent], (parent << 1) | 1u);
+    link(graph.fanin0[parent], parent << 1, parent);
+    link(graph.fanin1[parent], (parent << 1) | 1u, parent);
   }
-  if (i < pos) link(graph.pos[i], kLitInvalid);
+  if (i < pos) link(graph.pos[i], kLitInvalid, graph.node_count);
 }
 
 struct OrderedBalanceWalk {
@@ -103,9 +105,12 @@ inline Status link_balance_range(AigView graph, Lit* parents, NodeId begin,
   return {};
 }
 
+// `link` fills the parent links and may use `spare_words` words behind its second
+// argument until it returns.
 template <typename LinkParents>
 Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
-                        BalanceView& plan, std::uint32_t& leaf_count, std::uint32_t& oversized, LinkParents link) {
+                        BalanceView& plan, std::uint32_t& leaf_count, std::uint32_t& oversized,
+                        std::size_t spare_words, LinkParents link) {
   plan = {};
   leaf_count = 0;
   oversized = 0;
@@ -120,8 +125,9 @@ Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
   const auto offset_count = graph.node_count + 1;
   // The recorded trees partition their ANDs. Each owns at least two ANDs
   // and contributes one more leaf than owned ANDs.
-  if (auto status = scratch.reserve(nodes + 2 * std::size_t{offset_count} + 3 * std::size_t{ands} + 1);
-      !status) return status;
+  const auto plan_words = 2 * std::size_t{offset_count} + 3 * std::size_t{ands} + 1;
+  if (auto status = scratch.reserve(nodes + std::max(plan_words, spare_words)); !status)
+    return status;
   auto* parents = scratch.data();
   auto* counts = parents + nodes;
   auto* offsets = counts + offset_count;
@@ -130,7 +136,7 @@ Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
 
   if (auto status = check(cudaMemsetAsync(parents, 0, nodes * sizeof(Lit)),
                           "clear GPU balance parents"); !status) return status;
-  if (auto status = link(parents); !status) return status;
+  if (auto status = link(parents, counts); !status) return status;
   if (auto status = check(cudaMemsetAsync(flag, 0, sizeof(*flag)), "clear oversized balance flag");
       !status) return status;
   count_ordered_balance_leaves<<<blocks(offset_count), kBlockSize>>>(graph, parents, counts, flag);

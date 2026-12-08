@@ -1,3 +1,4 @@
+#include "input.cuh"
 #include "internal.cuh"
 #include "rank_levels.cuh"
 #include "tiles.cuh"
@@ -184,6 +185,33 @@ __global__ void reverse_levels(AigView g, std::uint32_t* level, std::uint32_t* p
                                   ReverseLevel{g, level, pending}, fallback);
 }
 
+__global__ void check_order_range(AigView g, NodeId begin, std::uint32_t nodes,
+                                  std::uint32_t first_po, std::uint32_t pos,
+                                  std::uint32_t* found) {
+  const auto i = detail::thread_index();
+  if (i < nodes) {
+    const NodeId node = begin + i;
+    const Lit a = g.fanin0[node], b = g.fanin1[node];
+    if (node < g.first_and) {
+      if (a | b) atomicMin(found, node);
+    } else if ((a >> 1) >= node || (b >> 1) >= node) {
+      atomicMin(found + 1, node);
+    }
+  }
+  if (i < pos && (g.pos[first_po + i] >> 1) >= g.node_count) atomicMin(found + 2, first_po + i);
+}
+
+__global__ void init_depth(AigView g, std::uint32_t* work) {
+  const auto node = detail::thread_index();
+  if (node < detail::kDepthCounters) work[node] = 0;
+  if (node < g.node_count) work[detail::kDepthCounters + node] = node < g.first_and ? 0u : kLitInvalid;
+}
+
+__global__ void output_depth(AigView g, const std::uint32_t* level, std::uint32_t* depth) {
+  const auto i = detail::thread_index();
+  if (i < g.po_count) atomicMax(depth, level[g.pos[i] >> 1]);
+}
+
 __global__ void count_levels(AigView g, const std::uint32_t* level, std::uint32_t max_level,
                               std::uint32_t* offsets) {
   const auto node = detail::thread_index() + g.first_and;
@@ -253,32 +281,143 @@ Status upload(const Aig& g, DeviceAig& out, cudaStream_t stream) {
   return {};
 }
 
-Status upload_resident(const Aig& g, DeviceAig& out, cudaStream_t stream) {
-  if (auto valid = check_topological(g); !valid) return std::unexpected(valid.error().message);
-  if (g.pos.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected("too many primary outputs for GPU analysis");
+namespace detail {
+
+Status begin_order_check(std::uint32_t* found, cudaStream_t stream) {
+  return check(cudaMemsetAsync(found, 0xff, kOrderWords * sizeof(*found), stream),
+               "clear GPU order check");
+}
+
+Status check_order(AigView graph, NodeId begin, std::uint32_t nodes, std::uint32_t first_po,
+                   std::uint32_t pos, std::uint32_t* found, cudaStream_t stream) {
+  const auto items = std::max(nodes, pos);
+  if (!items) return {};
+  check_order_range<<<blocks(items), kBlockSize, 0, stream>>>(graph, begin, nodes, first_po, pos,
+                                                             found);
+  return check(cudaGetLastError(), "check GPU AIG order");
+}
+
+Result<void> finish_order_check(AigView graph, const std::uint32_t* found, cudaStream_t stream) {
+  const auto failed = [](const Status& status) {
+    return std::unexpected(Error{ErrorCode::kUnsupported, status.error()});
+  };
+  const auto rejected = [](std::string message) {
+    return std::unexpected(Error{ErrorCode::kInvalidGraph, std::move(message)});
+  };
+  std::uint32_t first[kOrderWords];
+  if (auto status = copy_and_wait(first, found, sizeof(first), cudaMemcpyDeviceToHost, stream);
+      !status) return failed(status);
+  if (first[0] != kLitInvalid)
+    return rejected("non-AND node " + std::to_string(first[0]) + " has fanins");
+  if (first[1] != kLitInvalid)
+    return rejected("AND " + std::to_string(first[1]) + " has a fanin that is not below it");
+  if (first[2] != kLitInvalid) {
+    Lit output;
+    if (auto status = copy_and_wait(&output, graph.pos + first[2], sizeof(output),
+                                    cudaMemcpyDeviceToHost, stream); !status)
+      return failed(status);
+    return rejected("PO " + std::to_string(first[2]) + " refers to missing node " +
+                    std::to_string(output >> 1));
   }
-  const std::size_t n = g.num_nodes();
-  const auto graph_depth = aig::depth(g);
+  return {};
+}
+
+std::size_t depth_words(std::size_t nodes) {
+  return kDepthCounters + nodes + rank_scratch_words(nodes, false) + 1;
+}
+
+Status measure_depth(AigView graph, std::uint32_t* work, cudaStream_t stream,
+                     std::uint32_t& depth) {
+  const auto n = graph.node_count;
+  auto* level = work + kDepthCounters;
+  // work[0] is the tile counter, work[1] the stall flag, work[2] the depth.
+  init_depth<<<blocks(std::max<std::uint32_t>(n, kDepthCounters)), kBlockSize, 0, stream>>>(
+      graph, work);
+  if (auto status = check(cudaGetLastError(), "init_depth"); !status) return status;
+  const auto over_outputs = [&]() -> Status {
+    if (!graph.po_count) return {};
+    output_depth<<<blocks(graph.po_count), kBlockSize, 0, stream>>>(graph, level, work + 2);
+    return check(cudaGetLastError(), "output_depth");
+  };
+  const auto ands = n - graph.first_and;
+  if (ands) {
+    forward_levels<<<tile_blocks(ands), kBlockSize, 0, stream>>>(graph, level, work, work + 1);
+    if (auto status = check(cudaGetLastError(), "forward_levels"); !status) return status;
+  }
+  if (auto status = over_outputs(); !status) return status;
+  std::uint32_t seen[2];
+  if (auto status = copy_and_wait(seen, work + 1, sizeof(seen), cudaMemcpyDeviceToHost, stream);
+      !status) return status;
+  if (seen[0]) {
+    auto* links = align_words(level + n);
+    const RankView rank{graph, level, nullptr, links, nullptr,
+                        reinterpret_cast<std::uint32_t*>(links + n)};
+    std::uint32_t rounds = 0;
+    bool acyclic = false;
+    if (auto status = rank_levels(rank, stream, rounds, acyclic); !status) return status;
+    if (!acyclic) return std::unexpected("GPU analysis found a cycle in the graph");
+    if (auto status = check(cudaMemsetAsync(work + 2, 0, sizeof(*work), stream),
+                            "clear GPU depth"); !status) return status;
+    if (auto status = over_outputs(); !status) return status;
+    if (auto status = copy_and_wait(seen + 1, work + 2, sizeof(*seen), cudaMemcpyDeviceToHost,
+                                    stream); !status) return status;
+  }
+  depth = seen[1];
+  return {};
+}
+
+Result<void> upload_checked(const Aig& g, DeviceAig& out, cudaStream_t stream) {
+  const auto failed = [](const Status& status) {
+    return std::unexpected(Error{ErrorCode::kUnsupported, status.error()});
+  };
   out.view_ = {};
   out.depth_ = 0;
-  if (auto status = out.storage_.reserve(2 * n + g.pos.size()); !status) return status;
+  if (auto shape = check_shape(g); !shape) return shape;
+  if (g.pos.size() > std::numeric_limits<std::uint32_t>::max())
+    return std::unexpected(Error{ErrorCode::kLimit, "too many primary outputs for GPU analysis"});
+  const std::size_t n = g.num_nodes();
+  if (auto status = out.storage_.reserve(input_words(n, g.pos.size())); !status)
+    return failed(status);
   auto* data = out.storage_.data();
+  auto* found = data + 2 * n + g.pos.size();
+  const AigView view{data, data + n, data + 2 * n, g.num_nodes(), g.first_and(), g.num_pos()};
   const auto copy = [stream](Lit* dst, const std::vector<Lit>& src) -> Status {
     if (src.empty()) return {};
-    auto status = detail::check(cudaMemcpyAsync(dst, src.data(), src.size() * sizeof(Lit),
-                                                cudaMemcpyHostToDevice, stream),
-                                "upload GPU AIG");
-    if (!status) cudaStreamSynchronize(stream);
-    return status;
+    return check(cudaMemcpyAsync(dst, src.data(), src.size() * sizeof(Lit),
+                                 cudaMemcpyHostToDevice, stream), "upload GPU AIG");
   };
-  if (auto status = copy(data, g.fanin0); !status) return status;
-  if (auto status = copy(data + n, g.fanin1); !status) return status;
-  if (auto status = copy(data + 2 * n, g.pos); !status) return status;
-  if (auto status = detail::check(cudaStreamSynchronize(stream), "upload GPU AIG"); !status)
+  auto queued = copy(data, g.fanin0);
+  if (queued) queued = copy(data + n, g.fanin1);
+  if (queued) queued = copy(data + 2 * n, g.pos);
+  if (queued) queued = begin_order_check(found, stream);
+  if (queued) queued = check_order(view, 0, view.node_count, 0, view.po_count, found, stream);
+  if (!queued) {
+    // The copies read the caller's vectors.
+    cudaStreamSynchronize(stream);
+    return failed(queued);
+  }
+  if (auto ordered = finish_order_check(view, found, stream); !ordered) {
+    cudaStreamSynchronize(stream);
+    return ordered;
+  }
+  out.set_resident(view, 0);
+  return {};
+}
+
+}  // namespace detail
+
+Status upload_resident(const Aig& g, DeviceAig& out, cudaStream_t stream) {
+  if (auto uploaded = detail::upload_checked(g, out, stream); !uploaded)
+    return std::unexpected(uploaded.error().message);
+  detail::WordBuffer work;
+  if (auto status = work.reserve(detail::depth_words(out.view_.node_count)); !status) {
+    out.view_ = {};
     return status;
-  out.set_resident({data, data + n, data + 2 * n, g.num_nodes(), g.first_and(), g.num_pos()},
-                   graph_depth);
+  }
+  if (auto status = detail::measure_depth(out.view_, work.data(), stream, out.depth_); !status) {
+    out.view_ = {};
+    return status;
+  }
   return {};
 }
 

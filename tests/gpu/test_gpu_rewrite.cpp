@@ -540,6 +540,116 @@ void balance_without_ands() {
   CHECK(output && *output == graph);
 }
 
+// Two levels over the inputs. More nodes than one upload range of balance.
+Aig two_wide_levels() {
+  constexpr unsigned kInputs = 2000, kSpan = 400;
+  Aig graph = Aig::with_inputs(kInputs);
+  std::vector<Lit> products;
+  for (unsigned i = 0; i < kInputs; ++i)
+    for (unsigned j = i + 1; j < kInputs && j <= i + kSpan; ++j)
+      products.push_back(graph.add_and(graph.pi_lit(i), graph.pi_lit(j)));
+  for (std::size_t i = 0; i + 1 < products.size(); ++i)
+    graph.add_po(graph.add_and(products[i], lit_not(products[i + 1])));
+  return graph;
+}
+
+// Each pass checks the order of an uploaded graph and measures its depth on the device.
+// The errors are those of the host checks, and a rejected graph leaves the published
+// snapshot and the device memory as they were.
+void rejected_inputs() {
+  Aig small = Aig::with_inputs(5);
+  {
+    const auto a = small.pi_lit(0), b = small.pi_lit(1), c = small.pi_lit(2);
+    const auto delayed = small.add_and(small.add_and(a, b), c);
+    small.add_po(small.add_and(delayed, small.pi_lit(3)));
+    small.add_po(small.add_and(delayed, small.add_and(small.pi_lit(3), small.pi_lit(4))));
+  }
+  const auto valid = canonicalize(small);
+  CHECK_OK(valid);
+  if (!valid) return;
+  const auto bound = depth(*valid);
+
+  const Aig wide = two_wide_levels();
+  CHECK(wide.num_nodes() > (1u << 20) && depth(wide) == 2);
+  std::vector<Aig> unordered;
+  const auto broken = [&](const Aig& from) -> Aig& { return unordered.emplace_back(from); };
+  {
+    auto& self = broken(wide);  // the last AND names itself
+    self.fanin0.back() = make_lit(self.num_nodes() - 1);
+    auto& forward = broken(wide);  // two ANDs name a later node; the lower one is reported
+    forward.fanin1[forward.first_and() + 7] = make_lit(forward.num_nodes() - 1);
+    forward.fanin0[forward.num_nodes() - 3] = make_lit(forward.num_nodes() - 2);
+    auto& input = broken(wide);
+    input.fanin1[wide.num_pis] = small.pi_lit(0);
+    auto& output = broken(wide);
+    output.pos.back() = make_lit(output.num_nodes() + 5);
+    auto& all = broken(wide);  // reported in the order of the host check
+    all.pos[3] = make_lit(all.num_nodes());
+    all.fanin0[all.num_nodes() - 2] = make_lit(all.num_nodes() + 9);
+    all.fanin0[2] = small.pi_lit(0);
+    auto& outside = broken(*valid);
+    outside.fanin1.back() = kLitInvalid;
+    auto& short_array = broken(*valid);
+    short_array.fanin1.pop_back();
+    auto& no_ands = broken(Aig::with_inputs(3));
+    no_ands.add_po(no_ands.pi_lit(1));
+    no_ands.add_po(make_lit(4));
+    auto& no_ands_input = broken(Aig::with_inputs(3));
+    no_ands_input.add_po(no_ands_input.pi_lit(1));
+    no_ands_input.fanin0[3] = no_ands_input.pi_lit(0);
+  }
+
+  using Pass = Result<gpu::Snapshot> (*)(gpu::RewriteEngine&, const Aig*, std::uint32_t);
+  const std::array<Pass, 4> passes{
+      [](gpu::RewriteEngine& e, const Aig* g, std::uint32_t d) { return e.rewrite(g, d, 1, false); },
+      [](gpu::RewriteEngine& e, const Aig* g, std::uint32_t d) { return e.balance(g, d, false); },
+      [](gpu::RewriteEngine& e, const Aig* g, std::uint32_t d) { return e.refactor(g, d, 10, false); },
+      [](gpu::RewriteEngine& e, const Aig* g, std::uint32_t d) {
+        return e.resub(g, d, ResubSearchOptions{});
+      }};
+  const auto too_deep = [](const Result<gpu::Snapshot>& result) {
+    return !result && result.error().code == ErrorCode::kInvalidGraph &&
+           result.error().message == "max depth is below the current depth";
+  };
+  const auto free_bytes = [] {
+    std::size_t free = 0, total = 0;
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(cudaMemGetInfo(&free, &total) == cudaSuccess);
+    return free;
+  };
+  for (const auto pass : passes) {
+    gpu::RewriteEngine engine;
+    // Nothing is published yet.
+    CHECK(too_deep(pass(engine, &*valid, bound - 1)));
+    CHECK_ERR(engine.download(), ErrorCode::kInvalidGraph);
+    const auto published = pass(engine, &*valid, bound);
+    CHECK(published && published->depth <= bound);
+    const auto snapshot = engine.download();
+    CHECK_OK(snapshot);
+    if (!published || !snapshot) continue;
+    CHECK(depth(*snapshot) == published->depth);
+
+    const auto before = free_bytes();
+    CHECK(too_deep(pass(engine, &wide, 1)));
+    CHECK(too_deep(pass(engine, &*valid, bound - 1)));
+    for (const auto& graph : unordered) {
+      const auto expected = check_topological(graph);
+      const auto result = pass(engine, &graph, 1u << 20);
+      CHECK(!expected && !result && result.error().code == expected.error().code &&
+            result.error().message == expected.error().message);
+    }
+    CHECK(free_bytes() >= before);
+    const auto kept = engine.download();
+    CHECK(kept && *kept == *snapshot);
+    const auto continued = pass(engine, nullptr, published->depth);
+    CHECK(continued && continued->depth <= published->depth);
+    CHECK(too_deep(pass(engine, nullptr, continued ? continued->depth - 1 : 0)));
+    // An accepted graph of several upload ranges reports the depth the host computes.
+    const auto large = pass(engine, &wide, 2);
+    CHECK(large && large->depth <= 2);
+  }
+}
+
 void resident_balance_tight_bound() {
   gpu::RewriteEngine engine;
   Aig graph = Aig::with_inputs(5);
@@ -858,6 +968,7 @@ int main() {
   resident_balance();
   balance_without_ands();
   resident_balance_tight_bound();
+  rejected_inputs();
   device_commit_policy();
   noncanonical_input(engine);
   small_cuts(engine);

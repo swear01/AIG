@@ -357,6 +357,19 @@ int main() {
     check_snapshot(wide_cuts(), graph, analysis, cuts, host_analysis, host_cuts, stream,
                    false, CutPath::device_schedule);
     check_resident(Aig::with_inputs(0));
+    // The resident upload checks the order and measures the depth on the device.
+    for (const Aig& measured : {tree, deep, chain_layers(40000), wide_cuts(), Aig::with_inputs(0)}) {
+      if (check_gpu(gpu::upload_resident(measured, graph, stream), "measure resident graph"))
+        CHECK(graph.depth() == depth(measured));
+    }
+    {
+      Aig unordered = chain_layers(40000);
+      unordered.fanin0[unordered.num_nodes() - 2] = make_lit(unordered.num_nodes() - 1);
+      const auto expected = check_topological(unordered);
+      const auto uploaded = gpu::upload_resident(unordered, graph, stream);
+      CHECK(!expected && !uploaded && uploaded.error() == expected.error().message);
+      CHECK(graph.view().node_count == 0);
+    }
     if (check_gpu(gpu::upload_resident(tree, graph, stream), "replace resident graph")) {
       CHECK(!gpu::enumerate_resident(graph, analysis, cuts, stream));
       CHECK(!gpu::prepare_schedule(graph, analysis, stream));

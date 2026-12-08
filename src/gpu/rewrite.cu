@@ -210,15 +210,9 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     std::unreachable();
   };
 
-  std::uint32_t old_depth;
-  if (current >= 0) {
-    old_depth = graphs_[current].depth();
-  } else {
-    if (!input) return invalid("GPU rewrite has no snapshot");
-    if (auto valid = check_topological(*input); !valid) return std::unexpected(valid.error());
-    old_depth = depth(*input);
-  }
-  if (max_depth < old_depth) return invalid("max depth is below the current depth");
+  if (current < 0 && !input) return invalid("GPU rewrite has no snapshot");
+  if (current >= 0 && max_depth < graphs_[current].depth())
+    return invalid("max depth is below the current depth");
 
   const bool revisit_on_device = rounds == 1 && !allow_zero_gain && !resub_options;
   unsigned batch = 0;
@@ -229,17 +223,23 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   for (std::uint32_t round = 0; rounds == 0 || round < rounds;) {
     const auto start = Clock::now();
     RoundStats stats;
-    if (current < 0) {
+    const bool fresh = current < 0;
+    if (fresh) {
       current = free_slot();
-      if (auto status = upload_resident(*input, graphs_[current]); !status)
-        return backend_error(status);
+      if (auto uploaded = upload_input(*input, current); !uploaded)
+        return std::unexpected(uploaded.error());
       stats.upload_ns = ns_since(start);
     }
     auto& graph = graphs_[current];
-    const auto previous = snapshot(graph);
-    if (batch == 0) round_start_ands = previous.ands;
     auto phase = Clock::now();
     if (auto status = analyze_current(graph); !status) return backend_error(status);
+    if (fresh) {
+      // The analysis is the first pass over the levels of an uploaded graph.
+      if (auto admitted = admit_analyzed_input(current, max_depth); !admitted)
+        return std::unexpected(admitted.error());
+    }
+    const auto previous = snapshot(graph);
+    if (batch == 0) round_start_ands = previous.ands;
     if (profile) {
       if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU analysis"); !status)
         return backend_error(status);

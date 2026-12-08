@@ -1,0 +1,47 @@
+#include "gpu/rewrite.hpp"
+
+#include "input.cuh"
+
+namespace aig::gpu {
+
+Result<void> RewriteEngine::upload_input(const Aig& input, int slot) {
+  auto uploaded = detail::upload_checked(input, graphs_[slot], nullptr);
+  if (!uploaded) drop_input(slot);
+  return uploaded;
+}
+
+Result<void> RewriteEngine::admit_input(int slot, std::uint32_t depth, std::uint32_t max_depth) {
+  if (max_depth < depth) {
+    drop_input(slot);
+    return std::unexpected(Error{ErrorCode::kInvalidGraph, "max depth is below the current depth"});
+  }
+  graphs_[slot].depth_ = depth;
+  return {};
+}
+
+Result<void> RewriteEngine::admit_analyzed_input(int slot, std::uint32_t max_depth) {
+  std::uint32_t depth = 0;
+  if (auto status = detail::copy_and_wait(&depth, analysis_.view().depth, sizeof(depth),
+                                          cudaMemcpyDeviceToHost, nullptr); !status) {
+    drop_input(slot);
+    return std::unexpected(Error{ErrorCode::kUnsupported, status.error()});
+  }
+  return admit_input(slot, depth, max_depth);
+}
+
+// A graph that was never published leaves nothing behind: not its arrays, and not the
+// analysis that measured it.
+void RewriteEngine::drop_input(int slot) {
+  auto& graph = graphs_[slot];
+  if (analysis_.revision_ == graph.revision_) {
+    analysis_.view_ = {};
+    analysis_.revision_ = 0;
+    analysis_.ranked_revision_ = 0;
+    static_cast<void>(analysis_.storage_.discard());
+    static_cast<void>(analysis_.rank_scratch_.discard());
+  }
+  graph.set_resident({}, 0);
+  static_cast<void>(graph.storage_.discard());
+}
+
+}  // namespace aig::gpu
