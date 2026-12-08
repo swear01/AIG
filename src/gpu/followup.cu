@@ -426,9 +426,10 @@ __global__ void fu_carry(View p, const NodeId* order, std::uint32_t active, std:
 
 Followup::View Followup::view() const {
   auto* words = words_.data();
-  auto* flags = reinterpret_cast<std::uint8_t*>(flags_.data());
   const std::size_t n = capacity_;
   auto* arrays = words + kCounterWords;
+  // The mark bytes follow the redirection bits in the same allocation.
+  auto* flags = reinterpret_cast<std::uint8_t*>(arrays + 6 * n + n / 32 + 1);
   return {fanin0_, fanin1_, pos_, arrays, arrays + n, arrays + 2 * n, arrays + 3 * n,
           arrays + 6 * n, arrays + 4 * n, arrays + 5 * n,
           flags, flags + n, flags + 2 * n, flags + 3 * n, flags + 4 * n,
@@ -482,8 +483,7 @@ Status Followup::make_room() {
 }
 
 Status Followup::discard() {
-  if (auto status = words_.discard(); !status) return status;
-  return flags_.discard();
+  return words_.discard();
 }
 
 Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::uint32_t capacity,
@@ -504,8 +504,8 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   counts_ = {};
   const std::size_t n = capacity;
   const auto mask_words = n / 32 + 1;
-  if (auto status = words_.reserve(kCounterWords + 6 * n + mask_words); !status) return status;
-  if (auto status = flags_.reserve((5 * n + 3) / 4); !status) return status;
+  if (auto status = words_.reserve_released(kCounterWords + 6 * n + mask_words + (5 * n + 3) / 4);
+      !status) return status;
   const auto p = view();
   if (auto status = check(cudaMemsetAsync(p.gone, 0, mask_words * sizeof(*p.gone)),
                           "clear follow-up redirections"); !status) return status;

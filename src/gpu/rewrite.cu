@@ -78,7 +78,8 @@ void RewriteEngine::AlapDeleter::operator()(detail::AlapCuts* plan) const { dele
 void RewriteEngine::FollowupDeleter::operator()(detail::Followup* rounds) const { delete rounds; }
 
 Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uint32_t max_depth,
-                                const unsigned* refactor_leaves, RoundStats& stats) {
+                                const unsigned* refactor_leaves, bool release_records,
+                                RoundStats& stats) {
   if (!followup_) followup_.reset(new detail::Followup);
   auto& rounds = *followup_;
   bool restarted = false;
@@ -162,8 +163,8 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
                                             sizeof(next.depth_), cudaMemcpyDeviceToHost, nullptr);
         !status) return status;
   }
-  // The rounds grew the candidate buffers and the kernel scratch for their own lists.
-  if (auto status = evaluator_.release_pass(true); !status) return status;
+  // The candidate buffers follow the rule of the first batch.
+  if (auto status = evaluator_.release_pass(release_records); !status) return status;
   return {};
 }
 
@@ -485,7 +486,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       if (result.has_info) {
         if (auto status = follow_up(current, graph.view().node_count, max_depth,
                                     refactor_leaves ? &*refactor_leaves : nullptr,
-                                    stats); !status) return backend_error(status);
+                                    previous.ands >= detail::kSparseCandidateAnds, stats); !status) return backend_error(status);
       }
     }
     if (with_followups) {

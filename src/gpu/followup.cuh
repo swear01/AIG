@@ -35,7 +35,7 @@ class Followup {
   Status fits(const ReplacementRecord* records, std::uint32_t winners, bool& fits);
   // Rebuilds the hash without the keys of removed nodes when it could fill up.
   Status make_room();
-  std::size_t bytes() const { return words_.bytes() + flags_.bytes(); }
+  std::size_t bytes() const { return words_.bytes(); }
 
   // Edges that end at a removed node or do not fall in level. A test reads this.
   Status broken_edges(std::uint32_t& edges) const;
@@ -50,7 +50,7 @@ class Followup {
  private:
   View view() const;
 
-  mutable WordBuffer words_, flags_;
+  mutable WordBuffer words_;
   Lit* fanin0_ = nullptr;
   Lit* fanin1_ = nullptr;
   Lit* pos_ = nullptr;
