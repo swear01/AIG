@@ -96,6 +96,15 @@ __global__ void collect_ordered_balance_leaves(AigView graph, const Lit* parents
 
 }  // namespace
 
+// Fills the leaf segments of a prepared plan. A rebuild uses the segment of a tree with
+// many leaves as its sort space, so the leaves are collected again before a plan is replayed.
+inline Status collect_balance_leaves(AigView graph, const BalanceView& plan) {
+  if (!plan.leaves) return {};
+  collect_ordered_balance_leaves<<<blocks(graph.node_count - graph.first_and), kBlockSize>>>(
+      graph, plan.parents, plan.offsets, plan.leaves);
+  return check(cudaGetLastError(), "collect GPU balance leaves");
+}
+
 inline Status link_balance_range(AigView graph, Lit* parents, NodeId begin,
                                  std::uint32_t ands, std::uint32_t pos) {
   if (const auto items = std::max(ands, pos)) {
@@ -157,8 +166,7 @@ Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
   oversized = tree_stats[1];
   if (!leaf_count) return {};
   plan = {parents, offsets, leaves, leaves + leaf_count};
-  collect_ordered_balance_leaves<<<blocks(ands), kBlockSize>>>(graph, parents, offsets, leaves);
-  return check(cudaGetLastError(), "collect GPU balance leaves");
+  return collect_balance_leaves(graph, plan);
 }
 
 }  // namespace aig::gpu::detail
