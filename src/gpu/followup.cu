@@ -587,7 +587,7 @@ Status Followup::finish(WordBuffer& scratch, WordBuffer& output, AigView& view_o
   // More rounds on the result fit when it has a slot for every AND they could add,
   // which is fewer than they remove.
   const std::size_t capacity = std::size_t{nodes} + (info ? live_ands_ : 0);
-  if (auto status = output.reserve(2 * capacity + po_count_); !status) return status;
+  if (auto status = output.reserve_released(2 * capacity + po_count_); !status) return status;
   auto* first = output.data();
   auto* second = first + capacity;
   auto* pos = second + capacity;

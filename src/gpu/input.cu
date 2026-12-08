@@ -1,13 +1,15 @@
 #include "gpu/rewrite.hpp"
 
 #include "alap.cuh"
+#include "followup.cuh"
 #include "input.cuh"
 
 namespace aig::gpu {
 
 std::size_t RewriteEngine::device_bytes() const {
   auto bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() +
-               (alap_ ? alap_->bytes() : 0) + frontier_device_.bytes() + scan_scratch_.bytes() +
+               (alap_ ? alap_->bytes() : 0) + followup_info_.bytes() + found_device_.bytes() +
+               (followup_ ? followup_->bytes() : 0) + scan_scratch_.bytes() +
                ranked_commit_.pruned.bytes() + ranked_commit_.seed.bytes();
   for (const auto& graph : graphs_) bytes += graph.bytes();
   return bytes;

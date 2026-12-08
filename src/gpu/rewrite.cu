@@ -145,19 +145,25 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     if (!rounds.edited() && !again) break;
     int slot = 0;
     while (slot == published_ || slot == current) ++slot;
-    auto& next = graphs_[slot];
+    auto& spare = graphs_[slot];
     AigView view;
-    if (auto status = rounds.finish(scan_scratch_, next.storage_, view,
+    if (auto status = rounds.finish(scan_scratch_, spare.storage_, view,
                                     again ? &followup_info_ : nullptr); !status) return status;
+    // The renumbered graph takes the place of the batch output. Every other pass
+    // alternates between two slots, so the third one does not stay allocated.
+    const auto bound = graph.depth();
+    graph.storage_.swap(spare.storage_);
+    if (auto status = spare.storage_.discard(); !status) return status;
+    auto& next = graph;
     // Levels only fell, so the old depth bounds the new one until it is measured.
-    next.set_resident(view, graph.depth());
-    current = slot;
+    next.set_resident(view, bound);
     if (auto status = analyze_resident(next, analysis_, nullptr, levels); !status) return status;
     if (auto status = detail::copy_and_wait(&next.depth_, analysis_.view().depth,
                                             sizeof(next.depth_), cudaMemcpyDeviceToHost, nullptr);
         !status) return status;
   }
-  if (auto status = evaluator_.release_pass(false); !status) return status;
+  // The rounds grew the candidate buffers and the kernel scratch for their own lists.
+  if (auto status = evaluator_.release_pass(true); !status) return status;
   return {};
 }
 
@@ -409,11 +415,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     }
 
     const auto record_batch = [&] {
-      stats.device_bytes = analysis_.bytes() + cuts_.bytes() + evaluator_.bytes() +
-                           (alap_ ? alap_->bytes() : 0) +
-                           followup_info_.bytes() + found_device_.bytes() +
-                           (followup_ ? followup_->bytes() : 0) + scan_scratch_.bytes();
-      for (const auto& slot : graphs_) stats.device_bytes += slot.bytes();
+      stats.device_bytes = device_bytes();
       stats.total_ns = ns_since(start);
       add_batch(total, stats);
     };
@@ -484,6 +486,15 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
         if (auto status = follow_up(current, graph.view().node_count, max_depth,
                                     refactor_leaves ? &*refactor_leaves : nullptr,
                                     stats); !status) return backend_error(status);
+      }
+    }
+    if (with_followups) {
+      // Later passes run no rounds; they do not carry these buffers at their own peak.
+      for (auto* buffer : {&followup_info_, &found_device_}) {
+        if (auto status = buffer->discard(); !status) return backend_error(status);
+      }
+      if (followup_) {
+        if (auto status = followup_->discard(); !status) return backend_error(status);
       }
     }
     if (profile) {

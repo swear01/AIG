@@ -1,6 +1,7 @@
 // Device-resident analysis for a topological combinational AIG.
 #pragma once
 
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -60,6 +61,10 @@ class WordBuffer {
   // whole device, so the caller's stream does not matter.
   Status reserve_released(std::size_t words);
   Status discard();
+  void swap(WordBuffer& other) {
+    std::swap(data_, other.data_);
+    std::swap(capacity_, other.capacity_);
+  }
   std::uint32_t* data() { return data_; }
   std::size_t bytes() const { return capacity_ * sizeof(std::uint32_t); }
 

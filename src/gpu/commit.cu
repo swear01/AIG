@@ -962,10 +962,11 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   // The compaction scan still uses its own small workspace.
   // Nothing in the scratch outlives a commit, so growing may free it first.
   if (auto status = scratch.reserve_released(build_words + ready_words); !status) return status;
-  if (auto status = output.reserve(2 * std::size_t{capacity} + g.po_count); !status)
+  // The output slot holds no live graph, so a smaller buffer is freed before it grows.
+  if (auto status = output.reserve_released(2 * std::size_t{capacity} + g.po_count); !status)
     return status;
   if (followup.storage) {
-    if (auto status = followup.storage->reserve(capacity); !status) return status;
+    if (auto status = followup.storage->reserve_released(capacity); !status) return status;
   }
   auto* state = reinterpret_cast<State*>(scratch.data());
   auto* mapping = scratch.data() + state_words;
