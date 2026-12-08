@@ -96,6 +96,8 @@ class RewriteEngine {
                          const ResubSearchOptions& options, RoundStats* stats = nullptr);
   Result<Aig> download() const;
   void reset() { published_ = -1; }
+  // Device memory held between calls: the snapshots and every retained buffer.
+  std::size_t device_bytes() const;
   // Tests record every ranked commit attempt here. Pass null to stop.
   void trace_ranked_commits(std::vector<detail::CommitTrace>* out) { ranked_commit_.trace = out; }
 

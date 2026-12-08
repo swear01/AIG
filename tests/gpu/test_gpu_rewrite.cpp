@@ -611,12 +611,6 @@ void rejected_inputs() {
     return !result && result.error().code == ErrorCode::kInvalidGraph &&
            result.error().message == "max depth is below the current depth";
   };
-  const auto free_bytes = [] {
-    std::size_t free = 0, total = 0;
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(cudaMemGetInfo(&free, &total) == cudaSuccess);
-    return free;
-  };
   for (const auto pass : passes) {
     gpu::RewriteEngine engine;
     // Nothing is published yet.
@@ -629,7 +623,7 @@ void rejected_inputs() {
     if (!published || !snapshot) continue;
     CHECK(depth(*snapshot) == published->depth);
 
-    const auto before = free_bytes();
+    const auto held = engine.device_bytes();
     CHECK(too_deep(pass(engine, &wide, 1)));
     CHECK(too_deep(pass(engine, &*valid, bound - 1)));
     for (const auto& graph : unordered) {
@@ -638,7 +632,7 @@ void rejected_inputs() {
       CHECK(!expected && !result && result.error().code == expected.error().code &&
             result.error().message == expected.error().message);
     }
-    CHECK(free_bytes() >= before);
+    CHECK(engine.device_bytes() <= held);
     const auto kept = engine.download();
     CHECK(kept && *kept == *snapshot);
     const auto continued = pass(engine, nullptr, published->depth);
