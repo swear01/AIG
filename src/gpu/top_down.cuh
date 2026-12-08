@@ -80,17 +80,11 @@ __device__ bool same_cut(const LocalCut& a, const LocalCut& b) {
   return true;
 }
 
-template <unsigned Period>
-__global__ void enumerate_top_down(AigView g, const std::uint32_t* fanout, CutArrays cuts,
-                                   const std::uint32_t* level, const std::uint8_t* required) {
-  const auto node = g.first_and + detail::thread_index();
-  if (node >= g.node_count || (required && !required[node])) return;
-  if constexpr (Period > 1) {
-    if (level[node] % Period != 0) return;
-  }
-
+// Fills result with the cuts of one root and returns how many.
+__device__ unsigned search_top_down(AigView g, const std::uint32_t* fanout, NodeId node,
+                                    LocalCut* result) {
   constexpr unsigned kSearchBudget = 32;
-  LocalCut queue[kSearchBudget], result[kMaxCutsPerNode - 1];
+  LocalCut queue[kSearchBudget];
   unsigned queued = 1, kept = 0;
   queue[0] = trivial(node);
   for (unsigned i = 0; i < queued; ++i) {
@@ -99,8 +93,7 @@ __global__ void enumerate_top_down(AigView g, const std::uint32_t* fanout, CutAr
       const auto cut = minimize(parent, fanout);
       if (!size_of(cut.meta)) {
         result[0] = cut;
-        kept = 1;
-        break;
+        return 1;
       }
       save_cut(result, kept, cut);
     }
@@ -113,6 +106,30 @@ __global__ void enumerate_top_down(AigView g, const std::uint32_t* fanout, CutAr
       if (k == queued) queue[queued++] = next;
     }
   }
+  return kept;
+}
+
+template <unsigned Period>
+__global__ void enumerate_top_down(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                                   const std::uint32_t* level, const std::uint8_t* required) {
+  const auto node = g.first_and + detail::thread_index();
+  if (node >= g.node_count || (required && !required[node])) return;
+  if constexpr (Period > 1) {
+    if (level[node] % Period != 0) return;
+  }
+  LocalCut result[kMaxCutsPerNode - 1];
+  const auto kept = search_top_down(g, fanout, node, result);
   for (unsigned i = 0; i < kept; ++i) cuts.store(node, i + 1, result[i]);
   cuts.count[node] = kept + 1;
+}
+
+// The same search for a list of roots. Cuts are stored by list position, packed.
+__global__ void enumerate_top_down_listed(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                                          const NodeId* roots) {
+  const auto i = detail::thread_index();
+  if (i >= cuts.n) return;
+  LocalCut result[kMaxCutsPerNode - 1];
+  const auto kept = search_top_down(g, fanout, roots[i], result);
+  for (unsigned k = 0; k < kept; ++k) cuts.store<true>(i, k + 1, result[k]);
+  cuts.count[i] = kept + 1;
 }

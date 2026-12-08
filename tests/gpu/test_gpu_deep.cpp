@@ -10,6 +10,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "aig/aiger.hpp"
@@ -347,6 +348,7 @@ struct TraceCounts {
   unsigned cycles = 0;     // batches where the host search found a cycle
   unsigned abandoned = 0;  // attempts the device gave up on
   unsigned kept = 0;       // cyclic for the host search, finished without a drop on the device
+  unsigned followups = 0;  // follow-up rounds of plain passes that began with a ranked commit
 };
 
 void check_trace(const CommitTrace& t, const char* name, TraceCounts& counts) {
@@ -465,11 +467,20 @@ TraceCounts check_chain(const Aig& input, std::uint32_t bound, const char* name)
     traces.clear();
     next = nullptr;
   };
+  // The follow-up rounds of a pass work on the graph its ranked commit numbered.
+  const auto plain = [&](const char* pass) {
+    std::vector<gpu::RoundStats> profile;
+    auto result = engine.rewrite(next, bound, 1, false, &profile);
+    if (!traces.empty() && !traces.back().final0.empty()) {
+      for (const auto& round : profile) counts.followups += round.followup_rounds;
+    }
+    step(std::move(result), pass);
+  };
   step(engine.balance(next, bound, false), "balance");
-  step(engine.rewrite(next, bound, 1, false), "rewrite");
+  plain("rewrite");
   step(engine.refactor(next, bound, 10, false), "refactor");
   step(engine.balance(next, bound, false), "balance");
-  step(engine.rewrite(next, bound, 1, false), "rewrite");
+  plain("rewrite");
   step(engine.rewrite(next, bound, 1, true), "rewrite -z");
   step(engine.balance(next, bound, false), "balance");
   step(engine.refactor(next, bound, 10, true), "refactor -z");
@@ -483,17 +494,49 @@ TraceCounts check_chain(const Aig& input, std::uint32_t bound, const char* name)
     CHECK(same_function(input, *output));
     std::println("{}: ands {} -> {}, depth {} -> {}, ranked commits {} (published {}), "
                  "budgets {}, prunes {}, uphill batches {}, host cycles {}, abandoned {}, "
-                 "cycles dissolved {}",
+                 "cycles dissolved {}, follow-up rounds after a ranked commit {}",
                  name, input.num_ands(), output->num_ands(), depth(input), depth(*output),
                  counts.commits, counts.published, counts.budgets, counts.prunes, counts.uphill,
-                 counts.cycles, counts.abandoned, counts.kept);
+                 counts.cycles, counts.abandoned, counts.kept, counts.followups);
   }
   return counts;
 }
 
 }  // namespace
 
+// `balance; rewrite` on a benchmark file must reach an AND count that one batch per pass
+// does not: test_gpu_deep --balance-rewrite FILE MAX_DEPTH MAX_ANDS
+int check_balance_rewrite(const char* path, std::uint32_t bound, std::uint32_t max_ands) {
+  const auto graph = read_aiger_file(path);
+  CHECK_OK(graph);
+  if (!graph) return test::finish("test_gpu_deep");
+  gpu::RewriteEngine engine;
+  const auto balanced = engine.balance(&*graph, bound, false);
+  CHECK_OK(balanced);
+  std::vector<gpu::RoundStats> profile;
+  const auto rewritten = engine.rewrite(nullptr, bound, 1, false, &profile);
+  CHECK_OK(rewritten);
+  const auto output = engine.download();
+  CHECK_OK(output);
+  if (balanced && rewritten && output) {
+    std::uint32_t rounds = 0;
+    for (const auto& round : profile) rounds += round.followup_rounds;
+    std::println("{}: ands {} -> {} -> {}, depth {} -> {}, follow-up rounds {}", path,
+                 graph->num_ands(), balanced->ands, rewritten->ands, balanced->depth,
+                 rewritten->depth, rounds);
+    CHECK(rewritten->ands <= max_ands && rewritten->depth <= balanced->depth);
+    CHECK(output->num_ands() == rewritten->ands && depth(*output) == rewritten->depth);
+    CHECK_OK(check_canonical(*output));
+    CHECK(same_function(*graph, *output));
+  }
+  return test::finish("test_gpu_deep");
+}
+
 int main(int argc, char** argv) {
+  if (argc == 5 && std::string_view{argv[1]} == "--balance-rewrite") {
+    return check_balance_rewrite(argv[2], static_cast<std::uint32_t>(std::stoul(argv[3])),
+                                 static_cast<std::uint32_t>(std::stoul(argv[4])));
+  }
   check_cycles();
   const auto chain = single_chain(100000);
   check_analysis(chain, "chain", true);
@@ -512,7 +555,7 @@ int main(int argc, char** argv) {
   const auto ladder_counts = check_chain(ladder, depth(ladder), "ladder");
   CHECK(ladder_counts.published > 0);
   const auto runs_counts = check_chain(runs, depth(runs), "narrow runs");
-  CHECK(runs_counts.published > 0);
+  CHECK(runs_counts.published > 0 && ladder_counts.followups + runs_counts.followups > 0);
   // A wide graph never takes the ranked commit.
   CHECK(check_chain(wide, depth(wide), "wide").commits == 0);
 

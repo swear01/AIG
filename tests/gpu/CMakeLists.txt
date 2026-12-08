@@ -18,6 +18,10 @@ aig_add_test(test_gpu_selection test_gpu_selection.cu)
 target_include_directories(test_gpu_selection PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_gpu_selection PRIVATE aig_gpu aig_rwr)
 
+aig_add_test(test_gpu_followup test_gpu_followup.cu)
+target_include_directories(test_gpu_followup PRIVATE ../aig ../../src/gpu)
+target_link_libraries(test_gpu_followup PRIVATE aig_gpu aig_rwr)
+
 aig_add_test(test_alap_schedule test_alap_schedule.cu)
 target_include_directories(test_alap_schedule PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_alap_schedule PRIVATE aig_gpu)
@@ -25,3 +29,11 @@ target_link_libraries(test_alap_schedule PRIVATE aig_gpu)
 aig_add_test(test_gpu_deep test_gpu_deep.cpp)
 target_include_directories(test_gpu_deep PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_gpu_deep PRIVATE aig_gpu aig_rwr)
+
+# A public benchmark that is not part of the repository pins the gain of the follow-up
+# rounds: one batch per pass leaves about 141,000 ANDs, ABC 136,538.
+set(AIG_BENCH_DIR "$ENV{HOME}/aig-bench-real/in" CACHE PATH "Directory with the large benchmark AIGs")
+if(EXISTS "${AIG_BENCH_DIR}/b19.aig")
+  add_test(NAME gpu_followup_b19
+           COMMAND test_gpu_deep --balance-rewrite "${AIG_BENCH_DIR}/b19.aig" 138 136600)
+endif()

@@ -1,6 +1,7 @@
 // Device-resident analysis for a topological combinational AIG.
 #pragma once
 
+#include <utility>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -60,6 +61,10 @@ class WordBuffer {
   // whole device, so the caller's stream does not matter.
   Status reserve_released(std::size_t words);
   Status discard();
+  void swap(WordBuffer& other) {
+    std::swap(data_, other.data_);
+    std::swap(capacity_, other.capacity_);
+  }
   std::uint32_t* data() { return data_; }
   std::size_t bytes() const { return capacity_ * sizeof(std::uint32_t); }
 
@@ -207,6 +212,13 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
 Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
                           cudaStream_t stream = nullptr, CutSeedPeriod seeds = CutSeedPeriod::none,
                           const std::uint8_t* required = nullptr);
+
+// Top-down cuts of the listed roots only. The table follows the list: cut slot p of the
+// root at list position i is the packed cut i * (kMaxCutsPerNode - 1) + p, and count[i]
+// includes the implicit slot. The graph may hold removed nodes away from the roots.
+Status enumerate_listed(AigView graph, const std::uint32_t* fanout, const NodeId* roots,
+                        std::uint32_t count, detail::WordBuffer& storage, CutView& out,
+                        cudaStream_t stream = nullptr);
 
 // Build a level schedule for a canonical resident graph. Only the per-level
 // offsets are read back, so scheduled cut kernels can launch from the host.

@@ -1,4 +1,5 @@
-add_library(aig_gpu STATIC analysis.cu input.cu cuts.cu evaluate.cu commit.cu rewrite.cu balance.cu refactor.cu resub.cu)
+add_library(aig_gpu STATIC analysis.cu input.cu cuts.cu evaluate.cu commit.cu followup.cu rewrite.cu
+  balance.cu refactor.cu resub.cu)
 # The shared search uses the constexpr literal operations from aig/aig.hpp.
 set_property(SOURCE resub.cu APPEND PROPERTY COMPILE_OPTIONS --expt-relaxed-constexpr)
 target_include_directories(aig_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include

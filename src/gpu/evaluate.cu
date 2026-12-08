@@ -386,14 +386,18 @@ struct WinnerCut {
   std::uint32_t meta;
 };
 
-template <bool Expanded, bool Recycle = false>
+// With Recycle the roots come from `nodes` and the cuts are packed; a null `place` means
+// the cut table follows the list. Follow marks a follow-up round: the graph has no
+// reverse levels, and a candidate may not be deeper than its root.
+template <bool Expanded, bool Recycle = false, bool Follow = false>
 __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                LibraryView<Expanded> lib, std::uint32_t max_depth, std::int32_t min_gain,
                                bool prefer_later_ties,
                                std::uint32_t capacity, std::uint32_t* count,
                                StoredMatch* matches, const std::uint8_t* active,
                                const NodeId* nodes = nullptr, const NodeId* place = nullptr,
-                               unsigned width = 0, WinnerCut* saved_cuts = nullptr) {
+                               unsigned width = 0, WinnerCut* saved_cuts = nullptr,
+                               std::uint8_t* found = nullptr) {
   __shared__ WarpCut shared_cuts[kEvalWarps][kMaxCutsPerNode];
   constexpr unsigned kAll = 0xffffffffu;
   const auto depth = *a.depth;
@@ -406,8 +410,18 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
   if ((active && !active[root]) || a.fanout[root] == 0) return;
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
   WarpCut* const wc = shared_cuts[warp];
-  const auto physical = Recycle ? place[root] : root;
+  const auto physical = !Recycle ? root : place ? place[root] : i;
   const std::uint32_t ncuts = cuts.count[physical];
+  // Whether a replacement of this level fits the depth rule of the round.
+  const auto fits = [&](std::uint32_t level) {
+    if constexpr (Follow) return level <= a.level[root];
+    return std::uint64_t{level} + a.rev_level[root] <= limit;
+  };
+  const auto shortens = [&](std::uint32_t level) {
+    if constexpr (Follow) return true;
+    return level <= a.level[root] ||
+           std::uint64_t{level} + a.rev_level[root] <= std::uint64_t{depth} + 1;
+  };
 
   std::uint32_t trials = 0;
   if (lane >= 1 && lane < ncuts) {
@@ -462,10 +476,9 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
           ? Trial{leaf_output(cut), 0, a.level[leaf_output(cut) >> 1]}
           : instantiate<false, PackedCandidate>(g, a, hash, lib, cut, root, w.own, w.nown, sub,
                                static_cast<std::int32_t>(w.nown) - warp_gain, nullptr);
-      if (trial.output != kLitInvalid && std::uint64_t{trial.level} + a.rev_level[root] <= limit) {
+      if (trial.output != kLitInvalid && fits(trial.level)) {
         const auto gain = static_cast<std::int32_t>(w.nown) - trial.cost;
-        if (gain != 0 || trial.level <= a.level[root] ||
-            std::uint64_t{trial.level} + a.rev_level[root] <= std::uint64_t{depth} + 1) {
+        if (gain != 0 || shortens(trial.level)) {
           const Best cand{gain, trial.level, c, sub, t};
           if (better(cand, mine, prefer_later_ties)) mine = cand;
         }
@@ -490,8 +503,7 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
       find_product_factoring(g.fanin0, g.fanin1, a.fanout, g.first_and, root,
           [&](Lit x, Lit y) { return hash.find(x, y); }, factor)) {
     const auto level = 1 + max(a.level[factor.common >> 1], a.level[factor.alternatives >> 1]);
-    if (std::uint64_t{level} + a.rev_level[root] <= limit &&
-        (best.gain < kProductFactoringGain || level < best.level)) {
+    if (fits(level) && (best.gain < kProductFactoringGain || level < best.level)) {
       best = {root, kProductFactoringGain, level,
               kFactoredSlotBit | factor.common, factor.alternatives};
     }
@@ -502,14 +514,13 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
     if (find_cascade(g, a, root, cascade) && cascade.own_count >= cascade.count + 2) {
       const auto gain = static_cast<std::int32_t>(cascade.own_count - cascade.count - 2);
       if ((gain > best.gain || (gain == best.gain && cascade.level < best.level)) &&
-          std::uint64_t{cascade.level} + a.rev_level[root] <= limit &&
-          (gain || cascade.level <= a.level[root] ||
-           std::uint64_t{cascade.level} + a.rev_level[root] <= std::uint64_t{depth} + 1))
+          fits(cascade.level) && (gain || shortens(cascade.level)))
         best = {root, gain, cascade.level, kCascadeSlot, 0};
     }
   }
   if (best.level != 0xffffffffu) {
     const auto index = atomicAdd(count, 1u);
+    if (found && best.gain > 0) found[root] = 1;
     if (index < capacity) {
       matches[index] = StoredMatch(best);
       if constexpr (Recycle) {
@@ -767,7 +778,8 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
                                     DeviceCutSet& cuts, std::uint32_t max_depth,
                                     std::vector<Candidate>* out, SelectionStats* selection,
                                     bool allow_zero_gain, cudaStream_t stream,
-                                    const std::uint8_t* active, detail::AlapCuts* plan) {
+                                    const std::uint8_t* active, detail::AlapCuts* plan,
+                                    std::uint8_t* found) {
   selected_view_ = {};
   const auto g = graph.view();
   if (!g.node_count || analysis.revision_ != graph.revision_ ||
@@ -844,7 +856,8 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     const auto launch = [&](auto library) {
       evaluate_roots<<<(n + kEvalWarps - 1) / kEvalWarps, kBlockSize, 0, stream>>>(
           g, analysis.view(), cuts.view(), hash, library, max_depth, allow_zero_gain ? 0 : 1,
-          prefer_later_ties, capacity, count, matches, active);
+          prefer_later_ties, capacity, count, matches, active, nullptr, nullptr, 0, nullptr,
+          found);
     };
     if (resident) launch(expanded_lib);
     else launch(lib);
@@ -864,7 +877,7 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
         evaluate_roots<true, true><<<(width + kEvalWarps - 1) / kEvalWarps, kBlockSize, 0, stream>>>(
             g, analysis.view(), plan->cuts, hash, expanded_lib, max_depth, allow_zero_gain ? 0 : 1,
             prefer_later_ties, capacity, count, matches, nullptr,
-            plan->nodes(first), plan->place, width, saved_cuts);
+            plan->nodes(first), plan->place, width, saved_cuts, found);
         if (auto status = detail::check(cudaGetLastError(), "evaluate ALAP cuts"); !status)
           return status;
       }
@@ -1064,6 +1077,69 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   out->resize(size);
   for (std::uint32_t i = 0; i < size; ++i) unpack_candidate(host[i], g.node_count, (*out)[i]);
   return {};
+}
+
+Status CandidateEvaluator::run_followup(const FollowupInput& in, const detail::HashView& hash,
+                                        std::uint32_t max_depth, const unsigned* leaves,
+                                        std::uint32_t& candidates, std::uint32_t& winners) {
+  selected_view_ = {};
+  candidates = winners = 0;
+  if (!in.count) return {};
+  if (in.graph.node_count > (kMaxNodeId >> 1))
+    return std::unexpected("GPU candidate old node IDs exceed the replacement reference limit");
+  // The selection tables are indexed by node ID and sized by the capacity.
+  if (in.capacity < in.graph.node_count || !in.analysis.fanout || !in.analysis.level)
+    return std::unexpected("GPU follow-up requires the analysis and node capacity of its graph");
+  if (auto status = leaves ? refactor_followup(in, hash, max_depth, *leaves, candidates)
+                           : rewrite_followup(in, hash, max_depth, candidates);
+      !status) return status;
+  if (!candidates) return {};
+  return detail::copy_and_wait(&winners, selected_view_.count, sizeof(winners),
+                               cudaMemcpyDeviceToHost, nullptr);
+}
+
+Status CandidateEvaluator::rewrite_followup(const FollowupInput& in, const detail::HashView& hash,
+                                            std::uint32_t max_depth, std::uint32_t& candidates) {
+  const auto g = in.graph;
+  const auto n = in.count;
+  constexpr auto match_words = sizeof(StoredMatch) / sizeof(std::uint32_t);
+  constexpr auto cut_words = sizeof(WinnerCut) / sizeof(std::uint32_t);
+  // Counts, one match per root, and the cut each match used.
+  if (auto status = matches_.reserve(2 + std::size_t{n} * (match_words + cut_words)); !status)
+    return status;
+  auto* count = matches_.data();
+  auto* selected = count + 1;
+  auto* matches = reinterpret_cast<StoredMatch*>(count + 2);
+  auto* saved_cuts = reinterpret_cast<WinnerCut*>(count + 2 + std::size_t{n} * match_words);
+  if (auto status = detail::check(cudaMemsetAsync(count, 0, 2 * sizeof(*count)),
+                                  "initialize GPU candidate and winner counts"); !status)
+    return status;
+  if (!library_graphs_) {
+    if (auto status = upload_library(library_, library_graphs_, nullptr); !status) return status;
+  }
+  const LibraryView<true> lib{library_.data(), library_.data() + kGraphOffset + library_graphs_};
+  CutView cuts;
+  if (auto status = enumerate_listed(g, in.analysis.fanout, in.roots, n, kernel_scratch_, cuts);
+      !status) return status;
+  using detail::blocks;
+  using detail::kBlockSize;
+  evaluate_roots<true, true, true><<<(n + kEvalWarps - 1) / kEvalWarps, kBlockSize>>>(
+      g, in.analysis, cuts, hash, lib, max_depth, 1, false, n, count, matches, nullptr, in.roots,
+      nullptr, n, saved_cuts, in.found);
+  if (auto status = detail::check(cudaGetLastError(), "evaluate follow-up roots"); !status)
+    return status;
+  if (auto status = detail::copy_and_wait(&candidates, count, sizeof(candidates),
+                                          cudaMemcpyDeviceToHost, nullptr); !status) return status;
+  if (!candidates) return {};
+  const auto words = std::size_t{candidates} * sizeof(PackedCandidate) / sizeof(std::uint32_t);
+  if (auto status = results_.reserve(words); !status) return status;
+  auto* result = reinterpret_cast<PackedCandidate*>(results_.data());
+  materialize<PackedCandidate><<<blocks(candidates), kBlockSize>>>(
+      g, in.analysis, CutView{}, hash, lib, matches, count, result, saved_cuts);
+  if (auto status = detail::check(cudaGetLastError(), "materialize follow-up candidates"); !status)
+    return status;
+  return detail::choose_candidates(in.capacity, candidates, result, count, selected, claims_,
+                                   selected_, false, selected_view_, nullptr, false, true);
 }
 
 }  // namespace aig::gpu

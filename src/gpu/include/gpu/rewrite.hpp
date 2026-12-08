@@ -18,10 +18,16 @@ struct RoundStats {
   std::uint64_t upload_ns = 0, analyze_ns = 0, cuts_ns = 0, eval_ns = 0;
   std::uint64_t select_ns = 0, total_ns = 0;
   std::size_t device_bytes = 0;  // buffers retained after a device round
+  // Follow-up rounds after the batch, and what they replaced and removed.
+  std::uint32_t followup_rounds = 0, followup_committed = 0, followup_removed = 0;
+  // Times the rounds ran out of node slots and continued on a renumbered graph.
+  std::uint32_t followup_restarts = 0;
 };
 
 
 namespace detail {
+
+class Followup;
 
 class BalanceUpload {
  public:
@@ -100,6 +106,8 @@ class RewriteEngine {
   std::size_t device_bytes() const;
   // Tests record every ranked commit attempt here. Pass null to stop.
   void trace_ranked_commits(std::vector<detail::CommitTrace>* out) { ranked_commit_.trace = out; }
+  // Tests shrink the spare node slots of the follow-up rounds to reach the renumbering.
+  void limit_followup_slots(std::uint32_t spare) { followup_spare_ = spare; }
 
   Result<Aig> round(const Aig& graph, std::uint32_t max_depth, RoundStats* stats = nullptr,
                     bool allow_zero_gain = false);
@@ -122,6 +130,10 @@ class RewriteEngine {
   void drop_input(int slot);
 
   Status analyze_current(const DeviceAig& graph);
+  // Runs follow-up rounds on graphs_[current] until one no longer lowers the AND count.
+  // `base_nodes` is the size of the graph the batch started from.
+  Status follow_up(int& current, std::uint32_t base_nodes, std::uint32_t max_depth,
+                   const unsigned* refactor_leaves, bool release_records, RoundStats& stats);
   bool recover_device_memory(const Error& error);
 
   template <class Run>
@@ -143,7 +155,12 @@ class RewriteEngine {
   std::uint64_t cut_revision_ = 0;
   bool cut_zero_gain_ = false;
   CandidateEvaluator evaluator_;
-  detail::WordBuffer frontier_device_;
+  // One word per node from the commit and one byte per root from the evaluation, for
+  // the first follow-up round.
+  detail::WordBuffer followup_info_, found_device_;
+  struct FollowupDeleter { void operator()(detail::Followup*) const; };
+  std::unique_ptr<detail::Followup, FollowupDeleter> followup_;
+  std::uint32_t followup_spare_ = ~0u;
   detail::WordBuffer scan_scratch_;
   detail::BalanceUpload balance_upload_;
   detail::RankedCommit ranked_commit_;

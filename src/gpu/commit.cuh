@@ -15,7 +15,7 @@ struct CommitResult {
   std::uint32_t dropped = 0;
   std::uint32_t overflow = 0;
   std::int64_t gain = 0;
-  bool has_frontier = false;
+  bool has_info = false;  // the follow-up words describe the new graph
   bool ranked = false;  // built without an order and numbered by ranked level
 };
 
@@ -31,9 +31,35 @@ struct BalanceView {
   bool prefer_sharing = false;
 };
 
-struct DeviceFrontier {
+// One word per node of a committed graph, for the first follow-up round.
+inline constexpr std::uint32_t kInfoSame = 1;    // an old node was rebuilt as this node
+inline constexpr std::uint32_t kInfoCarry = 2;   // that old node had a candidate and kept its place
+inline constexpr std::uint32_t kInfoTarget = 4;  // a replaced root now stands for this node
+inline constexpr unsigned kInfoFanoutShift = 8;  // the fanout of the old node
+// These two values stand for a fanout that did not change, and for several old nodes
+// that became one.
+inline constexpr std::uint32_t kInfoFanoutSame = 0xffffffu;
+inline constexpr std::uint32_t kInfoFanoutMerged = 0xfffffeu;
+
+#ifdef __CUDACC__
+// Several old nodes can name the same new one.
+__device__ inline void add_info(std::uint32_t* word, std::uint32_t value) {
+  for (auto seen = *word;;) {
+    auto next = seen | value;
+    if (seen & value & kInfoSame)
+      next = (next & ((1u << kInfoFanoutShift) - 1)) | (kInfoFanoutMerged << kInfoFanoutShift);
+    const auto prior = atomicCAS(word, seen, next);
+    if (prior == seen) return;
+    seen = prior;
+  }
+}
+#endif
+
+// Asks the commit for one word per node of the new graph. `found` has
+// one byte per old node, set where the evaluation found a candidate.
+struct FollowupInfo {
   WordBuffer* storage = nullptr;
-  bool require_sharing = false;
+  const std::uint8_t* found = nullptr;
 };
 
 Status commit_device(AigView graph, AnalysisView analysis, SelectedView selection,
@@ -41,6 +67,6 @@ Status commit_device(AigView graph, AnalysisView analysis, SelectedView selectio
                      WordBuffer& scratch, WordBuffer& scan, WordBuffer& output, AigView& view,
                      CommitResult& result, RankedCommit* ranked = nullptr,
                      const BalanceView* balance = nullptr,
-                     DeviceFrontier device_frontier = {});
+                     FollowupInfo followup = {});
 
 }  // namespace aig::gpu::detail

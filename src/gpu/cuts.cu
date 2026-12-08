@@ -971,6 +971,25 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
   return {};
 }
 
+Status enumerate_listed(AigView graph, const std::uint32_t* fanout, const NodeId* roots,
+                        std::uint32_t count, detail::WordBuffer& storage, CutView& out,
+                        cudaStream_t stream) {
+  out = {};
+  if (!count) return {};
+  constexpr auto cut_words = kStoredCutsPerNode * sizeof(LocalCut) / sizeof(std::uint32_t);
+  if (auto status = storage.reserve_released(std::size_t{count} * (cut_words + 1)); !status)
+    return status;
+  auto* data = storage.data();
+  auto* counts = data + std::size_t{count} * cut_words;
+  const CutArrays cuts{data, nullptr, counts, count};
+  enumerate_top_down_listed<<<detail::blocks(count), detail::kBlockSize, 0, stream>>>(
+      graph, fanout, cuts, roots);
+  if (auto status = detail::check(cudaGetLastError(), "enumerate listed cuts"); !status)
+    return status;
+  out = {data, nullptr, counts, count};
+  return {};
+}
+
 Status upload_cuts(const DeviceAig& g, const CutSet& cuts, DeviceCutSet& out,
                    cudaStream_t stream) {
   const auto graph = g.view();

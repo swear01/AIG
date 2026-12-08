@@ -148,6 +148,18 @@ __global__ void reset_claims(const Candidate* candidates, Wave wave, Claims clai
   for (unsigned k = 0; k < c.prot_count; ++k) reset(c.prot[k]);
 }
 
+// Clears the selection marks at the nodes the candidates name, in place of clearing the
+// whole table.
+template <class Candidate>
+__global__ void reset_taken(const Candidate* candidates, std::uint32_t size, Claims claims) {
+  const auto i = thread_index();
+  if (i >= size) return;
+  const auto& c = candidates[i];
+  if (c.replacement.match.gain < 0) return;
+  for (unsigned k = 0; k < c.own_count; ++k) claims.taken[c.own[k]] = 0;
+  for (unsigned k = 0; k < c.prot_count; ++k) claims.taken[c.prot[k]] = 0;
+}
+
 template <class Candidate>
 __global__ void gather_winners(const Candidate* candidates, const std::uint32_t* winner_slot,
                                std::uint32_t winners, ReplacementRecord* records) {
@@ -171,7 +183,8 @@ template <class Candidate>
 Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidate* result,
                          const std::uint32_t* count, std::uint32_t* selected,
                          WordBuffer& claims_buffer, WordBuffer& records_buffer, bool resident,
-                         SelectedView& view, cudaStream_t stream, bool release_growth = false) {
+                         SelectedView& view, cudaStream_t stream, bool release_growth = false,
+                         bool sparse = false) {
   const auto reserve_table = [&](WordBuffer& buffer, std::size_t words) {
     return release_growth ? buffer.reserve_released(words) : buffer.reserve(words);
   };
@@ -196,13 +209,20 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
             nodes * sizeof(*winner_by_root), stream), "initialize GPU winner indices");
         !status) return status;
   }
-  if (auto status = check(cudaMemsetAsync(taken, 0,
-          (nodes + size + 2) * sizeof(*taken), stream), "initialize GPU selection state");
+  // A sparse selection has few candidates in a large graph. It initializes the per-node
+  // tables only at the nodes those candidates name.
+  if (auto status = check(cudaMemsetAsync(sparse ? taken + nodes : taken, 0,
+          ((sparse ? 0 : nodes) + size + 2) * sizeof(*taken), stream),
+          "initialize GPU selection state");
       !status) return status;
+  if (sparse) {
+    reset_taken<<<blocks(size), kBlockSize, 0, stream>>>(result, size, claims);
+    if (auto status = check(cudaGetLastError(), "reset_taken"); !status) return status;
+  }
 
   std::uint32_t waves = 0;
   const auto run_wave = [&](Wave wave, std::uint32_t threads) -> Status {
-    if (wave.end) {
+    if (wave.end || sparse) {
       reset_claims<<<blocks(threads), kBlockSize, 0, stream>>>(result, wave, claims);
       if (auto status = check(cudaGetLastError(), "reset_claims"); !status) return status;
     } else if (auto status = check(cudaMemsetAsync(ranks, 0xff, rank_bytes, stream),

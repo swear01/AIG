@@ -8,6 +8,7 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 
+#include "followup.cuh"
 #include "internal.cuh"
 #include "rank_levels.cuh"
 #include "tiles.cuh"
@@ -63,6 +64,14 @@ struct Build {
   std::size_t hash_mask;
   NodeId capacity;
   std::uint32_t bound;
+  // For the follow-up rounds: one word per new node, and the old roots with a candidate.
+  std::uint32_t* info;
+  const std::uint8_t* found;
+
+  __device__ std::uint32_t info_word(NodeId old) const {
+    return kInfoSame | (found && old >= graph.first_and && found[old] ? kInfoCarry : 0u) |
+           (min(analysis.fanout[old], kInfoFanoutMerged - 1) << kInfoFanoutShift);
+  }
 };
 
 __global__ void initialize(Build b, bool parallel, std::uint32_t old_depth) {
@@ -491,6 +500,8 @@ struct Rebuild {
         }
         out = local_or(rep->output, out);
       }
+      // The users of the root now read this node.
+      if (b.info) add_info(b.info + (out >> 1), kInfoTarget);
       atomicAdd(&b.state->result.committed, 1u);
       cuda::atomic_ref<std::int64_t, cuda::thread_scope_device>(b.state->result.gain)
           .fetch_add(rep->match.gain, cuda::memory_order_relaxed);
@@ -502,6 +513,10 @@ struct Rebuild {
         if (a == kWaiting || c == kWaiting) return false;
       }
       out = intern(b, a, c);
+      // The node this old node was rebuilt as, unless the AND folded away.
+      const Lit lo = min(a, c), hi = max(a, c);
+      if (b.info && lo > 1 && lo != hi && (lo ^ 1u) != hi)
+        add_info(b.info + (out >> 1), b.info_word(root));
     }
     output.store(out, cuda::memory_order_release);
     return true;
@@ -880,7 +895,7 @@ __global__ void flag_retained(Build b) {
   b.live[node] = b.first[node] != kLitInvalid && b.pending[node] != kWaiting;
 }
 
-__global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
+__global__ void compact(Build b, Lit* first, Lit* second, Lit* pos, std::uint32_t* info) {
   if (!*b.selected.count || b.state->result.unresolved || b.state->result.depth > b.bound) return;
   const auto i = thread_index();
   const auto translate = [&](Lit lit) {
@@ -890,11 +905,13 @@ __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
   if (i < b.graph.first_and) {
     first[i] = 0;
     second[i] = 0;
+    if (info) info[i] = b.info_word(i) | (b.info[i] & kInfoTarget);
   } else if (i < b.state->allocated && b.live[i]) {
     const NodeId id = b.graph.first_and + b.dense[i];
     const Lit a = translate(b.first[i]), c = translate(b.second[i]);
     first[id] = min(a, c);
     second[id] = max(a, c);
+    if (info) info[id] = b.info[i];
   }
   if (i < b.graph.po_count) pos[i] = translate(output_lit(b, i));
   if (i == 0) {
@@ -904,7 +921,7 @@ __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos) {
 }
 
 Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& view,
-                     CommitResult& result) {
+                     CommitResult& result, std::uint32_t* info = nullptr) {
   std::size_t bytes = 0;
   if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, b.live, b.dense, b.capacity),
                           "size GPU compaction"); !status) return status;
@@ -917,132 +934,13 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
   auto* second = first + b.capacity;
   auto* pos = second + b.capacity;
   const auto grid = blocks(std::max(b.capacity, b.graph.po_count));
-  compact<<<grid, kBlockSize>>>(b, first, second, pos);
+  compact<<<grid, kBlockSize>>>(b, first, second, pos, info);
   if (auto status = check(cudaGetLastError(), "GPU compact"); !status) return status;
   if (auto status = copy_and_wait(&result, &b.state->result, sizeof(result),
                                   cudaMemcpyDeviceToHost, nullptr); !status) return status;
   if (result.overflow) return std::unexpected("GPU commit exceeded rebuild capacity");
   view = {first, second, pos, result.nodes, b.graph.first_and, b.graph.po_count};
   return {};
-}
-
-constexpr std::uint32_t kSameShape = 1, kMergedShape = 2, kChangedUse = 4;
-
-// Compaction reuses the scratch levels for the live old-to-new literals.
-__device__ Lit remap_old_lit(Build b, Lit lit) {
-  const auto node = lit >> 1;
-  if (node < b.graph.first_and) return lit;
-  const Lit mapped = b.level[node];
-  return mapped == kLitInvalid ? mapped : mapped ^ (lit & 1u);
-}
-
-struct MappedShape {
-  Lit root, left, right;
-
-  __device__ bool retained(AigView after) const {
-    const auto node = root >> 1;
-    return root != kLitInvalid && !(root & 1u) && node >= after.first_and &&
-           after.fanin0[node] == min(left, right) && after.fanin1[node] == max(left, right);
-  }
-};
-
-__device__ MappedShape remap_shape(Build b, NodeId old) {
-  return {b.level[old], remap_old_lit(b, b.graph.fanin0[old]),
-          remap_old_lit(b, b.graph.fanin1[old])};
-}
-
-__global__ void match_frontier_shapes(Build b, AigView after, std::uint8_t* frontier) {
-  const auto old = thread_index();
-  if (old == 0) b.state->depth_tile = 0;
-  if (old < after.first_and) {
-    frontier[old] = 0;
-    return;
-  }
-  if (old < after.node_count) b.next_edge[old] = kWaiting;
-  if (old >= b.graph.node_count) return;
-  const auto mapped = remap_shape(b, old);
-  if (!mapped.retained(after)) return;
-  auto* mark = b.parked_at + (mapped.root >> 1);
-  if (atomicOr(mark, kSameShape) & kSameShape) atomicOr(mark, kMergedShape);
-}
-
-__global__ void seed_frontier(Build b, AigView after) {
-  const auto node = b.graph.first_and + thread_index();
-  const auto mark_use = [&](Lit lit) {
-    if (lit != kLitInvalid && (lit >> 1) >= after.first_and)
-      atomicOr(b.parked_at + (lit >> 1), kChangedUse);
-  };
-  if (node < after.node_count) {
-    const auto shape = Atomic(b.parked_at[node]).load(cuda::memory_order_relaxed);
-    if ((shape & (kSameShape | kMergedShape)) != kSameShape) {
-      mark_use(after.fanin0[node]);
-      mark_use(after.fanin1[node]);
-    }
-  }
-  if (node >= b.graph.node_count) return;
-  const auto mapped = remap_shape(b, node);
-  const bool collapsed =
-      ((b.graph.fanin0[node] >> 1) >= after.first_and && (mapped.left >> 1) < after.first_and) ||
-      ((b.graph.fanin1[node] >> 1) >= after.first_and && (mapped.right >> 1) < after.first_and);
-  if (mapped.retained(after) && !collapsed) return;
-  mark_use(mapped.root);
-  mark_use(mapped.left);
-  mark_use(mapped.right);
-}
-
-struct SpreadFrontier {
-  AigView graph;
-  const std::uint32_t* seed;
-  std::uint32_t* distance;
-  std::uint8_t* active;
-
-  __device__ bool operator()(NodeId node) const {
-    constexpr unsigned kSeedDistance = 5;  // Include the seed and four fanout hops.
-    auto hops = kSeedDistance;
-    if (seed[node] == kSameShape) {
-      const auto remaining = [&](Lit lit) {
-        const auto id = lit >> 1;
-        return id < graph.first_and ? 0u : Atomic(distance[id]).load(cuda::memory_order_relaxed);
-      };
-      const auto parent = max(remaining(graph.fanin0[node]), remaining(graph.fanin1[node]));
-      if (parent == kWaiting) return false;
-      hops = parent ? parent - 1 : 0;
-    }
-    active[node] = hops != 0;
-    Atomic(distance[node]).store(hops, cuda::memory_order_relaxed);
-    return true;
-  }
-};
-
-__global__ void spread_frontier(Build b, AigView after, std::uint8_t* frontier) {
-  tile_traverse<false>(after.node_count, after.first_and, &b.state->depth_tile,
-                       SpreadFrontier{after, b.parked_at, b.next_edge, frontier});
-}
-
-__global__ void record_frontier_mapping(Build b) {
-  const auto node = b.graph.first_and + thread_index();
-  if (node >= b.graph.node_count) return;
-  const auto mapped = b.mapping[node];
-  const auto id = mapped >> 1;
-  if (mapped == kLitInvalid || (id >= b.graph.first_and && !b.live[id])) {
-    b.level[node] = kLitInvalid;
-  } else {
-    b.level[node] = id < b.graph.first_and ? mapped
-        : ((b.graph.first_and + b.dense[id]) << 1) ^ (mapped & 1u);
-  }
-}
-
-Status mark_device_frontier(Build b, AigView after, std::uint8_t* frontier) {
-  record_frontier_mapping<<<blocks(b.graph.node_count - b.graph.first_and), kBlockSize>>>(b);
-  if (auto status = check(cudaGetLastError(), "record frontier mapping"); !status) return status;
-  // The compacted graph shrank, so both old-node scratch arrays fit its nodes.
-  if (auto status = check(cudaMemsetAsync(b.parked_at, 0,
-                std::size_t{after.node_count} * sizeof(*b.parked_at)), "clear GPU frontier");
-      !status) return status;
-  match_frontier_shapes<<<blocks(b.graph.node_count), kBlockSize>>>(b, after, frontier);
-  seed_frontier<<<blocks(b.graph.node_count - b.graph.first_and), kBlockSize>>>(b, after);
-  spread_frontier<<<tile_blocks(after.node_count - after.first_and), kBlockSize>>>(b, after, frontier);
-  return check(cudaGetLastError(), "mark GPU frontier");
 }
 
 #include "deep_commit.cuh"
@@ -1053,15 +951,17 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
                      std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
                      WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result,
                      RankedCommit* ranked, const BalanceView* balance,
-                     DeviceFrontier device_frontier) {
+                     FollowupInfo followup) {
   if (!selected.count ||
       (!balance && (!selected.candidate_count ||
                     (g.node_count > g.first_and && (!selected.records || !selected.winner_by_root))))) {
     return std::unexpected("GPU commit requires a device selection");
   }
   if (balance && (!balance->parents || !balance->offsets || !balance->leaves ||
-                  !balance->work || retry != DepthRetry::none || device_frontier.storage))
+                  !balance->work || retry != DepthRetry::none || followup.storage))
     return std::unexpected("GPU balance requires complete trees and a full rebuild");
+  if (followup.storage && !a.fanout)
+    return std::unexpected("GPU follow-up words require fanout counts");
   // A local AND costs one unit of MFFC, and selected MFFCs are disjoint.
   const auto ands = g.node_count - g.first_and;
   if (!balance && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
@@ -1073,14 +973,18 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   static_assert(sizeof(State) % sizeof(std::uint32_t) == 0);
   // One spare word lets the raw fanin slots hold aligned 64-bit links.
   const auto build_words = state_words + 7 * std::size_t{g.node_count} +
-                           6 * std::size_t{capacity} + hash_size + 1;
+                           (followup.storage ? 7 : 6) * std::size_t{capacity} + hash_size + 1;
   const auto ready_words = !balance
       ? 2 * std::size_t{g.node_count} + 9 * std::size_t{ands} : 0;
   // The compaction scan still uses its own small workspace.
   // Nothing in the scratch outlives a commit, so growing may free it first.
   if (auto status = scratch.reserve_released(build_words + ready_words); !status) return status;
-  if (auto status = output.reserve(2 * std::size_t{capacity} + g.po_count); !status)
+  // The output slot holds no live graph, so a smaller buffer is freed before it grows.
+  if (auto status = output.reserve_released(2 * std::size_t{capacity} + g.po_count); !status)
     return status;
+  if (followup.storage) {
+    if (auto status = followup.storage->reserve_released(capacity); !status) return status;
+  }
   auto* state = reinterpret_cast<State*>(scratch.data());
   auto* mapping = scratch.data() + state_words;
   auto* required = mapping + g.node_count;
@@ -1099,7 +1003,8 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   Build b{g, a, selected, state, mapping, required, parked_at, parent,
           component_head, next_member, next_edge,
           first, second, level, pending, live, dense,
-          hash, hash_size - 1, capacity, max_depth};
+          hash, hash_size - 1, capacity, max_depth,
+          followup.storage ? hash + hash_size + 1 : nullptr, followup.found};
   const auto tiles = tile_blocks(g.node_count - g.first_and);
   // A graph whose levels had to be ranked would stall the tile rebuild too.
   const bool use_parallel = !balance && ranked && ranked->enabled && a.level && a.rev_level;
@@ -1115,6 +1020,11 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     // with no device reader is still defined when it is copied back.
     if (auto status = check(cudaMemsetAsync(state, 0, sizeof(State)),
                             "clear commit state"); !status) return status;
+    // A node without a word is new.
+    if (b.info) {
+      if (auto status = check(cudaMemsetAsync(b.info, 0, capacity * sizeof(*b.info)),
+                              "clear follow-up words"); !status) return status;
+    }
     initialize<<<blocks(capacity), kBlockSize>>>(b, parallel, old_depth);
     if (retry == DepthRetry::prune)
       return check(cudaMemcpyAsync(b.dense, ranked->pruned.data(),
@@ -1136,7 +1046,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     bool uphill = false;
     const auto attempt = [&](bool drop_uphill_winners) {
       return parallel_commit(b, retry, *ranked, scan, output, view, result, drop_uphill_winners,
-                             uphill);
+                             uphill, followup.storage);
     };
     auto done = attempt(false);
     if (done && !*done && uphill) {
@@ -1157,21 +1067,10 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
       peel_dead<<<width, kBlockSize>>>(b);
       flag_retained<<<width, kBlockSize>>>(b);
     }
-    if (auto status = compact_graph(b, scan, output, view, result); !status) return status;
-    if (device_frontier.storage && !result.unresolved && result.depth <= max_depth &&
-        result.nodes < g.node_count && result.nodes > g.first_and) {
-      // Extra savings come from structural changes that isolated estimates miss.
-      // Revisit only when the batch found enough of this sharing to amortize a pass.
-      const auto extra = std::int64_t{g.node_count - result.nodes} - result.gain;
-      if (device_frontier.require_sharing && (extra < kBlockSize || 2 * extra < result.committed))
-        return Status{};
-      const auto words = (std::size_t{view.node_count} + sizeof(std::uint32_t) - 1) /
-                         sizeof(std::uint32_t);
-      if (auto status = device_frontier.storage->reserve(words); !status) return status;
-      auto* mask = reinterpret_cast<std::uint8_t*>(device_frontier.storage->data());
-      if (auto status = mark_device_frontier(b, view, mask); !status) return status;
-      result.has_frontier = true;
-    }
+    if (auto status = compact_graph(b, scan, output, view, result,
+                                    b.info ? followup.storage->data() : nullptr); !status)
+      return status;
+    result.has_info = b.info && result.winners && !result.unresolved && result.depth <= max_depth;
     return Status{};
   };
   if (balance) {
