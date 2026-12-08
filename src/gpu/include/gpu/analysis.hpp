@@ -83,9 +83,14 @@ struct RankSeed {
   const std::uint32_t* rev_guess = nullptr;  // reverse levels of the graph it was built from
 };
 
+class DeviceAig;
 class DeviceAnalysis;
 class DeviceCutSet;
 class CandidateEvaluator;
+
+namespace detail {
+Result<void> upload_checked(const Aig&, DeviceAig&, cudaStream_t);
+}
 
 // Views borrow device storage until the owner is overwritten or destroyed.
 // Use one device and order uses of each owner on the same stream, or insert
@@ -100,6 +105,7 @@ class DeviceAig {
  private:
   friend Status upload(const Aig&, DeviceAig&, cudaStream_t);
   friend Status upload_resident(const Aig&, DeviceAig&, cudaStream_t);
+  friend Result<void> detail::upload_checked(const Aig&, DeviceAig&, cudaStream_t);
   friend Status analyze(const DeviceAig&, DeviceAnalysis&, cudaStream_t);
   friend Status analyze_resident(const DeviceAig&, DeviceAnalysis&, cudaStream_t, ResidentLevels,
                                  const RankSeed*);
@@ -180,6 +186,8 @@ class DeviceCutSet {
 
 // Upload builds the level schedule on the host and waits for the copies.
 Status upload(const Aig& g, DeviceAig& out, cudaStream_t stream = nullptr);
+// Copies the arrays as they are, then checks the node order and measures the depth on
+// the device. A graph that check_topological rejects is rejected with the same message.
 Status upload_resident(const Aig& g, DeviceAig& out, cudaStream_t stream = nullptr);
 
 // Enqueue kernels on stream. Synchronize the stream to check execution errors.
