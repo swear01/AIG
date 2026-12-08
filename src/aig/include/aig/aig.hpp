@@ -94,6 +94,9 @@ struct Aig {
 // Checks the topological invariant above: sizes agree, node count fits,
 // every AND fanin refers to a smaller ID and every PO to an existing node.
 Result<void> check_topological(const Aig& g);
+// The part of check_topological that reads no node: the array sizes and the
+// node and input counts.
+Result<void> check_shape(const Aig& g);
 
 // Additionally checks the canonical form produced by canonicalize():
 // fanin0 < fanin1, no constant / equal / complementary fanins, no two ANDs

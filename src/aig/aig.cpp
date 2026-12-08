@@ -34,7 +34,7 @@ Lit Aig::add_and(Lit a, Lit b) {
   return make_lit(id);
 }
 
-Result<void> check_topological(const Aig& g) {
+Result<void> check_shape(const Aig& g) {
   if (g.fanin0.size() != g.fanin1.size()) {
     return std::unexpected(graph_error("fanin arrays differ in length"));
   }
@@ -47,6 +47,11 @@ Result<void> check_topological(const Aig& g) {
   if (std::size_t{g.num_pis} + 1 > g.fanin0.size()) {
     return std::unexpected(graph_error("fewer nodes than inputs"));
   }
+  return {};
+}
+
+Result<void> check_topological(const Aig& g) {
+  if (auto ok = check_shape(g); !ok) return ok;
   for (NodeId id = 0; id <= g.num_pis; ++id) {
     if (g.fanin0[id] != 0 || g.fanin1[id] != 0) {
       return std::unexpected(

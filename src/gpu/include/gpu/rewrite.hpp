@@ -37,7 +37,8 @@ class BalanceUpload {
   BalanceUpload& operator=(const BalanceUpload&) = delete;
   Status prepare();
   bool ready() const { return staging_ != nullptr; }
-  Status link(const Aig& source, AigView graph, Lit* device, Lit* parents);
+  // Each range is checked for order into `found` and linked as it arrives.
+  Status link(const Aig& source, AigView graph, Lit* device, Lit* parents, std::uint32_t* found);
   Status finish();
 
  private:
@@ -101,6 +102,8 @@ class RewriteEngine {
                          const ResubSearchOptions& options, RoundStats* stats = nullptr);
   Result<Aig> download() const;
   void reset() { published_ = -1; }
+  // Device memory held between calls: the snapshots and every retained buffer.
+  std::size_t device_bytes() const;
   // Tests record every ranked commit attempt here. Pass null to stop.
   void trace_ranked_commits(std::vector<detail::CommitTrace>* out) { ranked_commit_.trace = out; }
   // Tests shrink the spare node slots of the follow-up rounds to reach the renumbering.
@@ -117,6 +120,14 @@ class RewriteEngine {
                                 const ResubSearchOptions* resub_options = nullptr);
 
   Result<Snapshot> balance_impl(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
+
+  // A host graph is checked and measured on the device after its upload. upload_input
+  // leaves the depth unknown; the caller measures it and passes it to admit_input, which
+  // applies the bound. A graph rejected by either is dropped from its slot.
+  Result<void> upload_input(const Aig& input, int slot);
+  Result<void> admit_input(int slot, std::uint32_t depth, std::uint32_t max_depth);
+  Result<void> admit_analyzed_input(int slot, std::uint32_t max_depth);
+  void drop_input(int slot);
 
   Status analyze_current(const DeviceAig& graph);
   // Runs follow-up rounds on graphs_[current] until one no longer lowers the AND count.
