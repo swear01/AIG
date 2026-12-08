@@ -24,9 +24,9 @@ inline constexpr std::uint32_t kBlockSize = 128;
 // Two trades of time for memory apply from this many ANDs. Refactor stores compact claims
 // sized by the candidates found and evaluates the winners a second time, and every commit
 // ends by freeing the candidate and winner buffers. Measured on a 4090 (resyn2, warm):
-// applied to every graph, the first costs 4-8 ms per refactor pass and the second 6-17% of
-// the chain between 0.5M and 4M ANDs; applied to none, the peak at 15M ANDs grows from
-// 4.7 GiB to 11.5 GiB and by 0.2 GiB.
+// applied to every graph, the first costs 5% at 3.7M ANDs and 11-23% below 0.2M, the second
+// 6-14% between 0.5M and 4M; applied to none, the peak at 15M ANDs grows from 4.7 GiB to
+// 11.5 GiB and by at least 0.5 GiB.
 inline constexpr std::uint32_t kSparseCandidateAnds = 1u << 23;
 // The refactor root kernels keep their large per-thread arrays in a device buffer and launch at
 // most this many blocks per multiprocessor, each thread walking its share of the roots. On a
