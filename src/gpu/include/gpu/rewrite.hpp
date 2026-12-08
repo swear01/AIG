@@ -25,9 +25,33 @@ struct RoundStats {
 };
 
 
+// Bounds of `fraig`. K is the leaf limit of a proof window, N the ANDs a window may expand
+// while it looks for a frontier within K, W the random simulation words of a round.
+inline constexpr unsigned kFraigMinLeaves = 2, kFraigMaxLeaves = 16, kFraigDefaultLeaves = 16;
+inline constexpr unsigned kFraigMinWindow = 1, kFraigMaxWindow = 1024, kFraigDefaultWindow = 256;
+inline constexpr unsigned kFraigMaxWords = 4096, kFraigDefaultWords = 64;
+
+struct FraigOptions {
+  unsigned max_leaves = kFraigDefaultLeaves;
+  unsigned max_window = kFraigDefaultWindow;
+  unsigned words = kFraigDefaultWords;
+  std::uint32_t rounds = 1;  // 0 = until a round neither merges nor refutes anything new
+};
+
+// One round of `fraig`. The times are filled only when a profile is requested.
+struct FraigStats {
+  std::uint32_t ands_before = 0, ands_after = 0;
+  std::uint32_t candidates = 0;  // ANDs that simulation could not tell from a lower node
+  std::uint32_t proved = 0, refuted = 0, unknown = 0;
+  std::uint32_t patterns = 0;    // counterexamples stored for the next round
+  std::uint32_t merged = 0;      // proved candidates the commit applied
+  std::uint64_t simulate_ns = 0, classes_ns = 0, prove_ns = 0, commit_ns = 0, total_ns = 0;
+};
+
 namespace detail {
 
 class Followup;
+struct Fraig;
 
 class BalanceUpload {
  public:
@@ -100,6 +124,9 @@ class RewriteEngine {
                             bool allow_zero_gain);
   Result<Snapshot> resub(const Aig* input, std::uint32_t max_depth,
                          const ResubSearchOptions& options, RoundStats* stats = nullptr);
+  // Merges functionally equivalent nodes, each merge proven. See docs/architecture.md.
+  Result<Snapshot> fraig(const Aig* input, std::uint32_t max_depth, const FraigOptions& options,
+                         std::vector<FraigStats>* profile = nullptr);
   Result<Aig> download() const;
   void reset() { published_ = -1; }
   // Device memory held between calls: the snapshots and every retained buffer.
@@ -120,6 +147,12 @@ class RewriteEngine {
                                 const ResubSearchOptions* resub_options = nullptr);
 
   Result<Snapshot> balance_impl(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
+  Result<Snapshot> fraig_impl(const Aig* input, std::uint32_t max_depth,
+                              const FraigOptions& options, std::vector<FraigStats>* profile);
+  // Simulates, lists the candidates and proves them. A round with a proved candidate
+  // leaves a selection for the commit in the evaluator.
+  Status fraig_round(DeviceAig& graph, const FraigOptions& options, FraigStats& stats,
+                     bool timed);
 
   // A host graph is checked and measured on the device after its upload. upload_input
   // leaves the depth unknown; the caller measures it and passes it to admit_input, which
@@ -161,6 +194,8 @@ class RewriteEngine {
   struct FollowupDeleter { void operator()(detail::Followup*) const; };
   std::unique_ptr<detail::Followup, FollowupDeleter> followup_;
   std::uint32_t followup_spare_ = ~0u;
+  struct FraigDeleter { void operator()(detail::Fraig*) const; };
+  std::unique_ptr<detail::Fraig, FraigDeleter> fraig_;
   detail::WordBuffer scan_scratch_;
   detail::BalanceUpload balance_upload_;
   detail::RankedCommit ranked_commit_;

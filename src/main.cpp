@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 
@@ -108,6 +109,32 @@ int main(int argc, char** argv) {
         .resub = [&](const aig::Aig* g, std::uint32_t max_depth, const aig::cli::ResubOptions& options)
             -> aig::cli::Result<GraphEngine::RewriteSummary> {
           auto r = gpu->resub(g, max_depth, resub_search_options(options));
+          if (!r) return std::unexpected(r.error().message);
+          return GraphEngine::RewriteSummary{r->ands, r->depth};
+        },
+        .fraig = [&](const aig::Aig* g, std::uint32_t max_depth,
+                     const aig::cli::FraigOptions& options, std::string* report)
+            -> aig::cli::Result<GraphEngine::RewriteSummary> {
+          std::vector<aig::gpu::FraigStats> rounds;
+          auto r = gpu->fraig(g, max_depth,
+                              {.max_leaves = options.max_leaves, .max_window = options.max_window,
+                               .words = options.words, .rounds = options.rounds},
+                              report ? &rounds : nullptr);
+          if (report) {
+            std::ostringstream text;
+            const auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+            for (std::size_t i = 0; i < rounds.size(); ++i) {
+              const auto& s = rounds[i];
+              text << "fraig: round=" << i + 1 << " ands=" << s.ands_before << "->" << s.ands_after
+                   << " candidates=" << s.candidates << " proved=" << s.proved
+                   << " refuted=" << s.refuted << " unknown=" << s.unknown
+                   << " patterns=" << s.patterns << " merged=" << s.merged
+                   << " simulate_ms=" << ms(s.simulate_ns) << " classes_ms=" << ms(s.classes_ns)
+                   << " prove_ms=" << ms(s.prove_ns) << " commit_ms=" << ms(s.commit_ns)
+                   << " total_ms=" << ms(s.total_ns) << '\n';
+            }
+            *report = text.str();
+          }
           if (!r) return std::unexpected(r.error().message);
           return GraphEngine::RewriteSummary{r->ands, r->depth};
         },

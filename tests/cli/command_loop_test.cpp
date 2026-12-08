@@ -42,6 +42,13 @@ struct FakeEngine final : aig::cli::Engine {
                     std::to_string(o.max_leaves) + " " + std::to_string(o.max_new_nodes));
     return {};
   }
+  Result<> fraig(const aig::cli::FraigOptions& o, std::string* report) override {
+    calls.push_back("fraig " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
+                    std::to_string(o.max_leaves) + " " + std::to_string(o.max_window) + " " +
+                    std::to_string(o.words) + " " + std::to_string(o.rounds));
+    if (report) *report = "fraig: round=1\n";
+    return {};
+  }
   Result<> rewrite_pair(const aig::cli::RewritePairOptions& o) override {
     calls.push_back("rewrite_pair " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
                     (o.max_candidates ? std::to_string(*o.max_candidates) : "-"));
@@ -123,6 +130,19 @@ int main() {
                           "balance 7;resub 7 12 1;refactor 7 z;resub 7 12 2;rewrite 7 z;"
                           "balance 7;finish;"),
               "resyn2rs forwards its depth bound to every step");
+  }
+  {
+    auto r = run("fraig\nfraig -K 8 -N 32 -W 4 --rounds 0 --max-depth 9 -v\n", Mode::batch);
+    expect_eq(r.status, 0, "fraig command succeeds");
+    expect_eq(r.out, std::string("ok\nfraig: round=1\nok\n"), "fraig -v prints the report before the marker");
+    expect_eq(join(r.calls), std::string("fraig - 16 256 64 1;fraig 9 8 32 4 0;finish;"),
+              "fraig forwards its options");
+    for (const char* bad : {"fraig -K 1\n", "fraig -K 17\n", "fraig -N 0\n", "fraig -N 1025\n",
+                            "fraig -W 0\n", "fraig -W 4097\n"}) {
+      auto rejected = run(bad, Mode::batch);
+      expect_eq(rejected.status, 1, bad);
+      expect_eq(join(rejected.calls), std::string(), "a rejected fraig option reaches no engine");
+    }
   }
   // Batch: the first error stops the script, exit non-zero, no EOF flush.
   {
