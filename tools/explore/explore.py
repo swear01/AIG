@@ -170,7 +170,13 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str, sock_path: str | 
     t = time.perf_counter()
     p = subprocess.Popen(argv, cwd=run_dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True)
-    timer = threading.Timer(args.llm_timeout_s, p.kill)
+    timed_out = threading.Event()
+
+    def on_timeout():
+        timed_out.set()
+        p.kill()
+
+    timer = threading.Timer(args.llm_timeout_s, on_timeout)
     timer.start()
     stderr_tail = collections.deque(maxlen=20)  # bounded: claude may log a lot
     stderr_thread = threading.Thread(target=lambda: stderr_tail.extend(p.stderr), daemon=True)
@@ -228,7 +234,8 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str, sock_path: str | 
             "total_cost_usd": last.get("total_cost_usd"),  # claude reports the session total
             "nudges": len(messages) - 1, "segments": segments, "messages": messages,
             "best_write": break_reply,
-            "subtype": last.get("subtype"), "is_error": last.get("is_error"), "result": last.get("result"),
+            "subtype": last.get("subtype", "no_result"), "is_error": last.get("is_error", True),
+            "result": last.get("result"), "timed_out": timed_out.is_set(),
             "stderr_tail": "".join(stderr_tail)[-2000:] if p.returncode else ""}
 
 
@@ -281,8 +288,7 @@ def main():
            "max_tool_calls": max(1, args.max_turns - 2),
            "engine_budget_ms": args.engine_budget_ms, "max_commands": args.max_commands,
            "lock_path": args.lock, "run_dir": run_dir, "write_best": True,
-           # unix socket paths are limited to ~100 bytes, so not under run_dir
-           "control_socket": None if args.flow else os.path.join(tempfile.mkdtemp(prefix="aigx-"), "ctl.sock")}
+           "control_socket": None}
     cfg_path = os.path.join(run_dir, "config.json")
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
@@ -300,14 +306,26 @@ def main():
                   f"{args.max_turns} turns. Use the budget: keep exploring until STOP or few tool calls are left. "
                   f"{args.prompt_extra} Start.")
         summary["prompt"] = prompt
+        # unix socket paths are limited to ~100 bytes, so not under run_dir
+        sock_dir = tempfile.mkdtemp(prefix="aigx-")
         try:
+            cfg["control_socket"] = os.path.join(sock_dir, "ctl.sock")
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=1)
             llm = run_claude(args, run_dir, cfg_path, prompt, cfg["control_socket"])
         finally:
-            shutil.rmtree(os.path.dirname(cfg["control_socket"]), ignore_errors=True)
+            shutil.rmtree(sock_dir, ignore_errors=True)
         with open(os.path.join(run_dir, "llm.json"), "w") as f:
             json.dump(llm, f, indent=1)
         summary["llm"] = {k: llm.get(k) for k in ("llm_wall_s", "num_turns", "total_cost_usd", "nudges",
-                                                  "best_write", "subtype", "is_error", "exit", "result")}
+                                                  "best_write", "timed_out", "subtype", "is_error", "exit", "result")}
+        if llm.get("timed_out") or llm.get("subtype") == "no_result":
+            print(f"[{name}] warning: the LLM session ended abnormally: {summary['llm']}", file=sys.stderr)
+        if not os.path.exists(os.path.join(run_dir, "best.json")):  # no tool call ever started the engine
+            summary["llm"]["stderr_tail"] = llm.get("stderr_tail")
+            with open(os.path.join(run_dir, "summary.json"), "w") as f:
+                json.dump(summary, f, indent=1)
+            sys.exit(f"[{name}] the LLM made no tool call (exit {llm.get('exit')}); see summary.json")
         with open(os.path.join(run_dir, "best.json"), encoding="utf-8") as f:
             best = json.load(f)
         summary["explore"] = {k: best.get(k) for k in ("ands", "depth", "engine_ms", "commands",
@@ -363,10 +381,12 @@ def main():
     final["beats_resyn2"] = final["score"] < base_score
     if not args.no_cec and flow:
         final.update(abc_cec(graph, final["path"]))
-    summary["final"] = final
     for path in (out_aig, state_aig):
         if not args.keep_aig and os.path.exists(path):
             os.remove(path)
+    if not args.keep_aig:
+        final.pop("path", None)  # deleted
+    summary["final"] = final
     with open(os.path.join(run_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     print(json.dumps({k: summary[k] for k in summary if k not in ("prompt",)}, indent=1))

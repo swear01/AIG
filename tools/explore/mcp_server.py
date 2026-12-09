@@ -26,6 +26,7 @@ from objective import describe, score  # noqa: E402
 
 PROTOCOL = "2025-06-18"
 BEST = "best"  # checkpoint the explorer keeps on the best state
+_CURRENT = "_current"  # scratch checkpoint while writing the best state mid-session
 
 TOOLS = [
     {"name": "run",
@@ -249,27 +250,37 @@ class Explorer:
         finally:
             self._save_progress()
 
-    def write_best(self) -> str | None:
-        """Write the best state, exactly as explored, to best_state.aig (once per best)."""
+    def write_best(self, keep_current: bool = True) -> str | None:
+        """Write the best state, exactly as explored, to best_state.aig (once per best).
+
+        With keep_current the session returns to the graph it was on, so a request that arrives
+        mid-session does not move the LLM's current graph."""
         if not self.cfg.get("write_best") or BEST not in self.sess.checkpoints:
             return None
         path = os.path.join(self.run_dir, "best_state.aig")
         if self.best_written != len(self.improvements):
-            self.sess.restore(BEST)
-            self.sess.write(path + ".tmp.aig")
-            os.replace(path + ".tmp.aig", path)
-            self.best_written = len(self.improvements)
+            if keep_current:
+                self.sess.checkpoint(_CURRENT)
+            try:
+                self.sess.restore(BEST)
+                self.sess.write(path + ".tmp.aig")
+                os.replace(path + ".tmp.aig", path)
+                self.best_written = len(self.improvements)
+            finally:
+                if keep_current:
+                    self.sess.restore(_CURRENT)
+                    self.sess.discard(_CURRENT)
         return path
 
     def close(self):
-        self._save_best()
-        self._save_progress()
         try:
+            self._save_best()
+            self._save_progress()
             # Fallback only: claude kills its MCP servers about a second after asking them to stop,
             # too soon to write a large graph.  The runner asks for the write over the control socket.
-            self.write_best()
+            self.write_best(keep_current=False)
         except Exception as e:  # e.g. the engine crashed; do not mask the original error
-            sys.stderr.write(f"failed to write the best state: {type(e).__name__}: {e}\n")
+            sys.stderr.write(f"close: {type(e).__name__}: {e}\n")
         finally:
             self.sess.close()
 

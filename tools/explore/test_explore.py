@@ -243,6 +243,13 @@ class Server(unittest.TestCase):
                 self.assertIn("*best*", p.stdout.readline())
                 reply = explore.request_best_write(sock, timeout_s=30)  # stdin still open: server alive
                 self.assertEqual(reply, "ok " + os.path.join(d, "best_state.aig"))
+                # the session is back on the graph the LLM was on, and the scratch checkpoint is gone
+                p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                          "params": {"name": "status"}}) + "\n")
+                p.stdin.flush()
+                st = json.loads(p.stdout.readline())["result"]["content"][0]["text"]
+                self.assertTrue(st.startswith("current: ands=810 depth=19 flow=2 cmds"), st)
+                self.assertNotIn("_current", st)
                 self.assertTrue(os.path.exists(os.path.join(d, "best_state.aig")))
                 self.assertEqual(explore.request_best_write(os.path.join(d, "none.sock")), "no control socket")
             finally:
