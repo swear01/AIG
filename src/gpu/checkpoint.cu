@@ -651,21 +651,29 @@ Status build_record(AigView a, std::uint32_t depth, AigView b, Version& out,
     }
   };
   std::uint32_t payload_words[kColumns] = {};
-  for (int k = 0; k < kColumns; ++k) {
-    const auto blocks_k = column_blocks(counts[k]);
-    if (!blocks_k) continue;
-    with_column(k, [&](auto column) {
-      column_widths<<<grid(std::uint64_t{blocks_k} * 32), kBlockSize>>>(column, counts[k],
-                                                                         blocks_k, ends[k]);
-    });
-    if (auto status = launched("measure checkpoint column"); !status) return status;
-    if (auto status = check(cub::DeviceScan::InclusiveSum(temp, temp_bytes, ends[k], scanned[k],
-                                                          blocks_k), "scan checkpoint column");
-        !status) return status;
-    if (auto status = read(payload_words[k], scanned[k] + blocks_k - 1); !status) return status;
-  }
-  if (auto status = check(cudaStreamSynchronize(nullptr), "read checkpoint column"); !status)
-    return status;
+  const auto measure = [&]() -> Status {
+    for (int k = 0; k < kColumns; ++k) {
+      const auto blocks_k = column_blocks(counts[k]);
+      if (!blocks_k) continue;
+      with_column(k, [&](auto column) {
+        column_widths<<<grid(std::uint64_t{blocks_k} * 32), kBlockSize>>>(column, counts[k],
+                                                                           blocks_k, ends[k]);
+      });
+      if (auto status = launched("measure checkpoint column"); !status) return status;
+      if (auto status = check(cub::DeviceScan::InclusiveSum(temp, temp_bytes, ends[k],
+                                                            scanned[k], blocks_k),
+                              "scan checkpoint column");
+          !status)
+        return status;
+      if (auto status = read(payload_words[k], scanned[k] + blocks_k - 1); !status) return status;
+    }
+    return {};
+  };
+  // As with `totals`, queued reads land in `payload_words` before any return.
+  const auto measured = measure();
+  const auto synced = check(cudaStreamSynchronize(nullptr), "read checkpoint column");
+  if (!measured) return measured;
+  if (!synced) return synced;
   const auto column_size = [&](int k) { return width_words(counts[k]) + payload_words[k]; };
   out.runs = column_size(1) + column_size(2) < column_size(0);
   if (out.runs) counts[0] = payload_words[0] = 0;
