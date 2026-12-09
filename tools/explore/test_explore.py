@@ -179,6 +179,29 @@ class Server(unittest.TestCase):
             best = json.load(open(os.path.join(d, "best.json")))
             self.assertEqual((best["ands"], best["depth"], len(best["flow"])), (657, 17, 4))
 
+    def test_sigterm_cleans_up(self):
+        with tempfile.TemporaryDirectory() as d:
+            graph = os.path.join(d, "in.aig")
+            open(graph, "w").write("fake")
+            cfg = {"binary": FAKE, "graph": graph, "backend": "", "depth_cap": 20, "run_dir": d,
+                   "lock_path": None}
+            cfgp = os.path.join(d, "cfg.json")
+            json.dump(cfg, open(cfgp, "w"))
+            shm = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+            before = {x for x in os.listdir(shm) if x.startswith("aig-explore-")}
+            env = dict(os.environ, FAKE_AIG_NATIVE="0")
+            p = subprocess.Popen([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp], env=env,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                      "params": {"name": "run", "arguments": {"commands": ["rewrite"]}}}) + "\n")
+            p.stdin.flush()
+            self.assertIn("ands=900", p.stdout.readline())
+            p.terminate()
+            p.wait(timeout=30)
+            after = {x for x in os.listdir(shm) if x.startswith("aig-explore-")}
+            self.assertEqual(after - before, set())
+            self.assertEqual(json.load(open(os.path.join(d, "best.json")))["ands"], 900)
+
 
 @unittest.skipUnless(os.environ.get("AIG_BINARY"), "set AIG_BINARY to test the real binary")
 class RealBinary(unittest.TestCase):

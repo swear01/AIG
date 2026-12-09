@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import signal
 import sys
 import traceback
 
@@ -67,7 +68,8 @@ class Explorer:
         self.sess = Session(cfg["binary"], cfg["graph"], depth_cap=cfg.get("depth_cap", self.depth_limit),
                             trace_path=os.path.join(self.run_dir, "trace.jsonl"),
                             lock_path=cfg.get("lock_path", "/tmp/aig-ge-gpu.lock"),
-                            backend=cfg.get("backend", "gpu"), timeout_s=float(cfg.get("command_timeout_s", 180)))
+                            backend=cfg.get("backend", "gpu"), timeout_s=float(cfg.get("command_timeout_s", 180)),
+                            scratch=cfg.get("scratch"))
         self.sess.checkpoint("input")
         st = self.sess.stats
         self.best = {"ands": st.ands, "depth": st.depth, "flow": [], "score": self._score(st.ands, st.depth)}
@@ -176,7 +178,13 @@ def respond(msg_id, result=None, error=None):
     sys.stdout.flush()
 
 
+def _exit_on_signal(signum, _frame):
+    raise SystemExit(128 + signum)  # run the `finally` cleanup (scratch dir, best.json)
+
+
 def main():
+    signal.signal(signal.SIGTERM, _exit_on_signal)
+    signal.signal(signal.SIGHUP, _exit_on_signal)
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     with open(sys.argv[1], encoding="utf-8") as f:
