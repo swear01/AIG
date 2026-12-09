@@ -23,9 +23,15 @@ struct LoopOptions {
 // Returns an error for an unterminated quote.
 Result<std::vector<std::string>> tokenize(std::string_view line);
 
+// What a command may read about the loop that runs it.
+struct CommandContext {
+  double last_ms = 0;  // wall time of the previous command; 0 before the first
+};
+
 // Executes one command line (no comment/blank handling). Command output goes
 // to `out` before the marker; the marker is not printed here.
-Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::ostream& out);
+Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::ostream& out,
+                 const CommandContext& context = {});
 
 // Reads commands until EOF (or the first error in batch mode), printing one
 // `ok` / `error: <msg>` marker per command and flushing after each marker.

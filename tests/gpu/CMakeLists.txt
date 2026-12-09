@@ -45,3 +45,10 @@ if(EXISTS "${AIG_BENCH_DIR}/b19.aig")
   add_test(NAME gpu_followup_b19
            COMMAND test_gpu_deep --balance-rewrite "${AIG_BENCH_DIR}/b19.aig" 138 136600)
 endif()
+
+aig_add_test(test_gpu_checkpoint test_gpu_checkpoint.cpp)
+target_include_directories(test_gpu_checkpoint PRIVATE ../aig)
+target_link_libraries(test_gpu_checkpoint PRIVATE aig_gpu)
+if(EXISTS "${AIG_BENCH_DIR}/b19.aig")
+  add_test(NAME gpu_checkpoint_b19 COMMAND test_gpu_checkpoint "${AIG_BENCH_DIR}/b19.aig" 138)
+endif()

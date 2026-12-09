@@ -165,6 +165,40 @@ int main(int argc, char** argv) {
           if (!r) return std::unexpected(r.error().message);
           return GraphEngine::RewriteSummary{r->ands, r->depth};
         },
+        .adopt = [&](const aig::Aig& g) -> aig::cli::Result<GraphEngine::RewriteSummary> {
+          auto r = gpu->adopt(g);
+          if (!r) return std::unexpected(r.error().message);
+          return GraphEngine::RewriteSummary{r->ands, r->depth};
+        },
+        .checkpoint = [&](const std::string& name) -> aig::cli::Result<> {
+          auto r = gpu->checkpoint(name);
+          if (!r) return std::unexpected(r.error().message);
+          return {};
+        },
+        .restore = [&](const std::string& name) -> aig::cli::Result<GraphEngine::RewriteSummary> {
+          auto r = gpu->restore(name);
+          if (!r) return std::unexpected(r.error().message);
+          return GraphEngine::RewriteSummary{r->ands, r->depth};
+        },
+        .discard = [&](const std::string& name) -> aig::cli::Result<> {
+          auto r = gpu->discard(name);
+          if (!r) return std::unexpected(r.error().message);
+          return {};
+        },
+        .checkpoints = [&]() {
+          aig::cli::CheckpointList list;
+          for (const auto& c : gpu->checkpoints()) {
+            using enum aig::gpu::CheckpointInfo::Storage;
+            list.lines.push_back({.name = c.name, .ands = c.ands, .depth = c.depth,
+                                  .bytes = c.bytes,
+                                  .storage = c.storage == live ? "live"
+                                             : c.storage == full ? "full" : "delta"});
+          }
+          list.total_bytes = gpu->checkpoint_bytes();
+          if (auto g = gpu->published_shape())
+            list.graph_bytes = 4 * (2 * std::uint64_t{g->nodes} + g->pos);
+          return list;
+        },
     });
   }
 #endif

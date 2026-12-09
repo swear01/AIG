@@ -21,3 +21,5 @@ ctest --test-dir build --output-on-failure
 ## 使用
 
 `aig -f <script>` 跑批次腳本，遇到第一個錯誤就停並以非零狀態退出；`aig` 從 stdin 逐行讀指令（互動模式，錯誤後繼續，EOF 時曾失敗就非零退出）。每條指令結束時印一行 `ok` 或 `error: <訊息>`。`aig -t N` 設定 CPU 執行緒數上限，預設使用程序可用的所有 CPU。`aig -t 1` 跑單核 `rewrite`，也可與 `-f` 一起使用。
+
+探索時可用 `checkpoint NAME` 記住目前的圖，`restore NAME` 回到它（逐位元相同，可重複），`discard NAME` 刪除，`checkpoints` 列出各自佔用的記憶體；`stats` 的 `last_ms` 是前一條指令的牆鐘時間。GPU 後端的檢查點留在裝置上，只存與相鄰版本的差異，見[架構](docs/architecture.md)的「檢查點」。

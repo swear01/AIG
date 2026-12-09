@@ -14,7 +14,7 @@ std::size_t RewriteEngine::device_bytes() const {
                (followup_ ? followup_->bytes() : 0) + (fraig_ ? fraig_->bytes() : 0) +
                (sop_balance_ ? sop_balance_->bytes() : 0) +
                scan_scratch_.bytes() +
-               ranked_commit_.pruned.bytes() + ranked_commit_.seed.bytes();
+               ranked_commit_.pruned.bytes() + ranked_commit_.seed.bytes() + checkpoint_bytes();
   for (const auto& graph : graphs_) bytes += graph.bytes();
   return bytes;
 }

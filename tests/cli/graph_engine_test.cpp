@@ -105,6 +105,36 @@ int main() {
     EXPECT(!e.rewrite({.max_depth = 0}), "D=0 below depth 1");
   }
 
+  // Host checkpoints (CPU backend): full copies, restored with their depth.
+  {
+    GraphEngine e([&](const Aig& g, std::uint32_t, bool) -> cli::Result<Aig> {
+      Aig h = Aig::with_inputs(g.num_pis);
+      Lit a = h.add_and(h.pi_lit(0), h.pi_lit(1));
+      for (std::size_t i = 0; i < g.pos.size(); ++i) h.add_po(a);
+      return h;
+    });
+    EXPECT(!e.checkpoint("a"), "checkpoint without graph");
+    EXPECT(!e.restore("a"), "restore without checkpoint");
+    EXPECT(e.read(kDir / "redundant.aig").has_value(), "read");
+    const auto s0 = e.stats();
+    EXPECT(e.checkpoint("a").has_value(), "checkpoint");
+    EXPECT(e.rewrite({}).has_value(), "rewrite");
+    EXPECT(e.stats() && e.stats()->ands == 1, "rewritten");
+    EXPECT(e.checkpoint("b").has_value(), "second checkpoint");
+    auto list = e.checkpoints();
+    EXPECT(list && list->lines.size() == 2 && list->lines[0].name == "a" &&
+               list->lines[0].ands == s0->ands && list->lines[1].ands == 1 && list->total_bytes > 0,
+           "list");
+    EXPECT(e.restore("a").has_value(), "restore a");
+    const auto s1 = e.stats();
+    EXPECT(s1 && s0 && s1->ands == s0->ands && s1->depth == s0->depth, "restored stats");
+    EXPECT(e.restore("b").has_value() && e.stats()->ands == 1, "restore b");
+    EXPECT(e.discard("b").has_value(), "discard");
+    EXPECT(!e.restore("b") && !e.discard("b"), "discarded name is gone");
+    EXPECT(e.read(kDir / "and2.aig").has_value(), "read again");
+    EXPECT(!e.restore("a"), "read clears checkpoints");
+  }
+
   // A failing rewrite keeps the previous snapshot.
   {
     GraphEngine e([](const Aig&, std::uint32_t, bool) -> cli::Result<Aig> {

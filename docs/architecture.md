@@ -12,7 +12,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 命令迴圈約百行，自行撰寫：讀一行、切 token、查指令表，再交給該指令的 CLI11 `CLI::App` 解析參數。CLI11 固定在 v2.7.2，只用 header。 [CLI11](https://github.com/CLIUtils/CLI11)
 
-程序在整個互動 session 內持有目前的 AIG、可重用的工作緩衝區與按需啟動的 CPU 執行緒。GPU 模式的 `rewrite` 在輪次與後續改寫指令之間保留裝置快照。`stats` 讀取提交時的摘要，`write` 讀取目前快照的 fanin 與 PO 並匯出 AIGER。成功的 `read` 使舊快照失效，失敗的 `read` 保留目前快照。`--backend` 在程序啟動時選定。
+程序在整個互動 session 內持有目前的 AIG、可重用的工作緩衝區與按需啟動的 CPU 執行緒。GPU 模式的 `rewrite` 在輪次與後續改寫指令之間保留裝置快照。`stats` 讀取提交時的摘要，`write` 讀取目前快照的 fanin 與 PO 並匯出 AIGER。成功的 `read` 使舊快照和所有檢查點失效，失敗的 `read` 兩者都保留。`--backend` 在程序啟動時選定。
 
 | 指令 | 參數 | 用途 |
 | --- | --- | --- |
@@ -25,14 +25,18 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步，F 用於每個 `resub`（預設 0）。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
-| `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
+| `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度，以及前一條指令的牆鐘時間。 |
 | `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
+| `checkpoint` | `<name>` | 以名稱記住目前的圖；名稱已存在時改指目前的圖。見「檢查點」。 |
+| `restore` | `<name>` | 讓該檢查點成為目前的圖，與記住時逐位元相同；檢查點保留，可重複還原。 |
+| `discard` | `<name>` | 刪除檢查點。 |
+| `checkpoints` | 無 | 列出檢查點與各自佔用的記憶體。 |
 
 這些指令的短旗標以 ABC 為參考。ABC 的 `balance -l` 關閉預設的層數最小化。ABC `refactor` 和 `resub` 預設使用 required level 過濾候選，加入 `-l` 會停用這項檢查。兩者的 `-z` 允許零增益。`refactor -N` 設定折疊 cone 的 support 上限。`resub -K` 設定單個 cut 的最大葉子數，`resub -N` 設定最多新增的節點數，`resub -F` 設定 observability don't-care 往 fanout 看的層數。各指令的小節會定義本專案的預設值、範圍和旗標語意。所有支援的模式都受 `--max-depth` 約束。 [ABC balance 與 refactor 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcRewrite.c) · [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L637) · [ABC resub 的 cut 與模擬](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abci/abcResub.c#L160-L163)
 
 每條改寫指令預設執行一個 pass。各 pass 先在當前快照評估、選擇並提交一批候選，符合條件的 pass 會在同一指令內重評受影響的根（見「Resyn2 類腳本的共用框架」）。`rewrite --rounds N` 最多連做 N 個 pass，每個 pass 採用前一個的結果，深度上限固定。沒有減少 AND 時提前停止。`--rounds 0` 持續到第一個未減少 AND 的 pass。
 
-每條指令結束時在 stdout 輸出恰好一行結束標記：成功為 `ok`，失敗為 `error: <訊息>`，指令本身的輸出都在標記之前，印出標記後立即 flush stdout。`stats` 先輸出一行 `ands=<N> depth=<N> pis=<N> pos=<N>`。只有 stdin 是終端機時才在 stderr 印提示字元，管線讀取端只要讀到結束標記就知道指令完成。尚未載入圖時，`read` 以外的指令都回報錯誤。
+每條指令結束時在 stdout 輸出恰好一行結束標記：成功為 `ok`，失敗為 `error: <訊息>`，指令本身的輸出都在標記之前，印出標記後立即 flush stdout。`stats` 先輸出一行 `ands=<N> depth=<N> pis=<N> pos=<N> last_ms=<ms>`，`last_ms` 是前一條指令（含失敗的指令）從讀入到結束的牆鐘毫秒數，小數三位，第一條指令之前為 0。只有 stdin 是終端機時才在 stderr 印提示字元，管線讀取端只要讀到結束標記就知道指令完成。尚未載入圖時，`read` 以外的指令都回報錯誤。
 
 `--max-depth` 是全圖的邏輯層數上限，可指定整數層數。未指定時取 `max(最近一次 read 的深度, 目前深度)`，兩者都以規範化後的圖計算，所以放寬過一次之後，不帶參數的指令仍可執行。指定值只對該條指令有效，不會延續到後續指令；要持續放寬就每條都指定。指定值在執行時與當下快照比較，小於目前深度時回報錯誤。`rewrite` 的候選數由 cut 與子圖庫限定，不另設預算。`--max-candidates` 只用於 `rewrite_pair`，限制該指令評估的候選總數：按 window 順序依次分配，每個 window 依候選編號取前 `min(自身候選數, 剩餘額度)` 個，用完即停，後面的 window 不評估。CPU、拆分 GPU 和融合 GPU 共用同一份分配。實驗用同一份輸入 AIG 和相同深度上限分別跑兩種改寫，`rewrite_pair` 另記錄所用的候選預算，輸出由外部 ABC CEC 驗等價。
 
@@ -266,6 +270,16 @@ GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA th
 覆蓋照評估時的樹建出，深度上限由構造保證；提交後仍檢查深度，高於目標就回報錯誤、不發布結果。`--max-depth` 的檢查和其他指令相同：輸入深度超過上限時拒絕。
 
 每節點的工作陣列是兩組到達時間與 area flow、兩組需求時間、反向計數、選擇字，以及 7 個 cut（每節點共 172 bytes），全部在提交前釋放。RTX 4090 上 twenty 的 NVML 峰值約 4.8 GiB，低於 resyn2 本身。速度約為一次 `rewrite`：大圖 0.5–0.8 倍，深窄圖（b19、oski）約 3 倍，因為每層節點的合併與評估是一條依賴鏈。
+
+## 檢查點
+
+AI 探索時要能存下目前的圖，試錯後回到它。`checkpoint NAME` 記住目前發布的圖，`restore NAME` 讓它成為目前的圖，後續指令從它繼續；檢查點保留，可重複還原。`discard NAME` 刪除，`checkpoints` 每個名稱一行 `checkpoint name=<N> ands=<N> depth=<N> bytes=<B> storage=live|delta|full`，最後一行 `checkpoints count=<K> bytes=<B> graph_bytes=<B>`。`bytes` 是該檢查點自己的紀錄大小，`live` 表示它就是目前的圖，不佔額外空間；總計含沒有名稱但仍被需要的中間版本，`graph_bytes` 是目前的圖完整複製一份的大小（每節點 8 bytes 加每個 PO 4 bytes）。名稱不存在時 `restore`、`discard` 回報錯誤。成功的 `read` 清除所有檢查點，因為新圖的 PI 可能不同。CPU 後端以主機上的完整複本實作同一組指令。
+
+GPU 後端的檢查點全部留在裝置上。版本組成一棵樹，根是目前發布的圖；其餘每個版本只存一份紀錄，說明如何從樹上往根方向的相鄰版本重建自己。`checkpoint` 只替根加上名稱，不做任何複製。有版本存在時，每個 pass 發布新圖後，舊圖（仍完整留在原槽位）以新圖為基準存成紀錄，新圖成為根；舊圖沒有名稱且只剩一個子版本時改存那個子版本相對於新圖的紀錄，舊圖本身不留。`restore` 沿樹走到目標，每跨一條邊就在空閒槽位重建子版本並發布，再把舊根存成相對於它的紀錄（沒有名稱也沒有其他子版本時直接丟掉），所以樹的方向一路跟著目前的圖。重建出的圖要符合紀錄建立時的 64-bit 檢查和，新的快照版本使分析、cut 與結構雜湊全部失效，下一個 pass 從頭分析。沒有任何檢查點時，pass 完全不做額外工作。`discard` 後沒有名稱、沒有子版本的版本刪除；剩一個子版本時把子版本改存成相對於祖父版本的紀錄。
+
+紀錄以結構對應建立。新圖的 AND 依無序 fanin 對建雜湊表；舊圖依節點順序由低往高，兩個 fanin 都已對應時查表，命中且新節點尚未被佔用就記為複製。kernel 依 ticket 順序領取節點區段，節點只等編號更小的 fanin，所以等待的都是已在執行或完成的區段。兩張圖的 AND 都把較小的 fanin 放前面時，fanin 順序對調也算複製，重建時再排回去。紀錄列出舊圖每個節點的來源：複製節點的來源是新圖節點，其 fanin 經對應換回舊編號；其餘節點直接存兩個 fanin。PO 以對應預測，只存預測不中的例外。來源有兩種存法，取較小者：逐節點存「來源減去前一個複製節點來源加一」，或逐段存長度與起點的跳距。所有欄位都以 32 個值一塊、各塊自選位元寬度打包，連續複製的節點每個只佔 1 bit。沒有任何節點可複製時（例如 PI 數不同），紀錄只含明確節點與 PO，不讀基準圖。
+
+紀錄大小取決於 pass 實際改了多少結構，以及重新編號打亂了多少順序。一個被替換的節點使它的所有遞移 fanout 在結構上都變成新節點，而 GPU 提交依層數重新編號，所以 `balance` 與 `rewrite -z` 這類幾乎重組全圖的 pass，紀錄接近完整複本；`resub`、`refactor`、`rewrite -d` 與 `fraig` 的紀錄小得多。
 
 ## 第二階段：`rewrite_pair`
 
