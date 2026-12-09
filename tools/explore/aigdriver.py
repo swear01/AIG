@@ -104,7 +104,7 @@ class GpuLock:
 
     def __enter__(self):
         if self.path:
-            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o666)
+            self.fd = os.open(self.path, os.O_RDONLY | os.O_CREAT, 0o666)  # flock needs no write access
             try:
                 fcntl.flock(self.fd, fcntl.LOCK_EX)
             except BaseException:
@@ -157,7 +157,7 @@ class AigProcess:
             try:
                 self.proc.stdin.write(line + "\n")
                 self.proc.stdin.flush()
-            except BrokenPipeError as e:
+            except OSError as e:
                 raise AigCrash("aig stdin closed") from e
             deadline = time.monotonic() + self.timeout_s
             out = []
@@ -372,6 +372,8 @@ def replay(binary: str, graph: str, flow: list[str], out: str | None, lock_path:
     if p.returncode != 0:
         raise AigError(f"replay failed ({p.returncode}): {p.stdout[-400:]} {p.stderr[-400:]}")
     st = [l for l in p.stdout.splitlines() if l.startswith("ands=")]
+    if not st:
+        raise AigError("replay output has no stats line")
     s = Stats.parse(st[-1])
     return {"ands": s.ands, "depth": s.depth, "wall_s": round(wall, 3), "script": flow_script(graph, flow, out)}
 

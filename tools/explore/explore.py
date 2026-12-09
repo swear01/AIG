@@ -51,11 +51,13 @@ def manifest_depth(graph_path: str) -> int | None:
     man = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(graph_path))), "MANIFEST.md")
     name = os.path.basename(graph_path)
     try:
-        for line in open(man):
+        with open(man, encoding="utf-8") as f:
+            lines = f.readlines()
+        for line in lines:
             cells = [c.strip() for c in line.split("|")]
             if len(cells) > 6 and cells[1] + ".aig" == name:
                 return int(cells[4])
-    except OSError:
+    except (OSError, ValueError):
         pass
     return None
 

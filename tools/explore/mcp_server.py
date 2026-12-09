@@ -177,7 +177,9 @@ def respond(msg_id, result=None, error=None):
 
 
 def main():
-    with open(sys.argv[1]) as f:
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    with open(sys.argv[1], encoding="utf-8") as f:
         cfg = json.load(f)
     ex = None  # started on the first tool call, so `initialize` answers at once
     instructions = f"Objective: {describe(cfg.get('objective', 'ands'), cfg.get('depth_limit'))}."
