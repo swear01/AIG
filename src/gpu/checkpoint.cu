@@ -15,6 +15,7 @@
 #include <map>
 
 #include <cub/device/device_scan.cuh>
+#include <cuda/atomic>
 
 #include "input.cuh"
 #include "internal.cuh"
@@ -123,14 +124,15 @@ __device__ std::uint32_t find_and(const AigView& b, const std::uint32_t* table,
 
 // The match kernel lets a thread wait for a lower node of its own warp, which needs the
 // independent thread scheduling of Volta and later. The value waited for is the only data
-// passed this way and is stored with atomicExch.
+// passed this way: a release store pairs with the acquire load here.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
 #error "checkpoint.cu needs compute capability 7.0 or later"
 #endif
 __device__ std::uint32_t wait_match(const std::uint32_t* match, std::uint32_t id) {
-  const volatile std::uint32_t* slot = match + id;
+  cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device> slot(
+      const_cast<std::uint32_t&>(match[id]));
   std::uint32_t value;
-  while ((value = *slot) == kPending) __nanosleep(32);
+  while ((value = slot.load(cuda::memory_order_acquire)) == kPending) __nanosleep(32);
   return value;
 }
 
@@ -169,7 +171,8 @@ __global__ void match_nodes(AigView a, AigView b, const std::uint32_t* table, st
     }
   }
   if (found != kNone && atomicCAS(&inverse[found], kNone, c) != kNone) found = kNone;
-  atomicExch(&match[c], found);
+  cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device>(match[c]).store(
+      found, cuda::memory_order_release);
 }
 
 // `last` is one plus the last copied node up to c, 0 for none (before its max scan).
@@ -524,8 +527,8 @@ Status checksum(AigView g, WordBuffer& scratch, std::uint64_t& out) {
 
 // Fills `out` with the record that rebuilds `a` from `b`, and the shape of `a`. The sources
 // are stored per node or per run, whichever packs smaller.
-Status build_record(AigView a, std::uint32_t depth, AigView b, Version& out,
-                    WordBuffer& scratch) {
+Status build_record_queued(AigView a, std::uint32_t depth, AigView b, Version& out,
+                           WordBuffer& scratch) {
   out.nodes = a.node_count;
   out.first_and = a.first_and;
   out.pos = a.po_count;
@@ -707,6 +710,14 @@ Status build_record(AigView a, std::uint32_t depth, AigView b, Version& out,
 }
 
 // Rebuilds version `v` from its parent `b` into `out`, laid out by graph_in.
+// A failed build drains the stream before its buffers can be freed or reused.
+Status build_record(AigView a, std::uint32_t depth, AigView b, Version& out,
+                    WordBuffer& scratch) {
+  auto status = build_record_queued(a, depth, b, out, scratch);
+  if (!status) static_cast<void>(cudaStreamSynchronize(nullptr));
+  return status;
+}
+
 Status decode(const Version& v, AigView b, WordBuffer& out, AigView& view, WordBuffer& scratch) {
   if (auto status = reserve_graph(out, v.nodes, v.pos); !status) return status;
   view = graph_in(out, v.nodes, v.first_and, v.pos);
@@ -799,7 +810,10 @@ Status decode(const Version& v, AigView b, WordBuffer& out, AigView& view, WordB
 // Decodes and checks the result against the checksum taken when the record was built.
 Status decode_checked(const Version& v, AigView b, WordBuffer& out, AigView& view,
                       WordBuffer& scratch) {
-  if (auto status = decode(v, b, out, view, scratch); !status) return status;
+  if (auto status = decode(v, b, out, view, scratch); !status) {
+    static_cast<void>(cudaStreamSynchronize(nullptr));
+    return status;
+  }
   std::uint64_t sum = 0;
   if (auto status = checksum(view, scratch, sum); !status) return status;
   if (sum != v.checksum) return std::unexpected("checkpoint does not rebuild its graph");

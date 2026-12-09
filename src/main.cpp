@@ -202,7 +202,7 @@ int main(int argc, char** argv) {
           }
           list.total_bytes = gpu->checkpoint_bytes();
           if (auto g = gpu->published_shape())
-            list.graph_bytes = 4 * (2 * std::uint64_t{g->nodes} + g->pos);
+            list.graph_bytes = sizeof(aig::Lit) * (2 * std::uint64_t{g->nodes} + g->pos);
           return list;
         },
     });
