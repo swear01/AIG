@@ -25,15 +25,15 @@ fail() {
 # Drops trailing blank lines.
 strip_trailing_blanks() { sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'; }
 
-# Entries look like {"read", cmd_read}. Every handler in the table must parse,
+# Entries look like {"read", cmd_read}. Every {"..." entry in the table must parse,
 # so a change in the table's shape fails here instead of dropping commands.
 block=$(sed -n '/^const Command kCommands\[\]/,/^};/p' "$table")
 pairs=$(grep -o '{"[a-z_0-9]*", *cmd_[a-z_0-9]*}' <<<"$block" |
   sed 's/{"\([a-z_0-9]*\)", *\(cmd_[a-z_0-9]*\)}/\2 \1/' || true)
-handlers=$(grep -o 'cmd_[a-z_0-9]*' <<<"$block" | wc -l)
+entries=$(grep -o '{"' <<<"$block" | wc -l || true)
 parsed=$(grep -c . <<<"$pairs" || true)
-[[ $parsed -gt 0 && $parsed -eq $handlers ]] ||
-  fail "parsed $parsed of $handlers entries in $table; update the parser"
+[[ $parsed -gt 0 && $parsed -eq $entries ]] ||
+  fail "parsed $parsed of $entries entries in $table; update the parser"
 
 # Names sharing a handler are one command. Its section uses the name equal to
 # the handler's suffix (cmd_balance -> balance), else the first name; the other
@@ -52,6 +52,9 @@ help_of() {
   sed '$d' <<<"$out" | strip_trailing_blanks
 }
 
+top=$("$binary" --help) || fail "'--help' exited with an error"
+[[ -n $top ]] || fail "'--help' printed nothing"
+
 page=$(
   echo "# 指令說明（自動產生）"
   echo
@@ -62,7 +65,7 @@ page=$(
   echo "## aig"
   echo
   echo '```text'
-  "$binary" --help | strip_trailing_blanks
+  strip_trailing_blanks <<<"$top"
   echo '```'
   for handler in "${order[@]}"; do
     read -r -a all <<<"${names[$handler]}"

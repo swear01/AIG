@@ -35,8 +35,10 @@ if(TARGET aig)
   set_tests_properties(aig_binary_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
   # The wiki's Command-Help page is generated from every command's -h output.
+  # Checks one command section, the alias note for b, and that b has no own section.
   add_test(NAME wiki_command_help
-    COMMAND bash ${PROJECT_SOURCE_DIR}/tools/wiki/command-help.sh $<TARGET_FILE:aig>)
+    COMMAND bash -c "page=$(bash \"$0\" \"$1\") && grep -qx '## fraig' <<<\"$page\" && grep -qx '別名：`b`' <<<\"$page\" && ! grep -qx '## b' <<<\"$page\""
+      ${PROJECT_SOURCE_DIR}/tools/wiki/command-help.sh $<TARGET_FILE:aig>)
 endif()
 
 if(TARGET aig_cli)
