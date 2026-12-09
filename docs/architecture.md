@@ -8,7 +8,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 ## 首版指令
 
-對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。`-t N` 或 `--threads N` 設定 CPU 執行緒數上限，N 為正整數，省略時用程序可用的所有 CPU。`--backend gpu` 在 CUDA 建置中選用 GPU 版 `balance`、`rewrite`、`refactor` 與 `resub`，並提供只有 GPU 版的 `fraig` 與 `sopbalance`，預設使用 CPU。CUDA 後端依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
+對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。`-t N` 或 `--threads N` 設定 CPU 執行緒數上限，N 為正整數，省略時用程序可用的所有 CPU。`--backend gpu` 在 CUDA 建置中選用 GPU 版 `balance`、`rewrite`、`refactor` 與 `resub`，並提供只有 GPU 版的 `fraig` 與 `rewrite -d`，預設使用 CPU。CUDA 後端依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
 
 命令迴圈約百行，自行撰寫：讀一行、切 token、查指令表，再交給該指令的 CLI11 `CLI::App` 解析參數。CLI11 固定在 v2.7.2，只用 header。 [CLI11](https://github.com/CLIUtils/CLI11)
 
@@ -17,12 +17,11 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | 指令 | 參數 | 用途 |
 | --- | --- | --- |
 | `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫或檔案無法解析時回報錯誤，原圖與佇列保留。 |
-| `rewrite` | `[--max-depth N] [--rounds N] [-z]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
+| `rewrite` | `[--max-depth N] [--rounds N] [-z \| -d [--relax L] [-v]]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。`-d` 改以深度為目標，見下方 `rewrite -d`；只有 `--backend gpu` 提供。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。GPU 也接受能縮短根的零增益 MFFC cut，最多 10 葉。 |
 | `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
 | `fraig` | `[-K K] [-N N] [-W W] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。只有 `--backend gpu` 提供。 |
-| `sopbalance` | `[--relax L] [--rounds N] [--max-depth N] [-v]` | 以 4 輸入 cut 的平衡積之和（SOP balancing）降低深度，不在任何預設流程中。只有 `--backend gpu` 提供。 |
 | `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步，F 用於每個 `resub`（預設 0）。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
@@ -248,15 +247,15 @@ GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA th
 
 模擬值（每節點 64 bytes）、類別表和提交的暫存依序使用同一塊候選緩衝區，三者不同時存在。證明 kernel 的每個執行緒有自己的工作陣列（`-K 16 -N 256` 時約 11 KB），依 warp 的 lane 交錯排列；kernel 最多啟動每個 multiprocessor 兩個 block，執行緒以 atomic 計數器領取候選，候選的難易差很多時不會有執行緒閒著。RTX 4090 上兩個 block 比三個快約 8%、比四個快約 25%，瓶頸在工作陣列的記憶體流量。提交的節點容量等於原圖的節點數，因為合併不新增 AND。在 resyn2 之後接 `fraig`，顯存峰值不高於 resyn2 本身。
 
-### `sopbalance`
+### `rewrite -d`
 
-`sopbalance [--relax L] [--rounds N] [--max-depth N] [-v]` 是降低深度的改寫，做法同 ABC `&if -g -K 4`（Mishchenko 等，"Delay Optimization Using SOP Balancing"，ICCAD 2011）。每個節點的候選是它原本的 AND，或某個 4 輸入 cut 的函數（或其反相）的不冗餘積之和：每個乘積和整個和都建成「先接最早到的兩個訊號」的樹。這個指令不在任何預設流程裡；建議在 resyn2 之後用，再以新深度當 `--max-depth` 跑一次 resyn2 收回 AND。只有 `--backend gpu` 提供，整個 pass 在裝置上執行，CPU 後端回報 `sopbalance requires --backend gpu`。
+`rewrite -d [--relax L] [--rounds N] [--max-depth N] [-v]` 是降低深度的改寫，做法同 ABC `&if -g -K 4`（Mishchenko 等，"Delay Optimization Using SOP Balancing"，ICCAD 2011）。每個節點的候選是它原本的 AND，或某個 4 輸入 cut 的函數（或其反相）的不冗餘積之和：每個乘積和整個和都建成「先接最早到的兩個訊號」的樹。這個指令不在任何預設流程裡；建議在 resyn2 之後用，再以新深度當 `--max-depth` 跑一次 resyn2 收回 AND。只有 `--backend gpu` 提供，整個 pass 在裝置上執行，CPU 後端回報 `rewrite -d requires --backend gpu`。`-d` 不能和 `-z` 同時使用，`--relax` 和 `-v` 只能搭配 `-d`。
 
 | 旗標 | 範圍與預設 | 意義 |
 | --- | --- | --- |
 | `--relax` | 預設 0 | 目標深度為可達到的最佳深度加 L，且不高於輸入深度。放寬一兩層通常少改很多節點。 |
 | `--rounds` | 預設 1 | 輪數。0 表示做到某一輪不再降低深度為止。4 輸入 cut 一輪只能看到四個葉子，深鏈要多輪才能壓平。 |
-| `-v` | | 指令結束時每輪印一行 `sopbalance: round=…`，列出 AND 數、深度、最佳深度、目標、兩個覆蓋的 AND 估計、採用的覆蓋、重建的節點數和時間。 |
+| `-v` | | 指令結束時每輪印一行 `rewrite -d: round=…`，列出 AND 數、深度、最佳深度、目標、兩個覆蓋的 AND 估計、採用的覆蓋、重建的節點數和時間。 |
 
 每一輪在同一份快照上走四趟，都依層序（反向的兩趟從高層往低層）以 tile 領取節點，一個節點只等它真正依賴的較低層：
 
@@ -355,7 +354,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 | `balance` | 8 個 PI 組成的偏斜 AND 鏈降至 3 層且最多 7 個 AND。共享和反相邊界的 fixture 通過 CEC。用 `balance → rewrite` 驗證快照銜接。 |
 | `refactor` | 可因式分解的 fixture 確實減少 AND，並測零增益接受條件。跑完整 `resyn2`，依上節記錄品質與各基準的速度對照。 |
 | `resub` | 以 0／1／2 個新增 AND 的 fixture 驗證 divisor 重用、節點預算及等價性。跑完整 `resyn2rs` 並用 `resyn2` 回歸。 |
-| `sopbalance` | 偏斜 AND 鏈與 AND/OR 交錯鏈降到平衡深度，共享中段、奇偶函數（覆蓋太大不能用）和冗餘 cone 的 fixture 與隨機圖都以主機端全模擬確認等價，深度不高於輸入與目標；兩種覆蓋都要出現。所有 4 輸入函數在多組到達時間下，建出的樹與預測的到達時間、AND 數和函數一致。 |
+| `rewrite -d` | 偏斜 AND 鏈與 AND/OR 交錯鏈降到平衡深度，共享中段、奇偶函數（覆蓋太大不能用）和冗餘 cone 的 fixture 與隨機圖都以主機端全模擬確認等價，深度不高於輸入與目標；兩種覆蓋都要出現。所有 4 輸入函數在多組到達時間下，建出的樹與預測的到達時間、AND 數和函數一致。 |
 | `fraig` | fixture 涵蓋含反相成員的類別、常數節點、必須留下的被否證配對、葉子數超過上限而不合併的 window，以及代表取最低層。隨機圖做到不再變化後，以主機端全模擬確認沒有兩個節點功能相同，並和輸入等價。 |
 
 小圖門檻已定案：小於 1,000 AND 的圖只須不慢於 ABC，10× ABC 只要求 1,000 AND 以上的圖。`resyn2rs` 另與 ABC 對照 AND 和深度，並以各圖的 `resyn2` 暖跑時間為速度基準。

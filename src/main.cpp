@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
             const auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) / 1e6; };
             for (std::size_t i = 0; i < rounds.size(); ++i) {
               const auto& s = rounds[i];
-              text << "sopbalance: round=" << i + 1 << " ands=" << s.ands_before << "->"
+              text << "rewrite -d: round=" << i + 1 << " ands=" << s.ands_before << "->"
                    << s.ands_after << " depth=" << s.depth_before << "->" << s.depth_after
                    << " best=" << s.best_depth << " target=" << s.target
                    << " cost_required=" << s.cost_required

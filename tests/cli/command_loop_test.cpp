@@ -52,7 +52,7 @@ struct FakeEngine final : aig::cli::Engine {
   Result<> sop_balance(const aig::cli::SopBalanceOptions& o, std::string* report) override {
     calls.push_back("sopbalance " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
                     std::to_string(o.relax) + " " + std::to_string(o.rounds));
-    if (report) *report = "sopbalance: round=1\n";
+    if (report) *report = "rewrite -d: round=1\n";
     return {};
   }
   Result<> rewrite_pair(const aig::cli::RewritePairOptions& o) override {
@@ -151,15 +151,18 @@ int main() {
     }
   }
   {
-    auto r = run("sopbalance\nsopbalance --relax 2 --rounds 0 --max-depth 9 -v\n", Mode::batch);
-    expect_eq(r.status, 0, "sopbalance command succeeds");
-    expect_eq(r.out, std::string("ok\nsopbalance: round=1\nok\n"),
-              "sopbalance -v prints the report before the marker");
+    auto r = run("rewrite -d\nrewrite -d --relax 2 --rounds 0 --max-depth 9 -v\n", Mode::batch);
+    expect_eq(r.status, 0, "rewrite -d succeeds");
+    expect_eq(r.out, std::string("ok\nrewrite -d: round=1\nok\n"),
+              "rewrite -d -v prints the report before the marker");
     expect_eq(join(r.calls), std::string("sopbalance - 0 1;sopbalance 9 2 0;finish;"),
-              "sopbalance forwards its options");
-    auto rejected = run("sopbalance --relax -1\n", Mode::batch);
-    expect_eq(rejected.status, 1, "a negative relax is rejected");
-    expect_eq(join(rejected.calls), std::string(), "a rejected sopbalance option reaches no engine");
+              "rewrite -d forwards its options to the depth pass");
+    for (const auto* bad : {"rewrite -d --relax -1\n", "rewrite -d -z\n", "rewrite --relax 1\n",
+                            "rewrite -v\n", "sopbalance\n"}) {
+      auto rejected = run(bad, Mode::batch);
+      expect_eq(rejected.status, 1, (std::string("rejected: ") + bad).c_str());
+      expect_eq(join(rejected.calls), std::string(), (std::string("no engine call: ") + bad).c_str());
+    }
   }
   // Batch: the first error stops the script, exit non-zero, no EOF flush.
   {
