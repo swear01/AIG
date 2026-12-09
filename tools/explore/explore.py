@@ -156,7 +156,8 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
     timer = threading.Timer(args.llm_timeout_s, p.kill)
     timer.start()
     stderr_tail = collections.deque(maxlen=20)  # bounded: claude may log a lot
-    threading.Thread(target=lambda: stderr_tail.extend(p.stderr), daemon=True).start()
+    stderr_thread = threading.Thread(target=lambda: stderr_tail.extend(p.stderr), daemon=True)
+    stderr_thread.start()
 
     def send(text):
         p.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
@@ -199,6 +200,7 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
+        stderr_thread.join(timeout=5)
     last = segments[-1] if segments else {}
     return {"llm_wall_s": round(time.perf_counter() - t, 1), "exit": p.returncode,
             "num_turns": sum(s.get("num_turns") or 0 for s in segments),

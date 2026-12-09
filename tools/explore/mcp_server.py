@@ -252,9 +252,12 @@ class Explorer:
         try:
             if self.cfg.get("write_best") and BEST in self.sess.checkpoints:
                 path = os.path.join(self.run_dir, "best_state.aig")
-                self.sess.restore(BEST)
-                self.sess.write(path + ".tmp.aig")
-                os.replace(path + ".tmp.aig", path)
+                try:  # best effort: the runner falls back to the replay
+                    self.sess.restore(BEST)
+                    self.sess.write(path + ".tmp.aig")
+                    os.replace(path + ".tmp.aig", path)
+                except Exception as e:  # e.g. the engine crashed; do not mask the original error
+                    sys.stderr.write(f"failed to write the best state: {type(e).__name__}: {e}\n")
         finally:
             self.sess.close()
 
