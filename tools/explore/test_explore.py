@@ -225,6 +225,30 @@ class Server(unittest.TestCase):
             prog = json.load(open(os.path.join(d, "progress.json")))
             self.assertEqual((prog["commands"], prog["improvements"], prog["exhausted"]), (4, 3, True))
 
+    def test_control_socket_writes_best(self):
+        with tempfile.TemporaryDirectory() as d:
+            graph = os.path.join(d, "in.aig")
+            open(graph, "w").write("fake")
+            sock = os.path.join(d, "ctl.sock")
+            cfg = {"binary": FAKE, "graph": graph, "backend": "", "depth_cap": 20, "run_dir": d,
+                   "lock_path": None, "write_best": True, "control_socket": sock}
+            cfgp = os.path.join(d, "cfg.json")
+            json.dump(cfg, open(cfgp, "w"))
+            p = subprocess.Popen([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            try:
+                p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "run", "arguments": {"commands": ["rewrite", "b"]}}}) + "\n")
+                p.stdin.flush()
+                self.assertIn("*best*", p.stdout.readline())
+                reply = explore.request_best_write(sock, timeout_s=30)  # stdin still open: server alive
+                self.assertEqual(reply, "ok " + os.path.join(d, "best_state.aig"))
+                self.assertTrue(os.path.exists(os.path.join(d, "best_state.aig")))
+                self.assertEqual(explore.request_best_write(os.path.join(d, "none.sock")), "no control socket")
+            finally:
+                p.stdin.close()
+                p.wait(timeout=30)
+
     def test_nudge(self):
         prog = {"exhausted": False, "budget_ms": 15000, "engine_ms": 6000, "commands": 50, "max_commands": 150,
                 "calls": 10, "max_calls": 28, "best_ands": 600, "best_depth": 40, "improvements": 7}

@@ -18,7 +18,9 @@ import json
 import math
 import os
 import shutil
+import socket
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -134,7 +136,21 @@ def nudge(progress: dict, segments: list[dict], max_nudges: int) -> str | None:
             "The session ends early only when a whole continuation finds no new best.")
 
 
-def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
+def request_best_write(sock_path: str | None, timeout_s: float = 900) -> str:
+    """Ask the MCP server to write the exact best state now, while claude still lets it run."""
+    if not sock_path or not os.path.exists(sock_path):
+        return "no control socket"
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(timeout_s)
+            c.connect(sock_path)
+            c.sendall(b"write_best\n")
+            return c.makefile("r", encoding="utf-8").readline().strip()
+    except OSError as e:
+        return f"error: {e}"
+
+
+def run_claude(args, run_dir: str, cfg_path: str, prompt: str, sock_path: str | None = None) -> dict:
     """Run the LLM as one `claude -p` process fed through stream-json, so the MCP server (and the
     engine session) stays alive when we ask it to continue after it ended a turn."""
     mcp = {"mcpServers": {"aig": {"command": sys.executable, "args": [os.path.join(HERE, "mcp_server.py"), cfg_path]}}}
@@ -163,7 +179,7 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
         p.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
         p.stdin.flush()
 
-    segments, messages = [], [prompt]
+    segments, messages, break_reply = [], [prompt], None
     try:
         send(prompt)
         for line in p.stdout:
@@ -186,6 +202,7 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
             msg = None if m.get("is_error") and m.get("subtype") != "error_max_turns" else \
                 nudge(prog, segments, args.max_nudges)
             if msg is None:
+                break_reply = request_best_write(sock_path)
                 break
             messages.append(msg)
             send(msg)
@@ -206,6 +223,7 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
             "num_turns": sum(s.get("num_turns") or 0 for s in segments),
             "total_cost_usd": last.get("total_cost_usd"),  # claude reports the session total
             "nudges": len(messages) - 1, "segments": segments, "messages": messages,
+            "best_write": break_reply,
             "subtype": last.get("subtype"), "is_error": last.get("is_error"), "result": last.get("result"),
             "stderr_tail": "".join(stderr_tail)[-2000:] if p.returncode else ""}
 
@@ -258,12 +276,15 @@ def main():
     cfg = {"binary": binary, "graph": graph, "depth_cap": D, "depth_limit": T, "objective": args.objective,
            "max_tool_calls": max(1, args.max_turns - 2),
            "engine_budget_ms": args.engine_budget_ms, "max_commands": args.max_commands,
-           "lock_path": args.lock, "run_dir": run_dir, "write_best": True}
+           "lock_path": args.lock, "run_dir": run_dir, "write_best": True,
+           # unix socket paths are limited to ~100 bytes, so not under run_dir
+           "control_socket": os.path.join(tempfile.mkdtemp(prefix="aigx-"), "ctl.sock")}
     cfg_path = os.path.join(run_dir, "config.json")
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
 
     if args.flow:
+        shutil.rmtree(os.path.dirname(cfg["control_socket"]), ignore_errors=True)
         with open(args.flow, encoding="utf-8") as f:
             flow = [l.strip() for l in f if l.strip() and not l.startswith("#")]
         best = {"flow": flow}
@@ -276,11 +297,14 @@ def main():
                   f"{args.max_turns} turns. Use the budget: keep exploring until STOP or few tool calls are left. "
                   f"{args.prompt_extra} Start.")
         summary["prompt"] = prompt
-        llm = run_claude(args, run_dir, cfg_path, prompt)
+        try:
+            llm = run_claude(args, run_dir, cfg_path, prompt, cfg["control_socket"])
+        finally:
+            shutil.rmtree(os.path.dirname(cfg["control_socket"]), ignore_errors=True)
         with open(os.path.join(run_dir, "llm.json"), "w") as f:
             json.dump(llm, f, indent=1)
         summary["llm"] = {k: llm.get(k) for k in ("llm_wall_s", "num_turns", "total_cost_usd", "nudges",
-                                                  "subtype", "is_error", "exit", "result")}
+                                                  "best_write", "subtype", "is_error", "exit", "result")}
         with open(os.path.join(run_dir, "best.json"), encoding="utf-8") as f:
             best = json.load(f)
         summary["explore"] = {k: best.get(k) for k in ("ands", "depth", "engine_ms", "commands",

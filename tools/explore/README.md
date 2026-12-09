@@ -7,7 +7,7 @@
 | 檔案 | 用途 |
 | --- | --- |
 | `aigdriver.py` | 包裝一個 `aig` 程序：送指令、解析 `ok`／`error:`／`stats`、逾時即終止程序、每條指令各自拿 GPU 鎖、JSONL trace、checkpoint、`replay()`。每步時間取引擎的 `last_ms`；檢查點用引擎的 `checkpoint`／`restore`／`discard`，記憶體取 `checkpoints` 清單。 |
-| `mcp_server.py` | MCP stdio server（不依賴 SDK），把 driver 包成工具：`run`、`status`、`checkpoint`、`restore`、`discard`、`show_flow`、`write`。`run` 每條指令回報 AND／深度相對前一狀態的變化與引擎時間，最後附上最佳狀態、剩餘預算（含已用百分比）和進度（最佳 AND 數在已用引擎時間每四分之一處的值、上次刷新最佳是幾條指令前）。`status`、`checkpoint`、`restore` 附上檢查點樹（父節點是流程為其最長前綴的檢查點）和記憶體。最佳狀態另存成引擎檢查點 `best`（LLM 可以 restore，不能覆寫或刪除），結束時把這張圖寫成 `best_state.aig`。`best.json` 記最佳流程（含 `peak_checkpoint_bytes`），`progress.json` 記預算用量與刷新次數給 `explore.py` 判斷。 |
+| `mcp_server.py` | MCP stdio server（不依賴 SDK），把 driver 包成工具：`run`、`status`、`checkpoint`、`restore`、`discard`、`show_flow`、`write`。`run` 每條指令回報 AND／深度相對前一狀態的變化與引擎時間，最後附上最佳狀態、剩餘預算（含已用百分比）和進度（最佳 AND 數在已用引擎時間每四分之一處的值、上次刷新最佳是幾條指令前）。`status`、`checkpoint`、`restore` 附上檢查點樹（父節點是流程為其最長前綴的檢查點）和記憶體。最佳狀態另存成引擎檢查點 `best`（LLM 可以 restore，不能覆寫或刪除）。`explore.py` 結束 LLM 前透過控制用 unix socket（設定裡的 `control_socket`）要求把這張圖寫成 `best_state.aig`；不能等到關閉時才寫，因為 claude 要 MCP server 停止後約 1 秒就強制結束它，大圖來不及寫完。`best.json` 記最佳流程（含 `peak_checkpoint_bytes`），`progress.json` 記預算用量與刷新次數給 `explore.py` 判斷。 |
 | `objective.py` | 目標：`ands`（深度不超過上限下最少 AND）或 `adp`（AND × 深度）。 |
 | `explore.py` | 一次實驗：跑 resyn2 基準、以 `claude -p` 無頭啟動 LLM、重播最佳流程、暖跑計時、選出結果、ABC `&cec` 驗證。 |
 | `fake_aig.py`、`test_explore.py` | 不需要 LLM 與 GPU 的測試（`ctest -R explore_driver_test`）；設 `AIG_BINARY` 時另測真的執行檔。 |

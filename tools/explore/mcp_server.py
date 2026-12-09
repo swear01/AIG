@@ -15,7 +15,9 @@ import math
 import os
 import re
 import signal
+import socket
 import sys
+import threading
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -74,6 +76,7 @@ class Explorer:
         self.n_commands = 0
         self.n_calls = 0
         self.improvements = []  # (command index, engine ms, ands, depth) for every new best
+        self.best_written = -1  # len(improvements) when best_state.aig was last written
         self.sess = Session(cfg["binary"], cfg["graph"], depth_cap=cfg.get("depth_cap", self.depth_limit),
                             trace_path=os.path.join(self.run_dir, "trace.jsonl"),
                             lock_path=cfg.get("lock_path", "/tmp/aig-ge-gpu.lock"),
@@ -246,18 +249,27 @@ class Explorer:
         finally:
             self._save_progress()
 
+    def write_best(self) -> str | None:
+        """Write the best state, exactly as explored, to best_state.aig (once per best)."""
+        if not self.cfg.get("write_best") or BEST not in self.sess.checkpoints:
+            return None
+        path = os.path.join(self.run_dir, "best_state.aig")
+        if self.best_written != len(self.improvements):
+            self.sess.restore(BEST)
+            self.sess.write(path + ".tmp.aig")
+            os.replace(path + ".tmp.aig", path)
+            self.best_written = len(self.improvements)
+        return path
+
     def close(self):
         self._save_best()
         self._save_progress()
         try:
-            if self.cfg.get("write_best") and BEST in self.sess.checkpoints:
-                path = os.path.join(self.run_dir, "best_state.aig")
-                try:  # best effort: the runner falls back to the replay
-                    self.sess.restore(BEST)
-                    self.sess.write(path + ".tmp.aig")
-                    os.replace(path + ".tmp.aig", path)
-                except Exception as e:  # e.g. the engine crashed; do not mask the original error
-                    sys.stderr.write(f"failed to write the best state: {type(e).__name__}: {e}\n")
+            # Fallback only: claude kills its MCP servers about a second after asking them to stop,
+            # too soon to write a large graph.  The runner asks for the write over the control socket.
+            self.write_best()
+        except Exception as e:  # e.g. the engine crashed; do not mask the original error
+            sys.stderr.write(f"failed to write the best state: {type(e).__name__}: {e}\n")
         finally:
             self.sess.close()
 
@@ -270,6 +282,33 @@ def respond(msg_id, result=None, error=None):
         m["result"] = result
     sys.stdout.write(json.dumps(m) + "\n")
     sys.stdout.flush()
+
+
+LOCK = threading.Lock()  # one engine user at a time: tool calls and control requests
+HOLDER: dict = {}  # "ex": the Explorer once started
+
+
+def control_server(path: str):
+    """Answer `write_best` requests from the runner on a unix socket, one line per request.
+
+    The runner asks before it ends the LLM process, while this server still has time to write."""
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(path)
+    srv.listen(1)
+    while True:
+        conn, _ = srv.accept()
+        with conn, conn.makefile("rw", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    if line.strip() != "write_best":
+                        raise ValueError(f"unknown request {line.strip()!r}")
+                    with LOCK:
+                        ex = HOLDER.get("ex")
+                        out = ex.write_best() if ex else None
+                    f.write(f"ok {out or ''}\n")
+                except Exception as e:
+                    f.write(f"error: {type(e).__name__}: {e}\n")
+                f.flush()
 
 
 def _exit_on_signal(signum, _frame):
@@ -286,6 +325,8 @@ def main():
     with open(sys.argv[1], encoding="utf-8") as f:
         cfg = json.load(f)
     ex = None  # started on the first tool call, so `initialize` answers at once
+    if cfg.get("control_socket"):
+        threading.Thread(target=control_server, args=(cfg["control_socket"],), daemon=True).start()
     instructions = f"Objective: {describe(cfg.get('objective', 'ands'), cfg.get('depth_limit'))}."
     try:
         for line in sys.stdin:
@@ -310,9 +351,10 @@ def main():
             elif method == "tools/call":
                 p = msg.get("params", {})
                 try:
-                    if ex is None:
-                        ex = Explorer(cfg)
-                    text, is_err = ex.call(p.get("name"), p.get("arguments") or {}), False
+                    with LOCK:
+                        if ex is None:
+                            ex = HOLDER["ex"] = Explorer(cfg)
+                        text, is_err = ex.call(p.get("name"), p.get("arguments") or {}), False
                 except (ValueError, TypeError, AigError) as e:
                     text, is_err = f"error: {e}", True
                 except AigCrash as e:
@@ -329,7 +371,8 @@ def main():
         traceback.print_exc(file=sys.stderr)
     finally:
         if ex is not None:
-            ex.close()
+            with LOCK:
+                ex.close()
 
 
 if __name__ == "__main__":
