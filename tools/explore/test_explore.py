@@ -192,12 +192,14 @@ class Server(unittest.TestCase):
                     {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                      "params": {"name": "discard", "arguments": {"name": "input"}}},
                     {"jsonrpc": "2.0", "id": 10, "method": "tools/call",
-                     "params": {"name": "checkpoint", "arguments": {"name": "best"}}}]
+                     "params": {"name": "checkpoint", "arguments": {"name": "best"}}},
+                    {"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                     "params": {"name": "checkpoint", "arguments": {"name": "_current"}}}]
             p = subprocess.run([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp],
                                input="".join(json.dumps(m) + "\n" for m in msgs), capture_output=True, text=True,
                                timeout=60)
             replies = {m["id"]: m for m in map(json.loads, p.stdout.splitlines())}
-            self.assertEqual(sorted(replies), list(range(1, 11)))
+            self.assertEqual(sorted(replies), list(range(1, 12)))
             self.assertIn("tools", replies[1]["result"]["capabilities"])
             self.assertIn("run", [t["name"] for t in replies[2]["result"]["tools"]])
             text = replies[3]["result"]["content"][0]["text"]
@@ -217,7 +219,7 @@ class Server(unittest.TestCase):
             self.assertIn("current: ands=1000 depth=20, +0 cmds after input", text[8])
             self.assertIn("cannot be discarded", text[9])
             self.assertIn("kept by the explorer", text[10])
-            self.assertTrue(replies[9]["result"]["isError"] and replies[10]["result"]["isError"])
+            self.assertTrue(all(replies[i]["result"]["isError"] for i in (9, 10, 11)))
             self.assertTrue(os.path.exists(os.path.join(d, "best_state.aig")))  # written at close
             best = json.load(open(os.path.join(d, "best.json")))
             self.assertEqual((best["ands"], best["depth"], len(best["flow"])), (657, 17, 4))

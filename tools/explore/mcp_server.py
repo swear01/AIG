@@ -27,6 +27,7 @@ from objective import describe, score  # noqa: E402
 PROTOCOL = "2025-06-18"
 BEST = "best"  # checkpoint the explorer keeps on the best state
 _CURRENT = "_current"  # scratch checkpoint while writing the best state mid-session
+RESERVED = (BEST, "input", _CURRENT)
 
 TOOLS = [
     {"name": "run",
@@ -46,7 +47,7 @@ TOOLS = [
     {"name": "checkpoint",
      "description": ("Save the current graph under NAME (overwrites an existing NAME). Cheap: the engine keeps "
                      "deltas between versions, not graph copies. Replies with the checkpoint tree and memory. "
-                     "'best' is kept up to date automatically and cannot be overwritten."),
+                     "'best' is kept up to date automatically; 'best', 'input' and '_current' are reserved."),
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "restore",
      "description": ("Return to a saved checkpoint; the checkpoint stays. 'input' is the original graph, "
@@ -212,7 +213,7 @@ class Explorer:
                           self._budget_line(), self._progress_line(), *self._tree_lines(), u.short()])
 
     def checkpoint(self, name):
-        if name in (BEST, "input"):
+        if name in RESERVED:
             raise ValueError(f"'{name}' is kept by the explorer; pick another name")
         cp = self.sess.checkpoint(name)
         return "\n".join([f"saved {name}: {cp.stats.short()}", *self._tree_lines(), self.sess.usage.short()])
@@ -223,7 +224,7 @@ class Explorer:
                           self.sess.usage.short()])
 
     def discard(self, name):
-        if name in (BEST, "input"):
+        if name in RESERVED:
             raise ValueError(f"'{name}' cannot be discarded")
         self.sess.discard(name)
         return f"discarded {name}\n{self.sess.usage.short()}"
@@ -268,8 +269,10 @@ class Explorer:
                 self.best_written = len(self.improvements)
             finally:
                 if keep_current:
-                    self.sess.restore(_CURRENT)
-                    self.sess.discard(_CURRENT)
+                    try:
+                        self.sess.restore(_CURRENT)
+                    finally:
+                        self.sess.discard(_CURRENT)
         return path
 
     def close(self):
