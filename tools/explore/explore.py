@@ -132,6 +132,7 @@ def main():
     ap.add_argument("--lock", default="/tmp/aig-ge-gpu.lock")
     ap.add_argument("--no-cec", action="store_true")
     ap.add_argument("--keep-aig", action="store_true", help="keep the replayed output AIGER")
+    ap.add_argument("--prompt-extra", default="", help="text appended to the user prompt")
     ap.add_argument("--flow", help="skip the LLM and use this flow file (one command per line); for testing")
     args = ap.parse_args()
 
@@ -169,7 +170,8 @@ def main():
                   f"Objective: {describe(args.objective, T)} (passes may use depth up to {D} on the way). "
                   f"Baseline to beat (resyn2: {', '.join(RESYN2)}): ands={base['ands']} depth={base['depth']} "
                   f"in {base_ms:.0f} ms. Engine budget {args.engine_budget_ms:.0f} ms, "
-                  f"{args.max_turns} turns. Use the budget: keep exploring until STOP or few tool calls are left. Start.")
+                  f"{args.max_turns} turns. Use the budget: keep exploring until STOP or few tool calls are left. "
+                  f"{args.prompt_extra} Start.")
         summary["prompt"] = prompt
         llm = run_claude(args, run_dir, cfg_path, prompt)
         with open(os.path.join(run_dir, "llm.json"), "w") as f:

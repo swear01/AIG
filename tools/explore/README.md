@@ -23,6 +23,7 @@ tools/explore/explore.py --binary build/aig --graph ~/aig-bench-real/in/b19.aig 
 - `--target-depth` 是目標的深度上限：`resyn2`（預設，等於 resyn2 鏈跑出的深度）、`cap` 或數字。只有不超過它的狀態才算最佳。
 - 預算：`--engine-budget-ms`（引擎指令時間合計）、`--max-commands`、`--max-turns`（LLM 回合，另換算成工具呼叫上限）、`--max-budget-usd`。用完時 `run` 回 `STOP`。
 - `--model` 預設 `claude-sonnet-5-5`。LLM 只拿到這個 MCP server 的工具（`--tools ""`、`--strict-mcp-config`、`--setting-sources ""`），自訂 system prompt，不帶 CLAUDE.md 或其他設定。
+- `--prompt-extra TEXT` 附加到給 LLM 的提示後面。
 - `--flow FILE` 跳過 LLM，直接重播、計時、驗證一個流程。
 
 每次執行在 `--out` 下建立 `<graph>-<時間>/`：`trace.jsonl`（每條指令的指令、結果、AND、深度、時間、鎖等待、當下流程）、`best.json`、`best_flow.aigs`、`replay.aigs`（可直接 `aig --backend gpu -f`）、`llm.json`（回合數、token、費用、LLM 的總結）、`summary.json`。
@@ -30,4 +31,5 @@ tools/explore/explore.py --binary build/aig --graph ~/aig-bench-real/in/b19.aig 
 ## 注意
 
 - GPU 鎖（預設 `/tmp/aig-ge-gpu.lock`）每條指令各拿一次，LLM 思考時不佔鎖。
+- 引擎時間預算含第一條 GPU 指令的 CUDA 初始化（約 0.2 s）；`summary.json` 的 `warm_ms` 是同一程序第二次跑整個流程的時間。
 - 引擎還沒有 `checkpoint`／`restore` 時，driver 改用 `write`／`read` 到 `/dev/shm` 暫代。重讀的圖節點編號不同，加上 GPU pass 本身不保證可重現，重播結果可能和探索時差幾個 AND；報告以重播結果為準。引擎提供原生指令後 driver 會自動改用。
