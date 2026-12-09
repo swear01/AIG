@@ -21,3 +21,7 @@ ctest --test-dir build --output-on-failure
 ## 使用
 
 `aig -f <script>` 跑批次腳本，遇到第一個錯誤就停並以非零狀態退出；`aig` 從 stdin 逐行讀指令（互動模式，錯誤後繼續，EOF 時曾失敗就非零退出）。每條指令結束時印一行 `ok` 或 `error: <訊息>`。`aig -t N` 設定 CPU 執行緒數上限，預設使用程序可用的所有 CPU。`aig -t 1` 跑單核 `rewrite`，也可與 `-f` 一起使用。
+
+## LLM 流程探索
+
+`tools/explore/` 讓 LLM 透過 MCP 工具操作一個互動 `aig --backend gpu` 程序，探索優於 resyn2 的流程，並把結果重播成 `aig -f` 腳本、以 ABC `&cec` 驗證。用法見 [tools/explore/README.md](tools/explore/README.md)。

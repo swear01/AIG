@@ -1,0 +1,33 @@
+# LLM 流程探索
+
+讓 LLM 開著一個互動 `aig --backend gpu` 程序，逐條下單輪指令、讀統計、用 checkpoint 分支，組出比固定腳本（resyn2）更好的流程。找到的流程可以用 `aig -f` 原樣重播。
+
+## 組成
+
+| 檔案 | 用途 |
+| --- | --- |
+| `aigdriver.py` | 包裝一個 `aig` 程序：送指令、解析 `ok`／`error:`／`stats`（含 `last_ms`）、逾時即終止程序、每條指令各自拿 GPU 鎖、JSONL trace、checkpoint、`replay()`。 |
+| `mcp_server.py` | MCP stdio server（不依賴 SDK），把 driver 包成工具：`run`、`status`、`checkpoint`、`restore`、`discard`、`show_flow`、`write`。追蹤最佳狀態並寫入 `best.json`。 |
+| `objective.py` | 目標：`ands`（深度不超過上限下最少 AND）或 `adp`（AND × 深度）。 |
+| `explore.py` | 一次實驗：跑 resyn2 基準、以 `claude -p` 無頭啟動 LLM、重播最佳流程、暖跑計時、ABC `&cec` 驗證。 |
+| `fake_aig.py`、`test_explore.py` | 不需要 LLM 與 GPU 的測試（`ctest -R explore_driver_test`）；設 `AIG_BINARY` 時另測真的執行檔。 |
+
+## 執行
+
+```sh
+tools/explore/explore.py --binary build/aig --graph ~/aig-bench-real/in/b19.aig \
+    --out runs --max-turns 30 --engine-budget-ms 15000
+```
+
+- `--depth D` 是每個 pass 的 `--max-depth`（省略時查輸入目錄旁的 `MANIFEST.md`）；LLM 沒寫 `--max-depth` 時由 driver 補上。
+- `--target-depth` 是目標的深度上限：`resyn2`（預設，等於 resyn2 鏈跑出的深度）、`cap` 或數字。只有不超過它的狀態才算最佳。
+- 預算：`--engine-budget-ms`（引擎指令時間合計）、`--max-commands`、`--max-turns`（LLM 回合，另換算成工具呼叫上限）、`--max-budget-usd`。用完時 `run` 回 `STOP`。
+- `--model` 預設 `claude-sonnet-5-5`。LLM 只拿到這個 MCP server 的工具（`--tools ""`、`--strict-mcp-config`、`--setting-sources ""`），自訂 system prompt，不帶 CLAUDE.md 或其他設定。
+- `--flow FILE` 跳過 LLM，直接重播、計時、驗證一個流程。
+
+每次執行在 `--out` 下建立 `<graph>-<時間>/`：`trace.jsonl`（每條指令的指令、結果、AND、深度、時間、鎖等待、當下流程）、`best.json`、`best_flow.aigs`、`replay.aigs`（可直接 `aig --backend gpu -f`）、`llm.json`（回合數、token、費用、LLM 的總結）、`summary.json`。
+
+## 注意
+
+- GPU 鎖（預設 `/tmp/aig-ge-gpu.lock`）每條指令各拿一次，LLM 思考時不佔鎖。
+- 引擎還沒有 `checkpoint`／`restore` 時，driver 改用 `write`／`read` 到 `/dev/shm` 暫代。重讀的圖節點編號不同，加上 GPU pass 本身不保證可重現，重播結果可能和探索時差幾個 AND；報告以重播結果為準。引擎提供原生指令後 driver 會自動改用。
