@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Let an LLM explore optimization flows on one graph, then replay and verify the best flow.
+
+Steps: (1) run the resyn2 chain as the baseline, (2) start `claude -p` headless with the
+aig MCP server as its only tools, (3) replay the best flow the explorer reached as a plain
+`aig -f` script, time it warm, and (4) check equivalence with ABC `&cec`.
+
+Example:
+  tools/explore/explore.py --binary build/aig --graph ~/aig-bench-real/in/b19.aig --depth 138 \\
+      --out ~/explore-runs --max-turns 30 --engine-budget-ms 20000
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from aigdriver import AigCrash, AigError, Session, flow_script, replay  # noqa: E402
+from objective import describe, score  # noqa: E402
+
+RESYN2 = ["balance", "rewrite", "refactor", "balance", "rewrite", "rewrite -z", "balance",
+          "refactor -z", "rewrite -z", "balance"]
+TOOL_NAMES = ["run", "status", "checkpoint", "restore", "discard", "show_flow", "write"]
+
+SYSTEM = """You are optimizing an And-Inverter Graph with a GPU logic-synthesis engine, through tools.
+Each `run` call executes engine commands (one pass each) on the current graph and reports ands/depth/time.
+Commands (every command accepts --max-depth N, default = the engine cap; a pass never exceeds it):
+- balance [-l]: rebuild AND trees for depth.
+- rewrite [-z] [--rounds N]: 4-input cut rewriting with a precomputed library; -z accepts zero-gain moves (perturbs structure for later passes).
+- rewrite -d [--relax L]: depth-oriented SOP balancing (like ABC &if -g); lowers depth, usually costs ANDs.
+- refactor [-z] [-N 2..12]: cone collapse + ISOP factoring (default 10 leaves).
+- resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]: Boolean resubstitution with up to N new ANDs; -F adds observability don't-cares.
+- fraig [-K K] [-N N] [-W W] [--rounds N]: merge proven functionally-equivalent nodes.
+- resyn2rs [-F F]: the 18-pass resyn2rs script in one command.
+Passes take ~1-500 ms. Lowering depth below the limit early can open room for area moves later,
+because each pass may use slack up to --max-depth.
+Only states within the objective's depth limit count; `run` marks a new best with *best* and the
+best state is kept automatically. Use checkpoint/restore to branch: try an idea, compare, go back. Batch several commands per `run` call to save turns.
+Be concise: no long reasoning in the text, just decide and act. When the budget says STOP or you are
+out of ideas, reply with a short summary: best ands/depth, the flow, and what you learned."""
+
+
+def manifest_depth(graph_path: str) -> int | None:
+    man = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(graph_path))), "MANIFEST.md")
+    name = os.path.basename(graph_path)
+    try:
+        with open(man, encoding="utf-8") as f:
+            lines = f.readlines()
+        for line in lines:
+            cells = [c.strip() for c in line.split("|")]
+            if len(cells) > 6 and cells[1] + ".aig" == name:
+                return int(cells[4])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def warm_flow_ms(binary: str, graph: str, flow: list[str], lock: str | None) -> tuple[float, dict]:
+    """Run the flow twice in one process; return the warm (second) total command time.
+
+    GPU passes are not bit-reproducible, so a command with a tight --max-depth can fail on a
+    rerun.  Like interactive mode, a failed command leaves the graph unchanged and the run
+    continues; failures are counted in the result."""
+    s = Session(binary, graph, depth_cap=None, lock_path=lock)
+    try:
+        for _ in range(2):
+            s.restore("input") if "input" in s.checkpoints else s.checkpoint("input")
+            s.engine_ms = 0.0
+            errors = []
+            for c in flow:
+                r, _ = s.run(c)
+                if not r.ok:
+                    errors.append(f"{c}: {r.error}")
+        return s.engine_ms, {"ands": s.stats.ands, "depth": s.stats.depth, "errors": errors}
+    finally:
+        s.close()
+
+
+def abc_cec(orig: str, out: str, timeout_s: int = 1800) -> dict:
+    abc = shutil.which("abc")
+    if not abc:
+        return {"cec": "skipped (no abc)"}
+    t = time.perf_counter()
+    try:
+        p = subprocess.run([abc, "-q", f'&r "{orig}"; &cec "{out}"'], capture_output=True, text=True,
+                           timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return {"cec": f"timeout after {timeout_s} s"}
+    txt = (p.stdout + p.stderr).strip()
+    # ABC exits 0 either way; trust only its verdict line, not paths echoed elsewhere.
+    lines = [l.strip() for l in txt.splitlines()]
+    if any(l.startswith("Networks are equivalent") for l in lines):
+        verdict = "equivalent"
+    elif any(l.startswith("Networks are NOT EQUIVALENT") or l.startswith("Networks are not equivalent")
+             for l in lines):
+        verdict = "NOT equivalent"
+    else:
+        verdict = "unknown"
+    return {"cec": verdict, "cec_s": round(time.perf_counter() - t, 1), "cec_log": txt[-300:]}
+
+
+def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
+    mcp = {"mcpServers": {"aig": {"command": sys.executable, "args": [os.path.join(HERE, "mcp_server.py"), cfg_path]}}}
+    mcp_path = os.path.join(run_dir, "mcp.json")
+    with open(mcp_path, "w") as f:
+        json.dump(mcp, f)
+    argv = [args.claude, "-p", prompt, "--model", args.model, "--system-prompt", SYSTEM,
+            "--tools", "", "--strict-mcp-config", "--mcp-config", mcp_path,
+            "--allowedTools", ",".join(f"mcp__aig__{t}" for t in TOOL_NAMES),
+            "--max-turns", str(args.max_turns), "--output-format", "json",
+            "--no-session-persistence", "--setting-sources", ""]
+    if args.max_budget_usd:
+        argv += ["--max-budget-usd", str(args.max_budget_usd)]
+    t = time.perf_counter()
+    p = subprocess.run(argv, cwd=run_dir, capture_output=True, text=True, timeout=args.llm_timeout_s)
+    wall = time.perf_counter() - t
+    try:
+        res = json.loads(p.stdout)
+    except json.JSONDecodeError:
+        res = {"raw_stdout": p.stdout[-2000:], "stderr": p.stderr[-2000:]}
+    res["llm_wall_s"] = round(wall, 1)
+    res["exit"] = p.returncode
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--binary", required=True)
+    ap.add_argument("--graph", required=True, help="input AIGER path")
+    ap.add_argument("--depth", type=int, help="engine cap D for every pass (default: MANIFEST.md next to the input dir)")
+    ap.add_argument("--target-depth", default="resyn2",
+                    help="objective depth limit: 'resyn2' (depth reached by the resyn2 chain), 'cap', or a number")
+    ap.add_argument("--objective", choices=["ands", "adp"], default="ands")
+    ap.add_argument("--out", required=True, help="root directory for run directories")
+    ap.add_argument("--model", default="claude-sonnet-5-5")
+    ap.add_argument("--claude", default="claude")
+    ap.add_argument("--max-turns", type=int, default=30)
+    ap.add_argument("--max-budget-usd", type=float)
+    ap.add_argument("--engine-budget-ms", type=float, default=20000)
+    ap.add_argument("--max-commands", type=int, default=150)
+    ap.add_argument("--llm-timeout-s", type=int, default=3600)
+    ap.add_argument("--lock", default="/tmp/aig-ge-gpu.lock")
+    ap.add_argument("--no-cec", action="store_true")
+    ap.add_argument("--keep-aig", action="store_true", help="keep the replayed output AIGER")
+    ap.add_argument("--replay-attempts", type=int, default=5)
+    ap.add_argument("--prompt-extra", default="", help="text appended to the user prompt")
+    ap.add_argument("--flow", help="skip the LLM and use this flow file (one command per line); for testing")
+    args = ap.parse_args()
+
+    binary, graph = os.path.abspath(args.binary), os.path.abspath(os.path.expanduser(args.graph))
+    D = args.depth or manifest_depth(graph)
+    if D is None:
+        sys.exit("pass --depth (no MANIFEST.md entry)")
+    name = os.path.basename(graph).removesuffix(".aig")
+    run_dir = os.path.join(os.path.abspath(os.path.expanduser(args.out)), f"{name}-{time.strftime('%Y%m%d-%H%M%S')}")
+    os.makedirs(run_dir)
+    summary = {"graph": name, "depth_cap": D, "objective": args.objective, "model": args.model,
+               "max_turns": args.max_turns, "engine_budget_ms": args.engine_budget_ms}
+
+    base_flow = [f"{c} --max-depth {D}" for c in RESYN2]
+    base_ms, base = warm_flow_ms(binary, graph, base_flow, args.lock)
+    summary["resyn2"] = {**base, "warm_ms": round(base_ms, 1)}
+    print(f"[{name}] resyn2 chain: {base} {base_ms:.1f} ms", flush=True)
+    T = {"resyn2": base["depth"], "cap": D}.get(args.target_depth)
+    if T is None:
+        T = int(args.target_depth)
+    summary["depth_limit"] = T
+
+    cfg = {"binary": binary, "graph": graph, "depth_cap": D, "depth_limit": T, "objective": args.objective,
+           "max_tool_calls": max(1, args.max_turns - 2),
+           "engine_budget_ms": args.engine_budget_ms, "max_commands": args.max_commands,
+           "lock_path": args.lock, "run_dir": run_dir,
+           "scratch": tempfile.mkdtemp(prefix="aig-explore-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)}
+    cfg_path = os.path.join(run_dir, "config.json")
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=1)
+
+    if args.flow:
+        with open(args.flow, encoding="utf-8") as f:
+            flow = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+        best = {"flow": flow}
+    else:
+        in_stats = _input_stats(binary, graph)
+        prompt = (f"Graph {name}: {in_stats['ands']} ANDs, depth {in_stats['depth']}. "
+                  f"Objective: {describe(args.objective, T)} (passes may use depth up to {D} on the way). "
+                  f"Baseline to beat (resyn2: {', '.join(RESYN2)}): ands={base['ands']} depth={base['depth']} "
+                  f"in {base_ms:.0f} ms. Engine budget {args.engine_budget_ms:.0f} ms, "
+                  f"{args.max_turns} turns. Use the budget: keep exploring until STOP or few tool calls are left. "
+                  f"{args.prompt_extra} Start.")
+        summary["prompt"] = prompt
+        try:
+            llm = run_claude(args, run_dir, cfg_path, prompt)
+        finally:  # claude may kill the MCP server before it removes its fallback checkpoints
+            shutil.rmtree(cfg["scratch"], ignore_errors=True)
+        with open(os.path.join(run_dir, "llm.json"), "w") as f:
+            json.dump(llm, f, indent=1)
+        summary["llm"] = {k: llm.get(k) for k in ("llm_wall_s", "num_turns", "total_cost_usd", "usage",
+                                                  "subtype", "is_error", "exit", "result")}
+        with open(os.path.join(run_dir, "best.json"), encoding="utf-8") as f:
+            best = json.load(f)
+        summary["explore"] = {k: best.get(k) for k in ("ands", "depth", "engine_ms", "commands",
+                                                       "native_checkpoints")}
+        flow = best["flow"]
+
+    shutil.rmtree(cfg["scratch"], ignore_errors=True)
+    out_aig = os.path.join(run_dir, "best.aig")
+    with open(os.path.join(run_dir, "best_flow.aigs"), "w") as f:
+        f.write("\n".join(flow) + "\n")
+    with open(os.path.join(run_dir, "replay.aigs"), "w") as f:
+        f.write(flow_script(graph, flow, out_aig))
+    # GPU passes are not bit-reproducible: a command with a tight --max-depth can fail on a
+    # rerun, and aig -f stops at the first error.  Retry a few times and report the attempts.
+    failures = []
+    for _ in range(args.replay_attempts):
+        try:
+            rep = replay(binary, graph, flow, out_aig, args.lock, workdir=run_dir)
+            break
+        except (AigError, AigCrash) as e:
+            failures.append(str(e)[-300:])
+    else:
+        summary["replay_failed"] = failures
+        with open(os.path.join(run_dir, "summary.json"), "w") as f:
+            json.dump(summary, f, indent=1)
+        sys.exit(f"[{name}] replay failed {len(failures)} times: {failures[-1]}")
+    summary["replay"] = {"ands": rep["ands"], "depth": rep["depth"], "cold_wall_s": rep["wall_s"],
+                         "failed_attempts": failures}
+    warm_ms, warm = warm_flow_ms(binary, graph, flow, args.lock) if flow else (0.0, {"errors": []})
+    summary["replay"]["warm_ms"] = round(warm_ms, 1)
+    summary["replay"]["warm_errors"] = warm["errors"]
+    summary["replay"]["score"] = score(args.objective, rep["ands"], rep["depth"], T)
+    summary["replay"]["beats_resyn2"] = summary["replay"]["score"] < score(args.objective, base["ands"],
+                                                                         base["depth"], T)
+    if not args.no_cec and flow:
+        summary["replay"].update(abc_cec(graph, out_aig))
+    if not args.keep_aig and os.path.exists(out_aig):
+        os.remove(out_aig)
+    with open(os.path.join(run_dir, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1)
+    print(json.dumps({k: summary[k] for k in summary if k not in ("prompt",)}, indent=1))
+
+
+def _input_stats(binary: str, graph: str) -> dict:
+    s = Session(binary, graph, lock_path=None, backend="")
+    try:
+        return {"ands": s.stats.ands, "depth": s.stats.depth}
+    finally:
+        s.close()
+
+
+if __name__ == "__main__":
+    main()
