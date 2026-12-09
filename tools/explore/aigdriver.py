@@ -127,8 +127,10 @@ class AigProcess:
         self.argv = argv
         self.lock_path = lock_path
         self.timeout_s = timeout_s
+        # Binary pipes: stdout is read with os.read and decoded incrementally, never through a
+        # buffered text wrapper.
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, text=True, bufsize=1)
+                                     stderr=subprocess.DEVNULL, bufsize=0)
         self._buf = ""
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
@@ -155,8 +157,7 @@ class AigProcess:
         with GpuLock(self.lock_path if locked else None):
             t1 = time.perf_counter()
             try:
-                self.proc.stdin.write(line + "\n")
-                self.proc.stdin.flush()
+                self.proc.stdin.write((line + "\n").encode())
             except OSError as e:
                 raise AigCrash("aig stdin closed") from e
             deadline = time.monotonic() + self.timeout_s
@@ -238,7 +239,7 @@ class Session:
             raise
 
     def _start(self):
-        self._trace = open(self.trace_path, "a") if self.trace_path else None
+        self._trace = open(self.trace_path, "a", encoding="utf-8") if self.trace_path else None
         r = self.proc.send(f"read {self.graph}")
         if not r.ok:
             raise AigError(f"read failed: {r.error}")
@@ -250,6 +251,12 @@ class Session:
         self.stats = self.read_stats()
         self.input_stats = self.stats
         self.log("read", self.graph, r, self.stats)
+
+    def __enter__(self) -> "Session":
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
     # -- logging ---------------------------------------------------------
     def log(self, kind: str, cmd: str, r: Reply | None, st: Stats | None, **extra):
@@ -357,7 +364,7 @@ def replay(binary: str, graph: str, flow: list[str], out: str | None, lock_path:
     """Replay a flow with `aig -f` in a fresh process; return final stats and wall time."""
     fd, script = tempfile.mkstemp(suffix=".aigs", dir=workdir)
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(flow_script(graph, flow, out))
         argv = [binary] + (["--backend", backend] if backend else []) + ["-f", script]
         with GpuLock(lock_path):

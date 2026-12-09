@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import signal
 import sys
 import traceback
@@ -149,7 +150,7 @@ class Explorer:
         return "\n".join(flow) if flow else "(empty: the input graph)"
 
     def write(self, name):
-        if not name.replace("-", "").replace("_", "").isalnum() or len(name) > 32:
+        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", name):
             return "error: name must be 1-32 chars of [A-Za-z0-9_-]"
         path = os.path.join(self.run_dir, name + ".aig")
         self.sess.write(path)
@@ -185,6 +186,8 @@ def _exit_on_signal(signum, _frame):
 def main():
     signal.signal(signal.SIGTERM, _exit_on_signal)
     signal.signal(signal.SIGHUP, _exit_on_signal)
+    if len(sys.argv) != 2:
+        sys.exit("usage: mcp_server.py RUN_CONFIG.json")
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     with open(sys.argv[1], encoding="utf-8") as f:

@@ -23,7 +23,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from aigdriver import AigError, Session, flow_script, replay  # noqa: E402
+from aigdriver import AigCrash, AigError, Session, flow_script, replay  # noqa: E402
 from objective import describe, score  # noqa: E402
 
 RESYN2 = ["balance", "rewrite", "refactor", "balance", "rewrite", "rewrite -z", "balance",
@@ -90,13 +90,20 @@ def abc_cec(orig: str, out: str, timeout_s: int = 1800) -> dict:
         return {"cec": "skipped (no abc)"}
     t = time.perf_counter()
     try:
-        p = subprocess.run([abc, "-q", f"&r {orig}; &cec {out}"], capture_output=True, text=True,
+        p = subprocess.run([abc, "-q", f'&r "{orig}"; &cec "{out}"'], capture_output=True, text=True,
                            timeout=timeout_s)
     except subprocess.TimeoutExpired:
         return {"cec": f"timeout after {timeout_s} s"}
     txt = (p.stdout + p.stderr).strip()
-    verdict = "equivalent" if "are equivalent" in txt else ("NOT equivalent" if "not equivalent" in txt.lower()
-                                                           or "are not" in txt else "unknown")
+    # ABC exits 0 either way; trust only its verdict line, not paths echoed elsewhere.
+    lines = [l.strip() for l in txt.splitlines()]
+    if any(l.startswith("Networks are equivalent") for l in lines):
+        verdict = "equivalent"
+    elif any(l.startswith("Networks are NOT EQUIVALENT") or l.startswith("Networks are not equivalent")
+             for l in lines):
+        verdict = "NOT equivalent"
+    else:
+        verdict = "unknown"
     return {"cec": verdict, "cec_s": round(time.perf_counter() - t, 1), "cec_log": txt[-300:]}
 
 
@@ -162,7 +169,9 @@ def main():
     base_ms, base = warm_flow_ms(binary, graph, base_flow, args.lock)
     summary["resyn2"] = {**base, "warm_ms": round(base_ms, 1)}
     print(f"[{name}] resyn2 chain: {base} {base_ms:.1f} ms", flush=True)
-    T = {"resyn2": base["depth"], "cap": D}.get(args.target_depth) or int(args.target_depth)
+    T = {"resyn2": base["depth"], "cap": D}.get(args.target_depth)
+    if T is None:
+        T = int(args.target_depth)
     summary["depth_limit"] = T
 
     cfg = {"binary": binary, "graph": graph, "depth_cap": D, "depth_limit": T, "objective": args.objective,
@@ -171,11 +180,12 @@ def main():
            "lock_path": args.lock, "run_dir": run_dir,
            "scratch": tempfile.mkdtemp(prefix="aig-explore-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)}
     cfg_path = os.path.join(run_dir, "config.json")
-    with open(cfg_path, "w") as f:
+    with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
 
     if args.flow:
-        flow = [l.strip() for l in open(args.flow) if l.strip() and not l.startswith("#")]
+        with open(args.flow, encoding="utf-8") as f:
+            flow = [l.strip() for l in f if l.strip() and not l.startswith("#")]
         best = {"flow": flow}
     else:
         in_stats = _input_stats(binary, graph)
@@ -194,7 +204,8 @@ def main():
             json.dump(llm, f, indent=1)
         summary["llm"] = {k: llm.get(k) for k in ("llm_wall_s", "num_turns", "total_cost_usd", "usage",
                                                   "subtype", "is_error", "exit", "result")}
-        best = json.load(open(os.path.join(run_dir, "best.json")))
+        with open(os.path.join(run_dir, "best.json"), encoding="utf-8") as f:
+            best = json.load(f)
         summary["explore"] = {k: best.get(k) for k in ("ands", "depth", "engine_ms", "commands",
                                                        "native_checkpoints")}
         flow = best["flow"]
@@ -212,7 +223,7 @@ def main():
         try:
             rep = replay(binary, graph, flow, out_aig, args.lock, workdir=run_dir)
             break
-        except AigError as e:
+        except (AigError, AigCrash) as e:
             failures.append(str(e)[-300:])
     else:
         summary["replay_failed"] = failures
