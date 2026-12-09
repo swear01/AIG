@@ -33,6 +33,10 @@ if(TARGET aig)
   endif()
   target_link_libraries(aig_binary_test PRIVATE aig_test_process)
   set_tests_properties(aig_binary_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
+  # The wiki's Command-Help page is generated from every command's -h output.
+  add_test(NAME wiki_command_help
+    COMMAND bash ${PROJECT_SOURCE_DIR}/tools/wiki/command-help.sh $<TARGET_FILE:aig>)
 endif()
 
 if(TARGET aig_cli)
