@@ -22,10 +22,10 @@
 | --- | --- |
 | `balance [-l]` | 重建 AND 樹降深度。最便宜，通常不增加 AND。 |
 | `rewrite [-z] [--rounds N]` | 4 輸入 cut 改寫（預算好的函式庫）；`-z` 接受零增益改寫，擾動結構給後續 pass 空間。 |
-| `rewrite -d [--relax L]` | 深度導向 SOP balancing（類似 ABC `&if -g`）；降深度，通常多花 AND。 |
+| `rewrite -d [--relax L] [--rounds N]` | 深度導向 SOP balancing（類似 ABC `&if -g`）；降深度，通常多花 AND。 |
 | `refactor [-z] [-N 2..12]` | 錐收合加 ISOP 分解（預設 10 個葉）。 |
 | `resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]` | Boolean resubstitution，最多 N 個新 AND；`-F` 加入可觀察性 don't-care。 |
-| `fraig [-K K] [-N N] [-W W] [--rounds N]` | 合併已證明功能等價的節點。 |
+| `fraig [-K K] [-N N] [-W W] [-C N] [--rounds N]` | 合併已證明功能等價的節點；`-C` 是裝置留下的配對交給 CPU SAT 時每次的衝突上限（0 = 不跑 SAT）。 |
 | `resyn2rs [-F F]` | 18 個 pass 的 resyn2rs 腳本，一條指令。 |
 
 在深度上限以下降低深度，可以替之後的面積操作騰出空間，因為每個 pass 都可使用到 `--max-depth` 為止的餘裕。
@@ -63,10 +63,10 @@ Each `run` call executes engine commands (one pass each) on the current graph an
 Commands (every command accepts --max-depth N, default = the engine cap; a pass never exceeds it):
 - balance [-l]: rebuild AND trees for depth.
 - rewrite [-z] [--rounds N]: 4-input cut rewriting with a precomputed library; -z accepts zero-gain moves (perturbs structure for later passes).
-- rewrite -d [--relax L]: depth-oriented SOP balancing (like ABC &if -g); lowers depth, usually costs ANDs.
+- rewrite -d [--relax L] [--rounds N]: depth-oriented SOP balancing (like ABC &if -g); lowers depth, usually costs ANDs.
 - refactor [-z] [-N 2..12]: cone collapse + ISOP factoring (default 10 leaves).
 - resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]: Boolean resubstitution with up to N new ANDs; -F adds observability don't-cares.
-- fraig [-K K] [-N N] [-W W] [--rounds N]: merge proven functionally-equivalent nodes.
+- fraig [-K K] [-N N] [-W W] [-C N] [--rounds N]: merge proven functionally-equivalent nodes.
 - resyn2rs [-F F]: the 18-pass resyn2rs script in one command.
 Passes take ~1-500 ms. Lowering depth below the limit early can open room for area moves later,
 because each pass may use slack up to --max-depth.
