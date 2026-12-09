@@ -671,9 +671,9 @@ Status build_record(AigView a, std::uint32_t depth, AigView b, Version& out,
   };
   // As with `totals`, queued reads land in `payload_words` before any return.
   const auto measured = measure();
-  const auto synced = check(cudaStreamSynchronize(nullptr), "read checkpoint column");
+  const auto measure_synced = check(cudaStreamSynchronize(nullptr), "read checkpoint column");
   if (!measured) return measured;
-  if (!synced) return synced;
+  if (!measure_synced) return measure_synced;
   const auto column_size = [&](int k) { return width_words(counts[k]) + payload_words[k]; };
   out.runs = column_size(1) + column_size(2) < column_size(0);
   if (out.runs) counts[0] = payload_words[0] = 0;
