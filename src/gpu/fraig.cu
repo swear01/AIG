@@ -1262,6 +1262,12 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   // counterexamples are simulated on the device and refute open candidates of later waves.
   // A wave sees only the proofs of earlier ones, so the result does not depend on threads.
   const auto fraig_sat_stage = [&]() -> Status {
+    // Copies run asynchronously against host buffers of this stage; an error return waits
+    // for them before the buffers go away.
+    const auto drain = [](Status status) {
+      static_cast<void>(cudaStreamSynchronize(nullptr));
+      return status;
+    };
     const auto stage_start = Clock::now();
     auto* values = reinterpret_cast<Word*>(shared.data());
     std::uint32_t next_sweep = random_sweeps + pattern_sweeps + sat_sweeps;
@@ -1403,9 +1409,9 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     std::vector<std::uint32_t> index_host(open);
     if (auto status = detail::check(cudaMemcpyAsync(key_host.data(), keys, open * 8ull,
                                                     cudaMemcpyDeviceToHost), "copy open keys");
-        !status) return status;
+        !status) return drain(std::move(status));
     if (auto status = detail::copy_and_wait(index_host.data(), index, open * 4ull,
-                                            cudaMemcpyDeviceToHost, nullptr); !status) return status;
+                                            cudaMemcpyDeviceToHost, nullptr); !status) return drain(std::move(status));
     std::vector<std::uint32_t> order(open);
     for (std::uint32_t k = 0; k < open; ++k) order[k] = k;
     std::ranges::sort(order, [&](std::uint32_t x, std::uint32_t y) { return key_host[x] < key_host[y]; });
@@ -1420,15 +1426,15 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     std::vector<std::uint8_t> state(open, kUnknown);
     if (auto status = detail::check(cudaMemcpyAsync(index, candidate_of.data(), open * 4ull,
                                                     cudaMemcpyHostToDevice), "copy open list");
-        !status) return status;
+        !status) return drain(std::move(status));
 
     // Host copies for the encoding: the fanins, and the representatives of the proved and
     // the open candidates. The other entries of `target` are never read.
-    if (auto status = clear_counts(); !status) return status;
+    if (auto status = clear_counts(); !status) return drain(std::move(status));
     list_proved<<<blocks(candidates), kBlockSize>>>(work.candidates.data(), representative,
                                                    proof_status, candidates, work.pairs.data(),
                                                    open_counts);
-    if (auto status = launched("list_proved"); !status) return status;
+    if (auto status = launched("list_proved"); !status) return drain(std::move(status));
     auto fanin0 = std::make_unique_for_overwrite<Lit[]>(nodes);
     auto fanin1 = std::make_unique_for_overwrite<Lit[]>(nodes);
     auto target = std::make_unique_for_overwrite<Lit[]>(nodes);
@@ -1438,11 +1444,11 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
              {fanin1.get(), g.fanin1, nodes * 4},
              {pairs.data(), work.pairs.data(), pairs.size() * 4}}) {
       if (auto status = detail::check(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToHost),
-                                      "copy fraig graph to host"); !status) return status;
+                                      "copy fraig graph to host"); !status) return drain(std::move(status));
     }
     std::vector<Lit> open_target(open);
     if (auto status = detail::copy_and_wait(open_target.data(), work.pairs.data() + 2 * std::size_t{stats.proved}, open * 4ull,
-                                            cudaMemcpyDeviceToHost, nullptr); !status) return status;
+                                            cudaMemcpyDeviceToHost, nullptr); !status) return drain(std::move(status));
     std::vector<std::atomic<detail::SatNode>> node_state(nodes);
     for (std::size_t k = 0; k < pairs.size(); k += 2) {
       node_state[pairs[k]] = detail::SatNode::kMerged;
@@ -1460,15 +1466,15 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       const auto count = static_cast<std::uint32_t>(offsets.size() - 1);
       if (auto status = detail::check(cudaMemcpyAsync(open_state, state.data(), open,
                                                       cudaMemcpyHostToDevice), "copy open state");
-          !status) return status;
-      if (auto status = upload_sat(offsets, literals); !status) return status;
+          !status) return drain(std::move(status));
+      if (auto status = upload_sat(offsets, literals); !status) return drain(std::move(status));
       if (auto status = simulate_patterns(count, [&](Simulation s, std::uint32_t begin, std::uint32_t n) {
             apply_sat_patterns<<<blocks(n), kBlockSize>>>(
                 s, work.sat_patterns.data() + begin, work.sat_patterns.data() + count + 1, n);
           }, [&] {
             split_list<<<blocks(open), kBlockSize>>>(values, work.candidates.data(), representative,
                                                      index, open, open_state, split);
-          }); !status) return status;
+          }); !status) return drain(std::move(status));
       return detail::copy_and_wait(state.data(), open_state, open, cudaMemcpyDeviceToHost, nullptr);
     };
 
@@ -1510,15 +1516,15 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
             const auto batch = std::clamp(threads / waiting, 1u, attempts - attempts_done);
             if (auto status = detail::check(cudaMemcpyAsync(open_state, state.data(), open,
                                                             cudaMemcpyHostToDevice), "copy open state");
-                !status) return status;
+                !status) return drain(std::move(status));
             justify_jobs<<<blocks(static_cast<std::uint32_t>(std::min<std::size_t>(
                                std::size_t{open} * batch, threads))), kBlockSize>>>(
                 g, a.level, values, representative, work.candidates.data(), index, open,
                 attempts_done, batch, justify_layout, scratch, open_state);
-            if (auto status = launched("justify_jobs"); !status) return status;
+            if (auto status = launched("justify_jobs"); !status) return drain(std::move(status));
             if (auto status = detail::copy_and_wait(state.data(), open_state, open,
                                                     cudaMemcpyDeviceToHost, nullptr); !status)
-              return status;
+              return drain(std::move(status));
             attempts_done += batch;
             cancel_refuted();
             continue;
@@ -1535,7 +1541,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
           }
           refuted.clear();
           snapshot();
-          if (auto status = refine(offsets, literals); !status) return status;
+          if (auto status = refine(offsets, literals); !status) return drain(std::move(status));
           cancel_refuted();
           ++stats.sat_waves;
           continue;
@@ -1574,17 +1580,17 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     const auto sat_ns = ns_since(solve_start);
     if (auto status = detail::check(cudaMemcpyAsync(open_state, state.data(), open,
                                                     cudaMemcpyHostToDevice), "copy open state");
-        !status) return status;
+        !status) return drain(std::move(status));
     scatter_state<<<blocks(open), kBlockSize>>>(index, open, open_state, proof_status);
-    if (auto status = launched("scatter_state"); !status) return status;
+    if (auto status = launched("scatter_state"); !status) return drain(std::move(status));
     // The commit takes its count of merges from the proof counters.
     const std::uint32_t total = stats.proved + stats.sat_proved;
     if (auto status = detail::check(cudaMemcpyAsync(&counts->proved, &total, sizeof(total),
                                                     cudaMemcpyHostToDevice), "copy fraig count");
-        !status) return status;
+        !status) return drain(std::move(status));
     if (auto status = detail::copy_and_wait(&stats.split, split, sizeof(stats.split),
                                             cudaMemcpyDeviceToHost, nullptr); !status)
-      return status;
+      return drain(std::move(status));
     stats.sat_ns = sat_ns;
     stats.refine_ns = ns_since(stage_start) - sat_ns;
     phase = Clock::now();
