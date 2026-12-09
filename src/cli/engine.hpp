@@ -93,7 +93,7 @@ class Engine {
     return std::unexpected("fraig is not available");
   }
   virtual Result<> sop_balance(const SopBalanceOptions&, std::string* = nullptr) {
-    return std::unexpected("sopbalance is not available");
+    return std::unexpected("rewrite -d is not available");
   }
   virtual Result<> run() = 0;
   virtual Result<Stats> stats() = 0;

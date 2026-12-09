@@ -49,13 +49,34 @@ Result<> cmd_read(Engine& engine, const std::vector<std::string>& args, std::ost
 Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
   CLI::App app("One round of single-output rewriting", "rewrite");
   RewriteOptions options;
+  SopBalanceOptions depth_options;
+  bool depth = false;
+  bool verbose = false;
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
-  app.add_option("--rounds", options.rounds, "Rounds in this command (default 1; 0 = until no AND is removed)");
-  app.add_flag("-z,--zero-gain", options.zero_gain, "Also accept replacements that remove no AND (ABC rewrite -z)");
+  app.add_option("--rounds", options.rounds,
+                 "Rounds in this command (default 1; 0 = until no AND is removed, or with -d until\n"
+                 "the depth no longer drops)");
+  auto* zero = app.add_flag("-z,--zero-gain", options.zero_gain,
+                            "Also accept replacements that remove no AND (ABC rewrite -z)");
+  auto* depth_flag = app.add_flag(
+      "-d,--depth", depth,
+      "Lower the depth instead: balanced sums of products over 4-input cuts (ABC &if -g -K 4)");
+  depth_flag->excludes(zero);
+  app.add_option("--relax", depth_options.relax,
+                 "With -d: levels allowed above the best depth the restructuring reaches (default 0)")
+      ->needs(depth_flag);
+  app.add_flag("-v", verbose, "With -d: print the counts and times of every round when the command ends")
+      ->needs(depth_flag);
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};
-  return engine.rewrite(options);
+  if (!depth) return engine.rewrite(options);
+  depth_options.max_depth = options.max_depth;
+  depth_options.rounds = options.rounds;
+  std::string report;
+  auto result = engine.sop_balance(depth_options, verbose ? &report : nullptr);
+  out << report;
+  return result;
 }
 
 Result<> cmd_balance(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
@@ -122,25 +143,6 @@ Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::os
   if (*parsed == ParseOutcome::help) return {};
   std::string report;
   auto result = engine.fraig(options, verbose ? &report : nullptr);
-  out << report;
-  return result;
-}
-
-Result<> cmd_sop_balance(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
-  CLI::App app("Lower the depth with balanced sums of products over 4-input cuts", "sopbalance");
-  SopBalanceOptions options;
-  app.add_option("--relax", options.relax,
-                 "Levels allowed above the best depth the restructuring reaches (default 0)");
-  app.add_option("--rounds", options.rounds,
-                 "Rounds in this command (default 1; 0 = until a round no longer lowers the depth)");
-  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
-  bool verbose = false;
-  app.add_flag("-v", verbose, "Print the counts and times of every round when the command ends");
-  auto parsed = parse(app, args, out);
-  if (!parsed) return std::unexpected(parsed.error());
-  if (*parsed == ParseOutcome::help) return {};
-  std::string report;
-  auto result = engine.sop_balance(options, verbose ? &report : nullptr);
   out << report;
   return result;
 }
@@ -237,7 +239,6 @@ const Command kCommands[] = {
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
     {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs}, {"fraig", cmd_fraig},
-    {"sopbalance", cmd_sop_balance},
 };
 
 // The marker must stay on one line.
