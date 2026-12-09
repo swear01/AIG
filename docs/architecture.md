@@ -254,7 +254,7 @@ GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA th
 
 `--max-depth` 的檢查和其他指令相同：輸入深度超過上限時拒絕；提交後的深度若高於上限或高於本輪開始時的深度就回報錯誤，不發布結果。
 
-模擬值（每節點 64 bytes）、類別表和提交的暫存依序使用同一塊候選緩衝區，三者不同時存在。證明 kernel 的每個執行緒有自己的工作陣列（`-K 16 -N 256` 時約 11 KB），依 warp 的 lane 交錯排列；kernel 最多啟動每個 multiprocessor 兩個 block，執行緒以 atomic 計數器領取候選，候選的難易差很多時不會有執行緒閒著。RTX 4090 上兩個 block 比三個快約 8%、比四個快約 25%，瓶頸在工作陣列的記憶體流量。提交的節點容量等於原圖的節點數，因為合併不新增 AND。反例緩衝區固定為 65,536 筆 × 65 個 word（約 17 MB）。在 resyn2 之後接 `fraig`，顯存峰值不高於 resyn2 本身。
+模擬值（每節點 64 bytes）、類別表和提交的暫存依序使用同一塊候選緩衝區，三者不同時存在。window 證明一個 warp 做一個 window，warp 以 atomic 計數器領取候選，候選的難易差很多時不會有 warp 閒著。window 的陣列（節點、雜湊、葉子、fanin、閘和請求；`-K 16 -N 256` 時 7,776 bytes）放在 shared memory。每個 block 放 shared memory 容得下的 warp 數，最多 32 個（RTX 4090 是 13 個）；一個 window 都放不下時，改放在 warp 的全域工作區。葉子掃描和雜湊查找分給 32 個 lane；一步展開要查的節點（兩個 fanin 和它們的 fanin）用一次探測查完；列舉時每個 lane 各算一個 64 位元的 word，真值表放在全域工作區，依 lane 交錯，一個閘的 32 個 word 是一次連續存取。深度優先排序和定向嘗試只有一條相依鏈，由 lane 0 執行。原本一個執行緒做一個 window、陣列放在全域記憶體時，每次存取是一趟 L2 或 DRAM（RTX 4090 上 292／574 cycles，shared memory 24 cycles），同一 warp 的 lane 互等，kernel 時間由最慢的 warp 決定：b19 由 32 ms 降到 4.5 ms，6s163 由 54 ms 降到 5.4 ms。justification 的執行緒各有一份工作陣列（雜湊容量是 N 的四倍），依 warp 的 lane 交錯排列，最多啟動每個 multiprocessor 兩個 block。提交的節點容量等於原圖的節點數，因為合併不新增 AND。反例緩衝區固定為 65,536 筆 × 65 個 word（約 17 MB）。在 resyn2 之後接 `fraig`，顯存峰值不高於 resyn2 本身。
 
 ### `rewrite -d`
 
