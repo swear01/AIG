@@ -34,16 +34,19 @@ TOOLS = [
          "commands": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20}},
          "required": ["commands"]}},
     {"name": "status",
-     "description": "Current ands/depth, current flow length, best state so far, remaining budget, checkpoints.",
+     "description": ("Current ands/depth, flow length, best state so far, remaining budget, and each checkpoint "
+                     "with the memory it uses."),
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "checkpoint",
-     "description": "Save the current graph under NAME (overwrites an existing NAME).",
+     "description": ("Save the current graph under NAME (overwrites an existing NAME). Cheap: the engine keeps "
+                     "deltas between versions, not graph copies. Replies with the checkpoint memory in use."),
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "restore",
-     "description": "Return to a saved checkpoint. 'input' is the original graph. Free (no engine budget).",
+     "description": ("Return to a saved checkpoint; the checkpoint stays. 'input' is the original graph. "
+                     "Free (no engine budget)."),
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "discard",
-     "description": "Delete a checkpoint.",
+     "description": "Delete a checkpoint you no longer need, to free its memory.",
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "show_flow",
      "description": "Print the command list that produced the current graph (or the best graph with which='best').",
@@ -69,8 +72,7 @@ class Explorer:
         self.sess = Session(cfg["binary"], cfg["graph"], depth_cap=cfg.get("depth_cap", self.depth_limit),
                             trace_path=os.path.join(self.run_dir, "trace.jsonl"),
                             lock_path=cfg.get("lock_path", "/tmp/aig-ge-gpu.lock"),
-                            backend=cfg.get("backend", "gpu"), timeout_s=float(cfg.get("command_timeout_s", 180)),
-                            scratch=cfg.get("scratch"))
+                            backend=cfg.get("backend", "gpu"), timeout_s=float(cfg.get("command_timeout_s", 180)))
         self.sess.checkpoint("input")
         st = self.sess.stats
         self.best = {"ands": st.ands, "depth": st.depth, "flow": [], "score": self._score(st.ands, st.depth)}
@@ -85,7 +87,8 @@ class Explorer:
         path = os.path.join(self.run_dir, "best.json")
         with open(path + ".tmp", "w") as f:  # atomic: the runner may read it while we write
             json.dump({**b, "engine_ms": round(self.sess.engine_ms, 3), "commands": self.n_commands,
-                       "native_checkpoints": self.sess.native_checkpoints}, f, indent=1)
+                       "peak_checkpoint_bytes": self.sess.peak_checkpoint_bytes,
+                       "graph_bytes": self.sess.usage.graph_bytes if self.sess.usage else None}, f, indent=1)
         os.replace(path + ".tmp", path)
 
     def _budget_line(self):
@@ -111,7 +114,7 @@ class Explorer:
             except ValueError as e:
                 out.append(f"{c} -> rejected: {e}")
                 break
-            ms = st.last_ms if st.last_ms is not None else r.wall_ms
+            ms = st.last_ms
             if not r.ok:
                 out.append(f"{c} -> error: {r.error} (graph unchanged: {st.short()})")
                 break
@@ -127,23 +130,25 @@ class Explorer:
 
     def status(self):
         st = self.sess.stats
-        cps = ", ".join(f"{n}({c.stats.ands}/{c.stats.depth})" for n, c in self.sess.checkpoints.items())
+        u = self.sess.checkpoint_usage()
+        cps = ", ".join(f"{n}({c.stats.ands}/{c.stats.depth}, {u.names.get(n, (0, '?'))[0] / 1e6:.2f} MB)"
+                        for n, c in self.sess.checkpoints.items())
         return "\n".join([f"current: {st.short()} flow={len(self.sess.flow)} cmds", self._best_line(),
-                          self._budget_line(), f"checkpoints: {cps}"])
+                          self._budget_line(), f"checkpoints: {cps}", u.short()])
 
     def checkpoint(self, name):
         cp = self.sess.checkpoint(name)
-        return f"saved {name}: {cp.stats.short()}"
+        return f"saved {name}: {cp.stats.short()}\n{self.sess.usage.short()}"
 
     def restore(self, name):
         st = self.sess.restore(name)
-        return f"restored {name}: {st.short()} flow={len(self.sess.flow)} cmds"
+        return f"restored {name}: {st.short()} flow={len(self.sess.flow)} cmds\n{self.sess.usage.short()}"
 
     def discard(self, name):
         if name == "input":
             return "error: 'input' cannot be discarded"
         self.sess.discard(name)
-        return f"discarded {name}"
+        return f"discarded {name}\n{self.sess.usage.short()}"
 
     def show_flow(self, which="current"):
         flow = self.best["flow"] if which == "best" else self.sess.flow
@@ -180,7 +185,7 @@ def respond(msg_id, result=None, error=None):
 
 
 def _exit_on_signal(signum, _frame):
-    raise SystemExit(128 + signum)  # run the `finally` cleanup (scratch dir, best.json)
+    raise SystemExit(128 + signum)  # run the `finally` cleanup (best.json, the aig process)
 
 
 def main():

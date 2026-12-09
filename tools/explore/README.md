@@ -6,8 +6,8 @@
 
 | 檔案 | 用途 |
 | --- | --- |
-| `aigdriver.py` | 包裝一個 `aig` 程序：送指令、解析 `ok`／`error:`／`stats`（含 `last_ms`）、逾時即終止程序、每條指令各自拿 GPU 鎖、JSONL trace、checkpoint、`replay()`。 |
-| `mcp_server.py` | MCP stdio server（不依賴 SDK），把 driver 包成工具：`run`、`status`、`checkpoint`、`restore`、`discard`、`show_flow`、`write`。追蹤最佳狀態並寫入 `best.json`。 |
+| `aigdriver.py` | 包裝一個 `aig` 程序：送指令、解析 `ok`／`error:`／`stats`、逾時即終止程序、每條指令各自拿 GPU 鎖、JSONL trace、checkpoint、`replay()`。每步時間取引擎的 `last_ms`；檢查點用引擎的 `checkpoint`／`restore`／`discard`，記憶體取 `checkpoints` 清單。 |
+| `mcp_server.py` | MCP stdio server（不依賴 SDK），把 driver 包成工具：`run`、`status`、`checkpoint`、`restore`、`discard`、`show_flow`、`write`。`status` 與 checkpoint 類工具回報檢查點佔用的記憶體（總量和相當於幾份完整圖）。追蹤最佳狀態並寫入 `best.json`（含 `peak_checkpoint_bytes`）。 |
 | `objective.py` | 目標：`ands`（深度不超過上限下最少 AND）或 `adp`（AND × 深度）。 |
 | `explore.py` | 一次實驗：跑 resyn2 基準、以 `claude -p` 無頭啟動 LLM、重播最佳流程、暖跑計時、ABC `&cec` 驗證。 |
 | `fake_aig.py`、`test_explore.py` | 不需要 LLM 與 GPU 的測試（`ctest -R explore_driver_test`）；設 `AIG_BINARY` 時另測真的執行檔。 |
@@ -27,10 +27,11 @@ tools/explore/explore.py --binary build/aig --graph ~/aig-bench-real/in/b19.aig 
 - `--replay-attempts N`（預設 5）：GPU pass 不保證可重現，流程裡偏緊的 `--max-depth` 重跑時可能失敗，`aig -f` 遇錯即停，所以重播失敗會重試並在 `summary.json` 記下失敗次數。
 - `--flow FILE` 跳過 LLM，直接重播、計時、驗證一個流程。
 
-每次執行在 `--out` 下建立 `<graph>-<時間>/`：`trace.jsonl`（每條指令的指令、結果、AND、深度、時間、鎖等待、當下流程）、`best.json`、`best_flow.aigs`、`replay.aigs`（可直接 `aig --backend gpu -f`）、`llm.json`（回合數、token、費用、LLM 的總結）、`summary.json`。
+每次執行在 `--out` 下建立 `<graph>-<時間>/`：`trace.jsonl`（每條指令的指令、結果、AND、深度、引擎時間、鎖等待、檢查點記憶體、當下流程）、`best.json`、`best_flow.aigs`、`replay.aigs`（可直接 `aig --backend gpu -f`）、`llm.json`（回合數、token、費用、LLM 的總結）、`summary.json`。
 
 ## 注意
 
 - GPU 鎖（預設 `/tmp/aig-ge-gpu.lock`）每條指令各拿一次，LLM 思考時不佔鎖。
 - 引擎時間預算含第一條 GPU 指令的 CUDA 初始化（約 0.2 s）；`summary.json` 的 `warm_ms` 是同一程序第二次跑整個流程的時間。
-- 引擎還沒有 `checkpoint`／`restore` 時，driver 改用 `write`／`read` 到 `/dev/shm` 暫代。重讀的圖節點編號不同，加上 GPU pass 本身不保證可重現，重播結果可能和探索時差幾個 AND；報告以重播結果為準。引擎提供原生指令後 driver 會自動改用。
+- 執行檔必須有 `checkpoint` 系列指令（`checkpoints` 不認得就直接報錯），`stats` 必須帶 `last_ms`。GPU 上的檢查點是裝置上的差異紀錄，不是整張圖的複本。
+- GPU pass 不保證可重現，重播結果可能和探索時差幾個 AND；報告以重播結果為準。
