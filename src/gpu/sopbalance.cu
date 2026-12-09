@@ -634,10 +634,10 @@ struct Fastest {
         const auto c = evaluate_cut(s, cut, s.arrival, s.flow);
         if (c.tree.delay == kUnset) continue;
         const Ranked ranked{cut, c.tree.delay, c.flow};
-        unsigned left = 0;
+        unsigned remaining = 0;
         for (unsigned k = 0; k < count; ++k)
-          if (!dominates(cut, kept[k].cut)) kept[left++] = kept[k];
-        count = left;
+          if (!dominates(cut, kept[k].cut)) kept[remaining++] = kept[k];
+        count = remaining;
         unsigned at = count;
         if (count == kStoredCuts) {
           if (!earlier(ranked, kept[count - 1])) continue;
