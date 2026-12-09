@@ -6,7 +6,7 @@
 
 專案以 Linux 為開發、測試與部署平台，使用 C++23、GCC 和 `nvcc`。
 
-[架構與開發規則](docs/architecture.md)定義資料表示、改寫語意、工具鏈和驗收方式。目前處於設計階段。
+[架構與開發規則](docs/architecture.md)定義資料表示、改寫語意、工具鏈和驗收方式。使用說明、指令參考、量測結果與決策紀錄見 [wiki](https://github.com/swear01/AIG/wiki)。
 
 ## 建置
 
