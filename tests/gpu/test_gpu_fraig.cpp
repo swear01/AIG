@@ -518,6 +518,50 @@ void few_patterns() {
   }
 }
 
+// A chain whose members simulation cannot split from an input: n_k = n_(k-1) AND NOT(p AND
+// NOT y_k), n_0 = NOT p OR z, with z and every y_k wide ANDs of their own inputs. Every
+// member is false against NOT p, and a model of a member refutes every member below it.
+// Whether the class head runs first or not, nothing merges, and with no pair left open the
+// result does not depend on the CPU threads.
+Aig false_chain(std::uint32_t members, std::uint32_t width) {
+  Aig g = Aig::with_inputs(1 + (members + 1) * width);
+  std::uint32_t next = 1;
+  const auto wide = [&] {
+    Lit all = g.pi_lit(next++);
+    for (std::uint32_t i = 1; i < width; ++i) all = g.add_and(all, g.pi_lit(next++));
+    return all;
+  };
+  const auto p = g.pi_lit(0);
+  Lit chain = make_or(g, lit_not(p), wide());
+  g.add_po(lit_not(p));
+  for (std::uint32_t k = 0; k < members; ++k) {
+    chain = g.add_and(chain, lit_not(g.add_and(p, lit_not(wide()))));
+    g.add_po(chain);
+  }
+  return g;
+}
+
+void class_head() {
+  const auto input = false_chain(300, 12);
+  auto graph = canonicalize(input);
+  CHECK_OK(graph);
+  if (!graph) return;
+  std::mt19937_64 rng(5);
+  std::vector<std::uint64_t> words(input.num_pis);
+  for (auto& word : words) word = rng();
+  std::uint32_t heads = 0;
+  for (const unsigned threads : {1u, 8u}) {
+    const auto out = run(input, {.rounds = 1, .threads = threads});
+    if (!out.ok) return;
+    CHECK(out.merged == 0 && out.sat_open == 0);
+    CHECK(out.graph == *graph);
+    CHECK(test::simulate(out.graph, words) == test::simulate(*graph, words));
+    for (const auto& round : out.rounds) heads += round.sat_heads;
+  }
+  // A refuted member's model refutes the members below it, so the head is worth its time.
+  CHECK(heads > 0);
+}
+
 }  // namespace
 
 int main() {
@@ -535,5 +579,6 @@ int main() {
   degenerate_graphs();
   resident_snapshot();
   few_patterns();
+  class_head();
   return aig::test::finish("test_gpu_fraig");
 }
