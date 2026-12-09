@@ -308,15 +308,14 @@ struct SatStage::State {
 
 SatStage::SatStage(const SatGraph& graph, std::span<const NodeId> jobs, unsigned threads,
                    std::uint32_t conflict_limit)
-    : state_(new State(graph, jobs, conflict_limit)) {
+    : state_(std::make_unique<State>(graph, jobs, conflict_limit)) {
   threads = std::max(1u, std::min<unsigned>(threads, static_cast<unsigned>(jobs.size())));
   state_->workers.reserve(threads);
-  for (unsigned t = 0; t < threads; ++t) state_->workers.emplace_back([s = state_] { s->work(); });
+  for (unsigned t = 0; t < threads; ++t) state_->workers.emplace_back([s = state_.get()] { s->work(); });
 }
 
 SatStage::~SatStage() {
-  state_->workers.clear();
-  delete state_;
+  state_->workers.clear();  // join before the state goes
 }
 
 bool SatStage::wait() {

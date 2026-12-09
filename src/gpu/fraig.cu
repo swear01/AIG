@@ -1407,10 +1407,10 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     }
     std::vector<unsigned long long> key_host(open);
     std::vector<std::uint32_t> index_host(open);
-    if (auto status = detail::check(cudaMemcpyAsync(key_host.data(), keys, open * 8ull,
+    if (auto status = detail::check(cudaMemcpyAsync(key_host.data(), keys, open * sizeof(*keys),
                                                     cudaMemcpyDeviceToHost), "copy open keys");
         !status) return drain(std::move(status));
-    if (auto status = detail::copy_and_wait(index_host.data(), index, open * 4ull,
+    if (auto status = detail::copy_and_wait(index_host.data(), index, open * sizeof(*index),
                                             cudaMemcpyDeviceToHost, nullptr); !status) return drain(std::move(status));
     std::vector<std::uint32_t> order(open);
     for (std::uint32_t k = 0; k < open; ++k) order[k] = k;
@@ -1424,7 +1424,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       candidate_of[k] = index_host[order[k]];
     }
     std::vector<std::uint8_t> state(open, kUnknown);
-    if (auto status = detail::check(cudaMemcpyAsync(index, candidate_of.data(), open * 4ull,
+    if (auto status = detail::check(cudaMemcpyAsync(index, candidate_of.data(), open * sizeof(candidate_of[0]),
                                                     cudaMemcpyHostToDevice), "copy open list");
         !status) return drain(std::move(status));
 
@@ -1447,7 +1447,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
                                       "copy fraig graph to host"); !status) return drain(std::move(status));
     }
     std::vector<Lit> open_target(open);
-    if (auto status = detail::copy_and_wait(open_target.data(), work.pairs.data() + 2 * std::size_t{stats.proved}, open * 4ull,
+    if (auto status = detail::copy_and_wait(open_target.data(), work.pairs.data() + 2 * std::size_t{stats.proved}, open * sizeof(open_target[0]),
                                             cudaMemcpyDeviceToHost, nullptr); !status) return drain(std::move(status));
     std::vector<std::atomic<detail::SatNode>> node_state(nodes);
     for (std::size_t k = 0; k < pairs.size(); k += 2) {
