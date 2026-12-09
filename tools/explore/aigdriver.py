@@ -87,7 +87,7 @@ class CheckpointUsage:
 
     def short(self) -> str:
         ratio = self.total_bytes / self.graph_bytes if self.graph_bytes else 0.0
-        return (f"checkpoint memory {_mb(self.total_bytes)} for {len(self.names)} checkpoints "
+        return (f"checkpoint memory {_mb(self.total_bytes)} for {len(self.names)} checkpoint{'' if len(self.names) == 1 else 's'} "
                 f"({ratio:.2f}x one graph copy of {_mb(self.graph_bytes)})")
 
 
