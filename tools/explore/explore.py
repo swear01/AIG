@@ -164,8 +164,8 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
         p.stdin.flush()
 
     segments, messages = [], [prompt]
-    send(prompt)
     try:
+        send(prompt)
         for line in p.stdout:
             try:
                 m = json.loads(line)
@@ -320,11 +320,15 @@ def main():
     # replay can land elsewhere, even past the depth limit.
     state_aig = os.path.join(run_dir, "best_state.aig")
     if os.path.exists(state_aig) and not args.flow:
-        st = _input_stats(binary, state_aig)
-        sc = score(args.objective, st["ands"], st["depth"], T)
-        summary["explored_state"] = {**st, "score": sc}
-        if sc < final["score"] or (sc == final["score"] and st["depth"] < final["depth"]):
-            final = {"source": "explored_state", "path": state_aig, **st, "score": sc}
+        try:
+            st = _input_stats(binary, state_aig)
+        except (AigError, AigCrash) as e:  # fall back to the replay
+            summary["explored_state_failed"] = str(e)[-300:]
+        else:
+            sc = score(args.objective, st["ands"], st["depth"], T)
+            summary["explored_state"] = {**st, "score": sc}
+            if sc < final["score"] or (sc == final["score"] and st["depth"] < final["depth"]):
+                final = {"source": "explored_state", "path": state_aig, **st, "score": sc}
     if final["source"] is None:
         with open(os.path.join(run_dir, "summary.json"), "w") as f:
             json.dump(summary, f, indent=1)
