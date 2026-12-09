@@ -36,9 +36,11 @@ struct SelectedView {
   const ReplacementRecord* records = nullptr;
   const std::uint32_t* winner_by_root = nullptr;  // record index + 1, or zero
   std::uint32_t waves = 0;  // claim/win waves the selection ran
-  // The ANDs all records add together, when they may exceed the ANDs they remove. The commit
-  // then sizes its rebuild by it; ~0u means each record replaces a disjoint MFFC.
+  // The most ANDs all records add together. The commit sizes its rebuild by it.
   std::uint32_t max_new_ands = ~0u;
+  // Set when records keep the ANDs they replace (they duplicate shared logic): the ANDs all
+  // records add on top of the old ones. The commit then sizes its rebuild by both.
+  std::uint32_t added_ands = ~0u;
 };
 
 // Owns the uploaded NPN library and shared candidate and selection scratch.

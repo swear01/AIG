@@ -322,6 +322,8 @@ constexpr std::size_t kNodeArrays = 8;
 // choice of the required cover, 8..11 that of the recovered cover, 12..15 the stored cuts.
 // 0 is the plain AND, p > 0 is stored cut p - 1.
 constexpr unsigned kStoredCuts = kMaxCutsPerNode - 1;
+static_assert(kMaxCutsPerNode <= 16, "the choice word packs each slot in four bits");
+static_assert(kMaxCutLeaves == 4, "the sum-of-products table covers 4-input functions");
 constexpr unsigned kCutWords = kMaxCutLeaves + 1;
 struct State {
   AigView g;
@@ -1060,7 +1062,7 @@ Status RewriteEngine::sop_balance_round(DeviceAig& graph, const SopBalanceOption
                                           cudaMemcpyDeviceToHost, nullptr);
       !status) return status;
   evaluator_.selected_view_ = {candidate_count, candidate_count, records, winner_by_root, 0,
-                               new_ands};
+                               ~0u, new_ands};
   return lap(stats.select_ns, "GPU sopbalance");
 }
 

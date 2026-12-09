@@ -967,14 +967,13 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   if (!balance && ands > (std::numeric_limits<std::uint32_t>::max() - 1) / 5) {
     return std::unexpected("GPU commit exceeds dependency index capacity");
   }
-  // Records that name their total add it to the rebuilt old ANDs; the others replace disjoint
-  // MFFCs, so the old ANDs bound them.
-  if (!balance && selected.max_new_ands != ~0u &&
-      std::uint64_t{g.node_count} + ands + selected.max_new_ands >= kLitInvalid / 2) {
+  if (!balance && selected.added_ands != ~0u &&
+      std::uint64_t{g.node_count} + ands + selected.added_ands >= kLitInvalid / 2) {
     return std::unexpected("GPU commit exceeds node capacity");
   }
   const NodeId capacity = balance ? g.node_count
-      : g.node_count + (selected.max_new_ands == ~0u ? ands : ands + selected.max_new_ands);
+      : selected.added_ands != ~0u ? g.node_count + ands + selected.added_ands
+                                   : g.node_count + std::min(ands, selected.max_new_ands);
   const auto hash_size = std::bit_ceil(2 * std::size_t{capacity - g.first_and} + 1);
   constexpr std::size_t state_words = sizeof(State) / sizeof(std::uint32_t);
   static_assert(sizeof(State) % sizeof(std::uint32_t) == 0);

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <print>
@@ -196,15 +197,12 @@ void gpu_snapshot_commands() {
 
   // An AND chain of eight inputs: sopbalance takes it to depth 4, then 3, and rewrite continues
   // from that snapshot.
-  const auto chain = std::filesystem::temp_directory_path() / "aig_binary_test_chain.aag";
-  {
-    std::ofstream file(chain);
-    std::println(file, "aag 15 8 0 1 7");
-    for (std::uint32_t i = 1; i <= 8; ++i) std::println(file, "{}", 2 * i);
-    std::println(file, "30");
-    std::println(file, "18 2 4");
-    for (std::uint32_t i = 0; i < 6; ++i) std::println(file, "{} {} {}", 20 + 2 * i, 18 + 2 * i, 6 + 2 * i);
-  }
+  std::string chain_text = "aag 15 8 0 1 7\n";
+  for (std::uint32_t i = 1; i <= 8; ++i) chain_text += std::format("{}\n", 2 * i);
+  chain_text += "30\n18 2 4\n";
+  for (std::uint32_t i = 0; i < 6; ++i)
+    chain_text += std::format("{} {} {}\n", 20 + 2 * i, 18 + 2 * i, 6 + 2 * i);
+  const auto chain = write_script("aig_binary_test_chain.aag", chain_text);
   auto sop = aig_run({"--backend", "gpu", "-t", "1"},
                      "read \"" + chain.string() + "\"\nsopbalance -v --rounds 0\nstats\n"
                      "rewrite\nstats\nsopbalance --max-depth 2\nstats\n");
