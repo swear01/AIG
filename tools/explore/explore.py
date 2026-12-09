@@ -140,6 +140,7 @@ def main():
     ap.add_argument("--lock", default="/tmp/aig-ge-gpu.lock")
     ap.add_argument("--no-cec", action="store_true")
     ap.add_argument("--keep-aig", action="store_true", help="keep the replayed output AIGER")
+    ap.add_argument("--replay-attempts", type=int, default=5)
     ap.add_argument("--prompt-extra", default="", help="text appended to the user prompt")
     ap.add_argument("--flow", help="skip the LLM and use this flow file (one command per line); for testing")
     args = ap.parse_args()
@@ -196,14 +197,22 @@ def main():
         f.write("\n".join(flow) + "\n")
     with open(os.path.join(run_dir, "replay.aigs"), "w") as f:
         f.write(flow_script(graph, flow, out_aig))
-    try:
-        rep = replay(binary, graph, flow, out_aig, args.lock, workdir=run_dir)
-    except AigError as e:  # aig -f stops at the first failing command
-        summary["replay_failed"] = str(e)[-500:]
+    # GPU passes are not bit-reproducible: a command with a tight --max-depth can fail on a
+    # rerun, and aig -f stops at the first error.  Retry a few times and report the attempts.
+    failures = []
+    for _ in range(args.replay_attempts):
+        try:
+            rep = replay(binary, graph, flow, out_aig, args.lock, workdir=run_dir)
+            break
+        except AigError as e:
+            failures.append(str(e)[-300:])
+    else:
+        summary["replay_failed"] = failures
         with open(os.path.join(run_dir, "summary.json"), "w") as f:
             json.dump(summary, f, indent=1)
-        sys.exit(f"[{name}] replay failed: {e}")
-    summary["replay"] = {"ands": rep["ands"], "depth": rep["depth"], "cold_wall_s": rep["wall_s"]}
+        sys.exit(f"[{name}] replay failed {len(failures)} times: {failures[-1]}")
+    summary["replay"] = {"ands": rep["ands"], "depth": rep["depth"], "cold_wall_s": rep["wall_s"],
+                         "failed_attempts": failures}
     warm_ms, warm = warm_flow_ms(binary, graph, flow, args.lock) if flow else (0.0, {"errors": []})
     summary["replay"]["warm_ms"] = round(warm_ms, 1)
     summary["replay"]["warm_errors"] = warm["errors"]

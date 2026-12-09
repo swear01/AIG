@@ -24,6 +24,7 @@ tools/explore/explore.py --binary build/aig --graph ~/aig-bench-real/in/b19.aig 
 - 預算：`--engine-budget-ms`（引擎指令時間合計）、`--max-commands`、`--max-turns`（LLM 回合，另換算成工具呼叫上限）、`--max-budget-usd`。用完時 `run` 回 `STOP`。
 - `--model` 預設 `claude-sonnet-5-5`。LLM 只拿到這個 MCP server 的工具（`--tools ""`、`--strict-mcp-config`、`--setting-sources ""`），自訂 system prompt，不帶 CLAUDE.md 或其他設定。
 - `--prompt-extra TEXT` 附加到給 LLM 的提示後面。
+- `--replay-attempts N`（預設 5）：GPU pass 不保證可重現，流程裡偏緊的 `--max-depth` 重跑時可能失敗，`aig -f` 遇錯即停，所以重播失敗會重試並在 `summary.json` 記下失敗次數。
 - `--flow FILE` 跳過 LLM，直接重播、計時、驗證一個流程。
 
 每次執行在 `--out` 下建立 `<graph>-<時間>/`：`trace.jsonl`（每條指令的指令、結果、AND、深度、時間、鎖等待、當下流程）、`best.json`、`best_flow.aigs`、`replay.aigs`（可直接 `aig --backend gpu -f`）、`llm.json`（回合數、token、費用、LLM 的總結）、`summary.json`。
