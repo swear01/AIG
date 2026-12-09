@@ -118,6 +118,18 @@ Result<> GraphEngine::fraig(const FraigOptions& options, std::string* report) {
   return {};
 }
 
+Result<> GraphEngine::sop_balance(const SopBalanceOptions& options, std::string* report) {
+  if (!has_graph()) return no_graph();
+  // The pass exists on the device only.
+  if (!resident_.sop_balance) return std::unexpected("sopbalance requires --backend gpu");
+  auto bound = depth_bound(options.max_depth);
+  if (!bound) return std::unexpected(bound.error());
+  auto next = resident_.sop_balance(graph_ ? &*graph_ : nullptr, *bound, options, report);
+  if (!next) return std::unexpected(next.error());
+  publish_resident(*next);
+  return {};
+}
+
 Result<> GraphEngine::run() {
   if (!has_graph()) return no_graph();
   return {};

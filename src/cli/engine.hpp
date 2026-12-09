@@ -61,6 +61,12 @@ struct FraigOptions {
   std::uint32_t rounds = 1;        // 0 = until a round neither merges nor refutes anything new
 };
 
+struct SopBalanceOptions {
+  std::optional<std::uint32_t> max_depth;
+  std::uint32_t relax = 0;   // levels allowed above the best depth the covers reach
+  std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
+};
+
 struct Stats {
   std::uint64_t ands = 0;
   std::uint64_t depth = 0;
@@ -85,6 +91,9 @@ class Engine {
   // `report` receives the lines of `-v`.
   virtual Result<> fraig(const FraigOptions&, std::string* = nullptr) {
     return std::unexpected("fraig is not available");
+  }
+  virtual Result<> sop_balance(const SopBalanceOptions&, std::string* = nullptr) {
+    return std::unexpected("sopbalance is not available");
   }
   virtual Result<> run() = 0;
   virtual Result<Stats> stats() = 0;
@@ -127,6 +136,9 @@ class GraphEngine final : public Engine {
                                          const ResubOptions&)> resub{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                          const FraigOptions&, std::string* report)> fraig{};
+    std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
+                                         const SopBalanceOptions&, std::string* report)>
+        sop_balance{};
   };
 
   void set_threads(std::uint32_t threads) { threads_ = threads; }
@@ -145,6 +157,7 @@ class GraphEngine final : public Engine {
   Result<> rewrite_pair(const RewritePairOptions& options) override;
   Result<> resub(const ResubOptions& options) override;
   Result<> fraig(const FraigOptions& options, std::string* report) override;
+  Result<> sop_balance(const SopBalanceOptions& options, std::string* report) override;
   Result<> run() override;
   Result<Stats> stats() override;
   Result<> write(const std::filesystem::path& output) override;

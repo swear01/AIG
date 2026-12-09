@@ -126,6 +126,25 @@ Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::os
   return result;
 }
 
+Result<> cmd_sop_balance(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+  CLI::App app("Lower the depth with balanced sums of products over 4-input cuts", "sopbalance");
+  SopBalanceOptions options;
+  app.add_option("--relax", options.relax,
+                 "Levels allowed above the best depth the restructuring reaches (default 0)");
+  app.add_option("--rounds", options.rounds,
+                 "Rounds in this command (default 1; 0 = until a round no longer lowers the depth)");
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  bool verbose = false;
+  app.add_flag("-v", verbose, "Print the counts and times of every round when the command ends");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  std::string report;
+  auto result = engine.sop_balance(options, verbose ? &report : nullptr);
+  out << report;
+  return result;
+}
+
 Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
   CLI::App app("Run the balance, rewrite, refactor and resubstitution sequence", "resyn2rs");
   std::optional<std::uint32_t> max_depth;
@@ -218,6 +237,7 @@ const Command kCommands[] = {
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
     {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs}, {"fraig", cmd_fraig},
+    {"sopbalance", cmd_sop_balance},
 };
 
 // The marker must stay on one line.

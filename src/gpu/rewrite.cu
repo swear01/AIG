@@ -7,6 +7,7 @@
 #include "commit.cuh"
 #include "followup.cuh"
 #include "fraig.cuh"
+#include "sopbalance.cuh"
 #include "hash.cuh"
 #include "internal.cuh"
 #include "refactor/options.hpp"
@@ -218,6 +219,9 @@ bool RewriteEngine::recover_device_memory(const Error& error) {
   }
   if (fraig_) {
     if (auto status = fraig_->discard(); !status) return false;
+  }
+  if (sop_balance_) {
+    if (auto status = sop_balance_->discard_all(); !status) return false;
   }
   for (int slot = 0; slot < static_cast<int>(graphs_.size()); ++slot) {
     auto& graph = graphs_[slot];

@@ -49,6 +49,12 @@ struct FakeEngine final : aig::cli::Engine {
     if (report) *report = "fraig: round=1\n";
     return {};
   }
+  Result<> sop_balance(const aig::cli::SopBalanceOptions& o, std::string* report) override {
+    calls.push_back("sopbalance " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
+                    std::to_string(o.relax) + " " + std::to_string(o.rounds));
+    if (report) *report = "sopbalance: round=1\n";
+    return {};
+  }
   Result<> rewrite_pair(const aig::cli::RewritePairOptions& o) override {
     calls.push_back("rewrite_pair " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
                     (o.max_candidates ? std::to_string(*o.max_candidates) : "-"));
@@ -143,6 +149,17 @@ int main() {
       expect_eq(rejected.status, 1, bad);
       expect_eq(join(rejected.calls), std::string(), "a rejected fraig option reaches no engine");
     }
+  }
+  {
+    auto r = run("sopbalance\nsopbalance --relax 2 --rounds 0 --max-depth 9 -v\n", Mode::batch);
+    expect_eq(r.status, 0, "sopbalance command succeeds");
+    expect_eq(r.out, std::string("ok\nsopbalance: round=1\nok\n"),
+              "sopbalance -v prints the report before the marker");
+    expect_eq(join(r.calls), std::string("sopbalance - 0 1;sopbalance 9 2 0;finish;"),
+              "sopbalance forwards its options");
+    auto rejected = run("sopbalance --relax -1\n", Mode::batch);
+    expect_eq(rejected.status, 1, "a negative relax is rejected");
+    expect_eq(join(rejected.calls), std::string(), "a rejected sopbalance option reaches no engine");
   }
   // Batch: the first error stops the script, exit non-zero, no EOF flush.
   {

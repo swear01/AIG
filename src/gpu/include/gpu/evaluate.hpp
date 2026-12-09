@@ -36,7 +36,8 @@ struct SelectedView {
   const ReplacementRecord* records = nullptr;
   const std::uint32_t* winner_by_root = nullptr;  // record index + 1, or zero
   std::uint32_t waves = 0;  // claim/win waves the selection ran
-  // The most ANDs all records add together. The commit sizes its rebuild by it.
+  // The ANDs all records add together, when they may exceed the ANDs they remove. The commit
+  // then sizes its rebuild by it; ~0u means each record replaces a disjoint MFFC.
   std::uint32_t max_new_ands = ~0u;
 };
 
