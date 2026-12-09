@@ -388,15 +388,16 @@ struct Divisors : Store::template MatchArrays<Words> {
   // holds its whole fanout up to the level bound or when it is not above the root.
   // Each simulated node keeps two rows: known and value. A known row is the same constant
   // for both root values; an unknown row with value one may differ between them.
-  // Runs before collect_sides and keeps its rows above the cone. Writes the window and the
-  // expanded side nodes to zone.
-  AIG_RESUB_HD Table observability(GraphView g, Window<Store>& w, NodeId root,
-                                   std::uint32_t levels, std::uint32_t capacity, NodeId* zone,
-                                   std::uint32_t& zone_count, std::uint32_t& read_count) {
+  // Runs before collect_sides and keeps its rows above the cone. Clears the don't-care
+  // rows from both `on` and `off` and returns whether there were any. Writes the window
+  // and the expanded side nodes to zone.
+  AIG_RESUB_HD bool observability(GraphView g, Window<Store>& w, NodeId root,
+                                  std::uint32_t levels, std::uint32_t capacity, NodeId* zone,
+                                  std::uint32_t& zone_count, std::uint32_t& read_count, Table& on,
+                                  Table& off) {
     static_assert(kMaxOdcNodes <= 64);
-    const Table zero{}, ones = ~zero;
     zone_count = read_count = 0;
-    if (g.fanout_begin == nullptr || capacity == 0) return ones;
+    if (g.fanout_begin == nullptr || capacity == 0) return false;
     const auto fanout_limit = g.fanout_limit();
     const auto limit = g.level[root] + levels;
     // Every reference is an AND that the fanout index lists.
@@ -404,9 +405,9 @@ struct Divisors : Store::template MatchArrays<Words> {
       const auto size = g.fanout_begin[v + 1] - g.fanout_begin[v];
       return size == g.fanout[v] && size <= fanout_limit;
     };
-    if (!listed(root)) return ones;
+    if (!listed(root)) return false;
     for (auto i = g.fanout_begin[root]; i < g.fanout_begin[root + 1]; ++i) {
-      if (g.level[g.fanout_nodes[i]] > limit) return ones;
+      if (g.level[g.fanout_nodes[i]] > limit) return false;
     }
     const auto base = w.nodes + 1;
     std::uint32_t count = 0;
@@ -480,42 +481,81 @@ struct Divisors : Store::template MatchArrays<Words> {
       outputs = (outputs & ~(std::uint64_t{1} << j)) | (output << j);
       inside = (inside & ~(std::uint64_t{1} << j)) | (in << j);
     }
-    struct Rows {
-      Table zero, one, flip;
+    // Simulate a word at a time so the frame holds scalars rather than whole tables.
+    enum Kind : std::uint8_t { kSimulated, kCone, kConstant, kRoot, kFixed, kUnknown };
+    struct Source {
+      std::uint32_t index;
+      Kind kind;
+      bool complement;
     };
-    const auto operand = [&](Lit lit) {
+    const auto source = [&](Lit lit) {
       const auto x = lit_id(lit);
-      Rows r;
+      Source s{0, kFixed, lit_is_complement(lit)};
       if (x == root) {
-        r = {zero, zero, ones};
+        s.kind = kRoot;
       } else if (const auto j = find(x, count); j != count) {
-        const auto sure = truth(base + 2 * j), value = truth(base + 2 * j + 1);
-        r = {sure & ~value, sure & value, ~sure & value};
+        s = {base + 2 * j, kSimulated, s.complement};
       } else if (x == 0) {
-        r = {ones, zero, zero};
+        s.kind = kConstant;
       } else if (const auto index = w.find(x); index != 0) {
-        const auto t = truth(index);
-        r = {~t, t, zero};
-      } else {
-        r = {zero, zero, complete || g.level[x] <= g.level[root] ? zero : ones};
+        s = {index, kCone, s.complement};
+      } else if (!complete && g.level[x] > g.level[root]) {
+        s.kind = kUnknown;
       }
-      if (lit_is_complement(lit)) {
+      return s;
+    };
+    // Surely zero, surely one and possibly flipped rows of one word.
+    struct Word {
+      std::uint64_t zero, one, flip;
+    };
+    const auto load = [&](const Source& s, std::uint32_t word) {
+      Word r{0, 0, 0};
+      switch (s.kind) {
+        case kSimulated: {
+          const auto sure = Arrays::truth(s.index, word), value = Arrays::truth(s.index + 1, word);
+          r = {sure & ~value, sure & value, ~sure & value};
+          break;
+        }
+        case kCone: {
+          const auto t = Arrays::truth(s.index, word);
+          r = {~t, t, 0};
+          break;
+        }
+        case kConstant: r.zero = ~std::uint64_t{0}; break;
+        case kRoot:
+        case kUnknown: r.flip = ~std::uint64_t{0}; break;
+        case kFixed: break;
+      }
+      if (s.complement) {
         const auto one = r.one;
         r.one = r.zero;
         r.zero = one;
       }
       return r;
     };
-    auto care = zero;
     for (std::uint32_t j = 0; j < count; ++j) {
       const auto v = w.id(base + j);
-      const auto a = operand(g.fanin0[v]), b = operand(g.fanin1[v]);
-      // A surely constant AND never flips, so the three cases stay disjoint.
-      const auto sure_zero = a.zero | b.zero, sure_one = a.one & b.one;
-      const auto flip = (a.flip & ~b.zero) | (b.flip & ~a.zero);
-      set_truth(base + 2 * j, sure_zero | sure_one);
-      set_truth(base + 2 * j + 1, sure_one | flip);
-      if ((outputs >> j) & 1u) care = care | flip;
+      const auto left = source(g.fanin0[v]), right = source(g.fanin1[v]);
+      for (std::uint32_t word = 0; word < Words; ++word) {
+        const auto a = load(left, word), b = load(right, word);
+        // A surely constant AND never flips, so the three cases stay disjoint.
+        const auto sure_one = a.one & b.one;
+        const auto flip = (a.flip & ~b.zero) | (b.flip & ~a.zero);
+        Arrays::truth(base + 2 * j, word) = a.zero | b.zero | sure_one;
+        Arrays::truth(base + 2 * j + 1, word) = sure_one | flip;
+      }
+    }
+    // The care rows are those where some output may flip.
+    bool all_care = true;
+    for (std::uint32_t word = 0; word < Words; ++word) {
+      std::uint64_t care = 0;
+      for (std::uint32_t j = 0; j < count; ++j) {
+        if ((outputs >> j) & 1u)
+          care |= ~Arrays::truth(base + 2 * j, word) & Arrays::truth(base + 2 * j + 1, word);
+      }
+      on.word[word] &= care;
+      off.word[word] &= care;
+      all_care &= care == ~std::uint64_t{0};
     }
     for (std::uint32_t j = 0; j < count; ++j) {
       if ((inside >> j) & 1u) zone[zone_count++] = w.id(base + j);
@@ -523,7 +563,7 @@ struct Divisors : Store::template MatchArrays<Words> {
     for (std::uint32_t j = 0; j < count; ++j) {
       if (!((inside >> j) & 1u)) zone[zone_count + read_count++] = w.id(base + j);
     }
-    return care;
+    return !all_rows<Lanes>(all_care);
   }
 };
 
@@ -645,7 +685,9 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
   }
 }
 
-template <class Store, std::uint32_t Words, std::uint32_t Lanes, bool Sampled = false>
+// Odc compiles the don't-care window in. Without it, odc_levels is ignored.
+template <class Store, std::uint32_t Words, std::uint32_t Lanes, bool Sampled = false,
+          bool Odc = true>
 AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
                        std::uint32_t required, std::int32_t min_gain, std::uint32_t max_new,
                        std::uint32_t odc_levels, RootCandidate& best) {
@@ -662,18 +704,18 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
   std::uint32_t exact_index = 0;
   best.n_zone = best.n_read = 0;
   best.exact = true;
-  if (odc_levels != 0) {
-    std::uint32_t zone = 0, read = 0;
-    const auto capacity = kMaxOdcNodes < kMaxWindowAnds - best.n_own ? kMaxOdcNodes
-                                                                    : kMaxWindowAnds - best.n_own;
-    const auto care = divs.observability(g, w, root, odc_levels, capacity, best.own + best.n_own,
-                                         zone, read);
-    if (!(care == ~zero)) {
-      target = target & care;
-      opposite = opposite & care;
-      exact_index = root_index;
-      best.n_zone = static_cast<std::uint8_t>(zone);
-      best.n_read = static_cast<std::uint8_t>(read);
+  if constexpr (Odc) {
+    if (odc_levels != 0) {
+      std::uint32_t zone = 0, read = 0;
+      const auto capacity = kMaxOdcNodes < kMaxWindowAnds - best.n_own
+                                ? kMaxOdcNodes
+                                : kMaxWindowAnds - best.n_own;
+      if (divs.observability(g, w, root, odc_levels, capacity, best.own + best.n_own, zone,
+                             read, target, opposite)) {
+        exact_index = root_index;
+        best.n_zone = static_cast<std::uint8_t>(zone);
+        best.n_read = static_cast<std::uint8_t>(read);
+      }
     }
   }
   const auto exact = [&](const Table& value) {
@@ -750,7 +792,7 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
 }
 
 template <unsigned MaxLeaves = kMaxLeaves, unsigned Lanes = 1, bool Screen = false,
-          class Store = FrameStore>
+          class Store = FrameStore, bool Odc = true>
 AIG_RESUB_HD inline bool search_root(GraphView g, NodeId root, std::uint32_t max_depth,
                                     const ResubSearchOptions& options, RootCandidate& out,
                                     bool* needs_exact = nullptr, Store store = {}) {
@@ -769,25 +811,25 @@ AIG_RESUB_HD inline bool search_root(GraphView g, NodeId root, std::uint32_t max
       // Restricting truth tables to common rows can only add possible matches.
       // Return the root for a full check without publishing the sampled candidate.
       *needs_exact =
-          match<Store, 4, 1, true>(store, g, root, w, required, min_gain, options.max_new_nodes,
+          match<Store, 4, 1, true, Odc>(store, g, root, w, required, min_gain, options.max_new_nodes,
                                            options.odc_levels, out);
       return false;
     }
   }
   auto found = false;
   if (w.nl <= 6) {
-    found = match<Store, 1, Lanes>(store, g, root, w, required, min_gain, options.max_new_nodes,
+    found = match<Store, 1, Lanes, false, Odc>(store, g, root, w, required, min_gain, options.max_new_nodes,
                                            options.odc_levels, out);
   } else if (w.nl <= 8) {
     constexpr auto words_per_lane = Lanes <= 4 ? 4 / Lanes : 1;
-    found = match<Store, words_per_lane, Lanes>(store, g, root, w, required, min_gain,
+    found = match<Store, words_per_lane, Lanes, false, Odc>(store, g, root, w, required, min_gain,
                                                 options.max_new_nodes, options.odc_levels, out);
   } else if constexpr (MaxLeaves > 8 && !Screen) {
     if (w.nl <= 10)
-      found = match<Store, 16 / Lanes, Lanes>(store, g, root, w, required, min_gain,
+      found = match<Store, 16 / Lanes, Lanes, false, Odc>(store, g, root, w, required, min_gain,
                                               options.max_new_nodes, options.odc_levels, out);
     else if constexpr (MaxLeaves > 10)
-      found = match<Store, 64 / Lanes, Lanes>(store, g, root, w, required, min_gain,
+      found = match<Store, 64 / Lanes, Lanes, false, Odc>(store, g, root, w, required, min_gain,
                                               options.max_new_nodes, options.odc_levels, out);
   }
   if (!found || lane<Lanes>() != 0) return false;
