@@ -49,6 +49,8 @@ struct FraigOptions {
 struct FraigStats {
   std::uint32_t ands_before = 0, ands_after = 0;
   std::uint32_t candidates = 0;  // ANDs that simulation could not tell from a lower node
+  // refuted: before or by the window proof; pre_refuted: the part refuted before it, by a
+  // sweep of new random patterns or by one justification attempt.
   std::uint32_t proved = 0, refuted = 0, unknown = 0;
   std::uint32_t patterns = 0;    // counterexamples stored for the next round
   std::uint32_t merged = 0;      // proved candidates the commit applied
@@ -56,8 +58,8 @@ struct FraigStats {
   // from their representative in simulation, and the SAT stage. sat_open: conflict limit
   // reached. sat_patterns: SAT counterexamples stored for the next round.
   std::uint32_t justified = 0, split = 0, sat_calls = 0, sat_proved = 0, sat_refuted = 0, sat_open = 0;
-  std::uint32_t sat_waves = 0, sat_patterns = 0, sat_cancelled = 0;
-  std::uint64_t simulate_ns = 0, classes_ns = 0, prove_ns = 0, commit_ns = 0, total_ns = 0;
+  std::uint32_t sat_waves = 0, sat_patterns = 0, sat_cancelled = 0, pre_refuted = 0;
+  std::uint64_t simulate_ns = 0, classes_ns = 0, pre_ns = 0, prove_ns = 0, commit_ns = 0, total_ns = 0;
   // sat_ns: the solver calls. refine_ns: transfers and counterexample simulation around them.
   std::uint64_t sat_ns = 0, refine_ns = 0;
 };

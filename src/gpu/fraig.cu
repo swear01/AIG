@@ -1,8 +1,8 @@
 // Functional reduction: nodes that random simulation cannot tell apart are compared with the
 // lowest member of their class, and a node is merged into that member only after a proof.
 //
-//   simulate -> classes -> candidates -> window proof -> refinement and SAT -> zero-AND
-//   replacements -> commit
+//   simulate -> classes -> candidates -> refutation by a sweep and justification ->
+//   window proof -> refinement and SAT -> zero-AND replacements -> commit
 //
 // Simulation, signatures and counterexamples only decide which pairs are examined. A merge
 // rests on a proof alone: the window proof on the device, or UNSAT of the CPU SAT stage
@@ -12,8 +12,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cub/device/device_scan.cuh>
-#include <cstdio>
-#include <cstdlib>
 #include <memory>
 #include <thread>
 #include <tuple>
@@ -50,8 +48,11 @@ std::unexpected<Error> invalid(std::string message) {
 constexpr std::uint32_t kSweepWords = 8;
 constexpr std::uint32_t kSweepPatterns = 64 * kSweepWords;
 // Counterexamples stored per round and in total. Each sweep of them costs one more pass.
-constexpr std::uint32_t kRoundPatterns = 32 * kSweepPatterns;
-constexpr std::uint32_t kMaxPatterns = 32 * kSweepPatterns;
+constexpr std::uint32_t kRoundPatterns = 128 * kSweepPatterns;
+constexpr std::uint32_t kMaxPatterns = 128 * kSweepPatterns;
+// Inputs a stored counterexample can name. A justification that asks for more is not stored.
+constexpr std::uint32_t kRecordLiterals = 64;
+constexpr std::uint32_t kRecordWords = 1 + kRecordLiterals;
 __host__ __device__ constexpr Word mix(Word x) {
   x ^= x >> 33;
   x *= 0xff51afd7ed558ccdULL;
@@ -239,28 +240,30 @@ __global__ void list_candidates(AigView g, const Lit* representative,
 // ---- proof by exhaustive simulation of a joint window ------------------------------------
 
 constexpr std::uint8_t kUnknown = 0, kProved = 1, kRefuted = 2;
+// Refuted by the justification that runs before the window proof (attempt 0).
+constexpr std::uint8_t kJustified = 4;
 constexpr std::uint16_t kNone = 0xffff;
-// Words of leaf patterns evaluated before the two roots are compared.
-constexpr std::uint32_t kChunkWords = 1;
-// Blocks of proof threads per multiprocessor. Every thread has its own working arrays, and
-// the kernel is bound by the memory traffic to them: on a 4090 two blocks prove 8M
-// candidates 8% faster than three and 25% faster than four, with two thirds and half of
-// the arrays.
+constexpr unsigned kFullMask = 0xffffffffu;
+// Blocks of threads per multiprocessor for the justification, whose threads each have
+// their own working arrays in global memory. The window proof sizes its blocks from shared
+// memory instead (WindowLaunch).
 constexpr std::uint32_t kProofBlocksPerProcessor = 2;
 // The frontier may pass the leaf limit by this factor before the growth gives up on
 // coming back under it.
 constexpr std::uint32_t kFrontierFactor = 8;
 
-// Byte offsets of one thread's working arrays. The arrays of the 32 lanes of a warp are
-// interleaved element by element, as in resub: lanes that touch the same element share a
-// cache line.
+// Byte offsets of the arrays of one window, which a warp keeps in shared memory, and the
+// bytes of global memory each thread gets: a 64-bit truth table per cone gate for the
+// enumeration and room for the window arrays when they do not fit in shared memory, or the
+// arrays of a justification thread, whichever is larger. The justification hashes up to
+// twice as many nodes as a window has gates.
 struct Layout {
   std::uint32_t max_leaves, max_window;
   std::uint32_t nodes, leaves, hash_mask, cone;
-  std::uint32_t value, id, leaf_fanin, leaf_key, gate;
+  std::uint32_t id, leaf_fanin, leaf_key, gate;
   std::uint32_t fanin, expanded, slot, hash, leaf_node, stack, variable;
   std::uint32_t want;
-  std::uint32_t bytes;
+  std::uint32_t window_bytes, justify_capacity, bytes;
 
   static Layout make(std::uint32_t max_leaves, std::uint32_t max_window) {
     Layout l{};
@@ -278,7 +281,6 @@ struct Layout {
       at += count * size;
       return offset;
     };
-    l.value = take(l.cone * kChunkWords, 8);
     l.id = take(l.nodes, 4);
     // The leaf list is dead once the window has grown. The gates and the stack of the
     // evaluation that follows take its place.
@@ -286,17 +288,26 @@ struct Layout {
     l.leaf_key = l.stack = take(std::max(l.leaves, (l.cone + 3) / 2), 4);
     l.fanin = take(2 * l.nodes, 2);
     l.expanded = take(l.nodes, 2);
-    l.slot = take(l.nodes, 2);
-    l.hash = take(hash, 2);
+    // The hash table is dead too once the window has grown. The slots and the requests take
+    // its place: 2 * nodes slots of 2 bytes hold nodes slots and more than nodes requests,
+    // one per leaf variable and per gate, and one for the constant.
+    l.hash = l.slot = take(hash, 2);
+    l.want = l.slot + 2 * l.nodes;
     l.leaf_node = take(l.leaves, 2);
     l.variable = take(max_leaves, 2);
-    // One per leaf variable and per gate, and one for the constant.
-    l.want = take(max_leaves + l.cone + 1, 1);
-    l.bytes = (at + 7) / 8 * 8;
+    l.window_bytes = (at + 15) / 16 * 16;
+    l.justify_capacity = 16;
+    while (l.justify_capacity < 4 * max_window) l.justify_capacity *= 2;
+    // keys and wants per slot, the heap and the list of asked nodes per half slot
+    const std::uint32_t justify_bytes = (9 * l.justify_capacity + 7) / 8 * 8;
+    l.bytes = std::max(l.window_bytes + l.cone * 8, justify_bytes);
     return l;
   }
 };
 
+// One thread's working arrays in global memory. The arrays of the 32 lanes of a warp are
+// interleaved element by element, as in resub: lanes that touch the same element share a
+// cache line.
 struct Rows {
   static constexpr std::uint32_t kLanes = 32;
   std::uint8_t* base;
@@ -317,148 +328,250 @@ struct ProofInput {
   std::uint32_t count;
 };
 
-// The joint window of a candidate and its representative. It grows from both nodes at
-// once: the leaf whose expansion adds the fewest new leaves goes first, ties to the highest
-// level. The proof uses the last frontier that had at most max_leaves leaves.
-struct Window {
+// The joint window of a candidate and its representative, worked on by one warp. It grows
+// from both nodes at once: the leaf whose expansion adds the fewest new leaves goes first,
+// ties to the highest level. The proof uses the last frontier that had at most max_leaves
+// leaves.
+//
+// One warp per window, not one thread: a window is a long chain of dependent accesses to
+// its arrays, and in global memory each costs an L2 or DRAM round trip (300-600 cycles on a
+// 4090) while the lanes of a warp, each on its own window, wait for one another. The arrays
+// of a warp's window sit in shared memory, the leaf scan and the hash probes spread over the
+// lanes, and the enumeration gives every lane its own words of leaf assignments. The
+// counters (nodes, open, fixed, cone) are kept by every lane alike; only lane 0 writes the
+// arrays, and a __syncwarp follows each write.
+struct WarpWindow {
   ProofInput in;
   Layout layout;
-  Rows rows;
+  std::uint8_t* base;  // the window arrays
+  Word* values;        // gate g of lane l at values[g * 32 + l]
+  std::uint32_t lane;
   std::uint32_t nodes = 0;   // window nodes, leaves and cone
   std::uint32_t open = 0;    // AND leaves, the ones that can be expanded
   std::uint32_t fixed = 0;   // leaves that are inputs
   std::uint32_t cone = 0;    // expanded nodes
 
-  __device__ NodeId& id(std::uint32_t i) const { return rows.at<NodeId>(layout.id, i); }
+  template <class T>
+  __device__ T& at(std::uint32_t offset, std::uint32_t i) const {
+    return reinterpret_cast<T*>(base + offset)[i];
+  }
+  __device__ NodeId& id(std::uint32_t i) const { return at<NodeId>(layout.id, i); }
   // Local index and complement bit of a fanin of an expanded node.
   __device__ std::uint16_t& fanin(std::uint32_t i, std::uint32_t side) const {
-    return rows.at<std::uint16_t>(layout.fanin, 2 * i + side);
+    return at<std::uint16_t>(layout.fanin, 2 * i + side);
   }
   // The step that expanded the node, or kNone for a leaf.
   __device__ std::uint16_t& expanded(std::uint32_t i) const {
-    return rows.at<std::uint16_t>(layout.expanded, i);
+    return at<std::uint16_t>(layout.expanded, i);
   }
-  __device__ std::uint16_t& slot(std::uint32_t i) const {
-    return rows.at<std::uint16_t>(layout.slot, i);
-  }
-  __device__ std::uint16_t& hash(std::uint32_t i) const {
-    return rows.at<std::uint16_t>(layout.hash, i);
-  }
+  __device__ std::uint16_t& slot(std::uint32_t i) const { return at<std::uint16_t>(layout.slot, i); }
+  __device__ std::uint16_t& hash(std::uint32_t i) const { return at<std::uint16_t>(layout.hash, i); }
   __device__ std::uint16_t& leaf_node(std::uint32_t p) const {
-    return rows.at<std::uint16_t>(layout.leaf_node, p);
+    return at<std::uint16_t>(layout.leaf_node, p);
   }
-  __device__ NodeId& leaf_fanin(std::uint32_t p, std::uint32_t side) const {
-    return rows.at<NodeId>(layout.leaf_fanin, 2 * p + side);
+  // The fanin literals of a leaf, kept so that expanding it reads nothing from the graph.
+  __device__ Lit& leaf_fanin(std::uint32_t p, std::uint32_t side) const {
+    return at<Lit>(layout.leaf_fanin, 2 * p + side);
   }
   // What the growth compares, in one word. Bits 30-31: 1 minus the cost of expanding the
   // leaf, where the cost is the leaves it adds less the one it removes (-1, 0 or 1).
   // Bits 8-29: its level. Bits 0-7: a 4-bit mark of each fanin, which tells without reading
   // the fanins that a node joining the window is not one of them.
   __device__ std::uint32_t& leaf_key(std::uint32_t p) const {
-    return rows.at<std::uint32_t>(layout.leaf_key, p);
+    return at<std::uint32_t>(layout.leaf_key, p);
   }
   __device__ static std::uint32_t mark(NodeId node) { return node * 0x9e3779b1u >> 28; }
-  // The operand slots of a gate, 16 bits each: a slot and a complement bit.
-  __device__ std::uint32_t& gate(std::uint32_t g) const {
-    return rows.at<std::uint32_t>(layout.gate, g);
-  }
-  __device__ std::uint8_t& want(std::uint32_t s) const {
-    return rows.at<std::uint8_t>(layout.want, s);
-  }
-  __device__ std::uint16_t& stack(std::uint32_t i) const {
-    return rows.at<std::uint16_t>(layout.stack, i);
-  }
+  __device__ std::uint32_t& gate(std::uint32_t g) const { return at<std::uint32_t>(layout.gate, g); }
+  __device__ std::uint8_t& want(std::uint32_t s) const { return at<std::uint8_t>(layout.want, s); }
+  __device__ std::uint16_t& stack(std::uint32_t i) const { return at<std::uint16_t>(layout.stack, i); }
   __device__ std::uint16_t& variable(std::uint32_t i) const {
-    return rows.at<std::uint16_t>(layout.variable, i);
+    return at<std::uint16_t>(layout.variable, i);
   }
-  __device__ Word& value(std::uint32_t g, std::uint32_t word) const {
-    return rows.at<Word>(layout.value, g * kChunkWords + word);
-  }
+  __device__ Word& value(std::uint32_t g) const { return values[std::size_t{g} * 32 + lane]; }
 
+  // The lanes may still be reading the previous window's arrays.
   __device__ void clear_hash() const {
-    for (std::uint32_t i = 0; i <= layout.hash_mask; ++i) hash(i) = 0;
+    __syncwarp();
+    for (std::uint32_t i = lane; i <= layout.hash_mask; i += 32) hash(i) = 0;
+    __syncwarp();
   }
 
   __device__ std::uint32_t bucket(NodeId node) const {
     return (node * 0x9e3779b1u >> 12) & layout.hash_mask;
   }
 
+  // Linear probing, 32 slots at a time: the first slot that is empty or holds the node ends
+  // the probe.
   __device__ std::uint32_t find(NodeId node) const {
-    for (auto h = bucket(node);; h = (h + 1) & layout.hash_mask) {
-      const auto entry = hash(h);
-      if (!entry) return kNone;
-      if (id(entry - 1u) == node) return entry - 1u;
+    const auto start = bucket(node);
+    for (std::uint32_t offset = 0;; offset += 32) {
+      const std::uint32_t entry = hash((start + offset + lane) & layout.hash_mask);
+      const auto stops = __ballot_sync(kFullMask, !entry || id(entry - 1u) == node);
+      if (stops) {
+        const auto first = __shfl_sync(kFullMask, entry, __ffs(stops) - 1);
+        return first ? first - 1u : kNone;
+      }
     }
+  }
+
+  // Probes kCount nodes at once, each with 32 / kCount lanes. Gives the index of each node,
+  // or kNone and the slot where adding it would put it.
+  template <std::uint32_t kCount>
+  __device__ void find_many(const NodeId (&targets)[kCount], std::uint32_t (&index)[kCount],
+                            std::uint32_t (&free)[kCount]) const {
+    constexpr std::uint32_t width = 32 / kCount;
+    const auto group = lane / width, member = lane % width;
+    NodeId target = targets[0];
+#pragma unroll
+    for (std::uint32_t k = 1; k < kCount; ++k)
+      if (group == k) target = targets[k];
+    const bool active = group < kCount;
+    const unsigned mine = active ? ((1u << width) - 1u) << (group * width) : 0u;
+    const auto start = bucket(target);
+    bool resolved = !active;
+    std::uint32_t found = kNone, slot = 0;
+    for (std::uint32_t offset = 0; __any_sync(kFullMask, !resolved); offset += width) {
+      const auto h = (start + offset + member) & layout.hash_mask;
+      const std::uint32_t entry = resolved ? 1u : hash(h);
+      const auto stops = __ballot_sync(kFullMask, !resolved && (!entry || id(entry - 1u) == target)) & mine;
+      const auto first = stops ? static_cast<std::uint32_t>(__ffs(stops) - 1) : lane;
+      const auto first_entry = __shfl_sync(kFullMask, entry, first);
+      const auto first_h = __shfl_sync(kFullMask, h, first);
+      if (!resolved && stops) {
+        resolved = true;
+        found = first_entry ? first_entry - 1u : kNone;
+        slot = first_h;
+      }
+    }
+#pragma unroll
+    for (std::uint32_t k = 0; k < kCount; ++k) {
+      index[k] = __shfl_sync(kFullMask, found, k * width);
+      free[k] = __shfl_sync(kFullMask, slot, k * width);
+    }
+  }
+
+  // Adds a node at the empty slot `h` that a probe for it ended on. The probe's reads come
+  // before the write: a ballot orders the lanes, not their memory accesses.
+  __device__ std::uint32_t insert(NodeId node, std::uint32_t h) {
+    const auto index = nodes++;
+    __syncwarp();
+    if (lane == 0) {
+      hash(h) = static_cast<std::uint16_t>(index + 1);
+      id(index) = node;
+      expanded(index) = kNone;
+    }
+    __syncwarp();
+    return index;
   }
 
   __device__ std::uint32_t add(NodeId node) {
     const auto index = nodes++;
-    id(index) = node;
-    expanded(index) = kNone;
-    auto h = bucket(node);
-    while (hash(h)) h = (h + 1) & layout.hash_mask;
-    hash(h) = static_cast<std::uint16_t>(index + 1);
-    return index;
-  }
-
-  // Leaves the table empty for the next candidate of this thread. Every entry is found
-  // again from its node, whatever was cleared before it: the scan passes over cleared
-  // entries instead of stopping at them.
-  __device__ void release() const {
-    for (std::uint32_t i = 0; i < nodes; ++i) {
-      auto h = bucket(id(i));
-      while (hash(h) != i + 1) h = (h + 1) & layout.hash_mask;
-      hash(h) = 0;
+    const auto start = bucket(node);
+    for (std::uint32_t offset = 0;; offset += 32) {
+      const auto h = (start + offset + lane) & layout.hash_mask;
+      const auto empty = __ballot_sync(kFullMask, hash(h) == 0);
+      if (!empty) continue;
+      __syncwarp();
+      if (lane == static_cast<std::uint32_t>(__ffs(empty) - 1)) {
+        hash(h) = static_cast<std::uint16_t>(index + 1);
+        id(index) = node;
+        expanded(index) = kNone;
+      }
+      __syncwarp();
+      return index;
     }
   }
 
-  __device__ void add_leaf(std::uint32_t index) {
-    const NodeId node = id(index);
+  // What add_leaf needs of a node, read ahead of the probes that decide whether it is new.
+  struct Node {
+    Lit left, right;
+    std::uint32_t level;
+  };
+  __device__ Node read(NodeId node) const {
+    if (node < in.graph.first_and) return {};
+    return {in.graph.fanin0[node], in.graph.fanin1[node], in.level[node]};
+  }
+
+  // `inside`: how many fanins of the node are in the window, if known (see price).
+  __device__ void add_leaf(std::uint32_t index, NodeId node, Node data, std::uint32_t inside = 0) {
     if (node < in.graph.first_and) {
       ++fixed;
       return;
     }
     const auto p = open++;
-    leaf_node(p) = static_cast<std::uint16_t>(index);
-    const NodeId left = in.graph.fanin0[node] >> 1, right = in.graph.fanin1[node] >> 1;
-    leaf_fanin(p, 0) = left;
-    leaf_fanin(p, 1) = right;
-    leaf_key(p) = (min(in.level[node], (1u << 22) - 1) << 8) | (mark(left) << 4) | mark(right);
+    if (lane == 0) {
+      leaf_node(p) = static_cast<std::uint16_t>(index);
+      leaf_fanin(p, 0) = data.left;
+      leaf_fanin(p, 1) = data.right;
+      leaf_key(p) = (inside << 30) | (min(data.level, (1u << 22) - 1) << 8) |
+                    (mark(data.left >> 1) << 4) | mark(data.right >> 1);
+    }
+    __syncwarp();
   }
 
   __device__ void price(std::uint32_t p) const {
-    const std::uint32_t inside = (find(leaf_fanin(p, 0)) != kNone) + (find(leaf_fanin(p, 1)) != kNone);
-    leaf_key(p) = (leaf_key(p) & 0x3fffffffu) | (inside << 30);
+    const std::uint32_t inside =
+        (find(leaf_fanin(p, 0) >> 1) != kNone) + (find(leaf_fanin(p, 1) >> 1) != kNone);
+    if (lane == 0) leaf_key(p) = (leaf_key(p) & 0x3fffffffu) | (inside << 30);
+    __syncwarp();
   }
 
   __device__ void remove_leaf(std::uint32_t p) {
     const auto last = --open;
-    if (p == last) return;
-    leaf_node(p) = leaf_node(last);
-    leaf_fanin(p, 0) = leaf_fanin(last, 0);
-    leaf_fanin(p, 1) = leaf_fanin(last, 1);
-    leaf_key(p) = leaf_key(last);
+    if (p != last && lane == 0) {
+      leaf_node(p) = leaf_node(last);
+      leaf_fanin(p, 0) = leaf_fanin(last, 0);
+      leaf_fanin(p, 1) = leaf_fanin(last, 1);
+      leaf_key(p) = leaf_key(last);
+    }
+    __syncwarp();
   }
 
   // Moves a node into the cone. Its fanins join the window as leaves unless they are in it.
-  // Returns the nodes that joined; the caller prices the leaves from `first_new` on.
+  // Returns the nodes that joined. Their leaves come priced.
   __device__ std::uint32_t expand(std::uint32_t index, std::uint32_t step, NodeId* joined) {
-    expanded(index) = static_cast<std::uint16_t>(step);
-    ++cone;
     const NodeId node = id(index);
+    const Node data = read(node);
+    return expand(index, node, data.left, data.right, step, joined);
+  }
+  __device__ std::uint32_t expand(std::uint32_t index, NodeId node, Lit left, Lit right,
+                                  std::uint32_t step, NodeId* joined) {
+    ++cone;
+    __syncwarp();
+    if (lane == 0) expanded(index) = static_cast<std::uint16_t>(step);
+    __syncwarp();
     if (node < in.graph.first_and) return 0;  // the constant
+    // Both fanins are read at once, and then one probe looks for them and for their fanins,
+    // which the new leaves are priced by: the window gains no other node in between.
+    const NodeId c0 = left >> 1, c1 = right >> 1;
+    const Node d0 = read(c0), d1 = read(c1);
+    const NodeId targets[6] = {c0, c1, d0.left >> 1, d0.right >> 1, d1.left >> 1, d1.right >> 1};
+    std::uint32_t index_of[6], free[6];
+    find_many(targets, index_of, free);
+    const bool new0 = index_of[0] == kNone;
+    const bool new1 = c1 == c0 ? false : index_of[1] == kNone;
+    const auto inside = [&](std::uint32_t k) -> std::uint32_t {
+      return index_of[k] != kNone || (new0 && targets[k] == c0) || (new1 && targets[k] == c1);
+    };
     std::uint32_t count = 0;
-    const Lit lits[2] = {in.graph.fanin0[node], in.graph.fanin1[node]};
-    for (std::uint32_t side = 0; side < 2; ++side) {
-      const NodeId child = lits[side] >> 1;
-      auto local = find(child);
-      if (local == kNone) {
-        local = add(child);
-        add_leaf(local);
-        joined[count++] = child;
-      }
-      fanin(index, side) = static_cast<std::uint16_t>((local << 1) | (lits[side] & 1u));
+    std::uint32_t local0 = index_of[0], local1 = c1 == c0 ? kNone : index_of[1];
+    if (new0) {
+      local0 = insert(c0, free[0]);
+      add_leaf(local0, c0, d0, inside(2) + inside(3));
+      joined[count++] = c0;
     }
+    if (c1 == c0) local1 = local0;
+    if (new1) {
+      // The two probes ended on the same empty slot, which the first fanin now holds.
+      local1 = new0 && free[1] == free[0] ? add(c1) : insert(c1, free[1]);
+      add_leaf(local1, c1, d1, inside(4) + inside(5));
+      joined[count++] = c1;
+    }
+    if (lane == 0) {
+      fanin(index, 0) = static_cast<std::uint16_t>((local0 << 1) | (left & 1u));
+      fanin(index, 1) = static_cast<std::uint16_t>((local1 << 1) | (right & 1u));
+    }
+    __syncwarp();
     return count;
   }
 
@@ -475,44 +588,51 @@ struct Window {
         mate = add(other);
         expand(mate, 0, joined);
       } else {
-        for (std::uint32_t p = 0; p < open; ++p) {
-          if (leaf_node(p) != mate) continue;
-          remove_leaf(p);
+        for (std::uint32_t at = 0; at < open; at += 32) {
+          const auto p = at + lane;
+          const auto hit = __ballot_sync(kFullMask, p < open && leaf_node(p) == mate);
+          if (!hit) continue;
+          remove_leaf(at + __ffs(hit) - 1);
           break;
         }
         expand(mate, 0, joined);
       }
     } else if (mate == kNone) {
       mate = add(other);
-      add_leaf(mate);
+      add_leaf(mate, other, read(other));
     }
     for (std::uint32_t p = 0; p < open; ++p) price(p);
 
     frontier = 0;
     std::uint32_t steps = 0, joined_count = 0, first_new = open;
     for (;;) {
-      std::uint32_t best = kNone, best_order = 0;
       const std::uint32_t marks[2] = {joined_count > 0 ? mark(joined[0]) : 16u,
                                       joined_count > 1 ? mark(joined[1]) : 16u};
-      for (std::uint32_t p = 0; p < open; ++p) {
+      // The best leaf: the highest key above the marks, the lowest position among equals.
+      std::uint32_t lane_order = 0, lane_best = ~0u;
+      for (std::uint32_t p = lane; p < open; p += 32) {
         auto key = leaf_key(p);
         if (p < first_new) {
           const auto left = (key >> 4) & 15u, right = key & 15u;
           if (left == marks[0] || left == marks[1] || right == marks[0] || right == marks[1]) {
             std::uint32_t fall = 0;
             for (std::uint32_t k = 0; k < joined_count; ++k)
-              fall += (leaf_fanin(p, 0) == joined[k]) + (leaf_fanin(p, 1) == joined[k]);
+              fall += (leaf_fanin(p, 0) >> 1 == joined[k]) + (leaf_fanin(p, 1) >> 1 == joined[k]);
             if (fall) {
               key += fall << 30;
               leaf_key(p) = key;
             }
           }
         }
-        if ((key >> 8) > best_order) {
-          best_order = key >> 8;
-          best = p;
+        if ((key >> 8) > lane_order) {
+          lane_order = key >> 8;
+          lane_best = p;
         }
       }
+      const auto best_order = __reduce_max_sync(kFullMask, lane_order);
+      const std::uint32_t best =
+          best_order ? __reduce_min_sync(kFullMask, lane_order == best_order ? lane_best : ~0u) : kNone;
+      __syncwarp();
       const int best_cost = 1 - static_cast<int>(best_order >> 22);
       const auto leaves = open + fixed;
       if (best == kNone) {
@@ -526,167 +646,186 @@ struct Window {
           leaves + best_cost > kFrontierFactor * layout.max_leaves || nodes + 2 > layout.nodes)
         return false;
       const std::uint32_t index = leaf_node(best);
+      const Lit left = leaf_fanin(best, 0), right = leaf_fanin(best, 1);
+      const NodeId node = id(index);
+      __syncwarp();
       remove_leaf(best);
       ++steps;
       first_new = open;
-      joined_count = expand(index, steps, joined);
-      for (auto p = first_new; p < open; ++p) price(p);
+      // The new leaves come priced.
+      joined_count = expand(index, node, left, right, steps, joined);
       if (open + fixed <= layout.max_leaves) frontier = steps;
     }
   }
 };
 
-// Proves or refutes that `node` equals its representative, up to the recorded phase.
+// Proves or refutes that `node` equals its representative, up to the recorded phase. Called
+// by all lanes of a warp; the result is the same in every lane.
 // The leaves of the proof frontier are a cut of both nodes: every fanin of an expanded node
 // is in the window. Both nodes are evaluated for every assignment of the leaves, so equal
 // outputs on all of them mean equal functions of the inputs. A mismatch settles nothing
-// unless every leaf is an input. With `record`, a refutation writes its input values there:
-// record[0] literals follow, each an input with its value in bit 0.
-__device__ std::uint8_t prove_by_window(ProofInput in, Layout layout, Rows rows, NodeId node,
-                                        std::uint32_t* record) {
+// unless every leaf is an input. With `record` (lane 0's), a refutation writes its input
+// values there: record[0] literals follow, each an input with its value in bit 0. The
+// pattern is the first mismatch in the order of the enumeration.
+__device__ std::uint8_t prove_by_window(ProofInput in, Layout layout, std::uint8_t* base,
+                                        Word* values, NodeId node, std::uint32_t* record) {
+  const auto lane = threadIdx.x % 32;
   const Lit target = in.representative[node];
-  Window window{in, layout, rows};
+  WarpWindow window{in, layout, base, values, lane};
+  window.clear_hash();
   std::uint32_t root = 0, mate = 0, frontier = 0;
   const bool global = window.grow(node, target >> 1, root, mate, frontier);
-  window.release();
 
   // Number the leaves and order the gates below the two nodes, fanins first. A slot below
-  // max_leaves is a leaf variable, `zero` is the constant, the others are gates.
-  for (std::uint32_t i = 0; i < window.nodes; ++i) window.slot(i) = kNone;
+  // max_leaves is a leaf variable, `zero` is the constant, the others are gates. A depth-
+  // first walk is one chain of steps, so lane 0 takes it alone.
+  for (std::uint32_t i = lane; i < window.nodes; i += 32) window.slot(i) = kNone;
+  __syncwarp();
   const std::uint32_t zero = layout.max_leaves + layout.cone;
   std::uint32_t variables = 0, gates = 0;
-  for (const auto start : {root, mate}) {
-    std::uint32_t depth = 0;
-    window.stack(depth++) = static_cast<std::uint16_t>(start);
-    while (depth) {
-      const std::uint32_t i = window.stack(depth - 1);
-      if (window.slot(i) != kNone) {
+  bool too_many = false;
+  if (lane == 0) {
+    for (const auto start : {root, mate}) {
+      std::uint32_t depth = 0;
+      window.stack(depth++) = static_cast<std::uint16_t>(start);
+      while (depth && !too_many) {
+        const std::uint32_t i = window.stack(depth - 1);
+        if (window.slot(i) != kNone) {
+          --depth;
+          continue;
+        }
+        if (window.id(i) == 0) {
+          window.slot(i) = static_cast<std::uint16_t>(zero);
+          --depth;
+          continue;
+        }
+        if (window.expanded(i) > frontier) {
+          if (variables == layout.max_leaves) {
+            too_many = true;
+            break;
+          }
+          window.variable(variables) = static_cast<std::uint16_t>(i);
+          window.slot(i) = static_cast<std::uint16_t>(variables++);
+          --depth;
+          continue;
+        }
+        const std::uint32_t left = window.fanin(i, 0), right = window.fanin(i, 1);
+        const std::uint32_t left_slot = window.slot(left >> 1);
+        if (left_slot == kNone) {
+          window.stack(depth++) = static_cast<std::uint16_t>(left >> 1);
+          continue;
+        }
+        const std::uint32_t right_slot = window.slot(right >> 1);
+        if (right_slot == kNone) {
+          window.stack(depth++) = static_cast<std::uint16_t>(right >> 1);
+          continue;
+        }
+        window.gate(gates) =
+            ((left_slot << 1) | (left & 1u)) | (((right_slot << 1) | (right & 1u)) << 16);
+        window.slot(i) = static_cast<std::uint16_t>(layout.max_leaves + gates++);
         --depth;
-        continue;
       }
-      if (window.id(i) == 0) {
-        window.slot(i) = static_cast<std::uint16_t>(zero);
-        --depth;
-        continue;
-      }
-      if (window.expanded(i) > frontier) {
-        if (variables == layout.max_leaves) return kUnknown;
-        window.variable(variables) = static_cast<std::uint16_t>(i);
-        window.slot(i) = static_cast<std::uint16_t>(variables++);
-        --depth;
-        continue;
-      }
-      const std::uint32_t left = window.fanin(i, 0), right = window.fanin(i, 1);
-      const std::uint32_t left_slot = window.slot(left >> 1);
-      if (left_slot == kNone) {
-        window.stack(depth++) = static_cast<std::uint16_t>(left >> 1);
-        continue;
-      }
-      const std::uint32_t right_slot = window.slot(right >> 1);
-      if (right_slot == kNone) {
-        window.stack(depth++) = static_cast<std::uint16_t>(right >> 1);
-        continue;
-      }
-      window.gate(gates) = ((left_slot << 1) | (left & 1u)) | (((right_slot << 1) | (right & 1u)) << 16);
-      window.slot(i) = static_cast<std::uint16_t>(layout.max_leaves + gates++);
-      --depth;
+      if (too_many) break;
     }
   }
+  __syncwarp();
+  if (__shfl_sync(kFullMask, too_many, 0)) return kUnknown;
+  variables = __shfl_sync(kFullMask, variables, 0);
+  gates = __shfl_sync(kFullMask, gates, 0);
   const std::uint32_t first = window.slot(root), second = window.slot(mate);
   const std::uint32_t phase = target & 1u;
 
-  // Evaluates the gates for `count` words of leaf values and returns the words where the
-  // two nodes differ in `differ`.
-  const auto evaluate = [&](std::uint32_t count, auto leaf, Word* differ) {
-    const auto read = [&](std::uint32_t operand, std::uint32_t c) {
+  // Evaluates the gates in this lane's column for one word of leaf values and returns the
+  // bits where the two nodes differ.
+  const auto evaluate = [&](auto leaf) {
+    const auto read = [&](std::uint32_t operand) {
       const auto s = operand >> 1;
-      const Word v = s < layout.max_leaves ? leaf(s, c)
-                     : s == zero ? Word{0} : window.value(s - layout.max_leaves, c);
+      const Word v = s < layout.max_leaves ? leaf(s)
+                     : s == zero ? Word{0} : window.value(s - layout.max_leaves);
       return (operand & 1u) ? ~v : v;
     };
     for (std::uint32_t g = 0; g < gates; ++g) {
       const auto operands = window.gate(g);
-      for (std::uint32_t c = 0; c < count; ++c)
-        window.value(g, c) = read(operands & 0xffffu, c) & read(operands >> 16, c);
+      window.value(g) = read(operands & 0xffffu) & read(operands >> 16);
     }
-    bool any = false;
-    for (std::uint32_t c = 0; c < count; ++c) {
-      differ[c] = read(first << 1, c) ^ read((second << 1) | phase, c);
-      any |= differ[c] != 0;
-    }
-    return any;
+    return read(first << 1) ^ read((second << 1) | phase);
   };
-  const auto refute = [&](auto on) {
-    if (!global) return kUnknown;
-    if (record) {
-      record[0] = variables;
-      for (std::uint32_t v = 0; v < variables; ++v)
-        record[1 + v] = (window.id(window.variable(v)) << 1) | (on(v) & 1u);
-    }
-    return kRefuted;
-  };
-  Word differ[kChunkWords];
 
   // Most candidates differ, and many of them on few patterns: a node that is one only
   // when a dozen leaves agree would be found after half the enumeration on average. Ask
   // for the two nodes to differ and push that request down to the leaves, at each gate
   // that must be zero through one fanin. The pattern this gives is then simulated like any
-  // other, so a wrong guess costs one pass and proves nothing.
-  for (std::uint32_t attempt = 0; attempt < 2; ++attempt) {
-    const std::uint32_t wanted[2] = {attempt, attempt ^ phase ^ 1u};
-    if ((first == zero && wanted[0]) || (second == zero && wanted[1])) continue;
-    for (std::uint32_t s = 0; s < layout.max_leaves + gates; ++s) window.want(s) = 0;
-    window.want(zero) = 2;
-    const auto ask = [&](std::uint32_t operand, std::uint32_t value) {
-      auto& w = window.want(operand >> 1);
-      if (!w) w = static_cast<std::uint8_t>(2u | (value ^ (operand & 1u)));
-    };
-    // 0: free, 2: zero, 3: one, as seen through the operand's complement bit.
-    const auto seen = [&](std::uint32_t operand) -> std::uint32_t {
-      const std::uint32_t w = window.want(operand >> 1);
-      return w ? w ^ (operand & 1u) : 0u;
-    };
-    ask(first << 1, wanted[0]);
-    ask(second << 1, wanted[1]);
-    for (std::uint32_t g = gates; g-- > 0;) {
-      const std::uint32_t w = window.want(layout.max_leaves + g);
-      if (!w) continue;
-      const auto operands = window.gate(g);
-      const std::uint32_t left = operands & 0xffffu, right = operands >> 16;
-      if (w & 1u) {
-        ask(left, 1);
-        ask(right, 1);
-        continue;
+  // other, so a wrong guess costs one pass and proves nothing. The requests go from each
+  // gate to the gates below it, one at a time, so lane 0 takes this alone too.
+  bool guessed = false;
+  if (lane == 0) {
+    for (std::uint32_t attempt = 0; attempt < 2 && !guessed; ++attempt) {
+      const std::uint32_t wanted[2] = {attempt, attempt ^ phase ^ 1u};
+      if ((first == zero && wanted[0]) || (second == zero && wanted[1])) continue;
+      for (std::uint32_t s = 0; s < layout.max_leaves + gates; ++s) window.want(s) = 0;
+      window.want(zero) = 2;
+      const auto ask = [&](std::uint32_t operand, std::uint32_t value) {
+        auto& w = window.want(operand >> 1);
+        if (!w) w = static_cast<std::uint8_t>(2u | (value ^ (operand & 1u)));
+      };
+      // 0: free, 2: zero, 3: one, as seen through the operand's complement bit.
+      const auto seen = [&](std::uint32_t operand) -> std::uint32_t {
+        const std::uint32_t w = window.want(operand >> 1);
+        return w ? w ^ (operand & 1u) : 0u;
+      };
+      ask(first << 1, wanted[0]);
+      ask(second << 1, wanted[1]);
+      for (std::uint32_t g = gates; g-- > 0;) {
+        const std::uint32_t w = window.want(layout.max_leaves + g);
+        if (!w) continue;
+        const auto operands = window.gate(g);
+        const std::uint32_t left = operands & 0xffffu, right = operands >> 16;
+        if (w & 1u) {
+          ask(left, 1);
+          ask(right, 1);
+          continue;
+        }
+        const auto l = seen(left), r = seen(right);
+        if (l == 2 || r == 2) continue;
+        if (!l) ask(left, 0);
+        else if (!r) ask(right, 0);
       }
-      const auto l = seen(left), r = seen(right);
-      if (l == 2 || r == 2) continue;
-      if (!l) ask(left, 0);
-      else if (!r) ask(right, 0);
+      guessed = evaluate([&](std::uint32_t v) {
+                  return (window.want(v) & 1u) ? ~Word{0} : Word{0};
+                }) != 0;
     }
-    const auto leaf = [&](std::uint32_t v, std::uint32_t) {
-      return (window.want(v) & 1u) ? ~Word{0} : Word{0};
-    };
-    if (evaluate(1, leaf, differ)) return refute([&](std::uint32_t v) { return window.want(v); });
+    if (guessed && global && record) {
+      record[0] = variables;
+      for (std::uint32_t v = 0; v < variables; ++v)
+        record[1 + v] = (window.id(window.variable(v)) << 1) | (window.want(v) & 1u);
+    }
   }
+  if (__shfl_sync(kFullMask, guessed, 0)) return global ? kRefuted : kUnknown;
 
-  // The proof: every assignment of the leaves, 64 per word.
+  // The proof: every assignment of the leaves, 64 per word, one word per lane at a time.
   constexpr Word kVariable[6] = {0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL,
                                  0xf0f0f0f0f0f0f0f0ULL, 0xff00ff00ff00ff00ULL,
                                  0xffff0000ffff0000ULL, 0xffffffff00000000ULL};
   const std::uint32_t words = variables <= 6 ? 1u : 1u << (variables - 6);
-  const std::uint32_t chunk = min(words, kChunkWords);
-  for (std::uint32_t base = 0; base < words; base += chunk) {
-    const auto leaf = [&](std::uint32_t v, std::uint32_t c) {
-      return v < 6 ? kVariable[v] : (((base + c) >> (v - 6)) & 1u ? ~Word{0} : Word{0});
-    };
-    if (!evaluate(chunk, leaf, differ)) continue;
-    for (std::uint32_t c = 0; c < chunk; ++c) {
-      if (!differ[c]) continue;
-      const std::uint32_t bit = __ffsll(static_cast<long long>(differ[c])) - 1;
-      return refute([&](std::uint32_t v) {
-        return v < 6 ? bit >> v : (base + c) >> (v - 6);
-      });
+  for (std::uint32_t round = 0; round < words; round += 32) {
+    const auto word = round + lane;
+    const Word differ = word < words ? evaluate([&](std::uint32_t v) {
+      return v < 6 ? kVariable[v] : ((word >> (v - 6)) & 1u ? ~Word{0} : Word{0});
+    }) : Word{0};
+    const auto hit = __ballot_sync(kFullMask, differ != 0);
+    if (!hit) continue;
+    if (!global) return kUnknown;
+    const auto winner = static_cast<std::uint32_t>(__ffs(hit) - 1);
+    const auto found = round + winner;
+    const auto bit =
+        static_cast<std::uint32_t>(__ffsll(static_cast<long long>(__shfl_sync(kFullMask, differ, winner))) - 1);
+    if (record && lane == 0) {
+      record[0] = variables;
+      for (std::uint32_t v = 0; v < variables; ++v)
+        record[1 + v] = (window.id(window.variable(v)) << 1) |
+                        ((v < 6 ? bit >> v : found >> (v - 6)) & 1u);
     }
+    return kRefuted;
   }
   return kProved;
 }
@@ -697,49 +836,55 @@ __device__ Rows thread_rows(std::uint8_t* scratch, Layout layout) {
           thread % Rows::kLanes};
 }
 
+// The rows of a warp's 32 threads hold its truth tables, and its window arrays when they
+// do not fit in shared memory.
+struct WarpArrays {
+  std::uint8_t* base;
+  Word* values;
+};
+__device__ WarpArrays warp_arrays(std::uint8_t* scratch, Layout layout, bool shared_windows,
+                                  std::uint8_t* window_memory) {
+  auto* rows = scratch + std::size_t{thread_index() / Rows::kLanes} * layout.bytes * Rows::kLanes;
+  auto* values = reinterpret_cast<Word*>(rows);
+  auto* base = shared_windows ? window_memory + threadIdx.x / Rows::kLanes * layout.window_bytes
+                              : rows + std::size_t{layout.cone} * sizeof(Word) * Rows::kLanes;
+  return {base, values};
+}
+
 struct ProofCounts {
   std::uint32_t next, proved, refuted, unknown;
 };
 
-// Every thread takes the next unexamined candidate until none is left. The cost of one
-// candidate varies by orders of magnitude, so a fixed share per thread would leave most of
-// the device waiting for a few threads.
+// Every warp takes the next unexamined candidate until none is left. The cost of one
+// candidate varies by orders of magnitude, so a fixed share per warp would leave most of
+// the device waiting for a few warps.
 //
 // A refuted candidate competes for one of `owner_count` pattern slots. The lowest candidate
-// index wins a slot, which makes the stored patterns independent of the thread schedule.
+// index wins a slot, which makes the stored patterns independent of the schedule.
 __global__ void prove_candidates(ProofInput in, Layout layout, std::uint8_t* scratch,
-                                 std::uint8_t* status, ProofCounts* counts,
-                                 std::uint32_t* owners, std::uint32_t owner_count) {
-  const auto rows = thread_rows(scratch, layout);
-  Window{in, layout, rows}.clear_hash();
+                                 bool shared_windows, std::uint8_t* status, ProofCounts* counts,
+                                 std::uint32_t* owners, std::uint32_t owner_count,
+                                 const std::uint32_t* list, std::uint32_t count) {
+  extern __shared__ __align__(16) std::uint8_t window_memory[];
+  const auto arrays = warp_arrays(scratch, layout, shared_windows, window_memory);
+  const auto lane = threadIdx.x % Rows::kLanes;
   std::uint32_t tally[3] = {};
   for (;;) {
-    const auto i = atomicAdd(&counts->next, 1u);
-    if (i >= in.count) break;
-    const auto result = prove_by_window(in, layout, rows, in.candidates[i], nullptr);
+    std::uint32_t k = 0;
+    if (lane == 0) k = atomicAdd(&counts->next, 1u);
+    k = __shfl_sync(kFullMask, k, 0);
+    if (k >= count) break;
+    const auto i = list[k];
+    const auto result = prove_by_window(in, layout, arrays.base, arrays.values, in.candidates[i], nullptr);
+    if (lane) continue;
     status[i] = result;
     ++tally[result];
     if (result == kRefuted && owner_count) atomicMin(owners + i % owner_count, i);
   }
+  if (lane) return;
   if (tally[kProved]) atomicAdd(&counts->proved, tally[kProved]);
   if (tally[kRefuted]) atomicAdd(&counts->refuted, tally[kRefuted]);
   if (tally[kUnknown]) atomicAdd(&counts->unknown, tally[kUnknown]);
-}
-
-// Repeats the proof of the candidates that own a pattern slot and stores their patterns.
-// The order of the stored patterns does not affect the classes.
-__global__ void record_patterns(ProofInput in, Layout layout, std::uint8_t* scratch,
-                                const std::uint32_t* owners, std::uint32_t owner_count,
-                                std::uint32_t* records, std::uint32_t record_words,
-                                std::uint32_t* stored) {
-  const auto slot = thread_index();
-  if (slot >= owner_count || owners[slot] == ~0u) return;
-  const auto rows = thread_rows(scratch, layout);
-  Window{in, layout, rows}.clear_hash();
-  std::uint32_t record[1 + kFraigMaxLeaves];
-  if (prove_by_window(in, layout, rows, in.candidates[owners[slot]], record) != kRefuted) return;
-  auto* out = records + std::size_t{atomicAdd(stored, 1u)} * record_words;
-  for (std::uint32_t k = 0; k <= record[0]; ++k) out[k] = record[k];
 }
 
 // A proved candidate becomes a replacement without ANDs: its users read the representative.
@@ -786,15 +931,17 @@ __global__ void split_open(const Word* values, const NodeId* candidates, const L
 // beyond the working arrays leaves it open, so a wrong guess proves nothing.
 // Justification attempts per open candidate, each guided by another simulated pattern.
 constexpr std::uint32_t kJustifyAttempts = 64;
+// The passes of attempts over the open pairs go on while the last two (one per polarity of
+// the pair) refuted at least 1/kJustifyYield of the pairs per attempt.
+constexpr std::uint32_t kJustifyYield = 32;
 constexpr std::uint8_t kTooLarge = 3;  // the cone outgrew the working arrays of one thread
 
 struct JustifyLayout {
   std::uint32_t capacity, budget;  // hash slots and asked nodes
   std::uint32_t keys, wants, heap, used, bytes;
-  static JustifyLayout make(std::uint32_t bytes) {
+  static JustifyLayout make(std::uint32_t capacity) {
     JustifyLayout l{};
-    l.capacity = 16;
-    while (10 * (2 * l.capacity) <= bytes) l.capacity *= 2;
+    l.capacity = capacity;
     l.budget = l.capacity / 2;
     std::uint32_t at = 0;
     const auto take = [&](std::uint32_t count, std::uint32_t size) {
@@ -813,7 +960,8 @@ struct JustifyLayout {
 
 __device__ std::uint8_t justify(AigView g, const std::uint32_t* level, const Word* values,
                                 JustifyLayout l, Rows rows,
-                                NodeId node, Lit target, std::uint32_t attempt) {
+                                NodeId node, Lit target, std::uint32_t attempt,
+                                std::uint32_t* record = nullptr) {
   const auto value_of = [&](Lit lit) -> std::uint32_t {
     const auto bit = attempt % kSweepPatterns;
     return ((values[std::size_t{lit >> 1} * kSweepWords + bit / 64] >> (bit % 64)) ^ lit) & 1u;
@@ -913,14 +1061,37 @@ __device__ std::uint8_t justify(AigView g, const std::uint32_t* level, const Wor
     }
     ok = ask(left ? a : b, 0);
   }
+  if (ok && record) {
+    // A counterexample with more inputs than a record holds is not stored: with the other
+    // inputs random it would rarely separate the pair, and --rounds 0 would store it again
+    // in every round.
+    std::uint32_t n = 0;
+    for (std::uint32_t i = 0; i < asked; ++i) {
+      const NodeId k = key(used(i));
+      if (k >= g.first_and) continue;
+      if (n < kRecordLiterals) record[1 + n] = (k << 1) | (want(used(i)) - 1u);
+      ++n;
+    }
+    record[0] = n;
+  }
   for (std::uint32_t i = 0; i < asked; ++i) key(used(i)) = ~NodeId{0};
   if (!ok && over) return kTooLarge;
   return ok ? kRefuted : kUnknown;
 }
 
+
 struct OpenCounts {
   std::uint32_t next, refuted, open;
 };
+
+// Lists the candidates the justification left open, a cone too large for it included.
+__global__ void list_unsettled(std::uint8_t* status, std::uint32_t count, std::uint32_t* list,
+                               OpenCounts* counts) {
+  const auto i = thread_index();
+  if (i >= count) return;
+  if (status[i] == kTooLarge) status[i] = kUnknown;
+  if (status[i] == kUnknown) list[atomicAdd(&counts->open, 1u)] = i;
+}
 
 // Lists the open candidates.
 __global__ void list_open(const std::uint8_t* status, std::uint32_t count, std::uint32_t* list,
@@ -943,13 +1114,78 @@ __global__ void justify_open(AigView g, const std::uint32_t* level, const Word* 
   for (std::uint32_t s = 0; s < layout.capacity; ++s) rows.at<NodeId>(layout.keys, s) = ~NodeId{0};
   const std::size_t items = std::size_t{count} * batch;
   for (std::size_t item = thread; item < items; item += std::size_t{gridDim.x} * blockDim.x) {
-    const auto i = list[item % count];
+    const auto i = list ? list[item % count] : static_cast<std::uint32_t>(item % count);
     if (status[i] != kUnknown) continue;
     const NodeId node = candidates[i];
     const auto attempt = first + static_cast<std::uint32_t>(item / count);
     const auto result = justify(g, level, values, layout, rows, node, representative[node], attempt);
     // A refutation and a cone too large may race for one candidate; either is sound.
     if (result != kUnknown) status[i] = result;
+  }
+}
+
+// Before the window proof: attempt 0 for every candidate the sweep did not split. A
+// refutation competes for a pattern slot as in prove_candidates.
+__global__ void justify_first(AigView g, const std::uint32_t* level, const Word* values,
+                              const Lit* representative, const NodeId* candidates,
+                              std::uint32_t count, JustifyLayout layout, std::uint8_t* scratch,
+                              std::uint8_t* status, std::uint32_t* owners,
+                              std::uint32_t owner_count, std::uint32_t* next) {
+  const auto thread = thread_index();
+  const Rows rows{scratch + std::size_t{thread / Rows::kLanes} * layout.bytes * Rows::kLanes,
+                  thread % Rows::kLanes};
+  for (std::uint32_t s = 0; s < layout.capacity; ++s) rows.at<NodeId>(layout.keys, s) = ~NodeId{0};
+  for (;;) {
+    const auto i = atomicAdd(next, 1u);
+    if (i >= count) break;
+    if (status[i] != kUnknown) continue;
+    const NodeId node = candidates[i];
+    auto result = justify(g, level, values, layout, rows, node, representative[node], 0);
+    if (result == kRefuted) {
+      result = kJustified;
+      if (owner_count) atomicMin(owners + i % owner_count, i);
+    }
+    if (result != kUnknown) status[i] = result;
+  }
+}
+
+// Repeats the refutation of the candidates that own a pattern slot and stores their patterns.
+// The order of the stored patterns does not affect the classes.
+__global__ void record_patterns(ProofInput in, Layout layout, std::uint8_t* scratch,
+                                bool shared_windows, const std::uint32_t* owners, std::uint32_t first,
+                                std::uint32_t owner_count, const std::uint8_t* status, const Word* values,
+                                JustifyLayout justify_layout, std::uint32_t* records,
+                                std::uint32_t* stored) {
+  extern __shared__ __align__(16) std::uint8_t window_memory[];
+  const auto slot = first + thread_index();
+  const auto lane = threadIdx.x % Rows::kLanes;
+  const auto i = slot < owner_count ? owners[slot] : ~0u;
+  const NodeId node = i != ~0u ? in.candidates[i] : 0;
+  std::uint32_t record[kRecordWords] = {};
+  const auto store = [&] {
+    auto* out = records + std::size_t{atomicAdd(stored, 1u)} * kRecordWords;
+    for (std::uint32_t k = 0; k <= record[0]; ++k) out[k] = record[k];
+  };
+  if (i != ~0u && status[i] == kJustified) {
+    // The rows of the window proof: threads of either kind must not overlap.
+    const auto rows = thread_rows(scratch, layout);
+    for (std::uint32_t s = 0; s < justify_layout.capacity; ++s)
+      rows.at<NodeId>(justify_layout.keys, s) = ~NodeId{0};
+    if (justify(in.graph, in.level, values, justify_layout, rows, node, in.representative[node], 0,
+                record) == kRefuted && record[0] <= kRecordLiterals)
+      store();
+  }
+  // The windows go one at a time through the whole warp, in the rows the justification
+  // above has finished with.
+  auto pending = __ballot_sync(kFullMask, i != ~0u && status[i] != kJustified);
+  const auto arrays = warp_arrays(scratch, layout, shared_windows, window_memory);
+  while (pending) {
+    const auto leader = static_cast<std::uint32_t>(__ffs(pending) - 1);
+    pending &= pending - 1;
+    const NodeId mine = __shfl_sync(kFullMask, node, leader);
+    if (prove_by_window(in, layout, arrays.base, arrays.values, mine, record) == kRefuted &&
+        lane == 0)
+      store();
   }
 }
 
@@ -1105,7 +1341,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   const auto pattern_sweeps = (work.pattern_count + kSweepPatterns - 1) / kSweepPatterns;
   const auto sat_stored = static_cast<std::uint32_t>(work.sat_offsets.size() - 1);
   const auto sat_sweeps = (sat_stored + kSweepPatterns - 1) / kSweepPatterns;
-  const std::uint32_t record_words = 1 + options.max_leaves;
+  constexpr std::uint32_t record_words = kRecordWords;
   const auto& level_end = graph.level_begin_;
   const auto simulate_ands = [&](Simulation s) {
     for (std::uint32_t level = 1; level < level_end.size();) {
@@ -1211,19 +1447,59 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   const auto layout = Layout::make(options.max_leaves, options.max_window);
   const auto threads = std::min(static_cast<std::uint32_t>(processors) * kProofBlocksPerProcessor *
                                     kBlockSize, blocks(candidates) * kBlockSize);
+  // The window kernels work a window per warp. A block has as many warps as shared memory
+  // holds windows, up to 32; without room for one, the windows stay in the warps' rows in
+  // global memory and a block has kBlockSize threads.
+  int shared_limit = 0;
+  if (auto status = detail::check(
+          cudaDeviceGetAttribute(&shared_limit, cudaDevAttrMaxSharedMemoryPerBlockOptin, device),
+          "cudaDeviceGetAttribute"); !status) return status;
+  const bool shared_windows = layout.window_bytes <= static_cast<std::uint32_t>(shared_limit);
+  std::uint32_t window_warps =
+      shared_windows ? std::min(32u, static_cast<std::uint32_t>(shared_limit) / layout.window_bytes)
+                     : kBlockSize / Rows::kLanes;
+  std::size_t window_shared = 0;
+  int window_blocks = 0;  // per multiprocessor
+  for (;; --window_warps) {
+    window_shared = shared_windows ? std::size_t{window_warps} * layout.window_bytes : 0;
+    int proving = 0, recording = 0;
+    for (const void* kernel : {reinterpret_cast<const void*>(prove_candidates),
+                               reinterpret_cast<const void*>(record_patterns)})
+      if (auto status = detail::check(
+              cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   static_cast<int>(window_shared)),
+              "cudaFuncSetAttribute"); !status) return status;
+    if (auto status = detail::check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                                        &proving, prove_candidates, window_warps * Rows::kLanes,
+                                        window_shared),
+                                    "cudaOccupancyMaxActiveBlocksPerMultiprocessor");
+        !status) return status;
+    if (auto status = detail::check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                                        &recording, record_patterns, window_warps * Rows::kLanes,
+                                        window_shared),
+                                    "cudaOccupancyMaxActiveBlocksPerMultiprocessor");
+        !status) return status;
+    window_blocks = std::min(proving, recording);
+    if (window_blocks > 0 || window_warps == 1) break;
+  }
+  if (window_blocks == 0)
+    return std::unexpected(std::string("fraig: no block of the window proof fits a multiprocessor"));
+  const std::uint32_t window_block_threads = window_warps * Rows::kLanes;
+  const std::uint32_t window_threads =
+      static_cast<std::uint32_t>(processors * window_blocks) * window_block_threads;
   if (auto status = evaluator_.kernel_scratch_.reserve_released(
-          std::size_t{threads} * layout.bytes / sizeof(std::uint32_t)); !status) return status;
+          std::size_t{std::max(threads, window_threads)} * layout.bytes / sizeof(std::uint32_t));
+      !status) return status;
   auto* scratch = reinterpret_cast<std::uint8_t*>(evaluator_.kernel_scratch_.data());
   if (auto status = work.status.reserve_released((std::size_t{candidates} + 3) / 4); !status)
     return status;
   auto* proof_status = reinterpret_cast<std::uint8_t*>(work.status.data());
   // record_patterns gives every pattern slot the working arrays of one proof thread.
-  const auto owner_count =
-      std::min({kRoundPatterns, kMaxPatterns - work.pattern_count, threads});
+  const auto owner_count = std::min(kRoundPatterns, kMaxPatterns - work.pattern_count);
   // The counters, then the pattern owners, then the stored patterns.
   constexpr std::size_t count_words = sizeof(ProofCounts) / sizeof(std::uint32_t) + 3;
   if (auto status = work.owners.reserve(count_words + kRoundPatterns + 4); !status) return status;
-  if (auto status = work.patterns.reserve(std::size_t{kMaxPatterns} * (1 + kFraigMaxLeaves));
+  if (auto status = work.patterns.reserve(std::size_t{kMaxPatterns} * kRecordWords);
       !status) return status;
   auto* counts = reinterpret_cast<ProofCounts*>(work.owners.data());
   auto* stored = work.owners.data() + count_words - 3;
@@ -1236,21 +1512,60 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
           cudaMemsetAsync(owners, 0xff, kRoundPatterns * sizeof(std::uint32_t)),
           "clear pattern owners"); !status) return status;
   const ProofInput proof{g, a.level, representative, work.candidates.data(), candidates};
-  prove_candidates<<<blocks(threads), kBlockSize>>>(proof, layout, scratch, proof_status, counts,
-                                                   owners, owner_count);
+  // ---- refutation first: one sweep of new random patterns, then one justification attempt
+  // per candidate. Only the candidates both leave open go to the window proof.
+  auto* pre_counts = reinterpret_cast<OpenCounts*>(work.owners.data() + count_words + kRoundPatterns);
+  const auto justify_layout = JustifyLayout::make(layout.justify_capacity);
+  if (auto status = detail::check(cudaMemsetAsync(proof_status, 0, candidates), "clear status");
+      !status) return status;
+  {
+    Simulation s{reinterpret_cast<Word*>(shared.data()), nullptr,
+                 random_sweeps + pattern_sweeps + sat_sweeps};
+    fill_inputs<<<blocks(g.first_and), kBlockSize>>>(g.first_and, s, random_words);
+    if (auto status = simulate_ands(s); !status) return status;
+    split_open<<<blocks(candidates), kBlockSize>>>(s.values, work.candidates.data(), representative,
+                                                   candidates, proof_status, split);
+    if (auto status = detail::check(cudaMemsetAsync(pre_counts, 0, sizeof(OpenCounts)), "clear open counts");
+        !status) return status;
+    justify_first<<<blocks(threads), kBlockSize>>>(
+        g, a.level, s.values, representative, work.candidates.data(), candidates, justify_layout,
+        scratch, proof_status, owners, owner_count, &pre_counts->next);
+    if (auto status = launched("justify_first"); !status) return status;
+  }
+  if (auto status = detail::check(cudaMemsetAsync(pre_counts, 0, sizeof(OpenCounts)), "clear open counts");
+      !status) return status;
+  list_unsettled<<<blocks(candidates), kBlockSize>>>(proof_status, candidates, work.scan.data(), pre_counts);
+  // `split` counts the separations after the window proof; the sweep above is in pre_refuted.
+  if (auto status = detail::check(cudaMemsetAsync(split, 0, sizeof(*split)), "clear split count");
+      !status) return status;
+  OpenCounts pre{};
+  if (auto status = detail::copy_and_wait(&pre, pre_counts, sizeof(pre), cudaMemcpyDeviceToHost, nullptr);
+      !status) return status;
+  const std::uint32_t pre_refuted = candidates - pre.open;
+  if (auto status = lap(stats.pre_ns, "GPU refutation"); !status) return status;
+  prove_candidates<<<std::max(1u, std::min(window_threads / window_block_threads,
+                                            (pre.open + window_warps - 1) / window_warps)),
+                     window_block_threads, window_shared>>>(
+      proof, layout, scratch, shared_windows, proof_status, counts, owners, owner_count,
+      work.scan.data(), pre.open);
   if (auto status = launched("prove_candidates"); !status) return status;
-  if (owner_count) {
-    record_patterns<<<blocks(owner_count), kBlockSize>>>(
-        proof, layout, scratch, owners, owner_count,
-        work.patterns.data() + std::size_t{work.pattern_count} * record_words, record_words,
-        stored);
+  // Each slot borrows the working arrays of one thread of the window kernels, so the slots
+  // go in runs of `window_threads`.
+  for (std::uint32_t first = 0; first < owner_count; first += window_threads) {
+    const auto run = std::min(window_threads, owner_count - first);
+    record_patterns<<<(run + window_block_threads - 1) / window_block_threads, window_block_threads,
+                      window_shared>>>(
+        proof, layout, scratch, shared_windows, owners, first, owner_count, proof_status,
+        reinterpret_cast<const Word*>(shared.data()), justify_layout,
+        work.patterns.data() + std::size_t{work.pattern_count} * record_words, stored);
     if (auto status = launched("record_patterns"); !status) return status;
   }
   std::uint32_t summary[count_words];
   if (auto status = detail::copy_and_wait(summary, counts, sizeof(summary),
                                           cudaMemcpyDeviceToHost, nullptr); !status) return status;
   stats.proved = summary[1];
-  stats.refuted = summary[2];
+  stats.refuted = summary[2] + pre_refuted;
+  stats.pre_refuted = pre_refuted;
   stats.unknown = summary[3];
   stats.patterns = summary[count_words - 3];
   work.pattern_count += stats.patterns;
@@ -1273,7 +1588,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     };
     const auto stage_start = Clock::now();
     auto* values = reinterpret_cast<Word*>(shared.data());
-    std::uint32_t next_sweep = random_sweeps + pattern_sweeps + sat_sweeps;
+    std::uint32_t next_sweep = random_sweeps + pattern_sweeps + sat_sweeps + 1;
     auto* open_counts = reinterpret_cast<OpenCounts*>(work.owners.data() + count_words + kRoundPatterns);
     const auto read_counts = [&](OpenCounts& out) {
       return detail::copy_and_wait(&out, open_counts, sizeof(out), cudaMemcpyDeviceToHost, nullptr);
@@ -1336,16 +1651,19 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     auto* index = work.open.data() + 2 * std::size_t{listed};
     std::uint32_t* lists[2] = {index + listed, index + 2 * std::size_t{listed}};
     auto* open_state = reinterpret_cast<std::uint8_t*>(index + 3 * std::size_t{listed});
-    const auto justify_layout = JustifyLayout::make(layout.bytes);
     const unsigned cpu_threads =
         options.threads ? options.threads : std::max(1u, std::thread::hardware_concurrency());
     // Attempt k follows pattern k of the last sweep where it has the choice.
     constexpr std::uint32_t attempts = kJustifyAttempts;
     const std::uint32_t* current = list;
     std::uint32_t remaining = listed;
-    // While the list is longer than the threads, every attempt is a full pass; the attempts
-    // after that run beside the SAT stage, on the jobs no CPU thread has taken yet.
-    std::uint32_t attempts_done = 0;
+    // Attempt 0 ran before the window proof. While the list is longer than the threads, every
+    // attempt is a full pass. The passes stop once one refutes fewer pairs than the CPU
+    // threads, or once the last two refuted less than their share (kJustifyYield): on some
+    // graphs the open pairs are nearly all ones that greedy justification keeps failing on.
+    // The attempts after that run beside the SAT stage, on the jobs no CPU thread has taken.
+    std::uint32_t attempts_done = 1;
+    std::uint64_t last_refuted = 0, last_tried = 0;  // the pass before, tried in attempts
     for (std::uint32_t turn = 0; attempts_done < attempts && remaining; ++turn) {
       const auto done = attempts_done;
       const auto batch = std::clamp(threads / remaining, 1u, attempts - done);
@@ -1361,11 +1679,15 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
                                                       open_counts);
       if (auto status = launched("compact_open"); !status) return status;
       if (auto status = read_counts(counts_now); !status) return status;
+      const auto tried = remaining;
       const auto refuted_now = remaining - counts_now.open;
       remaining = counts_now.open;
       current = next;
-      // Once a pass refutes fewer pairs than the CPU threads, the SAT stage starts.
       if (refuted_now < cpu_threads) break;
+      const std::uint64_t tried_now = std::uint64_t{tried} * batch;
+      if (turn > 0 && (last_refuted + refuted_now) * kJustifyYield < last_tried + tried_now) break;
+      last_refuted = refuted_now;
+      last_tried = tried_now;
     }
     // The cones too large for the working arrays of one thread: again with the arrays of
     // eight threads, on an eighth of the threads, for a few attempts.
@@ -1377,7 +1699,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       if (auto status = read_counts(counts_now); !status) return status;
       const auto large = counts_now.open;
       if (!large) break;
-      const auto large_layout = JustifyLayout::make(layout.bytes * scale);
+      const auto large_layout = JustifyLayout::make(layout.justify_capacity * scale);
       const auto batch = std::clamp(t / large, 1u, std::min(attempts, 4u));
       justify_open<<<blocks(static_cast<std::uint32_t>(std::min<std::size_t>(
                          std::size_t{large} * batch, t))), kBlockSize>>>(
@@ -1386,9 +1708,18 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       if (auto status = launched("justify_open"); !status) return status;
     }
 
-    // The other window patterns, no more of them than candidates they could refute.
-    if (auto status = window_patterns(first_sweep, std::min(stats.patterns, std::max(first_sweep, remaining)));
-        !status) return status;
+    // The other window patterns, a sweep at a time while a sweep refutes at least as many
+    // candidates as there are CPU threads.
+    for (std::uint32_t from = first_sweep; from < stats.patterns; from += kSweepPatterns) {
+      std::uint32_t before = 0, after = 0;
+      if (auto status = detail::copy_and_wait(&before, split, sizeof(before), cudaMemcpyDeviceToHost, nullptr);
+          !status) return status;
+      if (auto status = window_patterns(from, std::min(stats.patterns, from + kSweepPatterns)); !status)
+        return status;
+      if (auto status = detail::copy_and_wait(&after, split, sizeof(after), cudaMemcpyDeviceToHost, nullptr);
+          !status) return status;
+      if (after - before < cpu_threads) break;
+    }
 
     // ---- the candidates still open, sorted by (level, ID) on the host.
     if (auto status = clear_counts(); !status) return status;

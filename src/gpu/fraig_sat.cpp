@@ -79,6 +79,7 @@ class PairSolver {
   SatOutcome solve(NodeId node, std::uint32_t conflict_limit, std::vector<Lit>& cex) {
     self_ = node;
     skipped_ = false;
+    over_budget_ = false;
     map_.clear();
     inputs_.clear();
     clauses_.clear();
@@ -95,6 +96,7 @@ class PairSolver {
     const int b = a ? encode(g_.representative[node]) : 0;
     if (!a || !b) {
       stack_.clear();
+      over_budget_ = true;
       return SatOutcome::kOpen;
     }
     if (a == b) return SatOutcome::kProved;
@@ -220,9 +222,12 @@ class PairSolver {
   NodeId self_ = 0;
   std::size_t budget_ = 0;
   bool skipped_ = false;
+  bool over_budget_ = false;
 
  public:
   bool skipped() const { return skipped_; }
+  // Whether the encoding passed the budget, before the solver ran.
+  bool over_budget() const { return over_budget_; }
 };
 
 }  // namespace
@@ -279,7 +284,10 @@ struct SatStage::State {
       auto expected = SatOutcome::kWaiting;
       if (!outcome[job].compare_exchange_strong(expected, SatOutcome::kRunning)) continue;
       const auto result = solver.solve(jobs[job], conflict_limit, cex[job]);
-      if (result == SatOutcome::kOpen && solver.skipped()) {
+      // A cone past the encoding budget is not tried again: on every graph measured, none
+      // of them fit the budget with the merges of the first pass, and each try costs the
+      // encoding of the whole budget.
+      if (result == SatOutcome::kOpen && solver.skipped() && !solver.over_budget()) {
         std::lock_guard lock(mutex);
         retry.push_back(static_cast<std::uint32_t>(job));
         settle_locked();

@@ -42,7 +42,8 @@ enum class SatOutcome : std::uint8_t { kWaiting, kRunning, kProved, kRefuted, kO
 // A job encodes the cone of its pair with every merge proven so far applied, and a lower node
 // whose job is not finished as it is. Either encoding keeps the functions of the two roots,
 // so UNSAT and SAT are final. A job that reaches the conflict limit after passing over such a
-// node runs again once every job has had its first try, against the merges of the first pass.
+// node runs again once every job has had its first try, against the merges of the first pass;
+// one whose encoding passed the work budget does not.
 // Which pairs reach the limit can depend on timing; the others are decided by their
 // functions alone.
 class SatStage {
