@@ -14,7 +14,8 @@ using detail::blocks;
 using detail::kBlockSize;
 using resub_detail::RootCandidate;
 using ResubCandidate = detail::SelectionCandidate<std::extent_v<decltype(RootCandidate::own)>,
-                                                  std::extent_v<decltype(RootCandidate::prot)>>;
+                                                  std::extent_v<decltype(RootCandidate::prot)>,
+                                                  true>;
 static_assert(sizeof(ResubCandidate) % sizeof(std::uint32_t) == 0);
 static_assert(sizeof(RootCandidate::ands) <= sizeof(ReplacementRecord::ands));
 
@@ -148,7 +149,7 @@ struct ScratchSlots {
 // Shared memory of a root kernel block: the index of the slot it holds.
 constexpr std::size_t kSlotBytes = sizeof(std::uint32_t);
 
-template <unsigned MaxLeaves, unsigned Lanes, bool Screen>
+template <unsigned MaxLeaves, unsigned Lanes, bool Screen, bool Odc>
 __device__ void evaluate_resub_root(resub_detail::GraphView graph, std::uint32_t max_depth,
                                     const ResubSearchOptions& options, std::uint32_t capacity,
                                     std::uint32_t* count, ResubCandidate* candidates,
@@ -165,7 +166,7 @@ __device__ void evaluate_resub_root(resub_detail::GraphView graph, std::uint32_t
   }
   RootCandidate candidate;
   bool needs_exact = false;
-  if (!resub_detail::search_root<MaxLeaves, Lanes, Screen, WarpStore>(
+  if (!resub_detail::search_root<MaxLeaves, Lanes, Screen, WarpStore, Odc>(
           graph, root, max_depth, options, candidate, &needs_exact, store)) {
     if constexpr (Screen) {
       if (needs_exact) pending[atomicAdd(pending_count, 1u)] = root;
@@ -175,19 +176,26 @@ __device__ void evaluate_resub_root(resub_detail::GraphView graph, std::uint32_t
   const auto slot = atomicAdd(count, 1u);
   if (slot >= capacity) return;
   auto& out = candidates[slot];
-  out.replacement = {.match = {root, candidate.gain, candidate.new_level, 0, 0},
+  // A replacement that relies on don't-cares lists its fanout window after the MFFC and
+  // flags the root as exclusive, so no other winner reads or rewrites any of them. The
+  // side nodes its simulation read follow, counted in sub, and are protected.
+  const auto exclusive = std::uint32_t{candidate.n_zone != 0};
+  out.replacement = {.match = {root, candidate.gain, candidate.new_level, exclusive,
+                               candidate.n_read},
                      .output = candidate.output, .and_count = candidate.n_local, .ands = {}};
   for (std::uint32_t i = 0; i < candidate.n_local; ++i) {
     out.replacement.ands[2 * i] = candidate.ands[i][0];
     out.replacement.ands[2 * i + 1] = candidate.ands[i][1];
   }
-  out.own_count = candidate.n_own;
+  out.own_count = candidate.n_own + candidate.n_zone;
   out.prot_count = candidate.n_prot;
-  for (std::uint32_t i = 0; i < out.own_count; ++i) out.own[i] = candidate.own[i];
+  for (std::uint32_t i = 0; i < out.own_count + candidate.n_read; ++i) out.own[i] = candidate.own[i];
   for (std::uint32_t i = 0; i < out.prot_count; ++i) out.prot[i] = candidate.prot[i];
 }
 
-template <unsigned MaxLeaves, unsigned Lanes, bool Screen = false>
+// Odc instantiates the don't-care window only for -F above zero. Its spills grow the
+// frame past the stack reserve the other kernels keep.
+template <unsigned MaxLeaves, unsigned Lanes, bool Screen, bool Odc>
 __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_t max_depth,
                                      ResubSearchOptions options, std::uint32_t capacity,
                                      std::uint32_t* count, ResubCandidate* candidates,
@@ -210,7 +218,7 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
                                (std::size_t{slot} * warps + threadIdx.x / WarpStore::kLanes) *
                                    WarpStore::kWarpWords),
                            threadIdx.x % WarpStore::kLanes, lists}};
-  evaluate_resub_root<MaxLeaves, Lanes, Screen>(graph, max_depth, options, capacity, count,
+  evaluate_resub_root<MaxLeaves, Lanes, Screen, Odc>(graph, max_depth, options, capacity, count,
                                                 candidates, pending, pending_size, pending_count,
                                                 store);
   // The next holder of the slot may run on another multiprocessor. Every thread makes its
@@ -293,9 +301,11 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
   if (auto status = detail::check(
           cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device),
           "cudaDeviceGetAttribute"); !status) return status;
-  for (const auto kernel : {evaluate_resub_roots<8, 1, false>, evaluate_resub_roots<12, 1, true>,
-                            evaluate_resub_roots<10, 4, false>,
-                            evaluate_resub_roots<12, 16, false>}) {
+  for (const auto kernel :
+       {evaluate_resub_roots<8, 1, false, false>, evaluate_resub_roots<12, 1, true, false>,
+        evaluate_resub_roots<10, 4, false, false>, evaluate_resub_roots<12, 16, false, false>,
+        evaluate_resub_roots<8, 1, false, true>, evaluate_resub_roots<12, 1, true, true>,
+        evaluate_resub_roots<10, 4, false, true>, evaluate_resub_roots<12, 16, false, true>}) {
     int fit = 0;
     if (auto status = detail::check(
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit, kernel, kBlockSize, kSlotBytes),
@@ -313,18 +323,18 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
   if (auto status = detail::check(
           cudaMemsetAsync(scratch.busy, 0, slots * sizeof(*scratch.busy), stream),
           "initialize GPU resub scratch slots"); !status) return status;
-  const auto evaluate = [&](std::uint32_t capacity) -> Status {
+  const auto evaluate_with = [&]<bool Odc>(std::uint32_t capacity) -> Status {
     if (auto status = results_.reserve_released(std::size_t{capacity} * candidate_words); !status)
       return status;
     auto* candidates = reinterpret_cast<ResubCandidate*>(results_.data());
     if (!wide) {
-      evaluate_resub_roots<8, 1><<<blocks(ands), kBlockSize, kSlotBytes, stream>>>(
+      evaluate_resub_roots<8, 1, false, Odc><<<blocks(ands), kBlockSize, kSlotBytes, stream>>>(
           input, max_depth, options, capacity, count, candidates, nullptr, 0, nullptr, scratch);
       return detail::check(cudaGetLastError(), "evaluate_resub_roots");
     }
     if (auto status = detail::check(cudaMemsetAsync(pending_count, 0, sizeof(*pending_count), stream),
                                     "reset GPU resub screen count"); !status) return status;
-    evaluate_resub_roots<12, 1, true><<<blocks(ands), kBlockSize, kSlotBytes, stream>>>(
+    evaluate_resub_roots<12, 1, true, Odc><<<blocks(ands), kBlockSize, kSlotBytes, stream>>>(
         input, max_depth, options, capacity, count, candidates, pending, 0, pending_count, scratch);
     if (auto status = detail::check(cudaGetLastError(), "screen resub roots"); !status) return status;
     std::uint32_t survivors = 0;
@@ -334,7 +344,7 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
     const auto launch = [&]<unsigned MaxLeaves, unsigned Lanes>() {
       constexpr auto roots_per_block = kBlockSize / Lanes;
       const auto grid = survivors / roots_per_block + (survivors % roots_per_block != 0);
-      evaluate_resub_roots<MaxLeaves, Lanes><<<grid, kBlockSize, kSlotBytes, stream>>>(
+      evaluate_resub_roots<MaxLeaves, Lanes, false, Odc><<<grid, kBlockSize, kSlotBytes, stream>>>(
           input, max_depth, options, capacity, count, candidates, pending, survivors, nullptr,
           scratch);
     };
@@ -342,6 +352,10 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
     if (options.max_leaves <= 10) launch.template operator()<10, 4>();
     else launch.template operator()<12, 16>();
     return detail::check(cudaGetLastError(), "verify wide resub roots");
+  };
+  const auto evaluate = [&](std::uint32_t capacity) {
+    return options.odc_levels != 0 ? evaluate_with.template operator()<true>(capacity)
+                                   : evaluate_with.template operator()<false>(capacity);
   };
   // These bounds size scratch only. Replay the same snapshot if more roots
   // qualify than fit, before selecting any replacement.

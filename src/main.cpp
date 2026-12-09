@@ -25,7 +25,8 @@ aig::ResubSearchOptions resub_search_options(const aig::cli::ResubOptions& optio
   return {.max_leaves = options.max_leaves,
           .max_new_nodes = options.max_new_nodes,
           .zero_gain = options.zero_gain,
-          .preserve_levels = options.preserve_levels};
+          .preserve_levels = options.preserve_levels,
+          .odc_levels = options.odc_levels};
 }
 
 }  // namespace

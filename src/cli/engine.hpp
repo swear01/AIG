@@ -50,6 +50,7 @@ struct ResubOptions {
   std::uint32_t max_new_nodes = 1;
   bool zero_gain = false;
   bool preserve_levels = false;
+  std::uint32_t odc_levels = 0;  // -F: fanout levels of observability don't-cares
 };
 
 struct FraigOptions {

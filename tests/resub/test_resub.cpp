@@ -1,8 +1,12 @@
 // Test exact resubstitution fixtures at each insertion budget.
 #include <cstdint>
+#include <numeric>
+#include <random>
 
 #include "aig/canon.hpp"
+#include "analysis/analysis.hpp"
 #include "resub/resub.hpp"
+#include "search_core.hpp"
 #include "test_util.hpp"
 
 namespace {
@@ -110,6 +114,83 @@ void check_zero_gain(ResubEngine& engine) {
   CHECK_OK(check_canonical(*with_zero));
 }
 
+// n = a | b is one on every row where its only reader n & (a & c) can see it.
+void check_odc_candidate() {
+  Aig raw = Aig::with_inputs(3);
+  const Lit a = raw.pi_lit(0), b = raw.pi_lit(1), c = raw.pi_lit(2);
+  const Lit n = add_or(raw, a, b);
+  raw.add_po(raw.add_and(n, raw.add_and(a, c)));
+  auto graph = canonicalize(raw);
+  CHECK_OK(graph);
+  if (!graph) return;
+  const auto& g = *graph;
+  Analysis analysis;
+  analyze(g, analysis);
+  std::vector<std::uint32_t> begin(g.num_nodes() + 1);
+  for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
+    ++begin[lit_id(g.fanin0[v]) + 1];
+    ++begin[lit_id(g.fanin1[v]) + 1];
+  }
+  std::partial_sum(begin.begin(), begin.end(), begin.begin());
+  std::vector<NodeId> fanouts(begin.back());
+  auto next = begin;
+  for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
+    fanouts[next[lit_id(g.fanin0[v])]++] = v;
+    fanouts[next[lit_id(g.fanin1[v])]++] = v;
+  }
+  const resub_detail::GraphView view{g.fanin0.data(), g.fanin1.data(), analysis.fanout.data(),
+                                     analysis.level.data(), analysis.rev_level.data(),
+                                     begin.data(), fanouts.data(), g.first_and(),
+                                     g.num_nodes()};
+  // Find the AND of a | b: its fanins are the complemented inputs.
+  NodeId root = 0;
+  for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
+    if (lit_is_complement(g.fanin0[v]) && lit_is_complement(g.fanin1[v])) root = v;
+  }
+  CHECK(root != 0);
+  if (root == 0) return;
+  const auto bound = depth(g);
+  resub_detail::RootCandidate out;
+  CHECK(!resub_detail::search_root(view, root, bound, {.max_new_nodes = 0}, out));
+  CHECK(resub_detail::search_root(view, root, bound, {.max_new_nodes = 0, .odc_levels = 1}, out));
+  CHECK(out.output == kLitFalse && out.n_local == 0 && out.gain == 1 && !out.exact);
+  // The window is the single reader, an output. The side AND a & c is read, not claimed.
+  CHECK(out.n_own == 1 && out.own[0] == root);
+  CHECK(out.n_zone == 1 && out.own[1] == lit_id(g.pos[0]));
+  CHECK(out.n_read == 1 && out.own[2] != root && out.own[2] != out.own[1]);
+}
+
+// Don't-care replacements chosen together must keep every output.
+void check_odc_random() {
+  std::mt19937_64 rng(20261209);
+  ResubEngine engine(4);
+  std::uint32_t fewer = 0;
+  for (std::uint32_t iteration = 0; iteration < 300; ++iteration) {
+    auto graph = canonicalize(test::random_aig(rng, 8, 160, 6));
+    CHECK_OK(graph);
+    if (!graph || graph->num_ands() == 0) continue;
+    const auto bound = depth(*graph);
+    const auto expected = test::truth_tables(*graph);
+    const ResubSearchOptions exact{.max_leaves = 6 + 2 * (iteration % 4),
+                                   .max_new_nodes = iteration % 3};
+    auto base = engine.round(*graph, bound, exact);
+    CHECK_OK(base);
+    for (std::uint32_t levels = 1; levels <= 3; ++levels) {
+      auto options = exact;
+      options.odc_levels = levels;
+      auto result = engine.round(*graph, bound, options);
+      CHECK_OK(result);
+      if (!result) continue;
+      CHECK_OK(check_topological(*result));
+      CHECK_OK(check_canonical(*result));
+      CHECK(depth(*result) <= bound);
+      CHECK(test::truth_tables(*result) == expected);
+      if (base && result->num_ands() < base->num_ands()) ++fewer;
+    }
+  }
+  CHECK(fewer != 0);
+}
+
 void check_parallel() {
   constexpr std::uint32_t cones = 2048;
   Aig g = Aig::with_inputs(cones * 2);
@@ -151,5 +232,7 @@ int main() {
   CHECK_OK(graph);
   if (graph) CHECK_ERR(engine.round(*graph, 1, {}), ErrorCode::kInvalidGraph);
   check_parallel();
+  check_odc_candidate();
+  check_odc_random();
   return test::finish("test_resub");
 }
