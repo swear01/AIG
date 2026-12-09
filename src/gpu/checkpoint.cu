@@ -121,6 +121,12 @@ __device__ std::uint32_t find_and(const AigView& b, const std::uint32_t* table,
   }
 }
 
+// The match kernel lets a thread wait for a lower node of its own warp, which needs the
+// independent thread scheduling of Volta and later. The value waited for is the only data
+// passed this way and is stored with atomicExch.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#error "checkpoint.cu needs compute capability 7.0 or later"
+#endif
 __device__ std::uint32_t wait_match(const std::uint32_t* match, std::uint32_t id) {
   const volatile std::uint32_t* slot = match + id;
   std::uint32_t value;
@@ -463,6 +469,13 @@ struct RecordLayout {
   std::size_t words;
 };
 
+std::size_t record_words(const std::uint32_t counts[kColumns],
+                         const std::uint32_t payload_words[kColumns], std::uint32_t po_exceptions) {
+  std::size_t words = 2 * std::size_t{po_exceptions};
+  for (int k = 0; k < kColumns; ++k) words += width_words(counts[k]) + payload_words[k];
+  return words;
+}
+
 RecordLayout layout(std::uint32_t* data, const std::uint32_t counts[kColumns],
                     const std::uint32_t payload_words[kColumns], std::uint32_t po_exceptions) {
   RecordLayout at{};
@@ -660,7 +673,7 @@ Status build_record(AigView a, std::uint32_t depth, AigView b, Version& out,
   out.sorted = totals[3] != 0;
   out.keyframe = out.explicit_nodes == out.nodes && out.po_exceptions == out.pos;
   std::copy_n(payload_words, kColumns, out.payload_words);
-  const auto size = std::max<std::size_t>(layout(nullptr, counts, payload_words, totals[2]).words, 1);
+  const auto size = std::max<std::size_t>(record_words(counts, payload_words, totals[2]), 1);
   if (auto status = out.data.discard(); !status) return status;
   if (auto status = out.data.reserve(size); !status) return status;
   if (auto status = memset(out.data.data(), 0, size * 4); !status) return status;
