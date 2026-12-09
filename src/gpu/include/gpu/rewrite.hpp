@@ -30,12 +30,17 @@ struct RoundStats {
 inline constexpr unsigned kFraigMinLeaves = 2, kFraigMaxLeaves = 16, kFraigDefaultLeaves = 16;
 inline constexpr unsigned kFraigMinWindow = 1, kFraigMaxWindow = 1024, kFraigDefaultWindow = 256;
 inline constexpr unsigned kFraigMaxWords = 4096, kFraigDefaultWords = 64;
+// Conflict limit of one call of the SAT stage; 0 turns the stage off.
+inline constexpr unsigned kFraigMaxConflicts = 1u << 30, kFraigDefaultConflicts = 1000;
 
 struct FraigOptions {
   unsigned max_leaves = kFraigDefaultLeaves;
   unsigned max_window = kFraigDefaultWindow;
   unsigned words = kFraigDefaultWords;
   std::uint32_t rounds = 1;  // 0 = until a round neither merges nor refutes anything new
+  // The SAT stage: conflicts per call (0 = no SAT stage) and CPU threads (0 = all).
+  unsigned conflicts = kFraigDefaultConflicts;
+  unsigned threads = 0;
 };
 
 // One round of `fraig`. The times are filled only when a profile is requested.
@@ -45,7 +50,14 @@ struct FraigStats {
   std::uint32_t proved = 0, refuted = 0, unknown = 0;
   std::uint32_t patterns = 0;    // counterexamples stored for the next round
   std::uint32_t merged = 0;      // proved candidates the commit applied
+  // After the window proof: open candidates that a counterexample of this round separates
+  // from their representative in simulation, and the SAT stage. sat_open: conflict limit
+  // reached. sat_patterns: SAT counterexamples stored for the next round.
+  std::uint32_t justified = 0, split = 0, sat_calls = 0, sat_proved = 0, sat_refuted = 0, sat_open = 0;
+  std::uint32_t sat_waves = 0, sat_patterns = 0, sat_cancelled = 0;
   std::uint64_t simulate_ns = 0, classes_ns = 0, prove_ns = 0, commit_ns = 0, total_ns = 0;
+  // sat_ns: the solver calls. refine_ns: transfers and counterexample simulation around them.
+  std::uint64_t sat_ns = 0, refine_ns = 0;
 };
 
 // Options of `sopbalance`. The target depth is the best depth the balanced covers reach plus

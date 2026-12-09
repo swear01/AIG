@@ -59,6 +59,7 @@ struct FraigOptions {
   std::uint32_t max_window = 256;  // -N: ANDs a window may expand
   std::uint32_t words = 64;        // -W: random simulation words per round
   std::uint32_t rounds = 1;        // 0 = until a round neither merges nor refutes anything new
+  std::uint32_t conflicts = 1000;  // -C: conflict limit of one SAT call; 0 = no SAT stage
 };
 
 struct SopBalanceOptions {
