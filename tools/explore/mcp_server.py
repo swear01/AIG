@@ -372,7 +372,10 @@ def main():
     finally:
         if ex is not None:
             with LOCK:
-                ex.close()
+                try:
+                    ex.close()
+                finally:
+                    HOLDER["ex"] = None  # no control request on a closed session
 
 
 if __name__ == "__main__":

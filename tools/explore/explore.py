@@ -145,7 +145,8 @@ def request_best_write(sock_path: str | None, timeout_s: float = 900) -> str:
             c.settimeout(timeout_s)
             c.connect(sock_path)
             c.sendall(b"write_best\n")
-            return c.makefile("r", encoding="utf-8").readline().strip()
+            with c.makefile("r", encoding="utf-8") as f:
+                return f.readline().strip()
     except OSError as e:
         return f"error: {e}"
 
