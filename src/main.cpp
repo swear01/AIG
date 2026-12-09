@@ -120,7 +120,8 @@ int main(int argc, char** argv) {
           std::vector<aig::gpu::FraigStats> rounds;
           auto r = gpu->fraig(g, max_depth,
                               {.max_leaves = options.max_leaves, .max_window = options.max_window,
-                               .words = options.words, .rounds = options.rounds},
+                               .words = options.words, .rounds = options.rounds,
+                               .conflicts = options.conflicts, .threads = threads},
                               report ? &rounds : nullptr);
           if (report) {
             std::ostringstream text;
@@ -130,9 +131,14 @@ int main(int argc, char** argv) {
               text << "fraig: round=" << i + 1 << " ands=" << s.ands_before << "->" << s.ands_after
                    << " candidates=" << s.candidates << " proved=" << s.proved
                    << " refuted=" << s.refuted << " unknown=" << s.unknown
-                   << " patterns=" << s.patterns << " merged=" << s.merged
+                   << " patterns=" << s.patterns << " justified=" << s.justified << " split=" << s.split
+                   << " sat_calls=" << s.sat_calls << " sat_proved=" << s.sat_proved
+                   << " sat_refuted=" << s.sat_refuted << " sat_open=" << s.sat_open
+                   << " sat_waves=" << s.sat_waves << " sat_cancelled=" << s.sat_cancelled << " sat_patterns=" << s.sat_patterns
+                   << " merged=" << s.merged
                    << " simulate_ms=" << ms(s.simulate_ns) << " classes_ms=" << ms(s.classes_ns)
-                   << " prove_ms=" << ms(s.prove_ns) << " commit_ms=" << ms(s.commit_ns)
+                   << " prove_ms=" << ms(s.prove_ns) << " sat_ms=" << ms(s.sat_ns)
+                   << " refine_ms=" << ms(s.refine_ns) << " commit_ms=" << ms(s.commit_ns)
                    << " total_ms=" << ms(s.total_ns) << '\n';
             }
             *report = text.str();

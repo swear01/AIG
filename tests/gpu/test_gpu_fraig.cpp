@@ -21,6 +21,7 @@ struct Outcome {
   Aig graph;
   std::vector<gpu::FraigStats> rounds;
   std::uint32_t merged = 0, refuted = 0, proved = 0;
+  std::uint32_t sat_proved = 0, sat_refuted = 0, sat_open = 0;
 };
 
 // Runs fraig on the canonical form of `input` and checks what every run must keep:
@@ -49,10 +50,17 @@ Outcome run(const Aig& input, const gpu::FraigOptions& options = {}) {
   if (input.num_pis <= 16) CHECK(test::truth_tables(out.graph) == test::truth_tables(input));
   for (const auto& round : out.rounds) {
     CHECK(round.proved + round.refuted + round.unknown == round.candidates);
-    CHECK(round.merged == round.proved);
+    // Every pair the window proof or the SAT stage proves is merged.
+    CHECK(round.merged == round.proved + round.sat_proved);
+    CHECK(round.sat_calls == round.sat_proved + round.sat_refuted + round.sat_open);
+    CHECK(round.sat_calls <= round.unknown);
+    if (!options.conflicts) CHECK(round.sat_calls == 0 && round.justified == 0);
     out.merged += round.merged;
     out.refuted += round.refuted;
     out.proved += round.proved;
+    out.sat_proved += round.sat_proved;
+    out.sat_refuted += round.sat_refuted;
+    out.sat_open += round.sat_open;
   }
   out.ok = true;
   return out;
@@ -175,8 +183,8 @@ void near_miss() {
 }
 
 // The same parity built in two orders. No frontier inside the two structures makes them
-// equal, so the only proof is over the inputs: within the leaf limit it merges them, one
-// input more and the pair is left alone.
+// equal, so the only window proof is over the inputs: within the leaf limit it merges them,
+// one input more and only the SAT stage proves the pair.
 Aig two_parities(std::uint32_t inputs) {
   Aig g = Aig::with_inputs(inputs);
   Lit up = g.pi_lit(0), down = g.pi_lit(inputs - 1);
@@ -202,27 +210,114 @@ void leaf_limit() {
     auto graph = canonicalize(input);
     CHECK_OK(graph);
     if (!graph) return;
-    const auto out = run(input, {.rounds = 0});
+    const auto out = run(input, {.rounds = 0, .conflicts = 0});
     if (!out.ok) return;
     CHECK(out.merged == 0 && out.refuted == 0);
     CHECK(out.rounds.size() == 1 && out.rounds[0].candidates == 1);
     CHECK(out.rounds[0].unknown == 1);
     CHECK(out.graph == *graph);
   }
+  {
+    const auto out = run(two_parities(17));
+    if (!out.ok) return;
+    CHECK(out.merged == 1 && out.proved == 0 && out.sat_proved == 1);
+    CHECK(out.graph.num_ands() == 3 * 16);
+    CHECK(out.graph.pos[0] == out.graph.pos[1]);
+  }
   // The limit is the option, not a constant of the kernel.
   for (const auto leaves : {7u, 8u}) {
-    const auto out = run(two_parities(8), {.max_leaves = leaves});
+    const auto out = run(two_parities(8), {.max_leaves = leaves, .conflicts = 0});
     if (!out.ok) return;
     CHECK(out.merged == (leaves == 8 ? 1u : 0u));
     CHECK(out.graph.num_ands() == (leaves == 8 ? 3u * 7 : 6u * 7));
   }
   // A window that may not expand far enough to reach the inputs proves nothing.
   {
-    const auto out = run(two_parities(8), {.max_window = 8});
+    const auto out = run(two_parities(8), {.max_window = 8, .conflicts = 0});
     if (!out.ok) return;
     CHECK(out.merged == 0);
     CHECK(out.graph.num_ands() == 6 * 7);
   }
+  // The SAT stage proves what the window cannot.
+  {
+    const auto out = run(two_parities(8), {.max_window = 8});
+    if (!out.ok) return;
+    CHECK(out.merged == 1 && out.sat_proved == 1);
+    CHECK(out.graph.num_ands() == 3 * 7);
+  }
+}
+
+// Pairs beyond the leaf limit and the stage's outcomes on them. Random simulation over 2^24
+// assignments, with one assignment that tells a minterm from the constant.
+Aig wide_minterm(std::uint32_t inputs) {
+  Aig g = Aig::with_inputs(inputs);
+  Lit minterm = g.pi_lit(0);
+  for (std::uint32_t i = 1; i < inputs; ++i)
+    minterm = g.add_and(minterm, lit_not_cond(g.pi_lit(i), i % 3 == 0));
+  g.add_po(minterm);
+  return g;
+}
+
+void sat_stage() {
+  const std::uint32_t inputs = 24;
+  std::mt19937_64 rng(11);
+  std::vector<std::uint64_t> words(inputs);
+  for (auto& word : words) word = rng();
+  // A false pair the window cannot see across: refuted, never merged.
+  {
+    const auto input = wide_minterm(inputs);
+    auto graph = canonicalize(input);
+    CHECK_OK(graph);
+    if (!graph) return;
+    const auto out = run(input, {.rounds = 0});
+    if (!out.ok) return;
+    CHECK(out.merged == 0);
+    CHECK(out.graph == *graph);
+    // Every candidate is refuted: by a window, by justification or by the solver.
+    const auto& first = out.rounds.front();
+    CHECK(first.candidates > 0 && first.unknown > 0);
+    CHECK(first.refuted + first.justified + first.sat_refuted == first.candidates);
+  }
+  // A true pair too wide for the window: proved, merged, and the same function.
+  {
+    const auto input = two_parities(inputs);
+    auto graph = canonicalize(input);
+    CHECK_OK(graph);
+    if (!graph) return;
+    const auto off = run(input, {.conflicts = 0});
+    if (!off.ok) return;
+    CHECK(off.merged == 0 && off.graph == *graph);
+    const auto out = run(input);
+    if (!out.ok) return;
+    CHECK(out.sat_proved == 1 && out.merged == 1);
+    CHECK(out.graph.pos[0] == out.graph.pos[1]);
+    CHECK(out.graph.num_ands() == 3 * (inputs - 1));
+    CHECK(test::simulate(out.graph, words) == test::simulate(*graph, words));
+    // One conflict is not enough for the solver: the pair stays open and the graph as is.
+    const auto limited = run(input, {.conflicts = 1});
+    if (!limited.ok) return;
+    CHECK(limited.merged == 0 && limited.sat_open == 1);
+    CHECK(limited.graph == *graph);
+  }
+  // A pair below the conflict limit is decided by its functions, so with no pair left open
+  // the result does not depend on the CPU threads.
+  std::uint32_t decided = 0;
+  for (std::uint32_t trial = 0; trial < 6; ++trial) {
+    const Aig input = test::random_aig(rng, 20 + trial, 600, 14);
+    auto graph = canonicalize(input);
+    CHECK_OK(graph);
+    if (!graph) return;
+    const auto one = run(input, {.max_leaves = 6, .threads = 1});
+    const auto many = run(input, {.max_leaves = 6, .threads = 8});
+    if (!one.ok || !many.ok) return;
+    CHECK(one.sat_open == 0 && many.sat_open == 0);
+    decided += one.sat_proved + one.sat_refuted;
+    CHECK(one.graph == many.graph);
+    std::vector<std::uint64_t> inputs_words(input.num_pis);
+    for (auto& word : inputs_words) word = rng();
+    CHECK(test::simulate(one.graph, inputs_words) == test::simulate(*graph, inputs_words));
+  }
+  CHECK(decided > 0);
 }
 
 // Equal as functions of internal nodes whose own support is far beyond the leaf limit.
@@ -431,6 +526,7 @@ int main() {
   refuted_pair();
   near_miss();
   leaf_limit();
+  sat_stage();
   local_proof();
   lower_level_representative();
   random_graphs();

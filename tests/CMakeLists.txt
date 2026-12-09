@@ -52,3 +52,13 @@ if(TARGET aig_cli)
       LABELS cec TIMEOUT 300)
   endif()
 endif()
+
+# LLM flow-explorer driver (tools/explore): protocol, checkpoints, MCP server; no LLM needed.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME explore_driver_test
+    COMMAND Python3::Interpreter -m unittest discover -s ${PROJECT_SOURCE_DIR}/tools/explore -p "test_*.py")
+  if(TARGET aig)
+    set_tests_properties(explore_driver_test PROPERTIES ENVIRONMENT "AIG_BINARY=$<TARGET_FILE:aig>")
+  endif()
+endif()
