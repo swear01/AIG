@@ -31,6 +31,12 @@ inline constexpr std::uint32_t kLargeGraphAnds = 65'536;
 inline constexpr std::uint32_t kMaxOdcNodes = 48;
 static_assert(kMaxConeNodes + 1 + 2 * kMaxOdcNodes <= kMaxWindowNodes + 1);
 
+// Pair checks the sampled screen spends on the two-gate stage of one root before it leaves
+// the root to the exact search. A screen thread that enumerates every pair of a large divisor
+// set on one lane can outlast the rest of the kernel; the exact search splits that work over
+// lanes. The bound decides only where a root is searched, never whether it is.
+inline constexpr std::uint32_t kScreenPairTrials = 4096;
+
 struct GraphView {
   const Lit* fanin0;
   const Lit* fanin1;
@@ -734,7 +740,7 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
                            const Truth<Words, Lanes, Sampled>& opposite, bool complement,
                            typename Divisors<Store, Words, Lanes, Sampled>::List outer,
                            std::uint32_t count, std::uint32_t exact_index, bool& found,
-                           RootCandidate& best) {
+                           RootCandidate& best, std::uint32_t& trials) {
   const Truth<Words, Lanes, Sampled> zero{};
   for (std::uint32_t k = 0; k < count; ++k) {
     const auto ci = outer[k] >> 1;
@@ -763,6 +769,12 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
         const auto al = make_lit(w.id(ai), factors[i] & 1u);
         const auto a = divs.phased(ai, factors[i] & 1u) & clear;
         for (std::uint32_t j = i + 1; j < n; ++j) {
+          if constexpr (Sampled) {
+            if (++trials > kScreenPairTrials) {
+              found = true;
+              return;
+            }
+          }
           const auto bi = factors[j] >> 1;
           if (!a.matches_and(divs.truth(bi), factors[j] & 1u, zero)) continue;
           const auto bl = make_lit(w.id(bi), factors[j] & 1u);
@@ -882,11 +894,12 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
     }
   }
   if (found || max_new < 2 || best.n_own < min_gain + 2 || required < 2) return found;
+  std::uint32_t trials = 0;
   for (std::uint32_t phase = 0; phase < 2; ++phase) {
     const auto& t = phase == 0 ? target : opposite;
     const auto& other = phase == 0 ? opposite : target;
     match_two(g, root, w, required, min_gain, divs, t, other, phase != 0, divs.unates(phase),
-              counts[phase], Sampled ? 0 : exact_index, found, best);
+              counts[phase], Sampled ? 0 : exact_index, found, best, trials);
     if constexpr (Sampled) {
       if (found) return true;
     }
