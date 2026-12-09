@@ -1,8 +1,8 @@
 // Functional reduction: nodes that random simulation cannot tell apart are compared with the
 // lowest member of their class, and a node is merged into that member only after a proof.
 //
-//   simulate -> classes -> candidates -> window proof -> refinement and SAT -> zero-AND
-//   replacements -> commit
+//   simulate -> classes -> candidates -> refutation by a sweep and justification ->
+//   window proof -> refinement and SAT -> zero-AND replacements -> commit
 //
 // Simulation, signatures and counterexamples only decide which pairs are examined. A merge
 // rests on a proof alone: the window proof on the device, or UNSAT of the CPU SAT stage
@@ -12,8 +12,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cub/device/device_scan.cuh>
-#include <cstdio>
-#include <cstdlib>
 #include <memory>
 #include <thread>
 #include <tuple>
@@ -50,8 +48,11 @@ std::unexpected<Error> invalid(std::string message) {
 constexpr std::uint32_t kSweepWords = 8;
 constexpr std::uint32_t kSweepPatterns = 64 * kSweepWords;
 // Counterexamples stored per round and in total. Each sweep of them costs one more pass.
-constexpr std::uint32_t kRoundPatterns = 32 * kSweepPatterns;
-constexpr std::uint32_t kMaxPatterns = 32 * kSweepPatterns;
+constexpr std::uint32_t kRoundPatterns = 128 * kSweepPatterns;
+constexpr std::uint32_t kMaxPatterns = 128 * kSweepPatterns;
+// Inputs a stored counterexample can name. A justification that asks for more is not stored.
+constexpr std::uint32_t kRecordLiterals = 64;
+constexpr std::uint32_t kRecordWords = 1 + kRecordLiterals;
 __host__ __device__ constexpr Word mix(Word x) {
   x ^= x >> 33;
   x *= 0xff51afd7ed558ccdULL;
@@ -239,6 +240,8 @@ __global__ void list_candidates(AigView g, const Lit* representative,
 // ---- proof by exhaustive simulation of a joint window ------------------------------------
 
 constexpr std::uint8_t kUnknown = 0, kProved = 1, kRefuted = 2;
+// Refuted by the justification that runs before the window proof (attempt 0).
+constexpr std::uint8_t kJustified = 4;
 constexpr std::uint16_t kNone = 0xffff;
 // Words of leaf patterns evaluated before the two roots are compared.
 constexpr std::uint32_t kChunkWords = 1;
@@ -709,13 +712,15 @@ struct ProofCounts {
 // index wins a slot, which makes the stored patterns independent of the thread schedule.
 __global__ void prove_candidates(ProofInput in, Layout layout, std::uint8_t* scratch,
                                  std::uint8_t* status, ProofCounts* counts,
-                                 std::uint32_t* owners, std::uint32_t owner_count) {
+                                 std::uint32_t* owners, std::uint32_t owner_count,
+                                 const std::uint32_t* list, std::uint32_t count) {
   const auto rows = thread_rows(scratch, layout);
   Window{in, layout, rows}.clear_hash();
   std::uint32_t tally[3] = {};
   for (;;) {
-    const auto i = atomicAdd(&counts->next, 1u);
-    if (i >= in.count) break;
+    const auto k = atomicAdd(&counts->next, 1u);
+    if (k >= count) break;
+    const auto i = list[k];
     const auto result = prove_by_window(in, layout, rows, in.candidates[i], nullptr);
     status[i] = result;
     ++tally[result];
@@ -724,22 +729,6 @@ __global__ void prove_candidates(ProofInput in, Layout layout, std::uint8_t* scr
   if (tally[kProved]) atomicAdd(&counts->proved, tally[kProved]);
   if (tally[kRefuted]) atomicAdd(&counts->refuted, tally[kRefuted]);
   if (tally[kUnknown]) atomicAdd(&counts->unknown, tally[kUnknown]);
-}
-
-// Repeats the proof of the candidates that own a pattern slot and stores their patterns.
-// The order of the stored patterns does not affect the classes.
-__global__ void record_patterns(ProofInput in, Layout layout, std::uint8_t* scratch,
-                                const std::uint32_t* owners, std::uint32_t owner_count,
-                                std::uint32_t* records, std::uint32_t record_words,
-                                std::uint32_t* stored) {
-  const auto slot = thread_index();
-  if (slot >= owner_count || owners[slot] == ~0u) return;
-  const auto rows = thread_rows(scratch, layout);
-  Window{in, layout, rows}.clear_hash();
-  std::uint32_t record[1 + kFraigMaxLeaves];
-  if (prove_by_window(in, layout, rows, in.candidates[owners[slot]], record) != kRefuted) return;
-  auto* out = records + std::size_t{atomicAdd(stored, 1u)} * record_words;
-  for (std::uint32_t k = 0; k <= record[0]; ++k) out[k] = record[k];
 }
 
 // A proved candidate becomes a replacement without ANDs: its users read the representative.
@@ -786,6 +775,9 @@ __global__ void split_open(const Word* values, const NodeId* candidates, const L
 // beyond the working arrays leaves it open, so a wrong guess proves nothing.
 // Justification attempts per open candidate, each guided by another simulated pattern.
 constexpr std::uint32_t kJustifyAttempts = 64;
+// The passes of attempts over the open pairs go on while the last two (one per polarity of
+// the pair) refuted at least 1/kJustifyYield of the pairs per attempt.
+constexpr std::uint32_t kJustifyYield = 32;
 constexpr std::uint8_t kTooLarge = 3;  // the cone outgrew the working arrays of one thread
 
 struct JustifyLayout {
@@ -813,7 +805,8 @@ struct JustifyLayout {
 
 __device__ std::uint8_t justify(AigView g, const std::uint32_t* level, const Word* values,
                                 JustifyLayout l, Rows rows,
-                                NodeId node, Lit target, std::uint32_t attempt) {
+                                NodeId node, Lit target, std::uint32_t attempt,
+                                std::uint32_t* record = nullptr) {
   const auto value_of = [&](Lit lit) -> std::uint32_t {
     const auto bit = attempt % kSweepPatterns;
     return ((values[std::size_t{lit >> 1} * kSweepWords + bit / 64] >> (bit % 64)) ^ lit) & 1u;
@@ -913,14 +906,37 @@ __device__ std::uint8_t justify(AigView g, const std::uint32_t* level, const Wor
     }
     ok = ask(left ? a : b, 0);
   }
+  if (ok && record) {
+    // A counterexample with more inputs than a record holds is not stored: with the other
+    // inputs random it would rarely separate the pair, and --rounds 0 would store it again
+    // in every round.
+    std::uint32_t n = 0;
+    for (std::uint32_t i = 0; i < asked; ++i) {
+      const NodeId k = key(used(i));
+      if (k >= g.first_and) continue;
+      if (n < kRecordLiterals) record[1 + n] = (k << 1) | (want(used(i)) - 1u);
+      ++n;
+    }
+    record[0] = n;
+  }
   for (std::uint32_t i = 0; i < asked; ++i) key(used(i)) = ~NodeId{0};
   if (!ok && over) return kTooLarge;
   return ok ? kRefuted : kUnknown;
 }
 
+
 struct OpenCounts {
   std::uint32_t next, refuted, open;
 };
+
+// Lists the candidates the justification left open, a cone too large for it included.
+__global__ void list_unsettled(std::uint8_t* status, std::uint32_t count, std::uint32_t* list,
+                               OpenCounts* counts) {
+  const auto i = thread_index();
+  if (i >= count) return;
+  if (status[i] == kTooLarge) status[i] = kUnknown;
+  if (status[i] == kUnknown) list[atomicAdd(&counts->open, 1u)] = i;
+}
 
 // Lists the open candidates.
 __global__ void list_open(const std::uint8_t* status, std::uint32_t count, std::uint32_t* list,
@@ -943,7 +959,7 @@ __global__ void justify_open(AigView g, const std::uint32_t* level, const Word* 
   for (std::uint32_t s = 0; s < layout.capacity; ++s) rows.at<NodeId>(layout.keys, s) = ~NodeId{0};
   const std::size_t items = std::size_t{count} * batch;
   for (std::size_t item = thread; item < items; item += std::size_t{gridDim.x} * blockDim.x) {
-    const auto i = list[item % count];
+    const auto i = list ? list[item % count] : static_cast<std::uint32_t>(item % count);
     if (status[i] != kUnknown) continue;
     const NodeId node = candidates[i];
     const auto attempt = first + static_cast<std::uint32_t>(item / count);
@@ -951,6 +967,60 @@ __global__ void justify_open(AigView g, const std::uint32_t* level, const Word* 
     // A refutation and a cone too large may race for one candidate; either is sound.
     if (result != kUnknown) status[i] = result;
   }
+}
+
+// Before the window proof: attempt 0 for every candidate the sweep did not split. A
+// refutation competes for a pattern slot as in prove_candidates.
+__global__ void justify_first(AigView g, const std::uint32_t* level, const Word* values,
+                              const Lit* representative, const NodeId* candidates,
+                              std::uint32_t count, JustifyLayout layout, std::uint8_t* scratch,
+                              std::uint8_t* status, std::uint32_t* owners,
+                              std::uint32_t owner_count, std::uint32_t* next) {
+  const auto thread = thread_index();
+  const Rows rows{scratch + std::size_t{thread / Rows::kLanes} * layout.bytes * Rows::kLanes,
+                  thread % Rows::kLanes};
+  for (std::uint32_t s = 0; s < layout.capacity; ++s) rows.at<NodeId>(layout.keys, s) = ~NodeId{0};
+  for (;;) {
+    const auto i = atomicAdd(next, 1u);
+    if (i >= count) break;
+    if (status[i] != kUnknown) continue;
+    const NodeId node = candidates[i];
+    auto result = justify(g, level, values, layout, rows, node, representative[node], 0);
+    if (result == kRefuted) {
+      result = kJustified;
+      if (owner_count) atomicMin(owners + i % owner_count, i);
+    }
+    if (result != kUnknown) status[i] = result;
+  }
+}
+
+// Repeats the refutation of the candidates that own a pattern slot and stores their patterns.
+// The order of the stored patterns does not affect the classes.
+__global__ void record_patterns(ProofInput in, Layout layout, std::uint8_t* scratch,
+                                const std::uint32_t* owners, std::uint32_t first,
+                                std::uint32_t owner_count, const std::uint8_t* status, const Word* values,
+                                JustifyLayout justify_layout, std::uint32_t* records,
+                                std::uint32_t* stored) {
+  const auto slot = first + thread_index();
+  if (slot >= owner_count || owners[slot] == ~0u) return;
+  const auto i = owners[slot];
+  const NodeId node = in.candidates[i];
+  std::uint32_t record[kRecordWords];
+  if (status[i] == kJustified) {
+    // The rows of the window proof: threads of either kind must not overlap.
+    const auto rows = thread_rows(scratch, layout);
+    for (std::uint32_t s = 0; s < justify_layout.capacity; ++s)
+      rows.at<NodeId>(justify_layout.keys, s) = ~NodeId{0};
+    if (justify(in.graph, in.level, values, justify_layout, rows, node, in.representative[node], 0,
+                record) != kRefuted || record[0] > kRecordLiterals)
+      return;
+  } else {
+    const auto rows = thread_rows(scratch, layout);
+    Window{in, layout, rows}.clear_hash();
+    if (prove_by_window(in, layout, rows, node, record) != kRefuted) return;
+  }
+  auto* out = records + std::size_t{atomicAdd(stored, 1u)} * kRecordWords;
+  for (std::uint32_t k = 0; k <= record[0]; ++k) out[k] = record[k];
 }
 
 // The same for the jobs of the SAT stage that no thread has taken: job k is the candidate
@@ -1105,7 +1175,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   const auto pattern_sweeps = (work.pattern_count + kSweepPatterns - 1) / kSweepPatterns;
   const auto sat_stored = static_cast<std::uint32_t>(work.sat_offsets.size() - 1);
   const auto sat_sweeps = (sat_stored + kSweepPatterns - 1) / kSweepPatterns;
-  const std::uint32_t record_words = 1 + options.max_leaves;
+  constexpr std::uint32_t record_words = kRecordWords;
   const auto& level_end = graph.level_begin_;
   const auto simulate_ands = [&](Simulation s) {
     for (std::uint32_t level = 1; level < level_end.size();) {
@@ -1218,12 +1288,11 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     return status;
   auto* proof_status = reinterpret_cast<std::uint8_t*>(work.status.data());
   // record_patterns gives every pattern slot the working arrays of one proof thread.
-  const auto owner_count =
-      std::min({kRoundPatterns, kMaxPatterns - work.pattern_count, threads});
+  const auto owner_count = std::min(kRoundPatterns, kMaxPatterns - work.pattern_count);
   // The counters, then the pattern owners, then the stored patterns.
   constexpr std::size_t count_words = sizeof(ProofCounts) / sizeof(std::uint32_t) + 3;
   if (auto status = work.owners.reserve(count_words + kRoundPatterns + 4); !status) return status;
-  if (auto status = work.patterns.reserve(std::size_t{kMaxPatterns} * (1 + kFraigMaxLeaves));
+  if (auto status = work.patterns.reserve(std::size_t{kMaxPatterns} * kRecordWords);
       !status) return status;
   auto* counts = reinterpret_cast<ProofCounts*>(work.owners.data());
   auto* stored = work.owners.data() + count_words - 3;
@@ -1236,21 +1305,52 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
           cudaMemsetAsync(owners, 0xff, kRoundPatterns * sizeof(std::uint32_t)),
           "clear pattern owners"); !status) return status;
   const ProofInput proof{g, a.level, representative, work.candidates.data(), candidates};
+  // ---- refutation first: one sweep of new random patterns, then one justification attempt
+  // per candidate. Only the candidates both leave open go to the window proof.
+  auto* pre_counts = reinterpret_cast<OpenCounts*>(work.owners.data() + count_words + kRoundPatterns);
+  const auto justify_layout = JustifyLayout::make(layout.bytes);
+  if (auto status = detail::check(cudaMemsetAsync(proof_status, 0, candidates), "clear status");
+      !status) return status;
+  {
+    Simulation s{reinterpret_cast<Word*>(shared.data()), nullptr,
+                 random_sweeps + pattern_sweeps + sat_sweeps};
+    fill_inputs<<<blocks(g.first_and), kBlockSize>>>(g.first_and, s, random_words);
+    if (auto status = simulate_ands(s); !status) return status;
+    split_open<<<blocks(candidates), kBlockSize>>>(s.values, work.candidates.data(), representative,
+                                                   candidates, proof_status, split);
+    if (auto status = detail::check(cudaMemsetAsync(pre_counts, 0, sizeof(OpenCounts)), "clear open counts");
+        !status) return status;
+    justify_first<<<blocks(threads), kBlockSize>>>(
+        g, a.level, s.values, representative, work.candidates.data(), candidates, justify_layout,
+        scratch, proof_status, owners, owner_count, &pre_counts->next);
+    if (auto status = launched("justify_first"); !status) return status;
+  }
+  if (auto status = detail::check(cudaMemsetAsync(pre_counts, 0, sizeof(OpenCounts)), "clear open counts");
+      !status) return status;
+  list_unsettled<<<blocks(candidates), kBlockSize>>>(proof_status, candidates, work.scan.data(), pre_counts);
+  OpenCounts pre{};
+  if (auto status = detail::copy_and_wait(&pre, pre_counts, sizeof(pre), cudaMemcpyDeviceToHost, nullptr);
+      !status) return status;
+  const std::uint32_t pre_refuted = candidates - pre.open;
+  if (auto status = lap(stats.pre_ns, "GPU refutation"); !status) return status;
   prove_candidates<<<blocks(threads), kBlockSize>>>(proof, layout, scratch, proof_status, counts,
-                                                   owners, owner_count);
+                                                   owners, owner_count, work.scan.data(), pre.open);
   if (auto status = launched("prove_candidates"); !status) return status;
-  if (owner_count) {
-    record_patterns<<<blocks(owner_count), kBlockSize>>>(
-        proof, layout, scratch, owners, owner_count,
-        work.patterns.data() + std::size_t{work.pattern_count} * record_words, record_words,
-        stored);
+  // Each slot borrows the working arrays of one proof thread, so the slots go in runs of
+  // `threads`.
+  for (std::uint32_t first = 0; first < owner_count; first += threads) {
+    record_patterns<<<blocks(std::min(threads, owner_count - first)), kBlockSize>>>(
+        proof, layout, scratch, owners, first, owner_count, proof_status,
+        reinterpret_cast<const Word*>(shared.data()), justify_layout,
+        work.patterns.data() + std::size_t{work.pattern_count} * record_words, stored);
     if (auto status = launched("record_patterns"); !status) return status;
   }
   std::uint32_t summary[count_words];
   if (auto status = detail::copy_and_wait(summary, counts, sizeof(summary),
                                           cudaMemcpyDeviceToHost, nullptr); !status) return status;
   stats.proved = summary[1];
-  stats.refuted = summary[2];
+  stats.refuted = summary[2] + pre_refuted;
+  stats.pre_refuted = pre_refuted;
   stats.unknown = summary[3];
   stats.patterns = summary[count_words - 3];
   work.pattern_count += stats.patterns;
@@ -1273,7 +1373,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     };
     const auto stage_start = Clock::now();
     auto* values = reinterpret_cast<Word*>(shared.data());
-    std::uint32_t next_sweep = random_sweeps + pattern_sweeps + sat_sweeps;
+    std::uint32_t next_sweep = random_sweeps + pattern_sweeps + sat_sweeps + 1;
     auto* open_counts = reinterpret_cast<OpenCounts*>(work.owners.data() + count_words + kRoundPatterns);
     const auto read_counts = [&](OpenCounts& out) {
       return detail::copy_and_wait(&out, open_counts, sizeof(out), cudaMemcpyDeviceToHost, nullptr);
@@ -1336,16 +1436,19 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     auto* index = work.open.data() + 2 * std::size_t{listed};
     std::uint32_t* lists[2] = {index + listed, index + 2 * std::size_t{listed}};
     auto* open_state = reinterpret_cast<std::uint8_t*>(index + 3 * std::size_t{listed});
-    const auto justify_layout = JustifyLayout::make(layout.bytes);
     const unsigned cpu_threads =
         options.threads ? options.threads : std::max(1u, std::thread::hardware_concurrency());
     // Attempt k follows pattern k of the last sweep where it has the choice.
     constexpr std::uint32_t attempts = kJustifyAttempts;
     const std::uint32_t* current = list;
     std::uint32_t remaining = listed;
-    // While the list is longer than the threads, every attempt is a full pass; the attempts
-    // after that run beside the SAT stage, on the jobs no CPU thread has taken yet.
-    std::uint32_t attempts_done = 0;
+    // Attempt 0 ran before the window proof. While the list is longer than the threads, every
+    // attempt is a full pass. The passes stop once one refutes fewer pairs than the CPU
+    // threads, or once the last two refuted less than their share (kJustifyYield): on some
+    // graphs the open pairs are nearly all ones that greedy justification keeps failing on.
+    // The attempts after that run beside the SAT stage, on the jobs no CPU thread has taken.
+    std::uint32_t attempts_done = 1;
+    std::uint64_t last_refuted = 0, last_tried = 0;  // the pass before, tried in attempts
     for (std::uint32_t turn = 0; attempts_done < attempts && remaining; ++turn) {
       const auto done = attempts_done;
       const auto batch = std::clamp(threads / remaining, 1u, attempts - done);
@@ -1361,11 +1464,15 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
                                                       open_counts);
       if (auto status = launched("compact_open"); !status) return status;
       if (auto status = read_counts(counts_now); !status) return status;
+      const auto tried = remaining;
       const auto refuted_now = remaining - counts_now.open;
       remaining = counts_now.open;
       current = next;
-      // Once a pass refutes fewer pairs than the CPU threads, the SAT stage starts.
       if (refuted_now < cpu_threads) break;
+      const std::uint64_t tried_now = std::uint64_t{tried} * batch;
+      if (turn > 0 && (last_refuted + refuted_now) * kJustifyYield < last_tried + tried_now) break;
+      last_refuted = refuted_now;
+      last_tried = tried_now;
     }
     // The cones too large for the working arrays of one thread: again with the arrays of
     // eight threads, on an eighth of the threads, for a few attempts.
@@ -1386,9 +1493,18 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       if (auto status = launched("justify_open"); !status) return status;
     }
 
-    // The other window patterns, no more of them than candidates they could refute.
-    if (auto status = window_patterns(first_sweep, std::min(stats.patterns, std::max(first_sweep, remaining)));
-        !status) return status;
+    // The other window patterns, a sweep at a time while a sweep refutes at least as many
+    // candidates as there are CPU threads.
+    for (std::uint32_t from = first_sweep; from < stats.patterns; from += kSweepPatterns) {
+      std::uint32_t before = 0, after = 0;
+      if (auto status = detail::copy_and_wait(&before, split, sizeof(before), cudaMemcpyDeviceToHost, nullptr);
+          !status) return status;
+      if (auto status = window_patterns(from, std::min(stats.patterns, from + kSweepPatterns)); !status)
+        return status;
+      if (auto status = detail::copy_and_wait(&after, split, sizeof(after), cudaMemcpyDeviceToHost, nullptr);
+          !status) return status;
+      if (after - before < cpu_threads) break;
+    }
 
     // ---- the candidates still open, sorted by (level, ID) on the host.
     if (auto status = clear_counts(); !status) return status;

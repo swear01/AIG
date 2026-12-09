@@ -273,9 +273,11 @@ void sat_stage() {
     if (!out.ok) return;
     CHECK(out.merged == 0);
     CHECK(out.graph == *graph);
-    // Every candidate is refuted: by a window, by justification or by the solver.
+    // Every candidate is refuted: before the window proof (where justification takes the
+    // minterm), by a window, by justification or by the solver.
     const auto& first = out.rounds.front();
-    CHECK(first.candidates > 0 && first.unknown > 0);
+    CHECK(first.candidates > 0 && first.pre_refuted + first.unknown > 0);
+    CHECK(first.pre_refuted <= first.refuted);
     CHECK(first.refuted + first.justified + first.sat_refuted == first.candidates);
   }
   // A true pair too wide for the window: proved, merged, and the same function.
