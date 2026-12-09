@@ -79,9 +79,11 @@ class Explorer:
     def _save_best(self):
         b = dict(self.best)
         b["score"] = None if math.isinf(b["score"]) else b["score"]
-        with open(os.path.join(self.run_dir, "best.json"), "w") as f:
+        path = os.path.join(self.run_dir, "best.json")
+        with open(path + ".tmp", "w") as f:  # atomic: the runner may read it while we write
             json.dump({**b, "engine_ms": round(self.sess.engine_ms, 3), "commands": self.n_commands,
                        "native_checkpoints": self.sess.native_checkpoints}, f, indent=1)
+        os.replace(path + ".tmp", path)
 
     def _budget_line(self):
         calls = "" if self.max_calls is None else f", {max(0, self.max_calls - self.n_calls)} tool calls left"
@@ -209,6 +211,9 @@ def main():
                     text, is_err = f"error: {e}", True
                 except AigCrash as e:
                     text, is_err = f"engine crashed: {e}. The session is over; summarize.", True
+                except Exception as e:  # keep the server alive; the trace has the details
+                    traceback.print_exc(file=sys.stderr)
+                    text, is_err = f"internal error: {type(e).__name__}: {e}", True
                 respond(mid, {"content": [{"type": "text", "text": text}], "isError": is_err})
             elif method == "ping":
                 respond(mid, {})

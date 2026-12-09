@@ -18,6 +18,7 @@ from the state the explorer saw).
 
 from __future__ import annotations
 
+import codecs
 import fcntl
 import json
 import os
@@ -104,7 +105,12 @@ class GpuLock:
     def __enter__(self):
         if self.path:
             self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o666)
-            fcntl.flock(self.fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(self.fd)
+                self.fd = None
+                raise
         return self
 
     def __exit__(self, *exc):
@@ -124,6 +130,7 @@ class AigProcess:
         self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, text=True, bufsize=1)
         self._buf = ""
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def _readline(self, deadline: float) -> str:
         fd = self.proc.stdout.fileno()
@@ -137,7 +144,7 @@ class AigProcess:
             chunk = os.read(fd, 65536)
             if not chunk:
                 raise AigCrash(f"aig exited (status {self.proc.poll()})")
-            self._buf += chunk.decode(errors="replace")
+            self._buf += self._decoder.decode(chunk)
         line, self._buf = self._buf.split("\n", 1)
         return line.rstrip("\r")
 
@@ -222,7 +229,15 @@ class Session:
 
     def __post_init__(self):
         argv = [self.binary] + (["--backend", self.backend] if self.backend else [])
+        self._trace = None
         self.proc = AigProcess(argv, self.lock_path, self.timeout_s)
+        try:
+            self._start()
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self):
         self._trace = open(self.trace_path, "a") if self.trace_path else None
         r = self.proc.send(f"read {self.graph}")
         if not r.ok:
@@ -341,14 +356,19 @@ def replay(binary: str, graph: str, flow: list[str], out: str | None, lock_path:
            backend: str = "gpu", timeout_s: float = 600.0, workdir: str | None = None) -> dict:
     """Replay a flow with `aig -f` in a fresh process; return final stats and wall time."""
     fd, script = tempfile.mkstemp(suffix=".aigs", dir=workdir)
-    with os.fdopen(fd, "w") as f:
-        f.write(flow_script(graph, flow, out))
-    argv = [binary] + (["--backend", backend] if backend else []) + ["-f", script]
-    with GpuLock(lock_path):
-        t = time.perf_counter()
-        p = subprocess.run(["timeout", str(int(timeout_s))] + argv, capture_output=True, text=True)
-        wall = time.perf_counter() - t
-    os.remove(script)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(flow_script(graph, flow, out))
+        argv = [binary] + (["--backend", backend] if backend else []) + ["-f", script]
+        with GpuLock(lock_path):
+            t = time.perf_counter()
+            try:
+                p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
+            except subprocess.TimeoutExpired as e:
+                raise AigError(f"replay timed out after {timeout_s} s") from e
+            wall = time.perf_counter() - t
+    finally:
+        os.remove(script)
     if p.returncode != 0:
         raise AigError(f"replay failed ({p.returncode}): {p.stdout[-400:]} {p.stderr[-400:]}")
     st = [l for l in p.stdout.splitlines() if l.startswith("ands=")]

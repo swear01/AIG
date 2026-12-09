@@ -121,6 +121,22 @@ class FakeSession(unittest.TestCase):
             s.run("rewrite --crash")
         s.close()
 
+    def test_failed_read_closes_process(self):
+        os.environ["FAKE_AIG_NATIVE"] = "0"
+        procs = []
+        orig = Session._start
+
+        def spy(sess):
+            procs.append(sess.proc.proc)
+            orig(sess)
+        Session._start = spy
+        try:
+            with self.assertRaises(Exception):
+                Session(FAKE, os.path.join(self.tmp.name, "missing.aig"), backend="", lock_path=None)
+        finally:
+            Session._start = orig
+        self.assertIsNotNone(procs[0].wait(timeout=10))
+
     def test_rejects_disallowed(self):
         s = self.session()
         with self.assertRaises(ValueError):

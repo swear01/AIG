@@ -22,7 +22,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from aigdriver import Session, replay  # noqa: E402
+from aigdriver import AigError, Session, flow_script, replay  # noqa: E402
 from objective import describe, score  # noqa: E402
 
 RESYN2 = ["balance", "rewrite", "refactor", "balance", "rewrite", "rewrite -z", "balance",
@@ -61,17 +61,22 @@ def manifest_depth(graph_path: str) -> int | None:
 
 
 def warm_flow_ms(binary: str, graph: str, flow: list[str], lock: str | None) -> tuple[float, dict]:
-    """Run the flow twice in one process; return the warm (second) total command time."""
+    """Run the flow twice in one process; return the warm (second) total command time.
+
+    GPU passes are not bit-reproducible, so a command with a tight --max-depth can fail on a
+    rerun.  Like interactive mode, a failed command leaves the graph unchanged and the run
+    continues; failures are counted in the result."""
     s = Session(binary, graph, depth_cap=None, lock_path=lock)
     try:
         for _ in range(2):
             s.restore("input") if "input" in s.checkpoints else s.checkpoint("input")
             s.engine_ms = 0.0
+            errors = []
             for c in flow:
                 r, _ = s.run(c)
                 if not r.ok:
-                    raise RuntimeError(f"{c}: {r.error}")
-        return s.engine_ms, {"ands": s.stats.ands, "depth": s.stats.depth}
+                    errors.append(f"{c}: {r.error}")
+        return s.engine_ms, {"ands": s.stats.ands, "depth": s.stats.depth, "errors": errors}
     finally:
         s.close()
 
@@ -81,8 +86,11 @@ def abc_cec(orig: str, out: str, timeout_s: int = 1800) -> dict:
     if not abc:
         return {"cec": "skipped (no abc)"}
     t = time.perf_counter()
-    p = subprocess.run(["timeout", str(timeout_s), abc, "-q", f"&r {orig}; &cec {out}"],
-                       capture_output=True, text=True)
+    try:
+        p = subprocess.run([abc, "-q", f"&r {orig}; &cec {out}"], capture_output=True, text=True,
+                           timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return {"cec": f"timeout after {timeout_s} s"}
     txt = (p.stdout + p.stderr).strip()
     verdict = "equivalent" if "are equivalent" in txt else ("NOT equivalent" if "not equivalent" in txt.lower()
                                                            or "are not" in txt else "unknown")
@@ -186,12 +194,19 @@ def main():
     out_aig = os.path.join(run_dir, "best.aig")
     with open(os.path.join(run_dir, "best_flow.aigs"), "w") as f:
         f.write("\n".join(flow) + "\n")
-    rep = replay(binary, graph, flow, out_aig, args.lock, workdir=run_dir)
-    summary["replay"] = {"ands": rep["ands"], "depth": rep["depth"], "cold_wall_s": rep["wall_s"]}
     with open(os.path.join(run_dir, "replay.aigs"), "w") as f:
-        f.write(rep["script"])
-    warm_ms, _ = warm_flow_ms(binary, graph, flow, args.lock) if flow else (0.0, None)
+        f.write(flow_script(graph, flow, out_aig))
+    try:
+        rep = replay(binary, graph, flow, out_aig, args.lock, workdir=run_dir)
+    except AigError as e:  # aig -f stops at the first failing command
+        summary["replay_failed"] = str(e)[-500:]
+        with open(os.path.join(run_dir, "summary.json"), "w") as f:
+            json.dump(summary, f, indent=1)
+        sys.exit(f"[{name}] replay failed: {e}")
+    summary["replay"] = {"ands": rep["ands"], "depth": rep["depth"], "cold_wall_s": rep["wall_s"]}
+    warm_ms, warm = warm_flow_ms(binary, graph, flow, args.lock) if flow else (0.0, {"errors": []})
     summary["replay"]["warm_ms"] = round(warm_ms, 1)
+    summary["replay"]["warm_errors"] = warm["errors"]
     summary["replay"]["score"] = score(args.objective, rep["ands"], rep["depth"], T)
     summary["replay"]["beats_resyn2"] = summary["replay"]["score"] < score(args.objective, base["ands"],
                                                                          base["depth"], T)
