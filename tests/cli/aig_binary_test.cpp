@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <print>
@@ -193,6 +194,27 @@ void gpu_snapshot_commands() {
   expect_eq(fraig.out.ends_with(std::string("ok\n") + rewritten_stats + "ok\n" + rewritten_stats),
             true, "rewrite and fraig use the snapshot the fraig published");
   expect_eq(fraig.exit_code.value_or(-1), 0, "GPU fraig pipeline exit");
+
+  // An AND chain of eight inputs: sopbalance takes it to depth 4, then 3, and rewrite continues
+  // from that snapshot.
+  std::string chain_text = "aag 15 8 0 1 7\n";
+  for (std::uint32_t i = 1; i <= 8; ++i) chain_text += std::format("{}\n", 2 * i);
+  chain_text += "30\n18 2 4\n";
+  for (std::uint32_t i = 0; i < 6; ++i)
+    chain_text += std::format("{} {} {}\n", 20 + 2 * i, 18 + 2 * i, 6 + 2 * i);
+  const auto chain = write_script("aig_binary_test_chain.aag", chain_text);
+  auto sop = aig_run({"--backend", "gpu", "-t", "1"},
+                     "read \"" + chain.string() + "\"\nsopbalance -v --rounds 0\nstats\n"
+                     "rewrite\nstats\nsopbalance --max-depth 2\nstats\n");
+  constexpr auto balanced_chain = "ands=7 depth=3 pis=8 pos=1\nok\n";
+  expect_eq(sop.out.starts_with("ok\nsopbalance: round=1 ands=7->7 depth=7->4 "), true,
+            "GPU sopbalance reports its rounds");
+  expect_eq(sop.out.ends_with(std::string("ok\n") + balanced_chain + "ok\n" + balanced_chain +
+                              "error: --max-depth 2 is below the current depth 3\n" +
+                              balanced_chain),
+            true, "rewrite uses the snapshot sopbalance published");
+  expect_eq(sop.exit_code.value_or(-1), 1, "GPU sopbalance pipeline exit");
+  std::filesystem::remove(chain);
 }
 #endif
 
@@ -242,6 +264,14 @@ int main() {
                                  "ands=1 depth=1 pis=2 pos=1\nok\n"),
               "the CPU backend refuses fraig and keeps the graph");
     expect_eq(r.exit_code.value_or(0), 1, "refused fraig exit");
+  }
+  {
+    const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
+    auto r = aig_run({"-t", "1"}, "read " + fixture + "\nsopbalance\nstats\n");
+    expect_eq(r.out, std::string("ok\nerror: sopbalance requires --backend gpu\n"
+                                 "ands=1 depth=1 pis=2 pos=1\nok\n"),
+              "the CPU backend refuses sopbalance and keeps the graph");
+    expect_eq(r.exit_code.value_or(0), 1, "refused sopbalance exit");
   }
   // The global thread limit accepts positive integers.
   {

@@ -38,6 +38,9 @@ struct SelectedView {
   std::uint32_t waves = 0;  // claim/win waves the selection ran
   // The most ANDs all records add together. The commit sizes its rebuild by it.
   std::uint32_t max_new_ands = ~0u;
+  // Set when records keep the ANDs they replace (they duplicate shared logic): the ANDs all
+  // records add on top of the old ones. The commit then sizes its rebuild by both.
+  std::uint32_t added_ands = ~0u;
 };
 
 // Owns the uploaded NPN library and shared candidate and selection scratch.

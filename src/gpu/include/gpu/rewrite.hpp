@@ -48,10 +48,35 @@ struct FraigStats {
   std::uint64_t simulate_ns = 0, classes_ns = 0, prove_ns = 0, commit_ns = 0, total_ns = 0;
 };
 
+// Options of `sopbalance`. The target depth is the best depth the balanced covers reach plus
+// `relax`, never above the input depth.
+struct SopBalanceOptions {
+  std::uint32_t relax = 0;
+  std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
+};
+
+// One round of `sopbalance`. The times are filled only when a profile is requested.
+struct SopBalanceStats {
+  std::uint32_t ands_before = 0, ands_after = 0;
+  std::uint32_t depth_before = 0, best_depth = 0, target = 0, depth_after = 0;
+  // ANDs of the two covers before structural hashing; the cheaper one is committed.
+  // cover: 0 = none (the target is the input depth), 1 = keep-or-restructure from the
+  // outputs, 2 = area recovery under the required times of the fastest cover.
+  std::uint64_t cost_required = 0, cost_recovered = 0;
+  std::uint32_t cover = 0;
+  std::uint32_t rebuilt = 0;  // nodes replaced by a balanced sum of products
+  std::uint64_t select_ns = 0, commit_ns = 0, total_ns = 0;
+};
+
 namespace detail {
 
 class Followup;
 struct Fraig;
+struct SopBalance;
+
+// Test entry of sopbalance: for every 4-input function and `samples` arrival vectors, the
+// number whose built tree differs from the predicted arrival, ANDs or function.
+Result<std::uint64_t> check_sop_trees(std::uint32_t samples, std::uint32_t seed);
 
 class BalanceUpload {
  public:
@@ -127,6 +152,11 @@ class RewriteEngine {
   // Merges functionally equivalent nodes, each merge proven. See docs/architecture.md.
   Result<Snapshot> fraig(const Aig* input, std::uint32_t max_depth, const FraigOptions& options,
                          std::vector<FraigStats>* profile = nullptr);
+  // Depth-oriented restructuring by balanced sums of products over 4-input cuts. See
+  // docs/architecture.md.
+  Result<Snapshot> sop_balance(const Aig* input, std::uint32_t max_depth,
+                               const SopBalanceOptions& options,
+                               std::vector<SopBalanceStats>* profile = nullptr);
   Result<Aig> download() const;
   void reset() { published_ = -1; }
   // Device memory held between calls: the snapshots and every retained buffer.
@@ -153,6 +183,13 @@ class RewriteEngine {
   // leaves a selection for the commit in the evaluator.
   Status fraig_round(DeviceAig& graph, const FraigOptions& options, FraigStats& stats,
                      bool timed);
+  Result<Snapshot> sop_balance_impl(const Aig* input, std::uint32_t max_depth,
+                                    const SopBalanceOptions& options,
+                                    std::vector<SopBalanceStats>* profile);
+  // Chooses the cover of one round and leaves its replacements for the commit in the
+  // evaluator. Leaves no selection when the round cannot lower the depth.
+  Status sop_balance_round(DeviceAig& graph, const SopBalanceOptions& options,
+                           SopBalanceStats& stats, bool timed);
 
   // A host graph is checked and measured on the device after its upload. upload_input
   // leaves the depth unknown; the caller measures it and passes it to admit_input, which
@@ -196,6 +233,8 @@ class RewriteEngine {
   std::uint32_t followup_spare_ = ~0u;
   struct FraigDeleter { void operator()(detail::Fraig*) const; };
   std::unique_ptr<detail::Fraig, FraigDeleter> fraig_;
+  struct SopBalanceDeleter { void operator()(detail::SopBalance*) const; };
+  std::unique_ptr<detail::SopBalance, SopBalanceDeleter> sop_balance_;
   detail::WordBuffer scan_scratch_;
   detail::BalanceUpload balance_upload_;
   detail::RankedCommit ranked_commit_;
