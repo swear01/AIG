@@ -1,3 +1,5 @@
+#include <random>
+
 #include "aig/canon.hpp"
 #include "gpu/rewrite.hpp"
 #include "test_util.hpp"
@@ -116,6 +118,39 @@ void sparse_wide_truth() {
   check_snapshot(engine, input, bound, 11);
 }
 
+// Don't-care replacements chosen together must keep every output.
+void odc_random() {
+  std::mt19937_64 rng(20261209);
+  gpu::RewriteEngine engine;
+  std::uint32_t fewer = 0;
+  for (std::uint32_t iteration = 0; iteration < 300; ++iteration) {
+    auto graph = canonicalize(test::random_aig(rng, 8, 160, 6));
+    CHECK_OK(graph);
+    if (!graph || graph->num_ands() == 0) continue;
+    const auto bound = depth(*graph);
+    const auto expected = test::truth_tables(*graph);
+    const ResubSearchOptions exact{.max_leaves = 6 + 2 * (iteration % 4),
+                                   .max_new_nodes = iteration % 3};
+    const auto base = engine.resub(&*graph, bound, exact);
+    CHECK_OK(base);
+    for (std::uint32_t levels = 1; levels <= 3; ++levels) {
+      auto options = exact;
+      options.odc_levels = levels;
+      const auto snapshot = engine.resub(&*graph, bound, options);
+      CHECK_OK(snapshot);
+      if (!snapshot) continue;
+      CHECK(snapshot->depth <= bound);
+      auto result = engine.download();
+      CHECK_OK(result);
+      if (!result) continue;
+      CHECK_OK(check_canonical(*result));
+      CHECK(test::truth_tables(*result) == expected);
+      if (base && snapshot->ands < base->ands) ++fewer;
+    }
+  }
+  CHECK(fewer != 0);
+}
+
 }  // namespace
 
 int main() {
@@ -126,5 +161,6 @@ int main() {
     two_new_ands(leaves);
   }
   sparse_wide_truth();
+  odc_random();
   return aig::test::finish("test_gpu_resub");
 }

@@ -8,9 +8,12 @@
 
 namespace aig::gpu::detail {
 
-template <unsigned OwnCapacity, unsigned ProtCapacity>
+// With ExclusiveRoots, a nonzero match.slot marks a candidate whose root, like the rest of
+// its own nodes, may not be protected by another winner.
+template <unsigned OwnCapacity, unsigned ProtCapacity, bool ExclusiveRoots = false>
 struct SelectionCandidate {
   static constexpr bool kDeferRecords = false;
+  static constexpr bool kExclusiveRoots = ExclusiveRoots;
   ReplacementRecord replacement;
   std::uint32_t own_count, prot_count;
   NodeId own[OwnCapacity];
@@ -18,6 +21,16 @@ struct SelectionCandidate {
 };
 
 using Rank = unsigned long long;
+
+// The root other winners may still protect, or kNoSharedRoot.
+constexpr NodeId kNoSharedRoot = ~NodeId{0};
+template <class Candidate>
+__device__ inline NodeId shared_root(const Candidate& c) {
+  if constexpr (requires { Candidate::kExclusiveRoots; }) {
+    if (Candidate::kExclusiveRoots && c.replacement.match.slot != 0) return kNoSharedRoot;
+  }
+  return c.replacement.match.root;
+}
 constexpr unsigned kOwn = 1, kOwnNonRoot = 2, kProt = 4;
 
 // Waves over every candidate before the still-open ones are listed.
@@ -50,6 +63,21 @@ __device__ inline bool wave_candidate(Wave wave, std::uint32_t& i) {
   return true;
 }
 
+// Calls f on every protected node: the prot list, then for an exclusive candidate the
+// match.sub nodes after its own nodes. Stops at the first node where f returns true.
+template <class Candidate, class F>
+__device__ inline bool any_protected(const Candidate& c, F&& f) {
+  for (unsigned k = 0; k < c.prot_count; ++k)
+    if (f(c.prot[k])) return true;
+  if constexpr (requires { Candidate::kExclusiveRoots; }) {
+    if (Candidate::kExclusiveRoots) {
+      for (unsigned k = 0; k < c.replacement.match.sub; ++k)
+        if (f(c.own[c.own_count + k])) return true;
+    }
+  }
+  return false;
+}
+
 template <class Candidate>
 __device__ inline Rank priority(const Candidate& candidate) {
   const auto m = candidate.replacement.match;
@@ -63,6 +91,10 @@ __device__ inline Rank priority(const Candidate& candidate) {
       return gain | (order & 0x7fffffffu);
     }
   }
+  if constexpr (requires { Candidate::kExclusiveRoots; }) {
+    // An exact replacement wins ties over one that claims a whole fanout window.
+    if (Candidate::kExclusiveRoots && m.slot) return gain | 0x80000000u | m.root;
+  }
   return gain | m.root;
 }
 
@@ -72,7 +104,7 @@ __global__ void claim(const Candidate* candidates, Wave wave, Claims claims) {
   if (!wave_candidate(wave, i) || claims.closed[i]) return;
   const auto& c = candidates[i];
   if (c.replacement.match.gain < 0) return;
-  const auto root = c.replacement.match.root;
+  const auto root = shared_root(c);
   for (unsigned k = 0; k < c.own_count; ++k) {
     const auto v = c.own[k];
     if (claims.taken[v] & (v == root ? kOwn : kOwn | kProt)) {
@@ -80,11 +112,9 @@ __global__ void claim(const Candidate* candidates, Wave wave, Claims claims) {
       return;
     }
   }
-  for (unsigned k = 0; k < c.prot_count; ++k) {
-    if (claims.taken[c.prot[k]] & kOwnNonRoot) {
-      claims.closed[i] = 1;
-      return;
-    }
+  if (any_protected(c, [&](NodeId v) { return (claims.taken[v] & kOwnNonRoot) != 0; })) {
+    claims.closed[i] = 1;
+    return;
   }
   const auto rank = priority(c);
   for (unsigned k = 0; k < c.own_count; ++k) {
@@ -92,7 +122,10 @@ __global__ void claim(const Candidate* candidates, Wave wave, Claims claims) {
     atomicMin(claims.own + v, rank);
     if (v != root) atomicMin(claims.own_nonroot + v, rank);
   }
-  for (unsigned k = 0; k < c.prot_count; ++k) atomicMin(claims.prot + c.prot[k], rank);
+  any_protected(c, [&](NodeId v) {
+    atomicMin(claims.prot + v, rank);
+    return false;
+  });
 }
 
 template <class Candidate>
@@ -104,25 +137,26 @@ __global__ void select_winners(const Candidate* candidates, Wave wave, Claims cl
   if (!wave_candidate(wave, i) || claims.closed[i]) return;
   const auto& c = candidates[i];
   if (c.replacement.match.gain < 0) return;
-  const auto root = c.replacement.match.root;
+  const auto root = shared_root(c);
   const auto rank = priority(c);
   for (unsigned k = 0; k < c.own_count; ++k) {
     const auto v = c.own[k];
     if (claims.own[v] < rank || (v != root && claims.prot[v] < rank)) return;
   }
-  for (unsigned k = 0; k < c.prot_count; ++k) {
-    if (claims.own_nonroot[c.prot[k]] < rank) return;
-  }
+  if (any_protected(c, [&](NodeId v) { return claims.own_nonroot[v] < rank; })) return;
   claims.closed[i] = 1;
   for (unsigned k = 0; k < c.own_count; ++k) {
     const auto v = c.own[k];
     atomicOr(claims.taken + v, v == root ? kOwn : kOwn | kOwnNonRoot);
   }
-  for (unsigned k = 0; k < c.prot_count; ++k) atomicOr(claims.taken + c.prot[k], kProt);
+  any_protected(c, [&](NodeId v) {
+    atomicOr(claims.taken + v, kProt);
+    return false;
+  });
   *last_winning = number;
   const auto index = atomicAdd(selected, 1u);
   winner_slot[index] = i;
-  if (winner_by_root) winner_by_root[root] = index + 1;
+  if (winner_by_root) winner_by_root[c.replacement.match.root] = index + 1;
 }
 
 // Lists the candidates that neither won nor were blocked. Their order does not matter.
@@ -145,7 +179,10 @@ __global__ void reset_claims(const Candidate* candidates, Wave wave, Claims clai
     claims.own[v] = claims.own_nonroot[v] = claims.prot[v] = ~Rank{0};
   };
   for (unsigned k = 0; k < c.own_count; ++k) reset(c.own[k]);
-  for (unsigned k = 0; k < c.prot_count; ++k) reset(c.prot[k]);
+  any_protected(c, [&](NodeId v) {
+    reset(v);
+    return false;
+  });
 }
 
 // Clears the selection marks at the nodes the candidates name, in place of clearing the
@@ -157,7 +194,10 @@ __global__ void reset_taken(const Candidate* candidates, std::uint32_t size, Cla
   const auto& c = candidates[i];
   if (c.replacement.match.gain < 0) return;
   for (unsigned k = 0; k < c.own_count; ++k) claims.taken[c.own[k]] = 0;
-  for (unsigned k = 0; k < c.prot_count; ++k) claims.taken[c.prot[k]] = 0;
+  any_protected(c, [&](NodeId v) {
+    claims.taken[v] = 0;
+    return false;
+  });
 }
 
 template <class Candidate>

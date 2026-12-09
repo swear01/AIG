@@ -26,6 +26,10 @@ inline constexpr std::uint32_t kMaxConeNodes = kMaxWindowAnds + kMaxLeaves;
 inline constexpr std::uint32_t kManyRefs = 255;
 static_assert(2 * kMaxWindowAnds < kManyRefs);
 inline constexpr std::uint32_t kLargeGraphAnds = 65'536;
+// Fanout window of observability don't-cares. Each node takes two truth rows above the
+// cone, which only side divisors fill later.
+inline constexpr std::uint32_t kMaxOdcNodes = 48;
+static_assert(kMaxConeNodes + 1 + 2 * kMaxOdcNodes <= kMaxWindowNodes + 1);
 
 struct GraphView {
   const Lit* fanin0;
@@ -48,6 +52,10 @@ struct RootCandidate {
   Lit output;
   Lit ands[2][2];
   std::uint8_t n_local, n_own, n_prot;
+  // When the replacement differs from the root off its care set: the n_zone fanout window
+  // nodes after the n_own MFFC nodes in own, then the n_read side nodes its simulation read.
+  std::uint8_t n_zone, n_read;
+  bool exact;
   // A two-gate chain has at most three old operands across its two gates.
   NodeId own[kMaxWindowAnds], prot[3];
 };
@@ -228,6 +236,20 @@ struct Truth {
     return result;
   }
 
+  AIG_RESUB_HD Truth operator|(const Truth& other) const {
+    Truth result;
+    for (std::uint32_t i = 0; i < Words; ++i) result.word[i] = word[i] | other.word[i];
+    return result;
+  }
+
+  // One on every row of `on` and zero on every row of `off`.
+  AIG_RESUB_HD bool agrees(const Truth& on, const Truth& off) const {
+    bool same = true;
+    for (std::uint32_t i = 0; i < Words; ++i)
+      same &= ((on.word[i] & ~word[i]) | (off.word[i] & word[i])) == 0;
+    return all_rows<Lanes>(same);
+  }
+
   AIG_RESUB_HD bool operator==(const Truth& other) const {
     bool same = true;
     for (std::uint32_t i = 0; i < Words; ++i) same &= word[i] == other.word[i];
@@ -358,6 +380,151 @@ struct Divisors : Store::template MatchArrays<Words> {
     }
   }
 
+  // Rows on which flipping the root can change a node outside its fanout window, the
+  // fanout up to `levels` levels above the root (ABC resub -F). A window node is an output
+  // when it has a reference outside the window; the others are read only inside it. Side
+  // inputs of the window are expanded toward the cone while room is left. What remains
+  // unexpanded is unknown on every row, and cannot flip with the root when the window
+  // holds its whole fanout up to the level bound or when it is not above the root.
+  // Each simulated node keeps two rows: known and value. A known row is the same constant
+  // for both root values; an unknown row with value one may differ between them.
+  // Runs before collect_sides and keeps its rows above the cone. Writes the window and the
+  // expanded side nodes to zone.
+  AIG_RESUB_HD Table observability(GraphView g, Window<Store>& w, NodeId root,
+                                   std::uint32_t levels, std::uint32_t capacity, NodeId* zone,
+                                   std::uint32_t& zone_count, std::uint32_t& read_count) {
+    static_assert(kMaxOdcNodes <= 64);
+    const Table zero{}, ones = ~zero;
+    zone_count = read_count = 0;
+    if (g.fanout_begin == nullptr || capacity == 0) return ones;
+    const auto fanout_limit = g.fanout_limit();
+    const auto limit = g.level[root] + levels;
+    // Every reference is an AND that the fanout index lists.
+    const auto listed = [&](NodeId v) {
+      const auto size = g.fanout_begin[v + 1] - g.fanout_begin[v];
+      return size == g.fanout[v] && size <= fanout_limit;
+    };
+    if (!listed(root)) return ones;
+    for (auto i = g.fanout_begin[root]; i < g.fanout_begin[root + 1]; ++i) {
+      if (g.level[g.fanout_nodes[i]] > limit) return ones;
+    }
+    const auto base = w.nodes + 1;
+    std::uint32_t count = 0;
+    const auto find = [&](NodeId v, std::uint32_t end) {
+      for (std::uint32_t j = 0; j < end; ++j)
+        if (w.id(base + j) == v) return j;
+      return end;
+    };
+    bool complete = true;
+    for (std::uint32_t q = 0; q <= count; ++q) {
+      const auto v = q == 0 ? root : w.id(base + q - 1);
+      const auto begin = g.fanout_begin[v], end = g.fanout_begin[v + 1];
+      if (end - begin > fanout_limit) {
+        complete = false;
+        continue;
+      }
+      for (auto i = begin; i < end; ++i) {
+        const auto u = g.fanout_nodes[i];
+        if (g.level[u] > limit || find(u, count) != count) continue;
+        if (count == capacity) {
+          complete = false;
+          continue;
+        }
+        w.id(base + count++) = u;
+      }
+    }
+    // Outputs of the window, by position.
+    std::uint64_t outputs = 0;
+    const auto window = count;
+    auto inside = window == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << window) - 1;
+    for (std::uint32_t j = 0; j < window; ++j) {
+      const auto v = w.id(base + j);
+      bool inner = listed(v);
+      for (auto i = g.fanout_begin[v]; inner && i < g.fanout_begin[v + 1]; ++i)
+        inner = find(g.fanout_nodes[i], window) != window;
+      if (!inner) outputs |= std::uint64_t{1} << j;
+    }
+    // A node at or below the lowest leaf cannot depend on the cone.
+    auto floor = g.level[root];
+    for (std::uint32_t i = 0; i < w.nl; ++i) {
+      const auto level = g.level[w.id(w.leaf(i))];
+      if (level < floor) floor = level;
+    }
+    const auto known = [&](NodeId x) {
+      return x == root || x == 0 || w.find(x) != 0 || find(x, count) != count;
+    };
+    for (std::uint32_t q = 0; q < count && count < capacity; ++q) {
+      const auto v = w.id(base + q);
+      const Lit fanins[] = {g.fanin0[v], g.fanin1[v]};
+      for (const auto lit : fanins) {
+        const auto x = lit_id(lit);
+        if (count == capacity || known(x) || g.level[x] <= floor) continue;
+        w.id(base + count++) = x;
+      }
+    }
+    // Node IDs are topological.
+    const auto move = [](std::uint64_t& bits, std::uint32_t from, std::uint32_t to) {
+      bits = (bits & ~(std::uint64_t{1} << to)) | (((bits >> from) & 1u) << to);
+    };
+    for (std::uint32_t i = 1; i < count; ++i) {
+      const auto v = w.id(base + i);
+      const auto output = (outputs >> i) & 1u, in = (inside >> i) & 1u;
+      auto j = i;
+      while (j != 0 && w.id(base + j - 1) > v) {
+        w.id(base + j) = w.id(base + j - 1);
+        move(outputs, j - 1, j);
+        move(inside, j - 1, j);
+        --j;
+      }
+      w.id(base + j) = v;
+      outputs = (outputs & ~(std::uint64_t{1} << j)) | (output << j);
+      inside = (inside & ~(std::uint64_t{1} << j)) | (in << j);
+    }
+    struct Rows {
+      Table zero, one, flip;
+    };
+    const auto operand = [&](Lit lit) {
+      const auto x = lit_id(lit);
+      Rows r;
+      if (x == root) {
+        r = {zero, zero, ones};
+      } else if (const auto j = find(x, count); j != count) {
+        const auto sure = truth(base + 2 * j), value = truth(base + 2 * j + 1);
+        r = {sure & ~value, sure & value, ~sure & value};
+      } else if (x == 0) {
+        r = {ones, zero, zero};
+      } else if (const auto index = w.find(x); index != 0) {
+        const auto t = truth(index);
+        r = {~t, t, zero};
+      } else {
+        r = {zero, zero, complete || g.level[x] <= g.level[root] ? zero : ones};
+      }
+      if (lit_is_complement(lit)) {
+        const auto one = r.one;
+        r.one = r.zero;
+        r.zero = one;
+      }
+      return r;
+    };
+    auto care = zero;
+    for (std::uint32_t j = 0; j < count; ++j) {
+      const auto v = w.id(base + j);
+      const auto a = operand(g.fanin0[v]), b = operand(g.fanin1[v]);
+      // A surely constant AND never flips, so the three cases stay disjoint.
+      const auto sure_zero = a.zero | b.zero, sure_one = a.one & b.one;
+      const auto flip = (a.flip & ~b.zero) | (b.flip & ~a.zero);
+      set_truth(base + 2 * j, sure_zero | sure_one);
+      set_truth(base + 2 * j + 1, sure_one | flip);
+      if ((outputs >> j) & 1u) care = care | flip;
+    }
+    for (std::uint32_t j = 0; j < count; ++j) {
+      if ((inside >> j) & 1u) zone[zone_count++] = w.id(base + j);
+    }
+    for (std::uint32_t j = 0; j < count; ++j) {
+      if (!((inside >> j) & 1u)) zone[zone_count + read_count++] = w.id(base + j);
+    }
+    return care;
+  }
 };
 
 struct Trial {
@@ -365,6 +532,8 @@ struct Trial {
   Lit ands[2][2];
   std::uint8_t n_local = 0;
   std::uint32_t level;
+  // Equal to the root on every row, not only on its care rows.
+  bool exact = true;
 
   AIG_RESUB_HD static bool matches(GraphView g, NodeId n, Lit a, Lit b) {
     const auto x = g.fanin0[n], y = g.fanin1[n];
@@ -396,8 +565,14 @@ AIG_RESUB_HD inline void consider(const Trial& trial, std::uint32_t required,
                                  std::int32_t min_gain, bool& found, RootCandidate& best) {
   const std::int32_t gain = best.n_own - trial.n_local;
   if (gain < min_gain || trial.level > required) return;
-  if (found && (gain < best.gain || (gain == best.gain && trial.level >= best.new_level))) return;
+  // On ties, a replacement exact on every row keeps its fanout window free for others.
+  if (found && (gain < best.gain ||
+                (gain == best.gain && (trial.level > best.new_level ||
+                                       (trial.level == best.new_level &&
+                                        (best.exact || !trial.exact))))))
+    return;
   found = true;
+  best.exact = trial.exact;
   best.gain = gain;
   best.new_level = trial.level;
   best.output = trial.output;
@@ -412,10 +587,11 @@ template <class Store, std::uint32_t Words, std::uint32_t Lanes, bool Sampled>
 AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
                            std::uint32_t required, std::int32_t min_gain,
                            const Divisors<Store, Words, Lanes, Sampled>& divs,
-                           const Truth<Words, Lanes, Sampled>& target, bool complement,
+                           const Truth<Words, Lanes, Sampled>& target,
+                           const Truth<Words, Lanes, Sampled>& opposite, bool complement,
                            typename Divisors<Store, Words, Lanes, Sampled>::List outer,
-                           std::uint32_t count, bool& found, RootCandidate& best) {
-  const auto opposite = ~target;
+                           std::uint32_t count, std::uint32_t exact_index, bool& found,
+                           RootCandidate& best) {
   const Truth<Words, Lanes, Sampled> zero{};
   for (std::uint32_t k = 0; k < count; ++k) {
     const auto ci = outer[k] >> 1;
@@ -453,6 +629,12 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
           trial.output = lit_not_cond(trial.gate(g, w, inner, c), complement);
           const auto inner_level = 1 + max_level(g.level[lit_id(al)], g.level[lit_id(bl)]);
           trial.level = 1 + max_level(inner_level, g.level[lit_id(c)]);
+          if (!Sampled && exact_index != 0) {
+            auto value = divs.phased(ai, factors[i] & 1u) & divs.phased(bi, factors[j] & 1u);
+            if (invert) value = ~value;
+            value = value & divs.phased(ci, outer[k] & 1u);
+            trial.exact = (complement ? ~value : value) == divs.truth(exact_index);
+          }
           consider(trial, required, min_gain, found, best);
           if constexpr (Sampled) {
             if (found) return;
@@ -466,30 +648,57 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
 template <class Store, std::uint32_t Words, std::uint32_t Lanes, bool Sampled = false>
 AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
                        std::uint32_t required, std::int32_t min_gain, std::uint32_t max_new,
-                       RootCandidate& best) {
+                       std::uint32_t odc_levels, RootCandidate& best) {
+  using Table = Truth<Words, Lanes, Sampled>;
   Divisors<Store, Words, Lanes, Sampled> divs(store);
   divs.collect_cone(g, w, required);
-  const auto target = divs.truth(w.find(root));
-  const Truth<Words, Lanes, Sampled> zero{};
+  const auto root_index = w.find(root);
+  // A replacement must be one on `target` rows and zero on `opposite` rows. Without
+  // don't-cares the two cover every row.
+  auto target = divs.truth(root_index);
+  auto opposite = ~target;
+  const Table zero{};
+  // Nonzero while some row is a don't-care: the index of the root's full truth table.
+  std::uint32_t exact_index = 0;
+  best.n_zone = best.n_read = 0;
+  best.exact = true;
+  if (odc_levels != 0) {
+    std::uint32_t zone = 0, read = 0;
+    const auto capacity = kMaxOdcNodes < kMaxWindowAnds - best.n_own ? kMaxOdcNodes
+                                                                    : kMaxWindowAnds - best.n_own;
+    const auto care = divs.observability(g, w, root, odc_levels, capacity, best.own + best.n_own,
+                                         zone, read);
+    if (!(care == ~zero)) {
+      target = target & care;
+      opposite = opposite & care;
+      exact_index = root_index;
+      best.n_zone = static_cast<std::uint8_t>(zone);
+      best.n_read = static_cast<std::uint8_t>(read);
+    }
+  }
+  const auto exact = [&](const Table& value) {
+    return Sampled || exact_index == 0 || value == divs.truth(exact_index);
+  };
   bool found = false;
   const bool is_zero = target == zero;
-  if (is_zero || target == ~zero) {
+  if (is_zero || opposite == zero) {
     Trial trial;
     trial.output = is_zero ? kLitFalse : kLitTrue;
     trial.level = 0;
+    trial.exact = exact(is_zero ? zero : ~zero);
     consider(trial, required, min_gain, found, best);
     return found;
   }
   divs.collect_sides(g, w, required);
-  const auto opposite = ~target;
   for (std::uint32_t i = 0; i < divs.count; ++i) {
     const std::uint32_t idx = divs.divisor(i);
     const auto table = divs.truth(idx);
-    const bool inv = table == opposite;
-    if (!inv && !(table == target)) continue;
+    const bool inv = table.agrees(opposite, target);
+    if (!inv && !table.agrees(target, opposite)) continue;
     Trial trial;
     trial.output = make_lit(w.id(idx), inv);
     trial.level = g.level[w.id(idx)];
+    trial.exact = exact(inv ? ~table : table);
     consider(trial, required, min_gain, found, best);
     if constexpr (Sampled) {
       if (found) return true;
@@ -500,19 +709,26 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
   if (required == 0) return false;
   std::uint32_t counts[2];
   for (std::uint32_t phase = 0; phase < 2; ++phase) {
-    const auto t = phase == 0 ? target : opposite;
+    const auto& t = phase == 0 ? target : opposite;
+    const auto& other = phase == 0 ? opposite : target;
     const auto unate = divs.unates(phase);
     const auto count = counts[phase] = divs.find_unates(g, w, t, required - 1, 0, unate);
     for (std::uint32_t i = 0; i < count; ++i) {
       const auto a = make_lit(w.id(unate[i] >> 1), unate[i] & 1u);
       const auto at = divs.phased(unate[i] >> 1, unate[i] & 1u);
+      // Both unates cover t, so the AND matches when it clears every row of other.
+      const auto blocked = at & other;
       for (std::uint32_t j = i + 1; j < count; ++j) {
-        if (!at.matches_and(divs.truth(unate[j] >> 1), unate[j] & 1u, t)) continue;
+        if (!blocked.matches_and(divs.truth(unate[j] >> 1), unate[j] & 1u, zero)) continue;
         const auto b = make_lit(w.id(unate[j] >> 1), unate[j] & 1u);
         if (Trial::matches(g, root, a, b)) continue;
         Trial trial;
         trial.output = lit_not_cond(trial.gate(g, w, a, b), phase != 0);
         trial.level = 1 + max_level(g.level[lit_id(a)], g.level[lit_id(b)]);
+        if (!Sampled && exact_index != 0) {
+          const auto value = at & divs.phased(unate[j] >> 1, unate[j] & 1u);
+          trial.exact = exact(phase != 0 ? ~value : value);
+        }
         consider(trial, required, min_gain, found, best);
         if constexpr (Sampled) {
           if (found) return true;
@@ -523,8 +739,9 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
   if (found || max_new < 2 || best.n_own < min_gain + 2 || required < 2) return found;
   for (std::uint32_t phase = 0; phase < 2; ++phase) {
     const auto& t = phase == 0 ? target : opposite;
-    match_two(g, root, w, required, min_gain, divs, t, phase != 0, divs.unates(phase),
-              counts[phase], found, best);
+    const auto& other = phase == 0 ? opposite : target;
+    match_two(g, root, w, required, min_gain, divs, t, other, phase != 0, divs.unates(phase),
+              counts[phase], Sampled ? 0 : exact_index, found, best);
     if constexpr (Sampled) {
       if (found) return true;
     }
@@ -552,26 +769,29 @@ AIG_RESUB_HD inline bool search_root(GraphView g, NodeId root, std::uint32_t max
       // Restricting truth tables to common rows can only add possible matches.
       // Return the root for a full check without publishing the sampled candidate.
       *needs_exact =
-          match<Store, 4, 1, true>(store, g, root, w, required, min_gain, options.max_new_nodes, out);
+          match<Store, 4, 1, true>(store, g, root, w, required, min_gain, options.max_new_nodes,
+                                           options.odc_levels, out);
       return false;
     }
   }
   auto found = false;
   if (w.nl <= 6) {
-    found = match<Store, 1, Lanes>(store, g, root, w, required, min_gain, options.max_new_nodes, out);
+    found = match<Store, 1, Lanes>(store, g, root, w, required, min_gain, options.max_new_nodes,
+                                           options.odc_levels, out);
   } else if (w.nl <= 8) {
     constexpr auto words_per_lane = Lanes <= 4 ? 4 / Lanes : 1;
     found = match<Store, words_per_lane, Lanes>(store, g, root, w, required, min_gain,
-                                                options.max_new_nodes, out);
+                                                options.max_new_nodes, options.odc_levels, out);
   } else if constexpr (MaxLeaves > 8 && !Screen) {
     if (w.nl <= 10)
       found = match<Store, 16 / Lanes, Lanes>(store, g, root, w, required, min_gain,
-                                              options.max_new_nodes, out);
+                                              options.max_new_nodes, options.odc_levels, out);
     else if constexpr (MaxLeaves > 10)
       found = match<Store, 64 / Lanes, Lanes>(store, g, root, w, required, min_gain,
-                                              options.max_new_nodes, out);
+                                              options.max_new_nodes, options.odc_levels, out);
   }
   if (!found || lane<Lanes>() != 0) return false;
+  if (out.exact) out.n_zone = out.n_read = 0;
 
   for (std::uint32_t i = 0, count = 0; i < w.ni; ++i) {
     const auto index = w.inside(i);

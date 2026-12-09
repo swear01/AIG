@@ -24,6 +24,10 @@ struct Candidate {
   Replacement rep;                // roots = {root}
   std::vector<NodeId> own;        // deleted nodes incl. root, ascending
   std::vector<NodeId> prot;       // cut leaves + reused old nodes, ascending
+  // Other winners may not protect the root either: it changes function off its care set.
+  bool exclusive_root = false;
+
+  NodeId shared_root() const { return exclusive_root ? ~NodeId{0} : root; }
 };
 
 // Diagnostic counters of one evaluate() call.

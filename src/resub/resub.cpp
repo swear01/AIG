@@ -42,8 +42,17 @@ Candidate materialize(NodeId root, NodeId node_count, const resub_detail::RootCa
   result.root = root;
   result.gain = rs.gain;
   result.new_level = rs.new_level;
-  result.own.assign(rs.own, rs.own + rs.n_own);
+  // The fanout window of a don't-care replacement follows the MFFC, all above the root.
+  // The side nodes its simulation read are protected.
+  const auto zone = rs.own + rs.n_own + rs.n_zone;
+  result.own.assign(rs.own, zone);
+  result.exclusive_root = rs.n_zone != 0;
   result.prot.assign(rs.prot, rs.prot + rs.n_prot);
+  if (rs.n_read != 0) {
+    result.prot.insert(result.prot.end(), zone, zone + rs.n_read);
+    std::sort(result.prot.begin(), result.prot.end());
+    result.prot.erase(std::unique(result.prot.begin(), result.prot.end()), result.prot.end());
+  }
   const auto ref = [node_count](Lit lit) {
     const auto n = lit_id(lit);
     return n < node_count ? RepRef::old_lit(lit) : RepRef::local(n - node_count, lit_is_complement(lit));

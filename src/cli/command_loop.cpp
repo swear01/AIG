@@ -93,6 +93,9 @@ Result<> cmd_resub(Engine& engine, const std::vector<std::string>& args, std::os
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
   app.add_flag("-z,--zero-gain", options.zero_gain, "Also accept replacements with zero AND gain");
   app.add_flag("-l", options.preserve_levels, "Also forbid increasing the level of any replaced root");
+  app.add_option("-F", options.odc_levels,
+                 "Fanout levels of observability don't-cares (0 to 9, default 0 = none)")
+      ->check(CLI::Range(0, 9));
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};
@@ -126,7 +129,11 @@ Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::os
 Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
   CLI::App app("Run the balance, rewrite, refactor and resubstitution sequence", "resyn2rs");
   std::optional<std::uint32_t> max_depth;
+  std::uint32_t odc_levels = 0;
   app.add_option("--max-depth", max_depth, "Global logic depth limit for every pass");
+  app.add_option("-F", odc_levels,
+                 "Fanout levels of observability don't-cares in every resub (0 to 9, default 0)")
+      ->check(CLI::Range(0, 9));
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};
@@ -157,7 +164,7 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
         break;
       case resub:
         status = engine.resub({.max_depth = max_depth, .max_leaves = step.leaves,
-                               .max_new_nodes = step.new_nodes});
+                               .max_new_nodes = step.new_nodes, .odc_levels = odc_levels});
         break;
     }
     if (!status) return status;

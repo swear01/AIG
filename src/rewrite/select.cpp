@@ -73,7 +73,7 @@ void Selector::order(std::span<const Candidate> cands, const SelectOptions& opt)
 bool Selector::conflicts(const Candidate& c) const {
   for (NodeId v : c.own) {
     const std::uint8_t f = flags_[v];
-    if ((f & kOwn) || (v != c.root && (f & kProt))) return true;
+    if ((f & kOwn) || (v != c.shared_root() && (f & kProt))) return true;
   }
   for (NodeId p : c.prot) {
     if (flags_[p] & kOwnNonRoot) return true;
@@ -82,7 +82,7 @@ bool Selector::conflicts(const Candidate& c) const {
 }
 
 void Selector::mark(const Candidate& c, bool parallel) {
-  for (NodeId v : c.own) mark_bits(flags_[v], (v == c.root) ? kOwn : (kOwn | kOwnNonRoot), parallel);
+  for (NodeId v : c.own) mark_bits(flags_[v], (v == c.shared_root()) ? kOwn : (kOwn | kOwnNonRoot), parallel);
   for (NodeId p : c.prot) mark_bits(flags_[p], kProt, parallel);
 }
 
@@ -148,7 +148,7 @@ void Selector::rounds(std::span<const Candidate> cands, std::uint32_t num_nodes,
       const Candidate& c = cands[idx];
       for (NodeId v : c.own) {
         claim_min(min_own_[v], r, parallel);
-        if (v != c.root) claim_min(min_own_nr_[v], r, parallel);
+        if (v != c.shared_root()) claim_min(min_own_nr_[v], r, parallel);
       }
       for (NodeId p : c.prot) claim_min(min_prot_[p], r, parallel);
     });
@@ -156,7 +156,7 @@ void Selector::rounds(std::span<const Candidate> cands, std::uint32_t num_nodes,
     for_alive([&](std::uint32_t idx, std::uint32_t r) {
       const Candidate& c = cands[idx];
       for (NodeId v : c.own) {
-        if (min_own_[v] < r || (v != c.root && min_prot_[v] < r)) return;
+        if (min_own_[v] < r || (v != c.shared_root() && min_prot_[v] < r)) return;
       }
       for (NodeId p : c.prot) {
         if (min_own_nr_[p] < r) return;
@@ -185,7 +185,7 @@ void Selector::rounds(std::span<const Candidate> cands, std::uint32_t num_nodes,
         const Candidate& c = cands[idx];
         for (NodeId v : c.own) {
           clear_claim(min_own_[v], r, parallel);
-          if (v != c.root) clear_claim(min_own_nr_[v], r, parallel);
+          if (v != c.shared_root()) clear_claim(min_own_nr_[v], r, parallel);
         }
         for (NodeId p : c.prot) clear_claim(min_prot_[p], r, parallel);
       });

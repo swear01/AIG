@@ -14,7 +14,8 @@ using detail::blocks;
 using detail::kBlockSize;
 using resub_detail::RootCandidate;
 using ResubCandidate = detail::SelectionCandidate<std::extent_v<decltype(RootCandidate::own)>,
-                                                  std::extent_v<decltype(RootCandidate::prot)>>;
+                                                  std::extent_v<decltype(RootCandidate::prot)>,
+                                                  true>;
 static_assert(sizeof(ResubCandidate) % sizeof(std::uint32_t) == 0);
 static_assert(sizeof(RootCandidate::ands) <= sizeof(ReplacementRecord::ands));
 
@@ -175,15 +176,20 @@ __device__ void evaluate_resub_root(resub_detail::GraphView graph, std::uint32_t
   const auto slot = atomicAdd(count, 1u);
   if (slot >= capacity) return;
   auto& out = candidates[slot];
-  out.replacement = {.match = {root, candidate.gain, candidate.new_level, 0, 0},
+  // A replacement that relies on don't-cares lists its fanout window after the MFFC and
+  // flags the root as exclusive, so no other winner reads or rewrites any of them. The
+  // side nodes its simulation read follow, counted in sub, and are protected.
+  const auto exclusive = std::uint32_t{candidate.n_zone != 0};
+  out.replacement = {.match = {root, candidate.gain, candidate.new_level, exclusive,
+                               candidate.n_read},
                      .output = candidate.output, .and_count = candidate.n_local, .ands = {}};
   for (std::uint32_t i = 0; i < candidate.n_local; ++i) {
     out.replacement.ands[2 * i] = candidate.ands[i][0];
     out.replacement.ands[2 * i + 1] = candidate.ands[i][1];
   }
-  out.own_count = candidate.n_own;
+  out.own_count = candidate.n_own + candidate.n_zone;
   out.prot_count = candidate.n_prot;
-  for (std::uint32_t i = 0; i < out.own_count; ++i) out.own[i] = candidate.own[i];
+  for (std::uint32_t i = 0; i < out.own_count + candidate.n_read; ++i) out.own[i] = candidate.own[i];
   for (std::uint32_t i = 0; i < out.prot_count; ++i) out.prot[i] = candidate.prot[i];
 }
 
