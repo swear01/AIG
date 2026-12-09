@@ -424,8 +424,8 @@ struct Divisors : Store::template MatchArrays<Words> {
   }
 
   AIG_RESUB_HD void collect_cone(GraphView g, const Window<Store>& w, std::uint32_t required) {
-    std::uint32_t rows[kWitnesses] = {};
-    bool found[kWitnesses] = {};
+    [[maybe_unused]] std::uint32_t rows[kWitnesses] = {};
+    [[maybe_unused]] bool found[kWitnesses] = {};
     if constexpr (Sampled) {
       static_assert(Words >= 4);
       witnesses(w, rows, found);
@@ -740,7 +740,7 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
                            const Truth<Words, Lanes, Sampled>& opposite, bool complement,
                            typename Divisors<Store, Words, Lanes, Sampled>::List outer,
                            std::uint32_t count, std::uint32_t exact_index, bool& found,
-                           RootCandidate& best, std::uint32_t& trials) {
+                           RootCandidate& best, [[maybe_unused]] std::uint32_t& trials) {
   const Truth<Words, Lanes, Sampled> zero{};
   for (std::uint32_t k = 0; k < count; ++k) {
     const auto ci = outer[k] >> 1;
@@ -770,6 +770,8 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
         const auto a = divs.phased(ai, factors[i] & 1u) & clear;
         for (std::uint32_t j = i + 1; j < n; ++j) {
           if constexpr (Sampled) {
+            // A sampled match never publishes `best`: found only sends the root to the
+            // exact search, which is also what an exhausted budget asks for.
             if (++trials > kScreenPairTrials) {
               found = true;
               return;
