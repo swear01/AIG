@@ -611,16 +611,20 @@ Status build_record(AigView a, std::uint32_t depth, AigView b, Version& out,
   const auto read = [](std::uint32_t& to, const std::uint32_t* from) {
     return check(cudaMemcpyAsync(&to, from, 4, cudaMemcpyDeviceToHost), "read checkpoint totals");
   };
+  // Every queued read lands in `totals` before this returns, even when a later one fails.
+  Status reads = Status{};
+  const auto queue = [&](std::uint32_t& to, const std::uint32_t* from) {
+    if (reads) static_cast<void>(reads = read(to, from));
+  };
   if (a.node_count) {
-    if (auto status = read(totals[0], expl + a.node_count - 1); !status) return status;
-    if (auto status = read(totals[1], run_scan + a.node_count - 1); !status) return status;
+    queue(totals[0], expl + a.node_count - 1);
+    queue(totals[1], run_scan + a.node_count - 1);
   }
-  if (a.po_count) {
-    if (auto status = read(totals[2], po_scan + a.po_count - 1); !status) return status;
-  }
-  if (auto status = read(totals[3], sorted); !status) return status;
-  if (auto status = check(cudaStreamSynchronize(nullptr), "read checkpoint totals"); !status)
-    return status;
+  if (a.po_count) queue(totals[2], po_scan + a.po_count - 1);
+  queue(totals[3], sorted);
+  const auto synced = check(cudaStreamSynchronize(nullptr), "read checkpoint totals");
+  if (!reads) return reads;
+  if (!synced) return synced;
 
   // Block widths of every column, then their scans into the end word of each block.
   const SourceColumn source{match, last};
