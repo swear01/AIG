@@ -455,9 +455,10 @@ struct ByLevel {
 
 // ---- forward walk: cuts and the fastest candidate of every node -------------------------
 // The cuts of a node merge one cut of each fanin: the fanin itself, its plain AND, or one
-// of its stored cuts. Leaves the function does not read are dropped. The node keeps the
-// kStoredCuts whose balanced cover arrives first, then has the least area flow, then the
-// fewest leaves (the priority cuts of a delay-oriented mapper). Its plain AND is not stored.
+// of its stored cuts. Leaves the function does not read are dropped, and so are dominated
+// cuts (leaves containing another kept cut's). The node keeps the kStoredCuts whose
+// balanced cover arrives first, then has the least area flow, then the fewest leaves (the
+// priority cuts of a delay-oriented mapper). Its plain AND is not stored.
 
 __device__ unsigned variable_mask(unsigned i) {
   switch (i) {
@@ -567,6 +568,17 @@ __device__ bool same_leaves(const Leaves& a, const Leaves& b) {
   return true;
 }
 
+// Whether every leaf of `a` is a leaf of `b`, with `b` larger (both sorted).
+__device__ bool dominates(const Leaves& a, const Leaves& b) {
+  if (a.size >= b.size) return false;
+  unsigned j = 0;
+  for (unsigned i = 0; i < a.size; ++i) {
+    while (j < b.size && b.node[j] < a.node[i]) ++j;
+    if (j == b.size || b.node[j] != a.node[i]) return false;
+  }
+  return true;
+}
+
 struct Ranked {
   Leaves cut;
   std::uint32_t delay;
@@ -613,9 +625,19 @@ struct Fastest {
           for (unsigned k = 0; k < count && !seen; ++k) seen = same_leaves(kept[k].cut, cut);
           if (seen) continue;
         }
+        // A cut whose leaves contain a kept cut's is dominated and dropped, and a cut drops
+        // the kept cuts it dominates: dominated cuts would fill the slots with leaf sets
+        // from one part of the cone (6s163: 365 levels instead of 350).
+        bool dominated = false;
+        for (unsigned k = 0; k < count && !dominated; ++k) dominated = dominates(kept[k].cut, cut);
+        if (dominated) continue;
         const auto c = evaluate_cut(s, cut, s.arrival, s.flow);
         if (c.tree.delay == kUnset) continue;
         const Ranked ranked{cut, c.tree.delay, c.flow};
+        unsigned left = 0;
+        for (unsigned k = 0; k < count; ++k)
+          if (!dominates(cut, kept[k].cut)) kept[left++] = kept[k];
+        count = left;
         unsigned at = count;
         if (count == kStoredCuts) {
           if (!earlier(ranked, kept[count - 1])) continue;
