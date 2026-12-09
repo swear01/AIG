@@ -8,6 +8,7 @@
 #include <string>
 #include <condition_variable>
 #include <mutex>
+#include <functional>
 #include <memory>
 #include <queue>
 #include <deque>
@@ -252,7 +253,7 @@ class PairSolver {
       }
       const int v = ++variables_, x = signed_literal(l, left), y = signed_literal(r, right);
       // Another candidate of the same class in the cone, finished or not.
-      if ((state == SatNode::kJob || state == SatNode::kEnded) && node != self_ &&
+      if (!head_ && (state == SatNode::kJob || state == SatNode::kEnded) && node != self_ &&
           lit_id(g_.representative[node]) == lit_id(g_.representative[self_]))
         nested_.push_back({v, g_.representative[node]});
       // v = x & y. After substitution both fanins can be one variable.
@@ -391,9 +392,11 @@ struct SatStage::State {
     if (first_pass)
       graph.state[node].store(result == SatOutcome::kProved ? SatNode::kMerged : SatNode::kEnded,
                               std::memory_order_release);
-    if (result == SatOutcome::kProved && class_of[job] != kNoClass)
-      proved_members[class_of[job]].fetch_add(1, std::memory_order_relaxed);
     std::lock_guard lock(mutex);
+    // A proved member releases the members held back for its class.
+    if (result == SatOutcome::kProved && class_of[job] != kNoClass &&
+        !proved_members[class_of[job]].fetch_add(1, std::memory_order_relaxed))
+      probed.notify_all();
     ++done;
     if (first_pass) settle_locked();
     if (result == SatOutcome::kRefuted) refuted.push_back(static_cast<std::uint32_t>(job));
@@ -450,7 +453,8 @@ struct SatStage::State {
   // once a member is refuted with another member in its cone, the head goes next, beside the
   // first pass, with the limits of one call per member not taken yet. Its counterexample
   // cancels the members still waiting; once none is waiting, the head stops. A head left
-  // open goes back to its place among the jobs.
+  // open goes back to its place among the jobs. The members it releases may be taken before
+  // its counterexample is simulated: a few calls, against 14,454 members cancelled on oski15a08b00s-comb.
   void probe(PairSolver& solver, std::uint32_t c) {
     const auto job = heads[c];
     if (!take(job)) {
@@ -466,11 +470,13 @@ struct SatStage::State {
       finish(job, result, true);
     } else {
       cex[job].clear();
-      outcome[job].store(SatOutcome::kWaiting, std::memory_order_release);
+      outcome[job].store(SatOutcome::kWaiting);
     }
     done_probing(c);
-    // The first pass may have passed its place while the head was out.
-    if (result == SatOutcome::kOpen && next.load(std::memory_order_relaxed) > job && take(job))
+    // The first pass may have passed its place while the head was out. Sequentially
+    // consistent with the first pass's fetch_add and take(): a thread that fetched the place
+    // and found the head out is seen here.
+    if (result == SatOutcome::kOpen && next.load() > job && take(job))
       first_try(solver, job);
   }
 
@@ -524,7 +530,7 @@ struct SatStage::State {
         probe(solver, c);
         continue;
       }
-      const auto job = next.fetch_add(1, std::memory_order_relaxed);
+      const auto job = next.fetch_add(1);
       if (job >= jobs.size()) break;
       if (held_back(job)) {
         std::lock_guard lock(mutex);

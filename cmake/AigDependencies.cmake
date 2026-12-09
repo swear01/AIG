@@ -26,7 +26,10 @@ if(AIG_ENABLE_CUDA)
     DOWNLOAD_EXTRACT_TIMESTAMP ON)
   FetchContent_MakeAvailable(cadical)
   # citterr.cpp: citten reports running out of memory as std::bad_alloc.
-  file(GLOB aig_cadical_sources ${cadical_SOURCE_DIR}/src/*.cpp)
+  file(GLOB aig_cadical_sources "${cadical_SOURCE_DIR}/src/*.cpp")
+  if(NOT aig_cadical_sources)
+    message(FATAL_ERROR "no CaDiCaL sources in ${cadical_SOURCE_DIR}/src")
+  endif()
   list(REMOVE_ITEM aig_cadical_sources ${cadical_SOURCE_DIR}/src/cadical.cpp
                                        ${cadical_SOURCE_DIR}/src/mobical.cpp)
   add_library(aig_citten STATIC ${cadical_SOURCE_DIR}/src/citten.c ${aig_cadical_sources})

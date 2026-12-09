@@ -546,20 +546,20 @@ void class_head() {
   auto graph = canonicalize(input);
   CHECK_OK(graph);
   if (!graph) return;
-  std::mt19937_64 rng(5);
-  std::vector<std::uint64_t> words(input.num_pis);
-  for (auto& word : words) word = rng();
-  std::uint32_t heads = 0;
+  std::uint32_t heads = 0, cancelled = 0;
   for (const unsigned threads : {1u, 8u}) {
     const auto out = run(input, {.rounds = 1, .threads = threads});
     if (!out.ok) return;
     CHECK(out.merged == 0 && out.sat_open == 0);
     CHECK(out.graph == *graph);
-    CHECK(test::simulate(out.graph, words) == test::simulate(*graph, words));
-    for (const auto& round : out.rounds) heads += round.sat_heads;
+    for (const auto& round : out.rounds) {
+      heads += round.sat_heads;
+      cancelled += round.sat_cancelled;
+    }
   }
-  // A refuted member's model refutes the members below it, so the head is worth its time.
-  CHECK(heads > 0);
+  // A refuted member's model refutes the members below it, so the head is worth its time,
+  // and its counterexample cancels the members still waiting.
+  CHECK(heads > 0 && cancelled > 0);
 }
 
 }  // namespace
