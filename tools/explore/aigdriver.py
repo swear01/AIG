@@ -75,10 +75,10 @@ class CheckpointUsage:
     @classmethod
     def parse(cls, lines: list[str]) -> "CheckpointUsage":
         names = {}
-        for l in lines[:-1] if lines else []:
-            m = _CP_LINE.match(l)
+        for line in lines[:-1] if lines else []:
+            m = _CP_LINE.match(line)
             if not m:
-                raise AigCrash(f"unparsable checkpoints line: {l!r}")
+                raise AigCrash(f"unparsable checkpoints line: {line!r}")
             names[m.group(1)] = (int(m.group(4)), m.group(5))
         m = _CP_TOTAL.match(lines[-1]) if lines else None
         if not m or int(m.group(1)) != len(names):
@@ -320,14 +320,14 @@ class Session:
         if r.ok:
             self.flow.append(line)
             self.stats = st
-        if self.checkpoints:  # a pass turns the previous graph into a delta record
+        if r.ok and self.checkpoints:  # a pass turns the previous graph into a delta record
             self.checkpoint_usage()
         self.log("opt", line, r, st, engine_cmd_ms=round(st.last_ms, 3))
         return r, st
 
     def checkpoint_usage(self) -> CheckpointUsage:
         """Ask the engine what the checkpoints cost now; also kept in `self.usage`."""
-        r = self.proc.send("checkpoints")
+        r = self.proc.send("checkpoints", locked=False)  # host-side metadata only
         if not r.ok:
             raise AigError(r.error)
         self.usage = CheckpointUsage.parse(r.lines)
