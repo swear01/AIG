@@ -20,15 +20,15 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `rewrite` | `[--max-depth N] [--rounds N] [-z]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。GPU 也接受能縮短根的零增益 MFFC cut，最多 10 葉。 |
-| `resub` | `[-K K] [-N N] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。 |
+| `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
 | `fraig` | `[-K K] [-N N] [-W W] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。只有 `--backend gpu` 提供。 |
-| `resyn2rs` | `[--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步。 |
+| `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步，F 用於每個 `resub`（預設 0）。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度。 |
 | `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
 
-這些指令的短旗標以 ABC 為參考。ABC 的 `balance -l` 關閉預設的層數最小化。ABC `refactor` 和 `resub` 預設使用 required level 過濾候選，加入 `-l` 會停用這項檢查。兩者的 `-z` 允許零增益。`refactor -N` 設定折疊 cone 的 support 上限。`resub -K` 設定單個 cut 的最大葉子數，`resub -N` 設定最多新增的節點數。各指令的小節會定義本專案的預設值、範圍和旗標語意。所有支援的模式都受 `--max-depth` 約束。 [ABC balance 與 refactor 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcRewrite.c) · [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L637) · [ABC resub 的 cut 與模擬](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abci/abcResub.c#L160-L163)
+這些指令的短旗標以 ABC 為參考。ABC 的 `balance -l` 關閉預設的層數最小化。ABC `refactor` 和 `resub` 預設使用 required level 過濾候選，加入 `-l` 會停用這項檢查。兩者的 `-z` 允許零增益。`refactor -N` 設定折疊 cone 的 support 上限。`resub -K` 設定單個 cut 的最大葉子數，`resub -N` 設定最多新增的節點數，`resub -F` 設定 observability don't-care 往 fanout 看的層數。各指令的小節會定義本專案的預設值、範圍和旗標語意。所有支援的模式都受 `--max-depth` 約束。 [ABC balance 與 refactor 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcRewrite.c) · [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L637) · [ABC resub 的 cut 與模擬](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abci/abcResub.c#L160-L163)
 
 每條改寫指令預設執行一個 pass。各 pass 先在當前快照評估、選擇並提交一批候選，符合條件的 pass 會在同一指令內重評受影響的根（見「Resyn2 類腳本的共用框架」）。`rewrite --rounds N` 最多連做 N 個 pass，每個 pass 採用前一個的結果，深度上限固定。沒有減少 AND 時提前停止。`--rounds 0` 持續到第一個未減少 AND 的 pass。
 
@@ -204,11 +204,15 @@ CUDA 的每個執行緒依序處理分到的根，留在裝置上計算 cut、�
 
 ### `resub`
 
-`resub [-K K] [-N N] [-l] [-z] [--max-depth D]` 在當前快照搜尋並提交一輪單根替換。`-K` 是 cut 的葉數上限（4–12，預設 8），`-N` 是新增 AND 上限（0–2，預設 1）。預設只接受正增益，`-z` 也接受零增益。候選和提交皆遵守全圖上限 D。`-l` 另外要求替換後的根層數不高於快照上的原根。ABC 的 `-l` 會關閉預設的保層，本指令採用 CULS-fast 的旗標方向。 [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L808-L821)
+`resub [-K K] [-N N] [-F F] [-l] [-z] [--max-depth D]` 在當前快照搜尋並提交一輪單根替換。`-K` 是 cut 的葉數上限（4–12，預設 8），`-N` 是新增 AND 上限（0–2，預設 1），`-F` 是 don't-care 的 fanout 層數（0–9，預設 0 表示不用）。預設只接受正增益，`-z` 也接受零增益。候選和提交皆遵守全圖上限 D。`-l` 另外要求替換後的根層數不高於快照上的原根。ABC 的 `-l` 會關閉預設的保層，本指令採用 CULS-fast 的旗標方向。 [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L808-L821)
 
 從根往 fanin 展開 cut，優先展開新增葉子較少的節點，讓重匯合分支落在同一個 window。求出 cut 內可回收的 MFFC。Divisor 來自 cut 葉子、MFFC 外的共享節點，以及 fanin 都能由 cut 葉子表示的鄰近 AND。每個 window 最多展開 48 個 AND。少於 65,536 個 AND 的圖最多收集 96 個 divisor，掃描單列 fanout 時跳過超過 256 個使用者的訊號。較大的圖採 64 個 divisor 和 32 個使用者的上限，降低搜尋成本。
 
-列舉常數或現成 literal、兩個 divisor 組成的單一 AND／OR，以及三個 divisor 組成的兩層 AND／OR。以 cut 葉子的完整真值表驗證，位元寬度隨實際葉數增加。正反相皆納入比對，OR 以反相的 AND 表示。兩層式先用外層 divisor 的有效列限制內層真值，再配對符合的 divisor。Gain 是可回收 MFFC 扣除新增 AND；由其他候選保留的引用經共用衝突規則檢查。ABC 可使用更多葉子、三個新增節點與 observability don't-care，並逐根更新圖。本實作限制搜尋範圍，讓每個根讀同一快照獨立評估。
+列舉常數或現成 literal、兩個 divisor 組成的單一 AND／OR，以及三個 divisor 組成的兩層 AND／OR。以 cut 葉子的完整真值表驗證，位元寬度隨實際葉數增加。正反相皆納入比對，OR 以反相的 AND 表示。兩層式先用外層 divisor 的有效列限制內層真值，再配對符合的 divisor。Gain 是可回收 MFFC 扣除新增 AND；由其他候選保留的引用經共用衝突規則檢查。ABC 可使用更多葉子與三個新增節點，並逐根更新圖。本實作限制搜尋範圍，讓每個根讀同一快照獨立評估。
+
+`-F F` 對應 ABC `resub -F`。window 是根往上 F 層內的 fanout：從根沿 fanout 收集層數不超過根加 F 的 AND，最多 48 個節點。根的所有引用都要在 window 內，否則不用 don't-care。window 節點只要有一個引用不在 window 內（含 PO），就是輸出。window 節點的另一個輸入若不在 cut 內，就往 fanin 展開到 cut 節點，展開的節點和 window 合計也以 48 個為限。展不到的輸入在每一列都視為未知。若 window 因上限沒收完、而該輸入的層數高於根，就假設它可能隨根翻轉。每個節點記錄兩列：在根取 0 和取 1 時都確定的值，以及可能翻轉的列。根翻轉時可能改變任一輸出的列是 care 列，比對只要求替換在 care 列上和根相同。ABC 對旁支輸入做存在量化，本實作改用三值模擬，結果較保守。
+
+同一輪的勝者同時提交，don't-care 替換因此另有衝突規則。只在 care 列上相同的候選，把 window 節點列在 MFFC 之後，與根一起不讓其他勝者保留、刪除或改寫。它展開讀過的旁支節點列為保留節點。這樣其他勝者不會讀到函數改變的節點，也不會改動這個 window 的結構或輸入。在 care 列外，根的翻轉只停在 window 內，window 輸出和其他節點的函數都不變。同 gain 時完全等價的候選優先。少了這條規則，`b19` 上的 `-K 12 -N 0 -F 3` 會輸出不等價的圖，隨機圖測試也有 29 個等價檢查失敗。GPU 的 `-F` 用另外實例化的 kernel，`-F 0` 的 kernel frame 不變。
 
 CPU 把根分批交給常駐執行緒，重用選擇和提交器。
 

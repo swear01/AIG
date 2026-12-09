@@ -419,6 +419,8 @@ struct Divisors : Store::template MatchArrays<Words> {
     bool complete = true;
     for (std::uint32_t q = 0; q <= count; ++q) {
       const auto v = q == 0 ? root : w.id(base + q - 1);
+      // Every reference of a node at the level bound is above it.
+      if (q != 0 && g.level[v] >= limit) continue;
       const auto begin = g.fanout_begin[v], end = g.fanout_begin[v + 1];
       if (end - begin > fanout_limit) {
         complete = false;
@@ -440,7 +442,7 @@ struct Divisors : Store::template MatchArrays<Words> {
     auto inside = window == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << window) - 1;
     for (std::uint32_t j = 0; j < window; ++j) {
       const auto v = w.id(base + j);
-      bool inner = listed(v);
+      bool inner = g.level[v] < limit && listed(v);
       for (auto i = g.fanout_begin[v]; inner && i < g.fanout_begin[v + 1]; ++i)
         inner = find(g.fanout_nodes[i], window) != window;
       if (!inner) outputs |= std::uint64_t{1} << j;
