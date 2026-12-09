@@ -13,6 +13,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import math
 import os
@@ -154,8 +155,8 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
                          stderr=subprocess.PIPE, text=True)
     timer = threading.Timer(args.llm_timeout_s, p.kill)
     timer.start()
-    stderr_tail = []
-    threading.Thread(target=lambda: stderr_tail.extend(p.stderr.readlines()[-20:]), daemon=True).start()
+    stderr_tail = collections.deque(maxlen=20)  # bounded: claude may log a lot
+    threading.Thread(target=lambda: stderr_tail.extend(p.stderr), daemon=True).start()
 
     def send(text):
         p.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
@@ -188,6 +189,7 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
             messages.append(msg)
             send(msg)
     finally:
+        timer.cancel()  # the graceful shutdown below has its own timeout
         try:
             p.stdin.close()
         except OSError:
@@ -197,7 +199,6 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
-        timer.cancel()
     last = segments[-1] if segments else {}
     return {"llm_wall_s": round(time.perf_counter() - t, 1), "exit": p.returncode,
             "num_turns": sum(s.get("num_turns") or 0 for s in segments),
