@@ -1535,6 +1535,9 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   if (auto status = detail::check(cudaMemsetAsync(pre_counts, 0, sizeof(OpenCounts)), "clear open counts");
       !status) return status;
   list_unsettled<<<blocks(candidates), kBlockSize>>>(proof_status, candidates, work.scan.data(), pre_counts);
+  // `split` counts the separations after the window proof; the sweep above is in pre_refuted.
+  if (auto status = detail::check(cudaMemsetAsync(split, 0, sizeof(*split)), "clear split count");
+      !status) return status;
   OpenCounts pre{};
   if (auto status = detail::copy_and_wait(&pre, pre_counts, sizeof(pre), cudaMemcpyDeviceToHost, nullptr);
       !status) return status;
