@@ -17,6 +17,7 @@ sys.path.insert(0, HERE)
 from aigdriver import (AigCrash, AigError, CheckpointUsage, Session, Stats, flow_script,  # noqa: E402
                        replay, validate_command, with_depth_cap)
 from objective import score  # noqa: E402
+import explore  # noqa: E402
 
 FAKE = os.path.join(HERE, "fake_aig.py")
 FIXTURES = os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests", "fixtures", "aiger")
@@ -172,7 +173,7 @@ class Server(unittest.TestCase):
             graph = os.path.join(d, "in.aig")
             open(graph, "w").write("fake")
             cfg = {"binary": FAKE, "graph": graph, "backend": "", "depth_cap": 20, "depth_limit": 18,
-                   "run_dir": d, "max_commands": 4, "lock_path": os.path.join(d, "lock")}
+                   "run_dir": d, "max_commands": 4, "lock_path": os.path.join(d, "lock"), "write_best": True}
             cfgp = os.path.join(d, "cfg.json")
             json.dump(cfg, open(cfgp, "w"))
             msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
@@ -189,30 +190,52 @@ class Server(unittest.TestCase):
                      "params": {"name": "restore", "arguments": {"name": "input"}}},
                     {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "status"}},
                     {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
-                     "params": {"name": "discard", "arguments": {"name": "input"}}}]
+                     "params": {"name": "discard", "arguments": {"name": "input"}}},
+                    {"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                     "params": {"name": "checkpoint", "arguments": {"name": "best"}}}]
             p = subprocess.run([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp],
                                input="".join(json.dumps(m) + "\n" for m in msgs), capture_output=True, text=True,
                                timeout=60)
             replies = {m["id"]: m for m in map(json.loads, p.stdout.splitlines())}
-            self.assertEqual(sorted(replies), list(range(1, 10)))
+            self.assertEqual(sorted(replies), list(range(1, 11)))
             self.assertIn("tools", replies[1]["result"]["capabilities"])
             self.assertIn("run", [t["name"] for t in replies[2]["result"]["tools"]])
             text = replies[3]["result"]["content"][0]["text"]
             # 1000 -> 900 (depth 20, over the limit 18) -> b 810/19 -> b 729/18 *best* -> b 657/17 *best* -> STOP
             self.assertNotIn("*best*", text.splitlines()[0])
-            self.assertIn("ands=729 depth=18 ", text)
+            self.assertIn("b -> ands=729 (-81) depth=18 (-1) ", text)
+            self.assertIn("progress: best ands over engine time:", text)
             self.assertIn("STOP", text)
             self.assertTrue(replies[4]["result"]["isError"])
             self.assertEqual(replies[5]["error"]["code"], -32601)
-            text = {i: replies[i]["result"]["content"][0]["text"] for i in (6, 7, 8, 9)}
-            self.assertIn("checkpoint memory 0.01 MB for 2 checkpoints", text[6])  # input: 8 * 1000 bytes
+            text = {i: replies[i]["result"]["content"][0]["text"] for i in (6, 7, 8, 9, 10)}
+            self.assertIn("checkpoint memory 0.01 MB for 3 checkpoints", text[6])  # input: 8 * 1000 bytes
             self.assertTrue(text[7].startswith("restored input: ands=1000 depth=20 flow=0 cmds"))
-            self.assertIn("a(657/17, 0.01 MB)", text[8])
-            self.assertIn("input(1000/20, 0.00 MB)", text[8])  # live: the current graph
+            # `best` follows every new best; `a` was saved on the same state, so it hangs under it
+            self.assertIn("\n  input: 1000/20 +0 cmds, 0.00 MB\n    best: 657/17 +4 cmds, 0.01 MB\n"
+                          "      a: 657/17 +0 cmds, ", text[8])
+            self.assertIn("current: ands=1000 depth=20, +0 cmds after input", text[8])
             self.assertIn("cannot be discarded", text[9])
+            self.assertIn("kept by the explorer", text[10])
+            self.assertTrue(os.path.exists(os.path.join(d, "best_state.aig")))  # written at close
             best = json.load(open(os.path.join(d, "best.json")))
             self.assertEqual((best["ands"], best["depth"], len(best["flow"])), (657, 17, 4))
-            self.assertEqual((best["peak_checkpoint_bytes"], best["graph_bytes"]), (8000, 8000))
+            self.assertEqual((best["peak_checkpoint_bytes"], best["graph_bytes"]), (14480, 8000))  # input + best + a
+            prog = json.load(open(os.path.join(d, "progress.json")))
+            self.assertEqual((prog["commands"], prog["improvements"], prog["exhausted"]), (4, 3, True))
+
+    def test_nudge(self):
+        prog = {"exhausted": False, "budget_ms": 15000, "engine_ms": 6000, "commands": 50, "max_commands": 150,
+                "calls": 10, "max_calls": 28, "best_ands": 600, "best_depth": 40, "improvements": 7}
+        seg = [{"improvements": 7}]
+        msg = explore.nudge(prog, seg, 4)
+        self.assertIn("9000 of 15000 ms engine budget (60%), 18 tool calls", msg)
+        self.assertIsNone(explore.nudge({**prog, "exhausted": True}, seg, 4))
+        seg.append({"improvements": 7})  # a whole continuation without a new best: converged
+        self.assertIsNone(explore.nudge(prog, seg, 4))
+        seg[-1] = {"improvements": 9}
+        self.assertIn("(2 new bests since the last continuation)", explore.nudge({**prog, "improvements": 9}, seg, 4))
+        self.assertIsNone(explore.nudge({**prog, "improvements": 9}, seg, 0))  # nudge cap
 
     def test_sigterm_cleans_up(self):
         with tempfile.TemporaryDirectory() as d:

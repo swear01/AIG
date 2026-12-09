@@ -23,27 +23,31 @@ from aigdriver import AigCrash, AigError, Session  # noqa: E402
 from objective import describe, score  # noqa: E402
 
 PROTOCOL = "2025-06-18"
+BEST = "best"  # checkpoint the explorer keeps on the best state
 
 TOOLS = [
     {"name": "run",
      "description": ("Run optimization commands in order on the current graph, stopping at the first error. "
                      "Each line is one engine command, e.g. 'rewrite -z', 'resub -K 8 -N 2', 'fraig', 'rewrite -d'. "
                      "--max-depth defaults to the depth limit; pass a smaller one to tighten it. "
-                     "Returns ands/depth/ms after each command."),
+                     "Returns ands/depth with the change against the previous state and the engine ms of each "
+                     "command, then the best state, the remaining budget and progress."),
      "inputSchema": {"type": "object", "properties": {
          "commands": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20}},
          "required": ["commands"]}},
     {"name": "status",
-     "description": ("Current ands/depth, flow length, best state so far, remaining budget, and each checkpoint "
-                     "with the memory it uses."),
+     "description": ("Current ands/depth, flow length, best state so far, remaining budget, progress of the best "
+                     "over engine time, and the checkpoint tree (each checkpoint with its parent, ands/depth, "
+                     "commands since the parent and memory)."),
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "checkpoint",
      "description": ("Save the current graph under NAME (overwrites an existing NAME). Cheap: the engine keeps "
-                     "deltas between versions, not graph copies. Replies with the checkpoint memory in use."),
+                     "deltas between versions, not graph copies. Replies with the checkpoint tree and memory. "
+                     "'best' is kept up to date automatically and cannot be overwritten."),
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "restore",
-     "description": ("Return to a saved checkpoint; the checkpoint stays. 'input' is the original graph. "
-                     "Free (no engine budget)."),
+     "description": ("Return to a saved checkpoint; the checkpoint stays. 'input' is the original graph, "
+                     "'best' the best state so far. Free (no engine budget)."),
      "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "discard",
      "description": "Delete a checkpoint you no longer need, to free its memory.",
@@ -69,6 +73,7 @@ class Explorer:
         self.max_calls = cfg.get("max_tool_calls")
         self.n_commands = 0
         self.n_calls = 0
+        self.improvements = []  # (command index, engine ms, ands, depth) for every new best
         self.sess = Session(cfg["binary"], cfg["graph"], depth_cap=cfg.get("depth_cap", self.depth_limit),
                             trace_path=os.path.join(self.run_dir, "trace.jsonl"),
                             lock_path=cfg.get("lock_path", "/tmp/aig-ge-gpu.lock"),
@@ -77,6 +82,7 @@ class Explorer:
         st = self.sess.stats
         self.best = {"ands": st.ands, "depth": st.depth, "flow": [], "score": self._score(st.ands, st.depth)}
         self._save_best()
+        self._save_progress()
 
     def _score(self, ands, depth):
         return score(self.objective, ands, depth, self.depth_limit)
@@ -91,10 +97,73 @@ class Explorer:
                        "graph_bytes": self.sess.usage.graph_bytes if self.sess.usage else None}, f, indent=1)
         os.replace(path + ".tmp", path)
 
+    def exhausted(self) -> bool:
+        """True once `run` would answer STOP to the next command."""
+        return (self.sess.engine_ms >= self.budget_ms or self.n_commands >= self.max_commands
+                or (self.max_calls is not None and self.n_calls >= self.max_calls))
+
     def _budget_line(self):
         calls = "" if self.max_calls is None else f", {max(0, self.max_calls - self.n_calls)} tool calls left"
-        return (f"budget: {max(0.0, self.budget_ms - self.sess.engine_ms):.0f} ms engine, "
-                f"{self.max_commands - self.n_commands} commands{calls} left")
+        used = self.sess.engine_ms
+        return (f"budget: {max(0.0, self.budget_ms - used):.0f} of {self.budget_ms:.0f} ms engine left "
+                f"({100 * used / self.budget_ms:.0f}% used), "
+                f"{max(0, self.max_commands - self.n_commands)} commands{calls} left")
+
+    def _progress_line(self):
+        """The best AND count sampled at each quarter of the engine time used so far, and the last gain."""
+        used = self.sess.engine_ms
+        if not self.improvements:
+            return "progress: no state has beaten the input yet"
+        pts = []
+        for q in (0.25, 0.5, 0.75, 1.0):
+            t = used * q
+            before = [i for i in self.improvements if i[1] <= t]
+            pts.append(f"{t / 1000:.1f}s {before[-1][2] if before else self.sess.input_stats.ands}")
+        k, t_ms, _, _ = self.improvements[-1]
+        return (f"progress: best ands over engine time: {' -> '.join(pts)}; last new best "
+                f"{self.n_commands - k} commands and {(used - t_ms) / 1000:.1f}s of engine time ago")
+
+    def _tree_lines(self):
+        """Checkpoints as a tree.  A checkpoint's parent is the deepest earlier one (by flow length, then
+        creation order) whose flow is a prefix of its own; the current graph hangs under the deepest of all."""
+        cps = self.sess.checkpoints
+        u = self.sess.usage
+        order = sorted(cps, key=lambda n: len(cps[n].flow))  # stable: creation order among equal lengths
+
+        def under(flow, among):
+            return next((n for n in reversed(among) if flow[:len(cps[n].flow)] == cps[n].flow), None)
+
+        kids = {}
+        for i, n in enumerate(order):
+            kids.setdefault(under(cps[n].flow, order[:i]), []).append(n)
+        out = ["checkpoint tree (ands/depth, +commands from parent, memory):"]
+
+        def walk(n, ind, base):
+            c = cps[n]
+            mb = u.names.get(n, (0, "?"))[0] / 1e6 if u else 0.0
+            out.append(f"{'  ' * ind}{n}: {c.stats.ands}/{c.stats.depth} +{len(c.flow) - base} cmds, {mb:.2f} MB")
+            for k in kids.get(n, []):
+                walk(k, ind + 1, len(c.flow))
+
+        for root in kids.get(None, []):
+            walk(root, 1, 0)
+        at = under(self.sess.flow, order)
+        here = f"+{len(self.sess.flow) - len(cps[at].flow)} cmds after {at}" if at else "not under any checkpoint"
+        out.append(f"  current: {self.sess.stats.short()}, {here}")
+        return out
+
+    def _save_progress(self):
+        """State for the runner, which decides whether to ask the LLM to continue."""
+        path = os.path.join(self.run_dir, "progress.json")
+        b = self.best
+        with open(path + ".tmp", "w") as f:
+            json.dump({"engine_ms": round(self.sess.engine_ms, 3), "budget_ms": self.budget_ms,
+                       "commands": self.n_commands, "max_commands": self.max_commands,
+                       "calls": self.n_calls, "max_calls": self.max_calls, "exhausted": self.exhausted(),
+                       "best_ands": b["ands"], "best_depth": b["depth"],
+                       "best_score": None if math.isinf(b["score"]) else b["score"],
+                       "improvements": len(self.improvements)}, f)
+        os.replace(path + ".tmp", path)
 
     def _best_line(self):
         b = self.best
@@ -109,6 +178,7 @@ class Explorer:
                 out.append("STOP: budget exhausted; finish and summarize.")
                 break
             self.n_commands += 1
+            prev = self.sess.stats
             try:
                 r, st = self.sess.run(c)
             except ValueError as e:
@@ -122,31 +192,35 @@ class Explorer:
             s = self._score(st.ands, st.depth)
             if s < self.best["score"] or (s == self.best["score"] and st.depth < self.best["depth"]):
                 self.best = {"ands": st.ands, "depth": st.depth, "flow": list(self.sess.flow), "score": s}
+                self.improvements.append((self.n_commands, self.sess.engine_ms, st.ands, st.depth))
+                self.sess.checkpoint(BEST)  # the result is this exact graph, not a replay of its flow
                 self._save_best()
                 mark = " *best*"
-            out.append(f"{c} -> {st.short()} {ms:.1f}ms{mark}")
-        out += [self._best_line(), self._budget_line()]
+            out.append(f"{c} -> ands={st.ands} ({st.ands - prev.ands:+d}) depth={st.depth} "
+                       f"({st.depth - prev.depth:+d}) {ms:.1f}ms{mark}")
+        out += [self._best_line(), self._budget_line(), self._progress_line()]
         return "\n".join(out)
 
     def status(self):
         st = self.sess.stats
         u = self.sess.checkpoint_usage()
-        cps = ", ".join(f"{n}({c.stats.ands}/{c.stats.depth}, {u.names.get(n, (0, '?'))[0] / 1e6:.2f} MB)"
-                        for n, c in self.sess.checkpoints.items())
         return "\n".join([f"current: {st.short()} flow={len(self.sess.flow)} cmds", self._best_line(),
-                          self._budget_line(), f"checkpoints: {cps}", u.short()])
+                          self._budget_line(), self._progress_line(), *self._tree_lines(), u.short()])
 
     def checkpoint(self, name):
+        if name in (BEST, "input"):
+            return f"error: '{name}' is kept by the explorer; pick another name"
         cp = self.sess.checkpoint(name)
-        return f"saved {name}: {cp.stats.short()}\n{self.sess.usage.short()}"
+        return "\n".join([f"saved {name}: {cp.stats.short()}", *self._tree_lines(), self.sess.usage.short()])
 
     def restore(self, name):
         st = self.sess.restore(name)
-        return f"restored {name}: {st.short()} flow={len(self.sess.flow)} cmds\n{self.sess.usage.short()}"
+        return "\n".join([f"restored {name}: {st.short()} flow={len(self.sess.flow)} cmds", *self._tree_lines(),
+                          self.sess.usage.short()])
 
     def discard(self, name):
-        if name == "input":
-            return "error: 'input' cannot be discarded"
+        if name in (BEST, "input"):
+            return f"error: '{name}' cannot be discarded"
         self.sess.discard(name)
         return f"discarded {name}\n{self.sess.usage.short()}"
 
@@ -167,11 +241,22 @@ class Explorer:
         if fn is None:
             raise ValueError(f"unknown tool {name}")
         self.n_calls += 1
-        return fn(**args)
+        try:
+            return fn(**args)
+        finally:
+            self._save_progress()
 
     def close(self):
         self._save_best()
-        self.sess.close()
+        self._save_progress()
+        try:
+            if self.cfg.get("write_best") and BEST in self.sess.checkpoints:
+                path = os.path.join(self.run_dir, "best_state.aig")
+                self.sess.restore(BEST)
+                self.sess.write(path + ".tmp.aig")
+                os.replace(path + ".tmp.aig", path)
+        finally:
+            self.sess.close()
 
 
 def respond(msg_id, result=None, error=None):
