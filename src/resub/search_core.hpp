@@ -337,11 +337,112 @@ struct Divisors : Store::template MatchArrays<Words> {
     return n;
   }
 
+  // Leaf assignments under which the cone root is zero or one, for the sampled screen.
+  // Rows of the sample that all agree on the root (a root that is rarely zero or rarely one)
+  // or on a divisor would pass every check and send the root to the exact search.
+  //
+  // 64 traces run at once, one bit each: even traces require the root to be zero, odd ones
+  // one. Requirements go from the root toward the leaves in reverse topological order. A node
+  // required to be one requires both fanin literals to be one; a node required to be zero
+  // requires one fanin literal to be zero, unless one already is, chosen by a hash of the
+  // node and the trace when both are free. A trace that requires both values of a node
+  // fails. Each successful trace forces the root value it requires, whatever the leaves
+  // without a requirement are; those take hash bits. The masks live in the first two truth
+  // words, which collect_cone writes over afterwards.
+  static constexpr std::uint32_t kWitnesses = 8;
+  AIG_RESUB_HD void witnesses(const Window<Store>& w, std::uint32_t* rows, bool* found) {
+    static_assert(Words >= 2);
+    constexpr std::uint64_t kEven = 0x5555555555555555ULL;
+    const auto zero = [&](std::uint32_t i) -> std::uint64_t& { return Arrays::truth(i, 0); };
+    const auto one = [&](std::uint32_t i) -> std::uint64_t& { return Arrays::truth(i, 1); };
+    const auto mix = [](std::uint64_t x) {
+      x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+      return x ^ (x >> 31);
+    };
+    for (std::uint32_t i = 0; i <= w.nodes; ++i) zero(i) = one(i) = 0;
+    zero(0) = ~0ULL;  // the constant
+    const auto root = w.inside(w.ni - 1);
+    zero(root) = kEven;
+    one(root) = ~kEven;
+    std::uint64_t failed = 0;
+    for (auto i = w.ni; i != 0; --i) {
+      const auto index = w.inside(i - 1);
+      const auto must_one = one(index), must_zero = zero(index);
+      failed |= must_one & must_zero;
+      const auto fa = w.fanin(index, 0), fb = w.fanin(index, 1);
+      const std::uint32_t na = fa >> 1u, nb = fb >> 1u;
+      // Traces in which a literal is required to be zero, or one.
+      const auto lit_zero = [&](std::uint8_t lit) { return (lit & 1u) ? one(lit >> 1) : zero(lit >> 1); };
+      const auto require = [&](std::uint8_t lit, std::uint64_t traces, bool value) {
+        ((lit & 1u) == value ? zero(lit >> 1) : one(lit >> 1)) |= traces;
+      };
+      require(fa, must_one, true);
+      require(fb, must_one, true);
+      const auto open = must_zero & ~must_one & ~lit_zero(fa) & ~lit_zero(fb);
+      if (open == 0) continue;
+      const auto free_a = ~(zero(na) | one(na)), free_b = ~(zero(nb) | one(nb));
+      const auto pick = mix(0x9e3779b97f4a7c15ULL * (index + 1));
+      const auto to_a = open & free_a & (pick | ~free_b);
+      const auto to_b = open & ~to_a & free_b;
+      failed |= open & ~free_a & ~free_b;
+      require(fa, to_a, false);
+      require(fb, to_b, false);
+    }
+    failed |= one(0);
+    for (std::uint32_t i = 0; i < w.nl; ++i) failed |= zero(w.leaf(i)) & one(w.leaf(i));
+    // Up to kWitnesses / 2 successful traces of each root value, in trace order.
+    std::uint32_t taken[2] = {};
+    for (std::uint32_t k = 0; k < kWitnesses; ++k) found[k] = false;
+    for (auto ok = ~failed; ok != 0; ok &= ok - 1) {
+#ifdef __CUDA_ARCH__
+      const auto t = static_cast<std::uint32_t>(__ffsll(static_cast<long long>(ok)) - 1);
+#else
+      const auto t = static_cast<std::uint32_t>(__builtin_ctzll(ok));
+#endif
+      const auto value = t & 1u;
+      if (taken[value] == kWitnesses / 2) continue;
+      const auto k = 2 * taken[value]++ + value;
+      const auto fill = mix(0xd1b54a32d192ed03ULL * (t + 1));
+      std::uint32_t row = 0;
+      for (std::uint32_t i = 0; i < w.nl; ++i) {
+        const auto leaf = w.leaf(i);
+        const auto bit = (one(leaf) >> t) & 1u ? 1u
+                         : (zero(leaf) >> t) & 1u ? 0u
+                                                  : static_cast<std::uint32_t>((fill >> i) & 1u);
+        row |= bit << i;
+      }
+      rows[k] = row;
+      found[k] = true;
+    }
+  }
+
   AIG_RESUB_HD void collect_cone(GraphView g, const Window<Store>& w, std::uint32_t required) {
+    std::uint32_t rows[kWitnesses] = {};
+    bool found[kWitnesses] = {};
+    if constexpr (Sampled) {
+      static_assert(Words >= 4);
+      witnesses(w, rows, found);
+    }
     set_truth(0, {});
     for (std::uint32_t i = 0; i < w.nl; ++i) {
       const auto index = w.leaf(i);
-      set_truth(index, Table::variable(i));
+      auto table = Table::variable(i);
+      if constexpr (Sampled) {
+        // Witness k (root value k & 1) and its one-leaf neighbors take nl + 1 rows. Pairs 0
+        // and 1 start at rows 0 and 32 of words 2 and 3; pairs 2 and 3 at rows 16 and 48 of
+        // words 0 and 1, above the extreme assignments and their neighbors.
+        for (std::uint32_t k = 0; k < kWitnesses; ++k) {
+          if (!found[k]) continue;
+          const auto base = 32 * (k & 1u) + (k >= 4 ? 16 : 0);
+          const auto bit = std::uint64_t{(rows[k] >> i) & 1u};
+          const auto mask = ((std::uint64_t{1} << (w.nl + 1)) - 1) << base;
+          const auto bits = (bit != 0 ? mask : 0) ^ (std::uint64_t{2} << (base + i));
+          auto& word = table.word[((k >> 1) + 2) % 4];
+          word = (word & ~mask) | bits;
+        }
+      }
+      set_truth(index, table);
       if (g.level[w.id(index)] <= required) divisor(count++) = index;
     }
     for (std::uint32_t i = 0; i < w.ni; ++i) {
@@ -671,16 +772,13 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
           trial.output = lit_not_cond(trial.gate(g, w, inner, c), complement);
           const auto inner_level = 1 + max_level(g.level[lit_id(al)], g.level[lit_id(bl)]);
           trial.level = 1 + max_level(inner_level, g.level[lit_id(c)]);
-          if (!Sampled && exact_index != 0) {
+          if (exact_index != 0) {
             auto value = divs.phased(ai, factors[i] & 1u) & divs.phased(bi, factors[j] & 1u);
             if (invert) value = ~value;
             value = value & divs.phased(ci, outer[k] & 1u);
             trial.exact = (complement ? ~value : value) == divs.truth(exact_index);
           }
           consider(trial, required, min_gain, found, best);
-          if constexpr (Sampled) {
-            if (found) return;
-          }
         }
       }
     }
@@ -781,16 +879,19 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
     }
   }
   if (found || max_new < 2 || best.n_own < min_gain + 2 || required < 2) return found;
-  for (std::uint32_t phase = 0; phase < 2; ++phase) {
-    const auto& t = phase == 0 ? target : opposite;
-    const auto& other = phase == 0 ? opposite : target;
-    match_two(g, root, w, required, min_gain, divs, t, other, phase != 0, divs.unates(phase),
-              counts[phase], Sampled ? 0 : exact_index, found, best);
-    if constexpr (Sampled) {
-      if (found) return true;
+  // The screen leaves two-gate replacements to the exact search, which splits the pair loops
+  // over lanes. On one lane they cost every root that reaches them about as much.
+  if constexpr (Sampled) {
+    return true;
+  } else {
+    for (std::uint32_t phase = 0; phase < 2; ++phase) {
+      const auto& t = phase == 0 ? target : opposite;
+      const auto& other = phase == 0 ? opposite : target;
+      match_two(g, root, w, required, min_gain, divs, t, other, phase != 0, divs.unates(phase),
+                counts[phase], exact_index, found, best);
     }
+    return found;
   }
-  return found;
 }
 
 template <unsigned MaxLeaves = kMaxLeaves, unsigned Lanes = 1, bool Screen = false,

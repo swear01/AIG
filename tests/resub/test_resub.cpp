@@ -214,6 +214,79 @@ void check_parallel() {
   for (std::uint32_t i = 0; i < cones; ++i) CHECK(result->pos[i] == graph->pi_lit(i * 2));
 }
 
+
+// The sampled screen of wide windows reads its witness rows: each forces the root value it
+// claims, and a root the exact search accepts always passes the screen.
+void check_screen_witnesses() {
+  std::mt19937_64 rng(20261210);
+  std::uint32_t witnessed = 0, screened = 0, rejected = 0;
+  for (std::uint32_t iteration = 0; iteration < 60; ++iteration) {
+    auto graph = canonicalize(test::random_aig(rng, 16, 240, 8));
+    CHECK_OK(graph);
+    if (!graph || graph->num_ands() == 0) continue;
+    const auto& g = *graph;
+    Analysis analysis;
+    analyze(g, analysis);
+    std::vector<std::uint32_t> begin(g.num_nodes() + 1);
+    for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
+      ++begin[lit_id(g.fanin0[v]) + 1];
+      ++begin[lit_id(g.fanin1[v]) + 1];
+    }
+    std::partial_sum(begin.begin(), begin.end(), begin.begin());
+    std::vector<NodeId> fanouts(begin.back());
+    auto next = begin;
+    for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
+      fanouts[next[lit_id(g.fanin0[v])]++] = v;
+      fanouts[next[lit_id(g.fanin1[v])]++] = v;
+    }
+    const resub_detail::GraphView view{g.fanin0.data(), g.fanin1.data(), analysis.fanout.data(),
+                                       analysis.level.data(), analysis.rev_level.data(),
+                                       begin.data(), fanouts.data(), g.first_and(),
+                                       g.num_nodes()};
+    const auto bound = depth(g);
+    for (NodeId root = g.first_and(); root < g.num_nodes(); ++root) {
+      resub_detail::FrameStore store;
+      resub_detail::Window<resub_detail::FrameStore> w(store);
+      w.build(view, root, 12);
+      using Divisors = resub_detail::Divisors<resub_detail::FrameStore, 4, 1, true>;
+      Divisors divs(store);
+      std::uint32_t rows[Divisors::kWitnesses];
+      bool found[Divisors::kWitnesses];
+      divs.witnesses(w, rows, found);
+      for (std::uint32_t k = 0; k < Divisors::kWitnesses; ++k) {
+        if (!found[k]) continue;
+        ++witnessed;
+        // Evaluate the cone on the row.
+        std::vector<std::uint8_t> value(w.nodes + 1, 0);
+        for (std::uint32_t i = 0; i < w.nl; ++i) value[w.leaf(i)] = (rows[k] >> i) & 1u;
+        for (std::uint32_t i = 0; i < w.ni; ++i) {
+          const auto index = w.inside(i);
+          const auto a = w.fanin(index, 0), b = w.fanin(index, 1);
+          value[index] = (value[a >> 1] ^ (a & 1u)) & (value[b >> 1] ^ (b & 1u));
+        }
+        CHECK(value[w.inside(w.ni - 1)] == (k & 1u));
+      }
+      for (std::uint32_t budget = 0; budget <= 2; ++budget) {
+        for (const std::uint32_t levels : {0u, 2u}) {
+          const ResubSearchOptions options{.max_leaves = 12, .max_new_nodes = budget,
+                                           .odc_levels = levels};
+          resub_detail::RootCandidate exact, sampled;
+          const bool accepted = resub_detail::search_root(view, root, bound, options, exact);
+          bool needs_exact = false;
+          const bool passed = resub_detail::search_root<12, 1, true>(view, root, bound, options,
+                                                                     sampled, &needs_exact) ||
+                              needs_exact;
+          CHECK(!accepted || passed);
+          ++screened;
+          rejected += !passed;
+        }
+      }
+    }
+  }
+  CHECK(witnessed != 0);
+  CHECK(rejected != 0 && rejected < screened);
+}
+
 }  // namespace
 
 int main() {
@@ -234,5 +307,6 @@ int main() {
   check_parallel();
   check_odc_candidate();
   check_odc_random();
+  check_screen_witnesses();
   return test::finish("test_resub");
 }
