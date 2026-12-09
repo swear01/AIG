@@ -18,7 +18,66 @@ Result<> GraphEngine::read(const std::filesystem::path& input) {
   if (resident_stats_ && resident_.reset) resident_.reset();
   resident_stats_.reset();
   graph_ = std::move(*g);
+  // Checkpoints belong to the graph that was read before.
+  host_checkpoints_.clear();
   return {};
+}
+
+Result<> GraphEngine::checkpoint(const std::string& name) {
+  if (!has_graph()) return no_graph();
+  if (resident_.checkpoint) {
+    if (graph_) {
+      // The device keeps every checkpoint, so a host graph is published there first.
+      if (!resident_.adopt) return std::unexpected(std::string("checkpoint is not available"));
+      auto adopted = resident_.adopt(*graph_);
+      if (!adopted) return std::unexpected(adopted.error());
+      publish_resident(*adopted);
+    }
+    return resident_.checkpoint(name);
+  }
+  if (!graph_) return std::unexpected(std::string("checkpoint is not available"));
+  const auto current = host_depth_ ? *host_depth_ : depth(*graph_);
+  host_checkpoints_.insert_or_assign(name, HostCheckpoint{*graph_, current});
+  return {};
+}
+
+Result<> GraphEngine::restore(const std::string& name) {
+  if (resident_.restore) {
+    if (!resident_stats_) return std::unexpected("no checkpoint named '" + name + "'");
+    auto restored = resident_.restore(name);
+    if (!restored) return std::unexpected(restored.error());
+    // Only a resident snapshot can hold checkpoints, so the shape is that of the current one.
+    resident_stats_->ands = restored->ands;
+    resident_stats_->depth = restored->depth;
+    return {};
+  }
+  const auto it = host_checkpoints_.find(name);
+  if (it == host_checkpoints_.end()) return std::unexpected("no checkpoint named '" + name + "'");
+  graph_ = it->second.graph;
+  host_depth_ = it->second.depth;
+  return {};
+}
+
+Result<> GraphEngine::discard(const std::string& name) {
+  if (resident_.discard) return resident_.discard(name);
+  if (host_checkpoints_.erase(name) == 0)
+    return std::unexpected("no checkpoint named '" + name + "'");
+  return {};
+}
+
+Result<CheckpointList> GraphEngine::checkpoints() {
+  if (resident_.checkpoints) return resident_.checkpoints();
+  CheckpointList list;
+  const auto bytes = [](const Aig& g) {
+    return std::uint64_t{sizeof(Lit)} * (2 * std::uint64_t{g.num_nodes()} + g.num_pos());
+  };
+  for (const auto& [name, saved] : host_checkpoints_) {
+    list.lines.push_back({.name = name, .ands = saved.graph.num_ands(), .depth = saved.depth,
+                          .bytes = bytes(saved.graph), .storage = "full"});
+    list.total_bytes += bytes(saved.graph);
+  }
+  if (graph_) list.graph_bytes = bytes(*graph_);
+  return list;
 }
 
 Result<std::uint32_t> GraphEngine::depth_bound(std::optional<std::uint32_t> requested) const {

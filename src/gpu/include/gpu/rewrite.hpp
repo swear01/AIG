@@ -3,6 +3,8 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <string>
+#include <vector>
 
 #include "gpu/evaluate.hpp"
 #include "resub/resub.hpp"
@@ -149,6 +151,19 @@ struct Snapshot {
   std::uint32_t depth;
 };
 
+// One named checkpoint as `checkpoints` lists it. `bytes` is the device memory of the
+// version's own record: 0 for the live graph, else its delta or its full copy.
+struct CheckpointInfo {
+  std::string name;
+  std::uint32_t ands = 0, depth = 0;
+  std::size_t bytes = 0;
+  enum class Storage { live, delta, full } storage = Storage::live;
+};
+
+namespace detail {
+struct Versions;
+}
+
 class RewriteEngine {
  public:
   // Passing a canonical input starts a new graph. A null input continues the
@@ -170,7 +185,28 @@ class RewriteEngine {
                                const SopBalanceOptions& options,
                                std::vector<SopBalanceStats>* profile = nullptr);
   Result<Aig> download() const;
-  void reset() { published_ = -1; }
+  // Forgets the published graph and every checkpoint.
+  void reset();
+  // Publishes a canonical host graph without running a pass.
+  Result<Snapshot> adopt(const Aig& input);
+
+  // Checkpoints of published graphs, see docs/architecture.md. `checkpoint` names the
+  // published graph (moving the name if it exists); `restore` publishes a named graph,
+  // bit-identical to the one named; `discard` forgets a name.
+  Result<void> checkpoint(const std::string& name);
+  Result<Snapshot> restore(const std::string& name);
+  Result<void> discard(const std::string& name);
+  std::vector<CheckpointInfo> checkpoints() const;
+  struct Shape {
+    std::uint32_t nodes, pos;
+  };
+  std::optional<Shape> published_shape() const {
+    if (published_ < 0) return std::nullopt;
+    const auto view = graphs_[published_].view();
+    return Shape{view.node_count, view.po_count};
+  }
+  // Device memory of every stored version, named or not.
+  std::size_t checkpoint_bytes() const;
   // Device memory held between calls: the snapshots and every retained buffer.
   std::size_t device_bytes() const;
   // Tests record every ranked commit attempt here. Pass null to stop.
@@ -216,7 +252,24 @@ class RewriteEngine {
   // `base_nodes` is the size of the graph the batch started from.
   Status follow_up(int& current, std::uint32_t base_nodes, std::uint32_t max_depth,
                    const unsigned* refactor_leaves, bool release_records, RoundStats& stats);
-  bool recover_device_memory(const Error& error);
+  bool recover_device_memory(const Error& error, int keep_slot = -1);
+  // Called after a pass that may have published a new graph. `slot` and `revision` name the
+  // graph published before it, still intact in its slot.
+  Result<void> track_commit(int slot, std::uint64_t revision);
+  template <class Run>
+  Result<Snapshot> tracked(Run run) {
+    const int slot = published_;
+    const auto revision = slot >= 0 ? graphs_[slot].revision_ : 0;
+    auto result = run();
+    if (!result) return result;
+    if (auto tracked = track_commit(slot, revision); !tracked)
+      return std::unexpected(tracked.error());
+    return result;
+  }
+  Result<void> reroot_child(int child);
+  void prune(int version);
+  Status splice(int version);
+  Status materialize(int version, detail::WordBuffer& out, AigView& view);
 
   template <class Run>
   Result<Snapshot> with_memory_retry(Run run) {
@@ -250,6 +303,8 @@ class RewriteEngine {
   detail::WordBuffer scan_scratch_;
   detail::BalanceUpload balance_upload_;
   detail::RankedCommit ranked_commit_;
+  struct VersionsDeleter { void operator()(detail::Versions*) const; };
+  std::unique_ptr<detail::Versions, VersionsDeleter> versions_;
 };
 
 }  // namespace aig::gpu

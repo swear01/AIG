@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <print>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,11 @@ void expect_eq(const A& got, const B& want, const char* what) {
   }
 }
 
+// `stats` ends with the wall time of the previous command, which varies between runs.
+std::string strip_last_ms(std::string text) {
+  return std::regex_replace(text, std::regex(" last_ms=[0-9]+\\.[0-9]{3}"), "");
+}
+
 aig::test::ProcessResult aig_run(std::vector<std::string> args, const std::string& input) {
   args.insert(args.begin(), AIG_EXECUTABLE);
   auto r = aig::test::run_process(args, input, std::chrono::seconds(20));
@@ -32,6 +38,7 @@ aig::test::ProcessResult aig_run(std::vector<std::string> args, const std::strin
     std::println(stderr, "FAIL: could not run aig: {}", r.error);
     ++failures;
   }
+  r.out = strip_last_ms(r.out);
   return r;
 }
 
@@ -214,6 +221,20 @@ void gpu_snapshot_commands() {
                               balanced_chain),
             true, "rewrite uses the snapshot rewrite -d published");
   expect_eq(sop.exit_code.value_or(-1), 1, "GPU rewrite -d pipeline exit");
+
+  // A checkpoint of the graph just read is taken on the device; restore returns to it and
+  // later passes continue from there.
+  auto cp = aig_run({"--backend", "gpu", "-t", "1"},
+                    "read \"" + chain.string() + "\"\ncheckpoint start\nrewrite -d --rounds 0\n"
+                    "checkpoint low\nstats\nrestore start\nstats\nrestore low\nstats\n"
+                    "restore nope\ndiscard start\nrestore start\ncheckpoints\n");
+  constexpr auto chain_stats = "ands=7 depth=7 pis=8 pos=1\nok\n";
+  expect_eq(cp.out, std::string("ok\nok\nok\nok\n") + balanced_chain + "ok\n" + chain_stats + "ok\n" +
+                        balanced_chain + "error: no checkpoint named 'nope'\nok\n"
+                        "error: no checkpoint named 'start'\n"
+                        "checkpoint name=low ands=7 depth=3 bytes=0 storage=live\n"
+                        "checkpoints count=1 bytes=0 graph_bytes=132\nok\n",
+            "GPU checkpoints");
   std::filesystem::remove(chain);
 }
 #endif

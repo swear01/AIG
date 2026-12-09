@@ -1064,10 +1064,13 @@ Result<Snapshot> RewriteEngine::fraig(const Aig* input, std::uint32_t max_depth,
     return std::unexpected(Error{ErrorCode::kUnsupported,
         "fraig requires 2 <= K <= 16, 1 <= N <= 1024 and 1 <= W <= 4096"});
   }
-  auto result = with_memory_retry([&]() { return fraig_impl(input, max_depth, options, profile); });
-  // The buffers of the pass do not outlive it, whether it succeeded or not.
-  if (fraig_) static_cast<void>(fraig_->discard());
-  return result;
+  return tracked([&] {
+    auto result =
+        with_memory_retry([&]() { return fraig_impl(input, max_depth, options, profile); });
+    // The buffers of the pass do not outlive it, whether it succeeded or not.
+    if (fraig_) static_cast<void>(fraig_->discard());
+    return result;
+  });
 }
 
 Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,

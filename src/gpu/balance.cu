@@ -121,8 +121,8 @@ Status detail::BalanceUpload::finish() {
 
 Result<Snapshot> RewriteEngine::balance(const Aig* input, std::uint32_t max_depth,
                                         bool prefer_sharing) {
-  return with_memory_retry([&]() {
-    return balance_impl(input, max_depth, prefer_sharing);
+  return tracked([&] {
+    return with_memory_retry([&]() { return balance_impl(input, max_depth, prefer_sharing); });
   });
 }
 

@@ -181,7 +181,7 @@ Status RewriteEngine::analyze_current(const DeviceAig& graph) {
   return analyze_resident(graph, analysis_);
 }
 
-bool RewriteEngine::recover_device_memory(const Error& error) {
+bool RewriteEngine::recover_device_memory(const Error& error, int keep_slot) {
   const auto synchronized = cudaStreamSynchronize(nullptr);
   cudaGetLastError();
   analysis_.revision_ = 0;
@@ -230,7 +230,7 @@ bool RewriteEngine::recover_device_memory(const Error& error) {
     graph.level_begin_.clear();
     if (auto status = graph.schedule_.discard(); !status) return false;
     if (auto status = graph.schedule_scan_.discard(); !status) return false;
-    if (slot != published_) {
+    if (slot != published_ && slot != keep_slot) {
       graph.set_resident({}, 0);
       if (auto status = graph.storage_.discard(); !status) return false;
     }
@@ -274,9 +274,11 @@ Result<Aig> RewriteEngine::round(const Aig& g, std::uint32_t max_depth, RoundSta
 Result<Snapshot> RewriteEngine::rewrite(const Aig* input, std::uint32_t max_depth,
                                        std::uint32_t rounds, bool allow_zero_gain,
                                        std::vector<RoundStats>* profile) {
-  return with_memory_retry([&]() {
-    return rewrite_impl(input, max_depth, rounds, allow_zero_gain, profile,
-                        std::nullopt, nullptr);
+  return tracked([&] {
+    return with_memory_retry([&]() {
+      return rewrite_impl(input, max_depth, rounds, allow_zero_gain, profile, std::nullopt,
+                          nullptr);
+    });
   });
 }
 
@@ -285,8 +287,10 @@ Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_dep
   if (max_leaves < kRefactorMinLeaves || max_leaves > kRefactorMaxLeaves)
     return invalid("refactor cut size is outside the supported range");
 
-  return with_memory_retry([&]() {
-    return rewrite_impl(input, max_depth, 1, allow_zero_gain, nullptr, max_leaves);
+  return tracked([&] {
+    return with_memory_retry([&]() {
+      return rewrite_impl(input, max_depth, 1, allow_zero_gain, nullptr, max_leaves);
+    });
   });
 }
 
@@ -298,9 +302,11 @@ Result<Snapshot> RewriteEngine::resub(const Aig* input, std::uint32_t max_depth,
                                  "resub requires 4 <= K <= 12 and 0 <= N <= 2"});
   }
   std::vector<RoundStats> profile;
-  auto result = with_memory_retry([&]() {
-    return rewrite_impl(input, max_depth, 1, options.zero_gain, stats ? &profile : nullptr,
-                        std::nullopt, &options);
+  auto result = tracked([&] {
+    return with_memory_retry([&]() {
+      return rewrite_impl(input, max_depth, 1, options.zero_gain, stats ? &profile : nullptr,
+                          std::nullopt, &options);
+    });
   });
   if (stats) *stats = profile.empty() ? RoundStats{} : profile.front();
   return result;

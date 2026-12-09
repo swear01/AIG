@@ -7,6 +7,8 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <map>
+#include <vector>
 #include <memory>
 #include <optional>
 #include <string>
@@ -68,6 +70,20 @@ struct SopBalanceOptions {
   std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
 };
 
+// One named checkpoint. `bytes` is the memory the checkpoint holds by itself: 0 for the
+// current graph, else its delta or its full copy.
+struct CheckpointLine {
+  std::string name;
+  std::uint64_t ands = 0, depth = 0, bytes = 0;
+  std::string storage;  // live, delta or full
+};
+
+struct CheckpointList {
+  std::vector<CheckpointLine> lines;
+  std::uint64_t total_bytes = 0;  // every stored version, named or not
+  std::uint64_t graph_bytes = 0;  // a full copy of the current graph
+};
+
 struct Stats {
   std::uint64_t ands = 0;
   std::uint64_t depth = 0;
@@ -95,6 +111,19 @@ class Engine {
   }
   virtual Result<> sop_balance(const SopBalanceOptions&, std::string* = nullptr) {
     return std::unexpected("rewrite -d is not available");
+  }
+  // Named snapshots of the current graph (docs/architecture.md, 檢查點).
+  virtual Result<> checkpoint(const std::string&) {
+    return std::unexpected(std::string("checkpoint is not available"));
+  }
+  virtual Result<> restore(const std::string&) {
+    return std::unexpected(std::string("restore is not available"));
+  }
+  virtual Result<> discard(const std::string&) {
+    return std::unexpected(std::string("discard is not available"));
+  }
+  virtual Result<CheckpointList> checkpoints() {
+    return std::unexpected(std::string("checkpoints is not available"));
   }
   virtual Result<> run() = 0;
   virtual Result<Stats> stats() = 0;
@@ -140,6 +169,12 @@ class GraphEngine final : public Engine {
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                          const SopBalanceOptions&, std::string* report)>
         sop_balance{};
+    // Publishes a host graph without a pass, so it can be checkpointed on the device.
+    std::function<Result<RewriteSummary>(const Aig&)> adopt{};
+    std::function<Result<>(const std::string&)> checkpoint{};
+    std::function<Result<RewriteSummary>(const std::string&)> restore{};
+    std::function<Result<>(const std::string&)> discard{};
+    std::function<CheckpointList()> checkpoints{};
   };
 
   void set_threads(std::uint32_t threads) { threads_ = threads; }
@@ -159,6 +194,10 @@ class GraphEngine final : public Engine {
   Result<> resub(const ResubOptions& options) override;
   Result<> fraig(const FraigOptions& options, std::string* report) override;
   Result<> sop_balance(const SopBalanceOptions& options, std::string* report) override;
+  Result<> checkpoint(const std::string& name) override;
+  Result<> restore(const std::string& name) override;
+  Result<> discard(const std::string& name) override;
+  Result<CheckpointList> checkpoints() override;
   Result<> run() override;
   Result<Stats> stats() override;
   Result<> write(const std::filesystem::path& output) override;
@@ -180,6 +219,12 @@ class GraphEngine final : public Engine {
   std::unique_ptr<CpuExecutor> balance_executor_;
   std::optional<std::uint32_t> host_depth_;
   std::uint32_t read_depth_ = 0;  // depth right after the last read
+  // Host checkpoints of the CPU backend: full copies with their depth.
+  struct HostCheckpoint {
+    Aig graph;
+    std::uint32_t depth = 0;
+  };
+  std::map<std::string, HostCheckpoint> host_checkpoints_;
 };
 
 }  // namespace aig::cli

@@ -209,7 +209,7 @@ class RealBinary(unittest.TestCase):
         binary = os.environ["AIG_BINARY"]
         graph = os.path.join(FIXTURES, "redundant.aig")
         s = Session(binary, graph, depth_cap=None, lock_path=None, backend="")
-        self.assertFalse(s.native_checkpoints)  # update when native checkpoints land
+        self.assertTrue(s.native_checkpoints)
         s.checkpoint("input")
         r, st = s.run("rewrite")
         self.assertTrue(r.ok)

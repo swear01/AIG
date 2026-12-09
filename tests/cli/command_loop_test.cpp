@@ -3,6 +3,7 @@
 #include <expected>
 #include <filesystem>
 #include <print>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -60,6 +61,27 @@ struct FakeEngine final : aig::cli::Engine {
                     (o.max_candidates ? std::to_string(*o.max_candidates) : "-"));
     return {};
   }
+  Result<> checkpoint(const std::string& name) override {
+    calls.push_back("checkpoint " + name);
+    return {};
+  }
+  Result<> restore(const std::string& name) override {
+    calls.push_back("restore " + name);
+    if (name == "missing") return std::unexpected("no checkpoint named 'missing'");
+    return {};
+  }
+  Result<> discard(const std::string& name) override {
+    calls.push_back("discard " + name);
+    return {};
+  }
+  Result<aig::cli::CheckpointList> checkpoints() override {
+    calls.push_back("checkpoints");
+    return aig::cli::CheckpointList{
+        .lines = {{.name = "a", .ands = 7, .depth = 3, .bytes = 0, .storage = "live"},
+                  {.name = "b", .ands = 9, .depth = 4, .bytes = 24, .storage = "delta"}},
+        .total_bytes = 24,
+        .graph_bytes = 88};
+  }
   Result<> run() override {
     calls.push_back("run");
     return {};
@@ -89,6 +111,11 @@ void expect_eq(const A& got, const B& want, const char* what) {
   }
 }
 
+// `stats` ends with the wall time of the previous command, which varies between runs.
+std::string strip_last_ms(std::string text) {
+  return std::regex_replace(text, std::regex(" last_ms=[0-9]+\\.[0-9]{3}"), "");
+}
+
 struct Run {
   int status;
   std::string out;
@@ -100,7 +127,7 @@ Run run(const std::string& script, aig::cli::Mode mode, FakeEngine engine = {}, 
   std::istringstream in(script);
   std::ostringstream out, err;
   int status = aig::cli::run_command_loop(engine, in, out, err, {.mode = mode, .prompt = prompt});
-  return {status, out.str(), err.str(), engine.calls};
+  return {status, strip_last_ms(out.str()), err.str(), engine.calls};
 }
 
 std::string join(const std::vector<std::string>& v) {
@@ -221,6 +248,41 @@ int main() {
     expect_eq(r.out.ends_with("\nok\n"), true, "help then ok");
     expect_eq(join(r.calls), std::string("finish;"), "help does not run");
   }
+  // Checkpoint commands parse one name; the list has one line per checkpoint and a total.
+  {
+    auto r = run("checkpoint a\ncheckpoint\nrestore b\nrestore missing\ndiscard a\ncheckpoints\n"
+                 "checkpoint a b\n",
+                 Mode::interactive);
+    expect_eq(r.out, std::string("ok\n"
+                                 "error: checkpoint: name is required\n"
+                                 "ok\n"
+                                 "error: no checkpoint named 'missing'\n"
+                                 "ok\n"
+                                 "checkpoint name=a ands=7 depth=3 bytes=0 storage=live\n"
+                                 "checkpoint name=b ands=9 depth=4 bytes=24 storage=delta\n"
+                                 "checkpoints count=2 bytes=24 graph_bytes=88\n"
+                                 "ok\n"
+                                 "error: checkpoint: checkpoint: The following argument was not expected: b\n"),
+              "checkpoint markers");
+    expect_eq(join(r.calls),
+              std::string("checkpoint a;restore b;restore missing;discard a;checkpoints;finish;"),
+              "checkpoint calls");
+  }
+
+  // stats reports the wall time of the previous command, 0 before any.
+  {
+    FakeEngine engine;
+    std::istringstream in("stats\nrun\nstats\n");
+    std::ostringstream out, err;
+    aig::cli::run_command_loop(engine, in, out, err, {.mode = Mode::batch});
+    const auto text = out.str();
+    expect_eq(text.starts_with("ands=7 depth=3 pis=2 pos=1 last_ms=0.000\nok\n"), true,
+              "first stats has no previous command");
+    expect_eq(std::regex_match(text, std::regex("(ands=7 depth=3 pis=2 pos=1 last_ms=[0-9]+\\.[0-9]{3}\nok\n"
+                                                 ")ok\n(?:ands=7 depth=3 pis=2 pos=1 last_ms=[0-9]+\\.[0-9]{3}\nok\n)")),
+              true, "stats line format");
+  }
+
   // Tokenizer.
   {
     auto t = aig::cli::tokenize("  write  \"a b\"c  x ");

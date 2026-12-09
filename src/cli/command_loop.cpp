@@ -3,6 +3,8 @@
 #include <CLI/CLI.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <format>
 #include <functional>
 #include <istream>
 #include <ostream>
@@ -12,7 +14,8 @@ namespace aig::cli {
 
 namespace {
 
-using Handler = std::function<Result<>(Engine&, const std::vector<std::string>&, std::ostream&)>;
+using Handler = std::function<Result<>(Engine&, const std::vector<std::string>&, std::ostream&,
+                                       const CommandContext&)>;
 
 struct Command {
   std::string_view name;
@@ -36,7 +39,8 @@ Result<ParseOutcome> parse(CLI::App& app, const std::vector<std::string>& args, 
   return ParseOutcome::run;
 }
 
-Result<> cmd_read(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<> cmd_read(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Read a combinational AIGER file", "read");
   std::string input;
   app.add_option("input", input, "Input .aig/.aag file")->required();
@@ -46,7 +50,8 @@ Result<> cmd_read(Engine& engine, const std::vector<std::string>& args, std::ost
   return engine.read(input);
 }
 
-Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("One round of single-output rewriting", "rewrite");
   RewriteOptions options;
   SopBalanceOptions depth_options;
@@ -79,7 +84,8 @@ Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::
   return result;
 }
 
-Result<> cmd_balance(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<> cmd_balance(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Rebalance AND trees", "balance");
   BalanceOptions options;
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
@@ -90,7 +96,8 @@ Result<> cmd_balance(Engine& engine, const std::vector<std::string>& args, std::
   return engine.balance(options);
 }
 
-Result<> cmd_refactor(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<> cmd_refactor(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Factor single-output cuts", "refactor");
   RefactorOptions options;
   app.add_option("-N", options.max_leaves, "Maximum cut leaves (default 10)")
@@ -104,7 +111,8 @@ Result<> cmd_refactor(Engine& engine, const std::vector<std::string>& args, std:
   return engine.refactor(options);
 }
 
-Result<> cmd_resub(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<> cmd_resub(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("One round of Boolean resubstitution", "resub");
   ResubOptions options;
   app.add_option("-K", options.max_leaves, "Maximum cut leaves (4 to 12, default 8)")
@@ -123,7 +131,8 @@ Result<> cmd_resub(Engine& engine, const std::vector<std::string>& args, std::os
   return engine.resub(options);
 }
 
-Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Merge functionally equivalent nodes, each merge proven", "fraig");
   FraigOptions options;
   app.add_option("-K", options.max_leaves, "Leaf limit of a proof window (2 to 16, default 16)")
@@ -151,7 +160,8 @@ Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::os
   return result;
 }
 
-Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Run the balance, rewrite, refactor and resubstitution sequence", "resyn2rs");
   std::optional<std::uint32_t> max_depth;
   std::uint32_t odc_levels = 0;
@@ -197,7 +207,8 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
   return {};
 }
 
-Result<> cmd_rewrite_pair(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<> cmd_rewrite_pair(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("One round of two-output joint rewriting", "rewrite_pair");
   RewritePairOptions options;
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
@@ -208,7 +219,8 @@ Result<> cmd_rewrite_pair(Engine& engine, const std::vector<std::string>& args, 
   return engine.rewrite_pair(options);
 }
 
-Result<> cmd_run(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<> cmd_run(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Execute queued rewrites", "run");
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
@@ -216,7 +228,8 @@ Result<> cmd_run(Engine& engine, const std::vector<std::string>& args, std::ostr
   return engine.run();
 }
 
-Result<> cmd_stats(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<> cmd_stats(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Report AND count and depth", "stats");
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
@@ -224,11 +237,65 @@ Result<> cmd_stats(Engine& engine, const std::vector<std::string>& args, std::os
   auto stats = engine.stats();
   if (!stats) return std::unexpected(stats.error());
   out << "ands=" << stats->ands << " depth=" << stats->depth << " pis=" << stats->pis
-      << " pos=" << stats->pos << '\n';
+      << " pos=" << stats->pos << " last_ms=" << std::format("{:.3f}", context.last_ms) << '\n';
   return {};
 }
 
-Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::ostream& out) {
+Result<std::string> parse_name(const char* command, const char* description,
+                               const std::vector<std::string>& args, std::ostream& out,
+                               bool& help) {
+  CLI::App app(description, command);
+  std::string name;
+  app.add_option("name", name, "Checkpoint name")->required();
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  help = *parsed == ParseOutcome::help;
+  return name;
+}
+
+Result<> cmd_checkpoint(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+                        const CommandContext&) {
+  bool help = false;
+  auto name = parse_name("checkpoint", "Remember the current graph under a name", args, out, help);
+  if (!name) return std::unexpected(name.error());
+  return help ? Result<>{} : engine.checkpoint(*name);
+}
+
+Result<> cmd_restore(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+                     const CommandContext&) {
+  bool help = false;
+  auto name = parse_name("restore", "Make a checkpoint the current graph", args, out, help);
+  if (!name) return std::unexpected(name.error());
+  return help ? Result<>{} : engine.restore(*name);
+}
+
+Result<> cmd_discard(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+                     const CommandContext&) {
+  bool help = false;
+  auto name = parse_name("discard", "Forget a checkpoint", args, out, help);
+  if (!name) return std::unexpected(name.error());
+  return help ? Result<>{} : engine.discard(*name);
+}
+
+Result<> cmd_checkpoints(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+                         const CommandContext&) {
+  CLI::App app("List checkpoints and their memory", "checkpoints");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  auto list = engine.checkpoints();
+  if (!list) return std::unexpected(list.error());
+  for (const auto& line : list->lines) {
+    out << "checkpoint name=" << line.name << " ands=" << line.ands << " depth=" << line.depth
+        << " bytes=" << line.bytes << " storage=" << line.storage << '\n';
+  }
+  out << "checkpoints count=" << list->lines.size() << " bytes=" << list->total_bytes
+      << " graph_bytes=" << list->graph_bytes << '\n';
+  return {};
+}
+
+Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Write the current AIG as binary AIGER", "write");
   std::string output;
   app.add_option("output", output, "Output .aig file")->required();
@@ -243,6 +310,8 @@ const Command kCommands[] = {
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
     {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs}, {"fraig", cmd_fraig},
+    {"checkpoint", cmd_checkpoint}, {"restore", cmd_restore}, {"discard", cmd_discard},
+    {"checkpoints", cmd_checkpoints},
 };
 
 // The marker must stay on one line.
@@ -284,7 +353,8 @@ Result<std::vector<std::string>> tokenize(std::string_view line) {
   return tokens;
 }
 
-Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::ostream& out) {
+Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::ostream& out,
+                 const CommandContext& context) {
   if (tokens.empty()) return std::unexpected("empty command");
   auto it = std::ranges::find(kCommands, tokens.front(), &Command::name);
   if (it == std::ranges::end(kCommands)) {
@@ -292,7 +362,7 @@ Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::os
   }
   std::vector<std::string> args(tokens.begin() + 1, tokens.end());
   try {
-    return it->handler(engine, args, out);
+    return it->handler(engine, args, out, context);
   } catch (const std::exception& e) {
     return std::unexpected(std::string(tokens.front()) + ": " + e.what());
   }
@@ -302,6 +372,7 @@ int run_command_loop(Engine& engine, std::istream& in, std::ostream& out, std::o
                      const LoopOptions& options) {
   bool failed = false;
   std::string line;
+  CommandContext context;
   while (true) {
     if (options.prompt) err << "aig> " << std::flush;
     if (!std::getline(in, line)) {
@@ -313,8 +384,12 @@ int run_command_loop(Engine& engine, std::istream& in, std::ostream& out, std::o
     }
     if (is_blank_or_comment(line)) continue;
 
-    auto result = tokenize(line).and_then(
-        [&](const std::vector<std::string>& tokens) { return execute(engine, tokens, out); });
+    const auto start = std::chrono::steady_clock::now();
+    auto result = tokenize(line).and_then([&](const std::vector<std::string>& tokens) {
+      return execute(engine, tokens, out, context);
+    });
+    context.last_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (result) {
       out << "ok\n" << std::flush;
     } else {

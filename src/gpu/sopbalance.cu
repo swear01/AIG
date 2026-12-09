@@ -958,10 +958,12 @@ Result<Snapshot> RewriteEngine::sop_balance(const Aig* input, std::uint32_t max_
                                             const SopBalanceOptions& options,
                                             std::vector<SopBalanceStats>* profile) {
   if (profile) profile->clear();
-  auto result =
-      with_memory_retry([&]() { return sop_balance_impl(input, max_depth, options, profile); });
-  if (sop_balance_) static_cast<void>(sop_balance_->discard());
-  return result;
+  return tracked([&] {
+    auto result =
+        with_memory_retry([&]() { return sop_balance_impl(input, max_depth, options, profile); });
+    if (sop_balance_) static_cast<void>(sop_balance_->discard());
+    return result;
+  });
 }
 
 Status RewriteEngine::sop_balance_round(DeviceAig& graph, const SopBalanceOptions& options,
