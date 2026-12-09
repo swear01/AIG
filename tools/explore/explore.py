@@ -177,8 +177,11 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str, sock_path: str | 
     stderr_thread.start()
 
     def send(text):
-        p.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
-        p.stdin.flush()
+        try:
+            p.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+            p.stdin.flush()
+        except OSError:  # claude exited; the stdout loop sees EOF and we report its exit code
+            pass
 
     segments, messages, break_reply = [], [prompt], None
     try:
@@ -279,13 +282,12 @@ def main():
            "engine_budget_ms": args.engine_budget_ms, "max_commands": args.max_commands,
            "lock_path": args.lock, "run_dir": run_dir, "write_best": True,
            # unix socket paths are limited to ~100 bytes, so not under run_dir
-           "control_socket": os.path.join(tempfile.mkdtemp(prefix="aigx-"), "ctl.sock")}
+           "control_socket": None if args.flow else os.path.join(tempfile.mkdtemp(prefix="aigx-"), "ctl.sock")}
     cfg_path = os.path.join(run_dir, "config.json")
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
 
     if args.flow:
-        shutil.rmtree(os.path.dirname(cfg["control_socket"]), ignore_errors=True)
         with open(args.flow, encoding="utf-8") as f:
             flow = [l.strip() for l in f if l.strip() and not l.startswith("#")]
         best = {"flow": flow}

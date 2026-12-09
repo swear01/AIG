@@ -291,24 +291,29 @@ HOLDER: dict = {}  # "ex": the Explorer once started
 def control_server(path: str):
     """Answer `write_best` requests from the runner on a unix socket, one line per request.
 
-    The runner asks before it ends the LLM process, while this server still has time to write."""
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(path)
-    srv.listen(1)
-    while True:
-        conn, _ = srv.accept()
-        with conn, conn.makefile("rw", encoding="utf-8") as f:
-            for line in f:
-                try:
-                    if line.strip() != "write_best":
-                        raise ValueError(f"unknown request {line.strip()!r}")
-                    with LOCK:
-                        ex = HOLDER.get("ex")
-                        out = ex.write_best() if ex else None
-                    f.write(f"ok {out or ''}\n")
-                except Exception as e:
-                    f.write(f"error: {type(e).__name__}: {e}\n")
-                f.flush()
+    The runner asks before it ends the LLM process, while this server still has time to write.
+    A broken connection ends only that connection, not the server."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(path)
+        srv.listen(1)
+        while True:
+            conn, _ = srv.accept()
+            try:
+                with conn, conn.makefile("rw", encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            if line.strip() != "write_best":
+                                raise ValueError(f"unknown request {line.strip()!r}")
+                            with LOCK:
+                                ex = HOLDER.get("ex")
+                                out = ex.write_best() if ex else None
+                            reply = f"ok {out or ''}"
+                        except Exception as e:
+                            reply = f"error: {type(e).__name__}: {e}"
+                        f.write(reply + "\n")
+                        f.flush()
+            except OSError:  # the runner went away mid-request
+                pass
 
 
 def _exit_on_signal(signum, _frame):
