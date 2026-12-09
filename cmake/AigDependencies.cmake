@@ -13,9 +13,10 @@ FetchContent_Declare(CLI11
   SYSTEM)
 FetchContent_MakeAvailable(CLI11)
 
-# CaDiCaL 3.1.0 (MIT) for its small solver citten (src/citten.c), the SAT solver of the GPU
-# fraig pass's CPU proof stage. cmake/PatchCitten.cmake adds a conflict limit to it. Nothing
-# else of CaDiCaL is built.
+# CaDiCaL 3.1.0 (MIT), the SAT solvers of the GPU fraig pass's CPU proof stage: its small
+# solver citten (src/citten.c) for the pairs, and CaDiCaL itself for the heads of classes,
+# whose cones can span most of a deep graph. cmake/PatchCitten.cmake adds a conflict limit to
+# citten. The two command-line front ends are not built.
 if(AIG_ENABLE_CUDA)
   enable_language(C)
   FetchContent_Declare(cadical
@@ -24,11 +25,17 @@ if(AIG_ENABLE_CUDA)
     PATCH_COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/PatchCitten.cmake
     DOWNLOAD_EXTRACT_TIMESTAMP ON)
   FetchContent_MakeAvailable(cadical)
-  # citterr.cpp: the solver reports running out of memory as std::bad_alloc.
-  add_library(aig_citten STATIC ${cadical_SOURCE_DIR}/src/citten.c
-                                ${cadical_SOURCE_DIR}/src/citterr.cpp)
-  # NDEBUG: the solver's internal checks are not this project's tests.
-  target_compile_definitions(aig_citten PRIVATE NDEBUG)
+  # citterr.cpp: citten reports running out of memory as std::bad_alloc.
+  file(GLOB aig_cadical_sources "${cadical_SOURCE_DIR}/src/*.cpp")
+  if(NOT aig_cadical_sources)
+    message(FATAL_ERROR "no CaDiCaL sources in ${cadical_SOURCE_DIR}/src")
+  endif()
+  list(REMOVE_ITEM aig_cadical_sources ${cadical_SOURCE_DIR}/src/cadical.cpp
+                                       ${cadical_SOURCE_DIR}/src/mobical.cpp)
+  add_library(aig_citten STATIC ${cadical_SOURCE_DIR}/src/citten.c ${aig_cadical_sources})
+  # NDEBUG: the solvers' internal checks are not this project's tests. NBUILD: no generated
+  # build.hpp; the version comes from the source.
+  target_compile_definitions(aig_citten PRIVATE NDEBUG NBUILD)
   target_include_directories(aig_citten SYSTEM INTERFACE ${cadical_SOURCE_DIR}/src)
   set_target_properties(aig_citten PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endif()

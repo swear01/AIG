@@ -21,9 +21,9 @@
 
 namespace aig::gpu::detail {
 
-// What a node is to the encoding. The stage writes kMerged or kPlain over kJob when the job
-// of the node ends.
-enum class SatNode : std::uint8_t { kPlain, kMerged, kJob };
+// What a node is to the encoding. The stage writes kMerged or kEnded over kJob when the job
+// of the node ends; kEnded is encoded like kPlain.
+enum class SatNode : std::uint8_t { kPlain, kMerged, kJob, kEnded };
 
 // Host copies of what the encoding reads, one entry per node.
 struct SatGraph {
@@ -44,6 +44,13 @@ enum class SatOutcome : std::uint8_t { kWaiting, kRunning, kProved, kRefuted, kO
 // so UNSAT and SAT are final. A job that reaches the conflict limit after passing over such a
 // node runs again once every job has had its first try, against the merges of the first pass;
 // one whose encoding passed the work budget does not.
+//
+// The jobs with one representative form a class; its highest member is its head. Once a
+// member is refuted by inputs that also separate every other member in its cone, and the
+// members' cost says the head's call would beat the members still waiting, the head runs
+// next, on CaDiCaL, with the limits of one call per waiting member. Until it is back, the
+// waiting members of a class with no proved member are held back, so that its
+// counterexample can cancel them.
 // Which pairs reach the limit can depend on timing; the others are decided by their
 // functions alone.
 class SatStage {
@@ -64,6 +71,8 @@ class SatStage {
   // Whether a thread has taken every job, and whether every job is done.
   bool all_taken() const;
   bool finished() const;
+  // Class heads run ahead of their members.
+  std::uint32_t heads() const;
 
   SatOutcome outcome(std::size_t job) const;
   std::span<const Lit> counterexample(std::size_t job) const;  // input literals, value in bit 0

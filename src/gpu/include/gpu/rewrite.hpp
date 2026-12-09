@@ -56,9 +56,10 @@ struct FraigStats {
   std::uint32_t merged = 0;      // proved candidates the commit applied
   // After the window proof: open candidates that a counterexample of this round separates
   // from their representative in simulation, and the SAT stage. sat_open: conflict limit
-  // reached. sat_patterns: SAT counterexamples stored for the next round.
+  // reached. sat_patterns: SAT counterexamples stored for the next round. sat_heads: class
+  // heads whose call ran ahead of their members, open ones included.
   std::uint32_t justified = 0, split = 0, sat_calls = 0, sat_proved = 0, sat_refuted = 0, sat_open = 0;
-  std::uint32_t sat_waves = 0, sat_patterns = 0, sat_cancelled = 0, pre_refuted = 0;
+  std::uint32_t sat_waves = 0, sat_patterns = 0, sat_cancelled = 0, sat_heads = 0, pre_refuted = 0;
   std::uint64_t simulate_ns = 0, classes_ns = 0, pre_ns = 0, prove_ns = 0, commit_ns = 0, total_ns = 0;
   // sat_ns: the solver calls. refine_ns: transfers and counterexample simulation around them.
   std::uint64_t sat_ns = 0, refine_ns = 0;

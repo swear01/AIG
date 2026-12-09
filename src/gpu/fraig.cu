@@ -1823,11 +1823,13 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       std::vector<std::uint32_t> offsets{0};
       std::vector<Lit> literals;
       std::vector<std::uint8_t> too_large(open, 0);
-      // The jobs no thread has taken, as kUnknown in `state`.
-      const auto snapshot = [&] {
+      // The jobs no thread has taken, as kUnknown in `state`; for justification, without
+      // those whose cone it found too large. A counterexample may refute those as well.
+      const auto snapshot = [&](bool justify) {
         std::uint32_t waiting = 0;
         for (std::uint32_t k = 0; k < open; ++k) {
-          const bool idle = sat.outcome(k) == detail::SatOutcome::kWaiting && !too_large[k];
+          const bool idle =
+              sat.outcome(k) == detail::SatOutcome::kWaiting && !(justify && too_large[k]);
           state[k] = idle ? kUnknown : kProved;  // kProved: not to be examined
           waiting += idle;
         }
@@ -1845,7 +1847,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
         if (sat.finished()) break;
         if (sat.all_taken()) refuted.clear();
         if (attempts_done < attempts && !sat.all_taken()) {
-          const auto waiting = snapshot();
+          const auto waiting = snapshot(true);
           if (waiting) {
             const auto batch = std::clamp(threads / waiting, 1u, attempts - attempts_done);
             if (auto status = detail::check(cudaMemcpyAsync(open_state, state.data(), open,
@@ -1874,7 +1876,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
             offsets.push_back(static_cast<std::uint32_t>(literals.size()));
           }
           refuted.clear();
-          snapshot();
+          snapshot(false);
           if (auto status = refine(offsets, literals); !status) return drain(std::move(status));
           cancel_refuted();
           ++stats.sat_waves;
@@ -1910,6 +1912,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
         }
       }
       stats.sat_calls = stats.sat_proved + stats.sat_refuted + stats.sat_open;
+      stats.sat_heads = sat.heads();
     }
     const auto sat_ns = ns_since(solve_start);
     if (auto status = detail::check(cudaMemcpyAsync(open_state, state.data(), open,

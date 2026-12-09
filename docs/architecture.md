@@ -248,6 +248,8 @@ GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA th
    - 本輪反例的模擬：一組 PI 值下和代表不同的候選即被否證。先模擬一趟，justification 之後再一趟一趟模擬其餘反例，某一趟否證的候選少於 CPU 執行緒數就停。
    - 裝置上的整個 cone justification：從「兩個節點不同」往下推到 PI，AND 要 1 時兩個 fanin 都要 1，要 0 時挑一個 fanin 要 0（第 k 次嘗試優先挑第 k 組模擬值為 0 的一邊）。節點依 ID 由高往低處理，所以每個節點收到的要求都到齊後才往下傳。沒有節點同時被要求 0 和 1 時，被要求的 PI 值本身就是反例，候選不經 SAT 即被否證；有衝突或 cone 超出工作陣列時不做結論。從第 1 次嘗試接著做；未定的對多於 GPU 執行緒時每次嘗試是一整趟，某一趟否證的對少於 CPU 執行緒數、或最近兩趟否證的對少於這兩趟所試的三十二分之一就停，其餘嘗試在 SAT 期間對還沒有執行緒領走的 job 進行。有些圖（例如 leon3_opt）剩下的對幾乎都是貪婪 justification 一再衝突的，再多幾趟只是拖慢 SAT 的開始。
    - CPU 上的 SAT：剩下的候選依（層數，ID）排成一條佇列，由所有 CPU 執行緒（`-t` 有給時依 `-t`）各用一個 citten（CaDiCaL 附帶的小型 CDCL）領取求解。每對都編碼到 PI 的整個 fan-in cone，已證明的節點換成它的代表，所以 UNSAT 是全域證明，SAT 給的是真正的 PI 反例，達到上限的對維持未定。執行緒不等較低的未完成 job；因此達到 conflict 或 ticks 上限、且編碼時越過了未完成 job 的對，會在第二趟以第一趟的全部合併重解。編碼超過 literal 上限的對不重解：在量過的十張圖上，這種對在第二趟沒有一個放得進上限，每次重解卻要再編碼整個上限（oski15a08b00s-comb 上 143 次、約 2.7 s 的 CPU 時間）。求解的同時，主執行緒在裝置上模擬新反例、繼續 justification，取消還沒有執行緒領走而已被否證的 job。
+     - 類別頭：反例只往下封閉。一條鏈上較高成員的反例會否證它 cone 裡的每個同類較低成員，反之不成立，所以由下往上逐一否證最不划算（oski15a08b00s-comb 的一個類別有 14,993 個成員，cone 深到 830 k 節點，約八成在編碼時超過 literal 上限而未定）。某成員被否證、它的 cone 裡還有同類成員而它的模型把這些成員都分開，而且依同類成員量到的時間估算，解類別頭（類別裡最高的 job）比剩下的成員由下往上解還快時，就向執行緒要求類別頭：用完整 CaDiCaL（它的 lucky phase 能零衝突解出這類實例，citten 不行），literal 與 conflict 上限乘上還在等的成員數，沒有 ticks 上限，沒有成員在等時即中止。類別頭在外時，還沒有成員被證明的類別，其等待中的成員先保留；等這些成員的執行緒若發現類別頭已被要求而沒人領，就自己領。類別頭的反例照常在裝置上模擬，取消被它否證的成員。類別頭未定時回到它在佇列裡的位置。`-v` 的 `sat_heads` 是跑過的類別頭數，包括未定的。
+     - 反例模擬的快照包含 justification 因 cone 太大而略過的 job，這樣類別頭的反例才能取消它們。
 5. **反例與提交。** 被 window 或證明前的 justification 否證的候選把那組 PI 值存成反例（一次指令最多 65,536 筆，同一個位置由候選編號最小者取得，與排程無關；只存最多 64 個 PI 的反例），每筆反例在之後的模擬中佔一個位元位置，其中的 PI 在那個位置取記錄的值，其他 PI 維持隨機值。window 的否證只在葉子全是 PI 時成立，justification 的反例本身就是 PI 值，所以每筆反例都是這一對在真實輸入下的差異，之後的模擬會把這一對分開。需要超過 64 個 PI 的 justification 反例不存：其餘 PI 取隨機值時多半分不開這一對，`--rounds 0` 又會每輪重新否證、重新存它。證明成立的候選各產生一筆不含新 AND 的替換，交給和其他 pass 相同的裝置提交，再清掉不再被引用的節點並重新編號。
 
 正確性只靠第 3 步和第 4 步的 UNSAT：window 的兩個輸出是葉子的函數，葉子取遍所有值時兩個輸出都相同，原圖上這兩個節點在任何 PI 輸入下也相同；SAT 編碼的代換都是已證明的全域等價，不改變兩個根在 PI 上的函數。模擬和反例只決定要試哪些候選。代表是類別中（層數，ID）最小的節點，不會同時是候選，所以同一輪的合併只會指向代表，不會互相引用；每筆都是對同一份快照證明的等價。哪些對被證出不受執行緒數和排程影響，只有達到 conflict 上限的對可能因時序不同。
@@ -329,7 +331,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 引擎、CLI 與自動化介接統一用 C++，批次流程使用 `aig` 指令腳本。專案禁止使用 Python 程式、bindings 或執行期依賴，適用範圍包含測試、benchmark 與 CI 腳本。
 
-建置用 CMake，測試用 CTest。每個測試是一支小型 C++ 執行檔，失敗時回傳非零值，不引入測試框架。CPU 改寫用 C++ 執行緒池，依工作量決定每批啟用的執行緒數。工具鏈 smoke test 仍需 GCC 的 OpenMP 支援。CLI11 以 FetchContent 固定在 v2.7.2 的 tag 與雜湊。CUDA 建置另以 FetchContent 取得 CaDiCaL rel-3.1.0（MIT，固定雜湊），只編譯 `fraig` SAT 階段用的 `citten.c` 與 `citterr.cpp`，`cmake/PatchCitten.cmake` 為 citten 補上 conflict 上限；啟用 C 語言時一併指定 gcc-16 為 C 編譯器。CEC 測試呼叫外部 `abc` 執行檔，路徑由 CMake 變數 `ABC_EXECUTABLE` 指定，版本固定在第一次接入時記錄的 commit。找不到 ABC 時 CEC 測試算失敗，不算略過。
+建置用 CMake，測試用 CTest。每個測試是一支小型 C++ 執行檔，失敗時回傳非零值，不引入測試框架。CPU 改寫用 C++ 執行緒池，依工作量決定每批啟用的執行緒數。工具鏈 smoke test 仍需 GCC 的 OpenMP 支援。CLI11 以 FetchContent 固定在 v2.7.2 的 tag 與雜湊。CUDA 建置另以 FetchContent 取得 CaDiCaL rel-3.1.0（MIT，固定雜湊），編譯 `fraig` SAT 階段用的 `citten.c` 與 CaDiCaL 本體（類別頭用完整 CaDiCaL，其餘的對用 citten），`cmake/PatchCitten.cmake` 為 citten 補上 conflict 上限；啟用 C 語言時一併指定 gcc-16 為 C 編譯器。CEC 測試呼叫外部 `abc` 執行檔，路徑由 CMake 變數 `ABC_EXECUTABLE` 指定，版本固定在第一次接入時記錄的 commit。找不到 ABC 時 CEC 測試算失敗，不算略過。
 
 開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。所有 C++ 程式與 CUDA host code 都用 GCC 16.2，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。CPU 和 GPU 共用候選格式，kernel 介面使用定寬索引、長度及可直接搬運的資料。
 
