@@ -26,4 +26,4 @@ ctest --test-dir build --output-on-failure
 
 ## LLM 流程探索
 
-`tools/explore/` 讓 LLM 透過 MCP 工具操作一個互動 `aig --backend gpu` 程序，探索優於 resyn2 的流程，並把結果重播成 `aig -f` 腳本、以 ABC `&cec` 驗證。用法見 [tools/explore/README.md](tools/explore/README.md)。
+`tools/explore/` 提供讓 LLM 透過 MCP 工具操作一個互動 `aig --backend gpu` 程序的 driver 與 MCP server，以及給 LLM 的指南。本 repo 不含呼叫 LLM 的程式。用法見 [tools/explore/README.md](tools/explore/README.md)。
