@@ -772,13 +772,16 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
           trial.output = lit_not_cond(trial.gate(g, w, inner, c), complement);
           const auto inner_level = 1 + max_level(g.level[lit_id(al)], g.level[lit_id(bl)]);
           trial.level = 1 + max_level(inner_level, g.level[lit_id(c)]);
-          if (exact_index != 0) {
+          if (!Sampled && exact_index != 0) {
             auto value = divs.phased(ai, factors[i] & 1u) & divs.phased(bi, factors[j] & 1u);
             if (invert) value = ~value;
             value = value & divs.phased(ci, outer[k] & 1u);
             trial.exact = (complement ? ~value : value) == divs.truth(exact_index);
           }
           consider(trial, required, min_gain, found, best);
+          if constexpr (Sampled) {
+            if (found) return;
+          }
         }
       }
     }
@@ -879,19 +882,16 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
     }
   }
   if (found || max_new < 2 || best.n_own < min_gain + 2 || required < 2) return found;
-  // The screen leaves two-gate replacements to the exact search, which splits the pair loops
-  // over lanes. On one lane they cost every root that reaches them about as much.
-  if constexpr (Sampled) {
-    return true;
-  } else {
-    for (std::uint32_t phase = 0; phase < 2; ++phase) {
-      const auto& t = phase == 0 ? target : opposite;
-      const auto& other = phase == 0 ? opposite : target;
-      match_two(g, root, w, required, min_gain, divs, t, other, phase != 0, divs.unates(phase),
-                counts[phase], exact_index, found, best);
+  for (std::uint32_t phase = 0; phase < 2; ++phase) {
+    const auto& t = phase == 0 ? target : opposite;
+    const auto& other = phase == 0 ? opposite : target;
+    match_two(g, root, w, required, min_gain, divs, t, other, phase != 0, divs.unates(phase),
+              counts[phase], Sampled ? 0 : exact_index, found, best);
+    if constexpr (Sampled) {
+      if (found) return true;
     }
-    return found;
   }
+  return found;
 }
 
 template <unsigned MaxLeaves = kMaxLeaves, unsigned Lanes = 1, bool Screen = false,
