@@ -14,8 +14,8 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from aigdriver import (AigCrash, Session, Stats, flow_script, replay,  # noqa: E402
-                       validate_command, with_depth_cap)
+from aigdriver import (AigCrash, AigError, CheckpointUsage, Session, Stats, flow_script,  # noqa: E402
+                       replay, validate_command, with_depth_cap)
 from objective import score  # noqa: E402
 
 FAKE = os.path.join(HERE, "fake_aig.py")
@@ -24,11 +24,23 @@ FIXTURES = os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests", "fixtur
 
 class Parsing(unittest.TestCase):
     def test_stats(self):
-        s = Stats.parse("ands=12 depth=3 pis=4 pos=5")
-        self.assertEqual((s.ands, s.depth, s.pis, s.pos, s.last_ms), (12, 3, 4, 5, None))
-        self.assertEqual(Stats.parse("ands=1 depth=1 pis=2 pos=1 last_ms=3.25").last_ms, 3.25)
-        with self.assertRaises(AigCrash):
-            Stats.parse("garbage")
+        s = Stats.parse("ands=12 depth=3 pis=4 pos=5 last_ms=3.250")
+        self.assertEqual((s.ands, s.depth, s.pis, s.pos, s.last_ms), (12, 3, 4, 5, 3.25))
+        for bad in ["garbage", "ands=12 depth=3 pis=4 pos=5"]:  # last_ms is required
+            with self.assertRaises(AigCrash):
+                Stats.parse(bad)
+
+    def test_checkpoint_usage(self):
+        u = CheckpointUsage.parse(["checkpoint name=input ands=9 depth=3 bytes=80 storage=delta",
+                                   "checkpoint name=a ands=7 depth=2 bytes=0 storage=live",
+                                   "checkpoints count=2 bytes=120 graph_bytes=60"])
+        self.assertEqual(u.names, {"input": (80, "delta"), "a": (0, "live")})
+        self.assertEqual((u.total_bytes, u.graph_bytes), (120, 60))
+        self.assertIn("2.00x one graph copy", u.short())
+        self.assertEqual(CheckpointUsage.parse(["checkpoints count=0 bytes=0 graph_bytes=8"]).names, {})
+        for bad in [[], ["checkpoints count=1 bytes=0 graph_bytes=8"], ["junk", "checkpoints count=1 bytes=0 graph_bytes=8"]]:
+            with self.assertRaises(AigCrash):
+                CheckpointUsage.parse(bad)
 
     def test_validate(self):
         self.assertEqual(validate_command(" resub  -K 8 -N 2 "), ["resub", "-K", "8", "-N", "2"])
@@ -62,8 +74,8 @@ class FakeSession(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def session(self, native=False, **kw):
-        os.environ["FAKE_AIG_NATIVE"] = "1" if native else "0"
+    def session(self, **kw):
+        os.environ.pop("FAKE_AIG_NO_CHECKPOINTS", None)
         kw.setdefault("lock_path", os.path.join(self.tmp.name, "lock"))
         return Session(FAKE, self.graph, depth_cap=20, trace_path=self.trace, backend="", **kw)
 
@@ -76,37 +88,48 @@ class FakeSession(unittest.TestCase):
         self.assertFalse(r.ok)
         self.assertIn("below the current depth", r.error)
         self.assertEqual((st.ands, len(s.flow)), (900, 1))  # unchanged
+        self.assertEqual(s.engine_ms, 3.0)  # the engine's last_ms, failed commands included
         s.close()
         recs = [json.loads(l) for l in open(self.trace)]
         self.assertEqual([r["kind"] for r in recs], ["read", "opt", "opt"])
         self.assertEqual(recs[2]["ok"], False)
+        self.assertEqual(recs[1]["engine_cmd_ms"], 1.5)
 
-    def test_fallback_checkpoints(self):
+    def test_checkpoints(self):
         s = self.session()
-        self.assertFalse(s.native_checkpoints)
+        s.checkpoint("input")
+        self.assertEqual(s.usage.names, {"input": (0, "live")})
+        s.run("rewrite")  # the pass refreshes the memory report
+        self.assertEqual((s.usage.total_bytes, s.usage.graph_bytes), (8000, 7200))
         s.checkpoint("a")
-        s.run("balance")
         s.run("rewrite")
-        self.assertEqual(s.restore("a").ands, 1000)
+        self.assertEqual(s.usage.total_bytes, 8000 + 7200)
+        self.assertEqual(s.restore("a").ands, 900)
+        self.assertEqual(s.flow, ["rewrite --max-depth 20"])
+        self.assertEqual(s.usage.names["a"], (0, "live"))
+        self.assertEqual(s.restore("input").ands, 1000)
         self.assertEqual(s.flow, [])
+        self.assertEqual(s.restore("a").ands, 900)  # a restored checkpoint stays
         s.discard("a")
+        self.assertEqual(list(s.usage.names), ["input"])
+        self.assertEqual(s.peak_checkpoint_bytes, 8000 + 7200)
         with self.assertRaises(ValueError):
             s.restore("a")
         with self.assertRaises(ValueError):
+            s.discard("a")
+        with self.assertRaises(ValueError):
             s.checkpoint("../x")
-        scratch = s.scratch
         s.close()
-        self.assertFalse(os.path.exists(scratch))
+        kinds = [json.loads(l)["kind"] for l in open(self.trace)]
+        self.assertEqual(kinds.count("restore"), 3)
 
-    def test_native_checkpoints(self):
-        s = self.session(native=True)
-        self.assertTrue(s.native_checkpoints)
-        s.run("rewrite")
-        s.checkpoint("a")
-        s.run("rewrite")
-        self.assertEqual(s.restore("a").ands, 900)
-        self.assertEqual(s.flow, ["rewrite --max-depth 20"])
-        s.close()
+    def test_engine_without_checkpoints(self):
+        os.environ["FAKE_AIG_NO_CHECKPOINTS"] = "1"
+        try:
+            with self.assertRaisesRegex(AigError, "no checkpoint commands"):
+                Session(FAKE, self.graph, backend="", lock_path=None)
+        finally:
+            os.environ.pop("FAKE_AIG_NO_CHECKPOINTS")
 
     def test_timeout_kills(self):
         s = self.session(timeout_s=0.5)
@@ -122,7 +145,6 @@ class FakeSession(unittest.TestCase):
         s.close()
 
     def test_failed_read_closes_process(self):
-        os.environ["FAKE_AIG_NATIVE"] = "0"
         procs = []
         orig = Session._start
 
@@ -160,13 +182,19 @@ class Server(unittest.TestCase):
                      "params": {"name": "run", "arguments": {"commands": ["rewrite", "b", "b", "b", "b"]}}},
                     {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
                      "params": {"name": "restore", "arguments": {"name": "nope"}}},
-                    {"jsonrpc": "2.0", "id": 5, "method": "nosuch"}]
-            env = dict(os.environ, FAKE_AIG_NATIVE="0")
-            p = subprocess.run([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp], env=env,
+                    {"jsonrpc": "2.0", "id": 5, "method": "nosuch"},
+                    {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                     "params": {"name": "checkpoint", "arguments": {"name": "a"}}},
+                    {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                     "params": {"name": "restore", "arguments": {"name": "input"}}},
+                    {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "status"}},
+                    {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                     "params": {"name": "discard", "arguments": {"name": "input"}}}]
+            p = subprocess.run([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp],
                                input="".join(json.dumps(m) + "\n" for m in msgs), capture_output=True, text=True,
                                timeout=60)
             replies = {m["id"]: m for m in map(json.loads, p.stdout.splitlines())}
-            self.assertEqual(sorted(replies), [1, 2, 3, 4, 5])
+            self.assertEqual(sorted(replies), list(range(1, 10)))
             self.assertIn("tools", replies[1]["result"]["capabilities"])
             self.assertIn("run", [t["name"] for t in replies[2]["result"]["tools"]])
             text = replies[3]["result"]["content"][0]["text"]
@@ -176,8 +204,15 @@ class Server(unittest.TestCase):
             self.assertIn("STOP", text)
             self.assertTrue(replies[4]["result"]["isError"])
             self.assertEqual(replies[5]["error"]["code"], -32601)
+            text = {i: replies[i]["result"]["content"][0]["text"] for i in (6, 7, 8, 9)}
+            self.assertIn("checkpoint memory 0.01 MB for 2 checkpoints", text[6])  # input: 8 * 1000 bytes
+            self.assertTrue(text[7].startswith("restored input: ands=1000 depth=20 flow=0 cmds"))
+            self.assertIn("a(657/17, 0.01 MB)", text[8])
+            self.assertIn("input(1000/20, 0.00 MB)", text[8])  # live: the current graph
+            self.assertIn("cannot be discarded", text[9])
             best = json.load(open(os.path.join(d, "best.json")))
             self.assertEqual((best["ands"], best["depth"], len(best["flow"])), (657, 17, 4))
+            self.assertEqual((best["peak_checkpoint_bytes"], best["graph_bytes"]), (8000, 8000))
 
     def test_sigterm_cleans_up(self):
         with tempfile.TemporaryDirectory() as d:
@@ -187,10 +222,7 @@ class Server(unittest.TestCase):
                    "lock_path": None}
             cfgp = os.path.join(d, "cfg.json")
             json.dump(cfg, open(cfgp, "w"))
-            shm = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
-            before = {x for x in os.listdir(shm) if x.startswith("aig-explore-")}
-            env = dict(os.environ, FAKE_AIG_NATIVE="0")
-            p = subprocess.Popen([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp], env=env,
+            p = subprocess.Popen([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                       "params": {"name": "run", "arguments": {"commands": ["rewrite"]}}}) + "\n")
@@ -198,8 +230,6 @@ class Server(unittest.TestCase):
             self.assertIn("ands=900", p.stdout.readline())
             p.terminate()
             p.wait(timeout=30)
-            after = {x for x in os.listdir(shm) if x.startswith("aig-explore-")}
-            self.assertEqual(after - before, set())
             self.assertEqual(json.load(open(os.path.join(d, "best.json")))["ands"], 900)
 
 
@@ -209,14 +239,16 @@ class RealBinary(unittest.TestCase):
         binary = os.environ["AIG_BINARY"]
         graph = os.path.join(FIXTURES, "redundant.aig")
         s = Session(binary, graph, depth_cap=None, lock_path=None, backend="")
-        self.assertTrue(s.native_checkpoints)
         s.checkpoint("input")
+        self.assertIn(s.usage.names["input"][1], ("live", "full"))  # the CPU backend keeps full copies
+        self.assertGreater(s.usage.graph_bytes, 0)
         r, st = s.run("rewrite")
         self.assertTrue(r.ok)
         s.run("balance")
         r, _ = s.run("refactor -N 1")  # out of range
         self.assertFalse(r.ok)
         flow, final = list(s.flow), s.stats
+        self.assertEqual(set(s.checkpoint_usage().names), {"input"})
         self.assertEqual(s.restore("input").ands, s.input_stats.ands)
         s.close()
         rep = replay(binary, graph, flow, None, None, backend="")

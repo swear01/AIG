@@ -18,7 +18,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -177,8 +176,7 @@ def main():
     cfg = {"binary": binary, "graph": graph, "depth_cap": D, "depth_limit": T, "objective": args.objective,
            "max_tool_calls": max(1, args.max_turns - 2),
            "engine_budget_ms": args.engine_budget_ms, "max_commands": args.max_commands,
-           "lock_path": args.lock, "run_dir": run_dir,
-           "scratch": tempfile.mkdtemp(prefix="aig-explore-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)}
+           "lock_path": args.lock, "run_dir": run_dir}
     cfg_path = os.path.join(run_dir, "config.json")
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
@@ -196,10 +194,7 @@ def main():
                   f"{args.max_turns} turns. Use the budget: keep exploring until STOP or few tool calls are left. "
                   f"{args.prompt_extra} Start.")
         summary["prompt"] = prompt
-        try:
-            llm = run_claude(args, run_dir, cfg_path, prompt)
-        finally:  # claude may kill the MCP server before it removes its fallback checkpoints
-            shutil.rmtree(cfg["scratch"], ignore_errors=True)
+        llm = run_claude(args, run_dir, cfg_path, prompt)
         with open(os.path.join(run_dir, "llm.json"), "w") as f:
             json.dump(llm, f, indent=1)
         summary["llm"] = {k: llm.get(k) for k in ("llm_wall_s", "num_turns", "total_cost_usd", "usage",
@@ -207,10 +202,9 @@ def main():
         with open(os.path.join(run_dir, "best.json"), encoding="utf-8") as f:
             best = json.load(f)
         summary["explore"] = {k: best.get(k) for k in ("ands", "depth", "engine_ms", "commands",
-                                                       "native_checkpoints")}
+                                                       "peak_checkpoint_bytes", "graph_bytes")}
         flow = best["flow"]
 
-    shutil.rmtree(cfg["scratch"], ignore_errors=True)
     out_aig = os.path.join(run_dir, "best.aig")
     with open(os.path.join(run_dir, "best_flow.aigs"), "w") as f:
         f.write("\n".join(flow) + "\n")

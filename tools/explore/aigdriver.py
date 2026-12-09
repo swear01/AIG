@@ -9,11 +9,10 @@ current flow, so any state the driver has seen can be replayed as a plain
 GPU commands run under an flock on a shared lock file, taken per command, so
 a long exploration does not block other users of the GPU between commands.
 
-Checkpoints use the engine's `checkpoint`/`restore`/`discard` commands when
-the binary has them.  Otherwise the driver falls back to writing the graph to
-a scratch directory and reading it back (TEMPORARY until the native commands
-land; a re-read graph is renumbered, so a replayed flow can differ slightly
-from the state the explorer saw).
+Checkpoints are the engine's own `checkpoint`/`restore`/`discard` commands:
+on the GPU backend they are delta records on the device, not graph copies.
+`checkpoints` reports what they cost, and the driver passes that on.  Per-step
+time is the engine's `last_ms`, so lock waits and pipe latency are excluded.
 """
 
 from __future__ import annotations
@@ -24,7 +23,6 @@ import json
 import os
 import re
 import select
-import shutil
 import subprocess
 import tempfile
 import time
@@ -34,7 +32,9 @@ from dataclasses import dataclass, field
 OPT_COMMANDS = {"balance", "b", "rewrite", "refactor", "resub", "fraig", "resyn2rs"}
 _TOKEN = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _NAME = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
-_STATS = re.compile(r"ands=(\d+) depth=(\d+) pis=(\d+) pos=(\d+)(?: last_ms=([0-9.eE+\-]+))?")
+_STATS = re.compile(r"ands=(\d+) depth=(\d+) pis=(\d+) pos=(\d+) last_ms=([0-9.eE+\-]+)")
+_CP_LINE = re.compile(r"^checkpoint name=(\S+) ands=(\d+) depth=(\d+) bytes=(\d+) storage=(\w+)$")
+_CP_TOTAL = re.compile(r"^checkpoints count=(\d+) bytes=(\d+) graph_bytes=(\d+)$")
 
 
 class AigError(Exception):
@@ -51,18 +51,48 @@ class Stats:
     depth: int
     pis: int
     pos: int
-    last_ms: float | None = None
+    last_ms: float  # engine time of the command before this `stats`
 
     @classmethod
     def parse(cls, line: str) -> "Stats":
         m = _STATS.search(line)
         if not m:
-            raise AigCrash(f"unparsable stats line: {line!r}")
-        last = float(m.group(5)) if m.group(5) is not None else None
-        return cls(*(int(m.group(i)) for i in range(1, 5)), last_ms=last)
+            raise AigCrash(f"unparsable stats line (an engine without last_ms?): {line!r}")
+        return cls(*(int(m.group(i)) for i in range(1, 5)), last_ms=float(m.group(5)))
 
     def short(self) -> str:
         return f"ands={self.ands} depth={self.depth}"
+
+
+@dataclass
+class CheckpointUsage:
+    """The engine's `checkpoints` listing: per-name record sizes and the total."""
+
+    names: dict[str, tuple[int, str]]  # name -> (bytes, storage: live|delta|full)
+    total_bytes: int  # includes unnamed versions still needed to rebuild named ones
+    graph_bytes: int  # one full copy of the current graph
+
+    @classmethod
+    def parse(cls, lines: list[str]) -> "CheckpointUsage":
+        names = {}
+        for line in lines[:-1] if lines else []:
+            m = _CP_LINE.match(line)
+            if not m:
+                raise AigCrash(f"unparsable checkpoints line: {line!r}")
+            names[m.group(1)] = (int(m.group(4)), m.group(5))
+        m = _CP_TOTAL.match(lines[-1]) if lines else None
+        if not m or int(m.group(1)) != len(names):
+            raise AigCrash(f"unparsable checkpoints total: {lines[-1:]!r}")
+        return cls(names, int(m.group(2)), int(m.group(3)))
+
+    def short(self) -> str:
+        ratio = self.total_bytes / self.graph_bytes if self.graph_bytes else 0.0
+        return (f"checkpoint memory {_mb(self.total_bytes)} for {len(self.names)} checkpoint{'' if len(self.names) == 1 else 's'} "
+                f"({ratio:.2f}x one graph copy of {_mb(self.graph_bytes)})")
+
+
+def _mb(b: int) -> str:
+    return f"{b / 1e6:.2f} MB"
 
 
 @dataclass
@@ -200,7 +230,6 @@ class Checkpoint:
     name: str
     flow: list[str]
     stats: Stats
-    file: str | None = None  # fallback only
 
 
 @dataclass
@@ -209,7 +238,8 @@ class Session:
 
     `flow` is the list of optimization commands that leads from the input to
     the current graph; checkpoints remember their flow, so a restore keeps it
-    consistent.  `engine_ms` sums the time of optimization commands only.
+    consistent.  `engine_ms` sums the engine's `last_ms` of optimization
+    commands only.  `peak_checkpoint_bytes` is the largest checkpoint total seen.
     """
 
     binary: str
@@ -219,12 +249,12 @@ class Session:
     lock_path: str | None = "/tmp/aig-ge-gpu.lock"
     backend: str = "gpu"
     timeout_s: float = 180.0
-    scratch: str | None = None
     proc: AigProcess = field(init=False)
     flow: list[str] = field(default_factory=list)
     checkpoints: dict[str, Checkpoint] = field(default_factory=dict)
     engine_ms: float = 0.0
-    native_checkpoints: bool = False
+    peak_checkpoint_bytes: int = 0
+    usage: CheckpointUsage | None = None
     stats: Stats | None = None
     seq: int = 0
 
@@ -243,11 +273,10 @@ class Session:
         r = self.proc.send(f"read {self.graph}")
         if not r.ok:
             raise AigError(f"read failed: {r.error}")
-        probe = self.proc.send("checkpoints", locked=False)
-        self.native_checkpoints = probe.ok or "unknown command" not in (probe.error or "")
-        if not self.native_checkpoints:
-            self.scratch = self.scratch or tempfile.mkdtemp(
-                prefix="aig-explore-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+        try:
+            self.checkpoint_usage()
+        except AigError as e:
+            raise AigError(f"the engine has no checkpoint commands ({e}); rebuild aig") from e
         self.stats = self.read_stats()
         self.input_stats = self.stats
         self.log("read", self.graph, r, self.stats)
@@ -268,7 +297,8 @@ class Session:
                "ms": None if r is None else round(r.wall_ms, 3),
                "lock_wait_ms": None if r is None else round(r.lock_wait_ms, 3),
                "ands": st.ands if st else None, "depth": st.depth if st else None,
-               "engine_ms_total": round(self.engine_ms, 3), "flow_len": len(self.flow), **extra}
+               "engine_ms_total": round(self.engine_ms, 3), "flow_len": len(self.flow),
+               "checkpoint_bytes": self.usage.total_bytes if self.usage else None, **extra}
         if kind in ("opt", "restore"):
             rec["flow"] = list(self.flow)
         self._trace.write(json.dumps(rec) + "\n")
@@ -286,27 +316,33 @@ class Session:
         line = with_depth_cap(cmd, self.depth_cap)
         r = self.proc.send(line)
         st = self.read_stats()
-        ms = st.last_ms if (st.last_ms is not None and r.ok) else r.wall_ms
-        self.engine_ms += ms
+        self.engine_ms += st.last_ms
         if r.ok:
             self.flow.append(line)
             self.stats = st
-        self.log("opt", line, r, st, engine_cmd_ms=round(ms, 3))
+        if r.ok and self.checkpoints:  # a pass turns the previous graph into a delta record
+            self.checkpoint_usage()
+        self.log("opt", line, r, st, engine_cmd_ms=round(st.last_ms, 3))
         return r, st
+
+    def checkpoint_usage(self) -> CheckpointUsage:
+        """Ask the engine what the checkpoints cost now; also kept in `self.usage`."""
+        r = self.proc.send("checkpoints", locked=False)  # host-side metadata only
+        if not r.ok:
+            raise AigError(r.error)
+        self.usage = CheckpointUsage.parse(r.lines)
+        self.peak_checkpoint_bytes = max(self.peak_checkpoint_bytes, self.usage.total_bytes)
+        return self.usage
 
     def checkpoint(self, name: str) -> Checkpoint:
         if not _NAME.match(name):
             raise ValueError("checkpoint names: 1-32 chars of [A-Za-z0-9_-]")
-        if self.native_checkpoints:
-            r = self.proc.send(f"checkpoint {name}")
-            file = None
-        else:  # TEMPORARY fallback until native checkpoints land
-            file = os.path.join(self.scratch, name + ".aig")
-            r = self.proc.send(f"write {file}")
+        r = self.proc.send(f"checkpoint {name}")
         if not r.ok:
             raise AigError(r.error)
-        cp = Checkpoint(name, list(self.flow), self.stats, file)
+        cp = Checkpoint(name, list(self.flow), self.stats)
         self.checkpoints[name] = cp
+        self.checkpoint_usage()
         self.log("checkpoint", name, r, self.stats)
         return cp
 
@@ -314,28 +350,24 @@ class Session:
         cp = self.checkpoints.get(name)
         if cp is None:
             raise ValueError(f"no checkpoint {name!r}; have {sorted(self.checkpoints)}")
-        if self.native_checkpoints:
-            r = self.proc.send(f"restore {name}")
-        else:
-            r = self.proc.send(f"read {cp.file}")
+        r = self.proc.send(f"restore {name}")
         if not r.ok:
             raise AigError(r.error)
         self.stats = self.read_stats()
         self.flow = list(cp.flow)
+        self.checkpoint_usage()
         self.log("restore", name, r, self.stats)
         return self.stats
 
     def discard(self, name: str):
-        cp = self.checkpoints.pop(name, None)
-        if cp is None:
+        if name not in self.checkpoints:
             raise ValueError(f"no checkpoint {name!r}")
-        if self.native_checkpoints:
-            r = self.proc.send(f"discard {name}", locked=False)
-            if not r.ok:
-                raise AigError(r.error)
-        elif cp.file and os.path.exists(cp.file):
-            os.remove(cp.file)
-        self.log("discard", name, None, None)
+        r = self.proc.send(f"discard {name}")
+        if not r.ok:
+            raise AigError(r.error)
+        del self.checkpoints[name]
+        self.checkpoint_usage()
+        self.log("discard", name, r, None)
 
     def write(self, path: str):
         r = self.proc.send(f"write {path}")
@@ -347,8 +379,6 @@ class Session:
         self.proc.close()
         if self._trace:
             self._trace.close()
-        if self.scratch and not self.native_checkpoints:
-            shutil.rmtree(self.scratch, ignore_errors=True)
 
 
 def flow_script(graph: str, flow: list[str], out: str | None = None) -> str:
