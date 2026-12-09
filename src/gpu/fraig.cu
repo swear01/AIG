@@ -389,7 +389,9 @@ struct WarpWindow {
   }
   __device__ Word& value(std::uint32_t g) const { return values[std::size_t{g} * 32 + lane]; }
 
+  // The lanes may still be reading the previous window's arrays.
   __device__ void clear_hash() const {
+    __syncwarp();
     for (std::uint32_t i = lane; i <= layout.hash_mask; i += 32) hash(i) = 0;
     __syncwarp();
   }
@@ -448,9 +450,11 @@ struct WarpWindow {
     }
   }
 
-  // Adds a node at the empty slot `h` that a probe for it ended on.
+  // Adds a node at the empty slot `h` that a probe for it ended on. The probe's reads come
+  // before the write: a ballot orders the lanes, not their memory accesses.
   __device__ std::uint32_t insert(NodeId node, std::uint32_t h) {
     const auto index = nodes++;
+    __syncwarp();
     if (lane == 0) {
       hash(h) = static_cast<std::uint16_t>(index + 1);
       id(index) = node;
@@ -467,6 +471,7 @@ struct WarpWindow {
       const auto h = (start + offset + lane) & layout.hash_mask;
       const auto empty = __ballot_sync(kFullMask, hash(h) == 0);
       if (!empty) continue;
+      __syncwarp();
       if (lane == static_cast<std::uint32_t>(__ffs(empty) - 1)) {
         hash(h) = static_cast<std::uint16_t>(index + 1);
         id(index) = node;
