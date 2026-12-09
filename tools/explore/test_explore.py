@@ -217,6 +217,7 @@ class Server(unittest.TestCase):
             self.assertIn("current: ands=1000 depth=20, +0 cmds after input", text[8])
             self.assertIn("cannot be discarded", text[9])
             self.assertIn("kept by the explorer", text[10])
+            self.assertTrue(replies[9]["result"]["isError"] and replies[10]["result"]["isError"])
             self.assertTrue(os.path.exists(os.path.join(d, "best_state.aig")))  # written at close
             best = json.load(open(os.path.join(d, "best.json")))
             self.assertEqual((best["ands"], best["depth"], len(best["flow"])), (657, 17, 4))

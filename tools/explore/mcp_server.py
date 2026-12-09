@@ -106,7 +106,7 @@ class Explorer:
         calls = "" if self.max_calls is None else f", {max(0, self.max_calls - self.n_calls)} tool calls left"
         used = self.sess.engine_ms
         return (f"budget: {max(0.0, self.budget_ms - used):.0f} of {self.budget_ms:.0f} ms engine left "
-                f"({100 * used / self.budget_ms:.0f}% used), "
+                f"({100 * used / max(self.budget_ms, 1e-9):.0f}% used), "
                 f"{max(0, self.max_commands - self.n_commands)} commands{calls} left")
 
     def _progress_line(self):
@@ -209,7 +209,7 @@ class Explorer:
 
     def checkpoint(self, name):
         if name in (BEST, "input"):
-            return f"error: '{name}' is kept by the explorer; pick another name"
+            raise ValueError(f"'{name}' is kept by the explorer; pick another name")
         cp = self.sess.checkpoint(name)
         return "\n".join([f"saved {name}: {cp.stats.short()}", *self._tree_lines(), self.sess.usage.short()])
 
@@ -220,7 +220,7 @@ class Explorer:
 
     def discard(self, name):
         if name in (BEST, "input"):
-            return f"error: '{name}' cannot be discarded"
+            raise ValueError(f"'{name}' cannot be discarded")
         self.sess.discard(name)
         return f"discarded {name}\n{self.sess.usage.short()}"
 

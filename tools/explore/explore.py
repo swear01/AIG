@@ -125,7 +125,7 @@ def nudge(progress: dict, segments: list[dict], max_nudges: int) -> str | None:
     calls = "" if progress.get("max_calls") is None else f", {progress['max_calls'] - progress['calls']} tool calls"
     gained = progress["improvements"] - (segments[-2]["improvements"] if len(segments) >= 2 else 0)
     return (f"Not finished: {left_ms:.0f} of {progress['budget_ms']:.0f} ms engine budget "
-            f"({100 * left_ms / progress['budget_ms']:.0f}%){calls} and "
+            f"({100 * left_ms / max(progress['budget_ms'], 1e-9):.0f}%){calls} and "
             f"{progress['max_commands'] - progress['commands']} commands are left. "
             f"Best so far: ands={progress['best_ands']} depth={progress['best_depth']} "
             f"({gained} new bests since the {'start' if len(segments) < 2 else 'last continuation'}). "
@@ -170,7 +170,7 @@ def run_claude(args, run_dir: str, cfg_path: str, prompt: str) -> dict:
                 m = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if m.get("type") != "result":
+            if not isinstance(m, dict) or m.get("type") != "result":
                 continue
             try:
                 with open(progress_path, encoding="utf-8") as f:
@@ -326,7 +326,7 @@ def main():
     if final["source"] is None:
         with open(os.path.join(run_dir, "summary.json"), "w") as f:
             json.dump(summary, f, indent=1)
-        sys.exit(f"[{name}] replay failed {len(failures)} times and no explored state: {failures[-1:]}")
+        sys.exit(f"[{name}] replay failed {len(failures)} times and no explored state: {failures[-1] if failures else 'no attempts'}")
     final["beats_resyn2"] = final["score"] < base_score
     if not args.no_cec and flow:
         final.update(abc_cec(graph, final["path"]))
