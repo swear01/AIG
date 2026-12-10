@@ -10,7 +10,7 @@ GPU commands run under an flock on a shared lock file, taken per command, so
 a long exploration does not block other users of the GPU between commands.
 
 Checkpoints are the engine's own `checkpoint`/`restore`/`discard` commands:
-on the GPU backend they are delta records on the device, not graph copies.
+they are delta records on the device, not graph copies.
 `checkpoints` reports what they cost, and the driver passes that on.  Per-step
 time is the engine's `last_ms`, so lock waits and pipe latency are excluded.
 """
@@ -247,7 +247,6 @@ class Session:
     depth_cap: int | None = None
     trace_path: str | None = None
     lock_path: str | None = "/tmp/aig-ge-gpu.lock"
-    backend: str = "gpu"
     timeout_s: float = 180.0
     proc: AigProcess = field(init=False)
     flow: list[str] = field(default_factory=list)
@@ -259,7 +258,7 @@ class Session:
     seq: int = 0
 
     def __post_init__(self):
-        argv = [self.binary] + (["--backend", self.backend] if self.backend else [])
+        argv = [self.binary]
         self._trace = None
         self.proc = AigProcess(argv, self.lock_path, self.timeout_s)
         try:
@@ -390,13 +389,13 @@ def flow_script(graph: str, flow: list[str], out: str | None = None) -> str:
 
 
 def replay(binary: str, graph: str, flow: list[str], out: str | None, lock_path: str | None,
-           backend: str = "gpu", timeout_s: float = 600.0, workdir: str | None = None) -> dict:
+           timeout_s: float = 600.0, workdir: str | None = None) -> dict:
     """Replay a flow with `aig -f` in a fresh process; return final stats and wall time."""
     fd, script = tempfile.mkstemp(suffix=".aigs", dir=workdir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(flow_script(graph, flow, out))
-        argv = [binary] + (["--backend", backend] if backend else []) + ["-f", script]
+        argv = [binary, "-f", script]
         with GpuLock(lock_path):
             t = time.perf_counter()
             try:

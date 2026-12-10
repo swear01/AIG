@@ -1,13 +1,11 @@
 #include "cec.hpp"
 
+#include <cstdlib>
 #include <sstream>
 #include <string_view>
+#include <unistd.h>
 
 #include "process.hpp"
-
-#ifndef AIG_ABC_EXECUTABLE
-#define AIG_ABC_EXECUTABLE ""
-#endif
 
 namespace aig::cec {
 
@@ -25,9 +23,18 @@ const char* to_string(Verdict v) {
 }
 
 std::string configured_abc() {
-  std::string abc = AIG_ABC_EXECUTABLE;
-  if (abc.ends_with("-NOTFOUND")) return {};
-  return abc;
+  if (const char* env = std::getenv("AIG_ABC"); env && *env) return env;
+  const char* path = std::getenv("PATH");
+  if (!path) return {};
+  std::istringstream dirs(path);
+  for (std::string dir; std::getline(dirs, dir, ':');) {
+    if (dir.empty()) continue;
+    const auto candidate = std::filesystem::path(dir) / "abc";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(candidate, ec) && ::access(candidate.c_str(), X_OK) == 0)
+      return candidate.string();
+  }
+  return {};
 }
 
 Verdict classify_output(const std::string& output) {
@@ -66,7 +73,7 @@ CecResult check_equivalence(const std::string& abc, const std::filesystem::path&
   CecResult result;
   if (abc.empty()) {
     result.verdict = Verdict::abc_missing;
-    result.detail = "ABC_EXECUTABLE is not set";
+    result.detail = "no ABC: set AIG_ABC or put abc on PATH";
     return result;
   }
   const std::string a_path = a.string();

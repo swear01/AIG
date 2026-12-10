@@ -1,5 +1,5 @@
-// Per-snapshot analysis (fanout, levels, depth) and 4-input cut enumeration
-// for the first-phase `rewrite`.
+// Host reference of the per-snapshot analysis (fanout, levels, depth) and 4-input cut
+// enumeration. The GPU passes compute the same on the device; the tests compare them.
 //
 // Cuts follow CULS-fast `CutEnumerate` (see docs/architecture.md, "Cut"):
 // at most 8 cuts per node, at most 4 leaves each, leaves in increasing ID
@@ -17,8 +17,6 @@
 #include "aig/aig.hpp"
 
 namespace aig {
-
-class CpuExecutor;
 
 inline constexpr std::uint32_t kMaxCutsPerNode = 8;
 // SlotSet::used is a 64-bit slot mask and per-node counts are uint8_t.
@@ -42,16 +40,6 @@ struct Analysis {
 
 // Fills `out` for the snapshot `g`, reusing its buffers.
 void analyze(const Aig& g, Analysis& out);
-
-struct CpuLayers {
-  // ANDs grouped by forward level. Empty begin selects ID-order traversal;
-  // nodes may still hold scratch data from the previous snapshot.
-  std::vector<std::uint32_t> begin;
-  std::vector<NodeId> nodes;
-};
-
-// Also prepares or clears the reusable layer schedule for this snapshot.
-void analyze(const Aig& g, Analysis& out, CpuExecutor& executor, CpuLayers& layers);
 
 struct Cut {
   std::array<NodeId, 4> leaves{};  // increasing; entries >= size are 0; the padding 0 is not a leaf (constants never appear as leaves)
@@ -85,10 +73,5 @@ struct CutSet {
 // Enumerates the cuts of every node. `a` must be analyze(g) of the same g.
 // Reuses the buffers of `out`.
 void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out);
-// The layer schedule must also come from analyze() of the same snapshot.
-// A nonempty mask includes every required AND and its transitive AND fanins.
-void enumerate_cuts(const Aig& g, const Analysis& a, CutSet& out,
-                    CpuExecutor& executor, const CpuLayers& layers,
-                    std::span<const std::uint8_t> required = {});
 
 }  // namespace aig

@@ -1,9 +1,10 @@
 #pragma once
 // Combinational equivalence check through an external ABC:
-//   ${ABC_EXECUTABLE} -c 'cec -n "<a>" "<b>"'
-// ABC exits 0 even on read errors and non-equivalence, so the only passing
-// outcome is a whole output line that starts with "Networks are equivalent".
-// Timeouts, undecided results, read errors and a missing ABC all fail.
+//   abc -c 'cec -n "<a>" "<b>"'
+// ABC is optional: it is $AIG_ABC if set, else `abc` on PATH. Tests that need it skip
+// (exit kSkipNoAbc) when neither exists. ABC exits 0 even on read errors and
+// non-equivalence, so the only passing outcome is a whole output line that starts with
+// "Networks are equivalent". Timeouts, undecided results and read errors fail.
 
 #include <chrono>
 #include <filesystem>
@@ -31,7 +32,10 @@ struct CecResult {
 
 const char* to_string(Verdict v);
 
-// The ABC path configured at build time (ABC_EXECUTABLE), possibly empty.
+// ctest SKIP_RETURN_CODE of the tests that need ABC.
+inline constexpr int kSkipNoAbc = 77;
+
+// $AIG_ABC if set, else the first `abc` on PATH; empty when there is none.
 std::string configured_abc();
 
 // Classifies ABC output: equivalent only if some whole line begins with

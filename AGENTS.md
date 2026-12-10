@@ -1,6 +1,8 @@
 # 給 agent 與貢獻者的規則
 
 - 權威規格是 [docs/architecture.md](docs/architecture.md)。改到行為時，同一個 PR 更新它。
+- 只支援 CUDA 建置，所有指令都在 GPU 上執行；不要加回 CPU 後端、`--backend` 或非 CUDA 建置。主機端只留測試拿來對照的參考實作與 GPU 共用的標頭。
+- 需要 CUDA 裝置的測試用 `aig_add_gpu_test`（或 `aig_require_device`）註冊，沒有裝置時回報略過；需要 ABC 的測試在找不到 `$AIG_ABC` 或 PATH 上的 `abc` 時回報略過。
 - 使用說明在 [GitHub wiki](https://github.com/swear01/AIG/wiki)。wiki 只記兩件事：怎麼用這個工具，以及它內部怎麼實作；不記 PR 歷史、逐 PR 的量測或決策紀錄。它描述 `main` 現在的樣子，必須跟著 `main` 走。
 
 ## Wiki 必須跟著 PR 更新

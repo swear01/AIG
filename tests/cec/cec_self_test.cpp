@@ -1,4 +1,4 @@
-// Spec self-tests of the CEC wrapper against the real ABC (ABC_EXECUTABLE).
+// Spec self-tests of the CEC wrapper against the real ABC (AIG_ABC or abc on PATH).
 // A missing ABC makes this test fail, not skip.
 #include <filesystem>
 #include <print>
@@ -28,8 +28,8 @@ void check(Verdict want, const std::filesystem::path& a, const std::filesystem::
 
 int main() {
   if (aig::cec::configured_abc().empty()) {
-    std::println(stderr, "FAIL: ABC_EXECUTABLE not found; CEC tests cannot run");
-    return 1;
+    std::println("skipped: no ABC (set AIG_ABC or put abc on PATH)");
+    return aig::cec::kSkipNoAbc;
   }
   const std::filesystem::path dir = AIG_CEC_FIXTURES;
   check(Verdict::equivalent, dir / "and_or.aig", dir / "and_or.aig", "identical");
