@@ -18,7 +18,7 @@ Result<> GraphEngine::read(const std::filesystem::path& input) {
   if (!g) return std::unexpected(g.error().message);
   read_depth_ = depth(*g);
   // The device snapshot and its checkpoints belong to the graph that was read before.
-  if (device_stats_ && device_.reset) device_.reset();
+  if (device_stats_ && device_.reset) device_.reset(g->num_nodes());
   device_stats_.reset();
   graph_ = std::move(*g);
   return {};

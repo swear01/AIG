@@ -156,7 +156,8 @@ class GraphEngine final : public Engine {
                                          unsigned max_leaves, bool zero_gain,
                                          unsigned dc_support)> refactor{};
     std::function<Result<Aig>()> download{};
-    std::function<void()> reset{};
+    // Forgets the device snapshot and its checkpoints before a graph of `nodes` nodes.
+    std::function<void(std::uint32_t nodes)> reset{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                         bool prefer_sharing)> balance{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,

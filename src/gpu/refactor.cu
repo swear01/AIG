@@ -196,7 +196,8 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
                                        const std::uint8_t* active,
                                        RootScratch<Evaluation, Words, Dc>* scratch,
                                        std::uint32_t threads, std::uint8_t* found = nullptr,
-                                       const NodeId* list = nullptr, std::uint32_t listed = 0) {
+                                       const NodeId* list = nullptr, std::uint32_t listed = 0,
+                                       NodeId* overflow = nullptr) {
   const auto thread = detail::thread_index();
   if (thread >= threads) return;
   ScratchSlot<RootScratch<Evaluation, Words, Dc>, InFrame> slot;
@@ -217,7 +218,11 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
 
     const auto slot = atomicAdd(count, 1u);
     if (found && packed.gain > 0) found[root] = 1;
-    if (slot >= capacity) continue;
+    if (slot >= capacity) {
+      // The caller grows the records to the reported count and evaluates only these roots.
+      if (overflow) overflow[slot - capacity] = root;
+      continue;
+    }
     auto& candidate = candidates[slot];
     // Refactor uses the otherwise spare cut slot to mark depth-reducing zero-gain candidates.
     candidate.replacement.match = {root, static_cast<std::int32_t>(packed.gain), packed.new_level,
@@ -320,8 +325,70 @@ Status partition_roots(const View& view, const AigView& graph, unsigned max_leav
 }
 
 // A separate launch makes reallocations countable in CUDA traces.
-__global__ void reset_refactor_count_for_growth(std::uint32_t* count) {
-  *count = 0;
+__global__ void set_refactor_count_for_growth(std::uint32_t* count, std::uint32_t value) {
+  *count = value;
+}
+
+// Collects candidate records into `results` without knowing their number in advance. The
+// first evaluation keeps the first `capacity` records and lists the roots of the rest after
+// them; when it overflows, the records grow to the exact count and only the listed roots are
+// evaluated again. Evaluation is deterministic, so the records are those one evaluation with
+// room for all would give. `evaluate(records, capacity, list, listed, overflow)` launches the
+// root kernel over the listed roots, or over all of them when `list` is null.
+template <class Candidate, class Evaluate>
+Status collect_candidates(detail::WordBuffer& results, std::uint32_t roots, std::uint32_t capacity,
+                          bool speculative, std::uint32_t* count, cudaStream_t stream,
+                          std::uint32_t& size, Evaluate&& evaluate) {
+  static_assert(sizeof(Candidate) % sizeof(std::uint32_t) == 0);
+  constexpr auto candidate_words = sizeof(Candidate) / sizeof(std::uint32_t);
+  capacity = std::min(capacity, roots);
+  for (;;) {
+    const auto record_words = std::size_t{capacity} * candidate_words;
+    const auto status = [&]() -> Status {
+      if (auto reserved = results.reserve_released(record_words + (roots - capacity)); !reserved)
+        return reserved;
+      return evaluate(reinterpret_cast<Candidate*>(results.data()), capacity, nullptr, 0,
+                      results.data() + record_words);
+    }();
+    if (!status) {
+      // The exact allocation can fit even if the first guess does not.
+      if (!speculative || capacity == 0 ||
+          status.error().find(cudaGetErrorString(cudaErrorMemoryAllocation)) == std::string::npos)
+        return status;
+      cudaGetLastError();
+      capacity = 0;
+      continue;
+    }
+    break;
+  }
+  if (auto status = detail::copy_and_wait(&size, count, sizeof(size), cudaMemcpyDeviceToHost,
+                                          stream);
+      !status) return status;
+  if (size <= capacity) return {};
+  detail::WordBuffer grown;
+  if (auto status = grown.reserve(std::size_t{size} * candidate_words); !status) return status;
+  const auto record_words = std::size_t{capacity} * candidate_words;
+  if (record_words) {
+    if (auto status = detail::check(
+            cudaMemcpyAsync(grown.data(), results.data(), record_words * sizeof(std::uint32_t),
+                            cudaMemcpyDeviceToDevice, stream),
+            "copy GPU refactor candidates");
+        !status) return status;
+  }
+  set_refactor_count_for_growth<<<1, 1, 0, stream>>>(count, capacity);
+  if (auto status = detail::check(cudaGetLastError(), "set GPU refactor candidate count");
+      !status) return status;
+  if (auto status = evaluate(reinterpret_cast<Candidate*>(grown.data()), size,
+                             results.data() + record_words, size - capacity, nullptr);
+      !status) return status;
+  std::uint32_t again = 0;
+  if (auto status = detail::copy_and_wait(&again, count, sizeof(again), cudaMemcpyDeviceToHost,
+                                          stream);
+      !status) return status;
+  if (again != size) return std::unexpected("GPU refactor overflow evaluation changed its candidates");
+  // The old records and list are freed once the device is done with them.
+  results.swap(grown);
+  return {};
 }
 
 }  // namespace
@@ -403,22 +470,20 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     return {};
   };
   const auto collect = [&]<class Candidate, bool Sparse>() -> Status {
-    static_assert(sizeof(Candidate) % sizeof(std::uint32_t) == 0);
     using Evaluation = std::conditional_t<Sparse, PackedReplacement<kLocalAndCapacity>, Packed>;
-    constexpr auto candidate_words = sizeof(Candidate) / sizeof(std::uint32_t);
-    const auto evaluate = [&](std::uint32_t capacity) {
-      const auto words = std::size_t{capacity} * candidate_words;
-      if (auto status = results_.reserve_released(words); !status) return status;
-      auto* records = reinterpret_cast<Candidate*>(results_.data());
+    const auto evaluate = [&](Candidate* records, std::uint32_t capacity, const NodeId* list,
+                              std::uint32_t listed, NodeId* overflow) -> Status {
       const auto launch = [&]<unsigned Words, bool Dc>() -> Status {
         RootScratch<Evaluation, Words, Dc>* scratch = nullptr;
         std::uint32_t threads = 0;
-        if (auto status = reserve_scratch(ands, scratch, threads); !status) return status;
+        if (auto status = reserve_scratch(list ? listed : ands, scratch, threads); !status)
+          return status;
         const auto run = [&]<bool InFrame>() {
           evaluate_refactor_roots<Words, Evaluation, InFrame, Dc>
               <<<detail::blocks(threads), detail::kBlockSize, 0, stream>>>(
                   view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, mffc_cut,
-                  capacity, count, records, active, scratch, threads, found);
+                  capacity, count, records, active, scratch, threads, found, list, listed,
+                  overflow);
         };
         if (scratch) run.template operator()<false>();
         else run.template operator()<true>();
@@ -430,47 +495,26 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
       };
       return view.dc_support ? sized.template operator()<true>() : sized.template operator()<false>();
     };
-    std::uint32_t size = ands;
-    if constexpr (Sparse) {
-      // Each masked root contributes at most one record. Keep the existing
-      // speculative allocation limit, even for a large mask or learned density.
-      const auto limit = std::uint64_t{ands} * 9 / 16;
-      // Zero-gain refactor can accept every masked root. Positive-gain
-      // candidates are typically sparse, so start with a fraction of the mask.
-      const auto initial_guess = zero_gain ? mask_roots : (mask_roots + 31) / 32;
-      const auto estimate = similar ? (((std::uint64_t{ands} * seen.per_2_20) >> 20) * 5 / 4) + 1024
-                                   : initial_guess;
-      auto capacity = static_cast<std::uint32_t>(std::min(limit, estimate));
-      bool speculative = capacity != 0;
-      for (;;) {
-        if (auto status = evaluate(capacity); !status) {
-          // The exact candidate allocation can fit even if the initial guess does not.
-          if (!speculative ||
-              status.error() != std::string("cudaMalloc: ") + cudaGetErrorString(cudaErrorMemoryAllocation))
-            return status;
-          cudaGetLastError();
-          capacity = 0;
-          speculative = false;
-          continue;
-        }
-        if (auto status = detail::copy_and_wait(&size, count, sizeof(size),
-                                               cudaMemcpyDeviceToHost, stream); !status) return status;
-        if (size <= capacity) break;
-        // The truncated attempt only reports the required size. Retry the entire
-        // batch after growing so selection never sees partial records.
-        capacity = size;
-        speculative = false;
-        reset_refactor_count_for_growth<<<1, 1, 0, stream>>>(count);
-        if (auto status = detail::check(cudaGetLastError(), "reset GPU refactor candidate count");
-            !status) return status;
-      }
-      seen = {(std::uint64_t{size} << 20) / ands + 1, ands, max_leaves};
-      if (!size) {
-        selected_view_ = {count, selected, nullptr, nullptr};
-        return {};
-      }
-    } else if (auto status = evaluate(size); !status) {
-      return status;
+    // Each root contributes at most one record. The first guess is a fraction of the roots:
+    // on the benchmark graphs 4-37% of them hold a positive-gain candidate and 42-47% a
+    // zero-gain one. A similar earlier pass sizes it by its density instead. A guess that is
+    // too small costs the evaluation of the roots past it once more.
+    const std::uint32_t roots = mffc_cut && !similar ? mask_roots : ands;
+    // The compact claims keep their earlier guesses: every masked root, or a 32nd of them.
+    const unsigned fraction = Sparse ? (zero_gain ? 1 : 32) : (zero_gain ? 2 : 4);
+    std::uint64_t estimate = (std::uint64_t{roots} + fraction - 1) / fraction;
+    if (similar) estimate = (((std::uint64_t{ands} * seen.per_2_20) >> 20) * 5 / 4) + 1024;
+    // Keep the existing speculative allocation limit of the claim records.
+    if constexpr (Sparse) estimate = std::min(estimate, std::uint64_t{ands} * 9 / 16);
+    std::uint32_t size = 0;
+    if (auto status = collect_candidates<Candidate>(
+            results_, ands, static_cast<std::uint32_t>(std::min<std::uint64_t>(estimate, ands)),
+            true, count, stream, size, evaluate);
+        !status) return status;
+    seen = {(std::uint64_t{size} << 20) / ands + 1, ands, max_leaves};
+    if (!size) {
+      selected_view_ = {count, selected, nullptr, nullptr};
+      return {};
     }
     const auto* candidates = reinterpret_cast<const Candidate*>(results_.data());
     return detail::choose_candidates(g.node_count, size, candidates, count, selected, claims_,
@@ -565,50 +609,44 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
   View view{g.fanin0, g.fanin1, a.fanout, a.level, nullptr, g.first_and, g.node_count};
   view.follow_up = true;
   view.dc_support = refactor_dc_support_;
-  constexpr auto candidate_words = sizeof(RefactorCandidate) / sizeof(std::uint32_t);
   const auto stack = reserved_stack();
-  RefactorCandidate* records = nullptr;
-  const auto launch = [&]<unsigned Words, bool Dc>(std::uint32_t capacity) -> Status {
-    using Scratch = RootScratch<Packed, Words, Dc>;
-    if (auto status = detail::scratch_thread_cap(scratch_threads_); !status) return status;
-    const auto threads = std::min(n, scratch_threads_);
-    Scratch* scratch = nullptr;
-    if (stack < sizeof(Scratch) + kRootFrameBytes) {
-      if (auto status = kernel_scratch_.reserve_released(
-              std::size_t{threads} * (sizeof(Scratch) / sizeof(std::uint32_t)));
-          !status) return status;
-      scratch = reinterpret_cast<Scratch*>(kernel_scratch_.data());
-    }
-    const auto run = [&]<bool InFrame>() {
-      evaluate_refactor_roots<Words, Packed, InFrame, Dc>
-          <<<detail::blocks(threads), detail::kBlockSize>>>(
-              view, hash, max_leaves, max_depth, false, kRefactorFirstCutLeaves, false, capacity,
-              count, records, nullptr, scratch, threads, in.found, in.roots, n);
+  const auto evaluate = [&](RefactorCandidate* records, std::uint32_t capacity,
+                            const NodeId* list, std::uint32_t listed, NodeId* overflow) -> Status {
+    const auto launch = [&]<unsigned Words, bool Dc>() -> Status {
+      using Scratch = RootScratch<Packed, Words, Dc>;
+      if (auto status = detail::scratch_thread_cap(scratch_threads_); !status) return status;
+      const auto roots = list ? list : in.roots;
+      const auto work = list ? listed : n;
+      const auto threads = std::min(work, scratch_threads_);
+      Scratch* scratch = nullptr;
+      if (stack < sizeof(Scratch) + kRootFrameBytes) {
+        if (auto status = kernel_scratch_.reserve_released(
+                std::size_t{threads} * (sizeof(Scratch) / sizeof(std::uint32_t)));
+            !status) return status;
+        scratch = reinterpret_cast<Scratch*>(kernel_scratch_.data());
+      }
+      const auto run = [&]<bool InFrame>() {
+        evaluate_refactor_roots<Words, Packed, InFrame, Dc>
+            <<<detail::blocks(threads), detail::kBlockSize>>>(
+                view, hash, max_leaves, max_depth, false, kRefactorFirstCutLeaves, false,
+                capacity, count, records, nullptr, scratch, threads, in.found, roots, work,
+                overflow);
+      };
+      if (scratch) run.template operator()<false>();
+      else run.template operator()<true>();
+      return detail::check(cudaGetLastError(), "evaluate follow-up refactor roots");
     };
-    if (scratch) run.template operator()<false>();
-    else run.template operator()<true>();
-    return detail::check(cudaGetLastError(), "evaluate follow-up refactor roots");
+    const auto sized = [&]<bool Dc>() -> Status {
+      return max_leaves <= kSmallLeaves ? launch.template operator()<kSmallWords, Dc>()
+                                        : launch.template operator()<refactor_detail::kMaxWords, Dc>();
+    };
+    return view.dc_support ? sized.template operator()<true>() : sized.template operator()<false>();
   };
-  // Few roots have a candidate. A truncated attempt reports the size to retry with.
-  for (auto capacity = std::min<std::uint32_t>(n, n / 16 + 1024);; capacity = candidates) {
-    if (auto status = results_.reserve_released(std::size_t{capacity} * candidate_words);
-        !status)
-      return status;
-    records = reinterpret_cast<RefactorCandidate*>(results_.data());
-    if (auto status = max_leaves <= kSmallLeaves
-                          ? (view.dc_support ? launch.template operator()<kSmallWords, true>(capacity)
-                                             : launch.template operator()<kSmallWords, false>(capacity))
-                          : (view.dc_support
-                                 ? launch.template operator()<refactor_detail::kMaxWords, true>(capacity)
-                                 : launch.template operator()<refactor_detail::kMaxWords, false>(capacity));
-        !status) return status;
-    if (auto status = detail::copy_and_wait(&candidates, count, sizeof(candidates),
-                                            cudaMemcpyDeviceToHost, nullptr); !status)
-      return status;
-    if (candidates <= capacity) break;
-    if (auto status = detail::check(cudaMemsetAsync(count, 0, sizeof(*count)),
-                                    "reset GPU refactor candidate count"); !status) return status;
-  }
+  // Few roots have a candidate. An overflowing attempt evaluates only the roots that did not fit.
+  if (auto status = collect_candidates<RefactorCandidate>(results_, n, n / 16 + 1024, false,
+                                                          count, nullptr, candidates, evaluate);
+      !status) return status;
+  const auto* records = reinterpret_cast<const RefactorCandidate*>(results_.data());
   if (!candidates) return {};
   return detail::choose_candidates(in.capacity, candidates, records, count, selected, claims_,
                                    selected_, false, selected_view_, nullptr, false, true);

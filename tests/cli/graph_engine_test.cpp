@@ -84,7 +84,7 @@ int main() {
             return GraphEngine::RewriteSummary{device->num_ands(), depth(*device)};
           },
           .download = [this]() -> cli::Result<Aig> { return *device; },
-          .reset = [this] { device.reset(); },
+          .reset = [this](std::uint32_t) { device.reset(); },
       };
       if (with_checkpoints) {
         const auto summary = [](const Aig& g) {
@@ -278,7 +278,7 @@ int main() {
           if (!device) return std::unexpected(std::string("no device graph"));
           return *device;
         },
-        .reset = [&] {
+        .reset = [&](std::uint32_t) {
           ++resets;
           device.reset();
         },
