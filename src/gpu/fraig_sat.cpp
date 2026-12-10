@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -360,9 +359,9 @@ struct SatStage::State {
   std::vector<std::uint32_t> class_of, heads;
   std::unique_ptr<std::atomic<std::uint8_t>[]> probe_state;
   std::unique_ptr<std::atomic<std::uint32_t>[]> waiting_members, proved_members;
-  // Per class, what its members' calls of the first pass cost.
+  // Per class, the size of its members' calls of the first pass.
   struct Cost {
-    std::atomic<std::uint64_t> ns{0}, variables{0};
+    std::atomic<std::uint64_t> variables{0};
     std::atomic<std::uint32_t> calls{0};
   };
   std::unique_ptr<Cost[]> cost;
@@ -414,13 +413,9 @@ struct SatStage::State {
 
   // A job of the first pass, once this thread holds it.
   void first_try(PairSolver& solver, std::size_t job) {
-    const auto start = std::chrono::steady_clock::now();
     const auto result = solver.solve(jobs[job], conflict_limit, cex[job]);
     const auto c = class_of[job];
     if (c != kNoClass && heads[c] != job) {
-      const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now() - start).count();
-      cost[c].ns.fetch_add(static_cast<std::uint64_t>(ns), std::memory_order_relaxed);
       cost[c].variables.fetch_add(static_cast<std::uint64_t>(solver.vars()), std::memory_order_relaxed);
       cost[c].calls.fetch_add(1, std::memory_order_relaxed);
     }
@@ -480,16 +475,17 @@ struct SatStage::State {
       first_try(solver, job);
   }
 
-  // Whether the head of class c may beat its members: its call, at the members' cost per
-  // variable over a cone of at most every node below it (IDs are topological), against the
-  // members not taken yet at their mean cost, spread over the threads.
+  // Whether the head of class c may beat its members: its call, over a cone of at most
+  // every node below it (IDs are topological), against the members not taken yet at the
+  // mean size of the members' calls, spread over the threads. Both are counted in encoded
+  // variables, not measured in time, so the choice does not depend on the machine's load.
   bool head_pays(std::uint32_t c) const {
-    const double ns = static_cast<double>(cost[c].ns.load(std::memory_order_relaxed));
     const double variables = static_cast<double>(cost[c].variables.load(std::memory_order_relaxed));
     const double calls = cost[c].calls.load(std::memory_order_relaxed);
     if (variables == 0 || calls == 0) return false;
-    const double head = ns / variables * static_cast<double>(jobs[heads[c]]);
-    const double members = ns / calls * waiting_members[c].load(std::memory_order_relaxed) / threads;
+    const double head = static_cast<double>(jobs[heads[c]]);
+    const double members =
+        variables / calls * waiting_members[c].load(std::memory_order_relaxed) / threads;
     return head < members;
   }
 

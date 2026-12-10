@@ -2018,7 +2018,8 @@ Result<Snapshot> RewriteEngine::fraig_impl(const Aig* input, std::uint32_t max_d
       detail::CommitResult result;
       if (auto status = detail::commit_device(graph.view(), analysis_.view(),
               evaluator_.selected_view(), old_depth, max_depth, detail::DepthRetry::none,
-              evaluator_.results_, scan_scratch_, next.storage_, view, result, &ranked_commit_);
+              evaluator_.results_, scan_scratch_, next.storage_, view, result, &ranked_commit_,
+              nullptr, {}, /*root_order=*/true);
           !status) return backend_error(status);
       evaluator_.selected_view_ = {};
       if (result.unresolved) return invalid("GPU commit could not resolve fraig merges");

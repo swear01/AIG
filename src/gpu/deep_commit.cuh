@@ -278,6 +278,17 @@ __device__ Lit representative(Build b, Lit lit) {
   return kWaiting;
 }
 
+__device__ std::size_t strash_slot(Lit a, Lit c, std::size_t mask) {
+  auto key = (static_cast<unsigned long long>(a) << 32) | c;
+  key ^= key >> 33;
+  key *= 0xff51afd7ed558ccdULL;
+  key ^= key >> 33;
+  return key & mask;
+}
+
+// A node that entered the hash this pass and waits for the lowest node with its pair.
+constexpr Lit kStrashLookup = kLitInvalid - 2;
+
 __global__ void strash_parallel(Build b, Lit* first, Lit* second) {
   const NodeId node = b.graph.first_and + thread_index();
   if (node >= b.state->allocated) return;
@@ -296,24 +307,38 @@ __global__ void strash_parallel(Build b, Lit* first, Lit* second) {
     } else {
       first[node] = a;
       second[node] = c;
-      auto key = (static_cast<unsigned long long>(a) << 32) | c;
-      key ^= key >> 33;
-      key *= 0xff51afd7ed558ccdULL;
-      key ^= key >> 33;
-      for (auto slot = key & b.hash_mask;; slot = (slot + 1) & b.hash_mask) {
+      // The lowest of the nodes with this pair keeps it, whatever order they arrive in;
+      // resolve_strash reads the slot once every node is in.
+      for (auto slot = strash_slot(a, c, b.hash_mask);; slot = (slot + 1) & b.hash_mask) {
         auto entry = Atomic(b.hash[slot]);
         auto owner = entry.load(cuda::memory_order_acquire);
         if (owner == 0 && entry.compare_exchange_strong(owner, node, cuda::memory_order_acq_rel))
           break;
         if (first[owner] == a && second[owner] == c) {
-          next = owner << 1;
+          entry.fetch_min(node, cuda::memory_order_acq_rel);
           break;
         }
       }
+      b.dense[node] = kStrashLookup;
+      return;
     }
   }
   b.dense[node] = next;
   if (next != current) atomicExch(&b.state->changed, 1u);
+}
+
+__global__ void resolve_strash(Build b, const Lit* first, const Lit* second) {
+  const NodeId node = b.graph.first_and + thread_index();
+  if (node >= b.state->allocated || b.dense[node] != kStrashLookup) return;
+  const Lit a = first[node], c = second[node];
+  for (auto slot = strash_slot(a, c, b.hash_mask);; slot = (slot + 1) & b.hash_mask) {
+    const auto owner = b.hash[slot];
+    if (first[owner] != a || second[owner] != c) continue;
+    const Lit next = owner << 1;
+    b.dense[node] = next;
+    if (next != b.live[node]) atomicExch(&b.state->changed, 1u);
+    return;
+  }
 }
 
 __global__ void count_parallel_uses(Build b, const Lit* first, const Lit* second) {
@@ -531,6 +556,7 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
     if (auto status = check(cudaMemsetAsync(&b.state->changed, 0, sizeof(b.state->changed)),
                             "clear strash changes"); !status) return fail(status);
     strash_parallel<<<width, kBlockSize>>>(b, first, second);
+    resolve_strash<<<width, kBlockSize>>>(b, first, second);
     if (auto status = check(cudaGetLastError(), "parallel strash"); !status) return fail(status);
     if (auto status = read_state(); !status) return fail(status);
     if (meta.result.unresolved) return false;

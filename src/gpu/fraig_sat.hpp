@@ -47,7 +47,7 @@ enum class SatOutcome : std::uint8_t { kWaiting, kRunning, kProved, kRefuted, kO
 //
 // The jobs with one representative form a class; its highest member is its head. Once a
 // member is refuted by inputs that also separate every other member in its cone, and the
-// members' cost says the head's call would beat the members still waiting, the head runs
+// members' call sizes say the head's call would beat the members still waiting, the head runs
 // next, on CaDiCaL, with the limits of one call per waiting member. Until it is back, the
 // waiting members of a class with no proved member are held back, so that its
 // counterexample can cancel them.

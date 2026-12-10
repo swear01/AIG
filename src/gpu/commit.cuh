@@ -62,11 +62,14 @@ struct FollowupInfo {
   const std::uint8_t* found = nullptr;
 };
 
+// `root_order`: number the new ANDs by (level, lowest old node rebuilt as it) rather than
+// by allocation, so that the IDs do not depend on which thread got there first. Only for
+// selections whose records add no ANDs (fraig), where every new AND is some old node's image.
 Status commit_device(AigView graph, AnalysisView analysis, SelectedView selection,
                      std::uint32_t old_depth, std::uint32_t max_depth, DepthRetry retry,
                      WordBuffer& scratch, WordBuffer& scan, WordBuffer& output, AigView& view,
                      CommitResult& result, RankedCommit* ranked = nullptr,
                      const BalanceView* balance = nullptr,
-                     FollowupInfo followup = {});
+                     FollowupInfo followup = {}, bool root_order = false);
 
 }  // namespace aig::gpu::detail
