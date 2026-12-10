@@ -233,6 +233,10 @@ class RewriteEngine {
   void reset();
   // Publishes a canonical host graph without running a pass.
   Result<Snapshot> adopt(const Aig& input);
+  // Normalizes a topological graph as read from a file (aig/aiger.hpp, parse_aiger) on the
+  // device and publishes it, forgetting the graph before and every checkpoint. An error
+  // leaves both as they were.
+  Result<Snapshot> load(const Aig& raw);
 
   // Checkpoints of published graphs, see docs/architecture.md. `checkpoint` names the
   // published graph (moving the name if it exists); `restore` publishes a named graph,

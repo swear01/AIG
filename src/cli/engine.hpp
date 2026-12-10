@@ -138,9 +138,11 @@ class Engine {
   virtual Result<> finish() = 0;
 };
 
-// Engine over a real AIG. Every pass runs on the device through the injected backend. After
-// `read` the graph is on the host until the first pass uploads it; from then on the device
-// snapshot is authoritative and only `write` downloads it.
+// Engine over a real AIG. Every pass runs on the device through the injected backend. `read`
+// decodes the file on the host and hands the graph to the backend's `load`, which normalizes
+// and publishes it on the device; from then on the device snapshot is authoritative and only
+// `write` downloads it. A backend without `load` (tests) gets the host-normalized graph with
+// the first pass instead.
 class GraphEngine final : public Engine {
  public:
   struct RewriteSummary {
@@ -168,6 +170,10 @@ class GraphEngine final : public Engine {
         sop_balance{};
     // Publishes a host graph without a pass, so it can be checkpointed on the device.
     std::function<Result<RewriteSummary>(const Aig&)> adopt{};
+    // Normalizes a graph as parsed from a file on the device and publishes it, dropping the
+    // snapshot and checkpoints before only on success. Without it, `read` normalizes on the
+    // host and keeps the graph there until the first pass.
+    std::function<Result<RewriteSummary>(const Aig& raw)> load{};
     std::function<Result<>(const std::string&)> checkpoint{};
     std::function<Result<RewriteSummary>(const std::string&)> restore{};
     std::function<Result<>(const std::string&)> discard{};

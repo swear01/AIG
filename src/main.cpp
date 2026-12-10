@@ -141,6 +141,11 @@ int main(int argc, char** argv) {
       if (!r) return std::unexpected(r.error().message);
       return GraphEngine::RewriteSummary{r->ands, r->depth};
     },
+    .load = [&](const aig::Aig& raw) -> aig::cli::Result<GraphEngine::RewriteSummary> {
+      auto r = gpu.load(raw);
+      if (!r) return std::unexpected(r.error().message);
+      return GraphEngine::RewriteSummary{r->ands, r->depth};
+    },
     .checkpoint = [&](const std::string& name) -> aig::cli::Result<> {
       auto r = gpu.checkpoint(name);
       if (!r) return std::unexpected(r.error().message);
