@@ -1091,6 +1091,8 @@ Status CandidateEvaluator::run_followup(const FollowupInput& in, const detail::H
   // The selection tables are indexed by node ID and sized by the capacity.
   if (in.capacity < in.graph.node_count || !in.analysis.fanout || !in.analysis.level)
     return std::unexpected("GPU follow-up requires the analysis and node capacity of its graph");
+  if (resub && leaves)
+    return std::unexpected("GPU follow-up takes either refactor leaves or resub options");
   if (auto status = resub    ? resub_followup(in, max_depth, *resub, candidates)
                     : leaves ? refactor_followup(in, hash, max_depth, *leaves, candidates)
                              : rewrite_followup(in, hash, max_depth, candidates);
