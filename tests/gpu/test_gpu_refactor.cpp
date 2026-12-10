@@ -1,5 +1,7 @@
+#include <random>
 #include <vector>
 
+#include "aig/dont_care.hpp"
 #include "gpu/rewrite.hpp"
 #include "refactor/options.hpp"
 #include "test_util.hpp"
@@ -138,6 +140,61 @@ void reuses_existing_product(gpu::RewriteEngine& engine) {
   CHECK(shared != lit_id(current->pos[0]) && cone[shared] && cone[lit_id(current->pos[1])]);
 }
 
+// p = a & b implies q = a | b, so the cut {p, q} never takes p = 1, q = 0. Over that cut the
+// root p & !q is one AND; with the unreachable row free it is the constant 0.
+void dont_care_constant(gpu::RewriteEngine& engine) {
+  Aig g = Aig::with_inputs(3);
+  const auto a = g.pi_lit(0), b = g.pi_lit(1);
+  const auto p = g.add_and(a, b);
+  const auto q = lit_not(g.add_and(lit_not(a), lit_not(b)));
+  const auto root = g.add_and(p, lit_not(q));
+  g.pos = {g.add_and(root, g.pi_lit(2)), p, q};
+  auto original = canonicalize(g);
+  CHECK_OK(original);
+  if (!original) return;
+  const auto bound = depth(*original);
+  auto exact = engine.refactor(&*original, bound, 2, false);
+  CHECK_OK(exact);
+  if (!exact) return;
+  CHECK(exact->ands == original->num_ands());
+  auto dc = engine.refactor(&*original, bound, 2, false, dc_detail::kDefaultSupport);
+  CHECK_OK(dc);
+  if (!dc) return;
+  CHECK(dc->ands + 2 == original->num_ands());
+  auto current = engine.download();
+  CHECK(current && test::truth_tables(*current) == test::truth_tables(*original));
+  CHECK_ERR(engine.refactor(nullptr, bound, 2, false, dc_detail::kMaxSupport + 1),
+            ErrorCode::kInvalidGraph);
+}
+
+// Don't-care replacements change a root only on rows its cut leaves never take, so every
+// output keeps its function.
+void dont_care_random(gpu::RewriteEngine& engine) {
+  std::mt19937_64 rng(11);
+  unsigned smaller = 0;
+  for (int trial = 0; trial < 40; ++trial) {
+    const auto pis = static_cast<std::uint32_t>(6 + rng() % 9);
+    auto original = canonicalize(test::random_aig(rng, pis, 150 + rng() % 250, 12));
+    CHECK_OK(original);
+    if (!original || original->num_ands() == 0) continue;
+    const auto bound = depth(*original);
+    const auto leaves = static_cast<unsigned>(4 + rng() % 9);
+    const auto support = static_cast<unsigned>(
+        dc_detail::kMinSupport + rng() % (dc_detail::kMaxSupport - dc_detail::kMinSupport + 1));
+    auto summary = engine.refactor(&*original, bound, leaves, (trial & 1) != 0, support);
+    CHECK_OK(summary);
+    if (!summary) continue;
+    CHECK(summary->depth <= bound);
+    smaller += summary->ands < original->num_ands();
+    auto current = engine.download();
+    CHECK_OK(current);
+    if (!current) continue;
+    CHECK_OK(check_canonical(*current));
+    CHECK(test::truth_tables(*current) == test::truth_tables(*original));
+  }
+  CHECK(smaller > 10);
+}
+
 }  // namespace
 
 int main() {
@@ -146,5 +203,7 @@ int main() {
   wide_cut(device);
   equal_area_shorter_mux(device);
   reuses_existing_product(device);
+  dont_care_constant(device);
+  dont_care_random(device);
   return aig::test::finish("test_gpu_refactor");
 }

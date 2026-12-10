@@ -2,7 +2,8 @@ set(_aig_core_tests
   test_aig_core
   test_aiger
   test_aiger_fixtures
-  test_canon)
+  test_canon
+  test_dont_care)
 
 foreach(_t IN LISTS _aig_core_tests)
   add_executable(${_t} ${_t}.cpp)
@@ -20,3 +21,4 @@ add_test(NAME aig.aiger COMMAND test_aiger)
 add_test(NAME aig.aiger_fixtures
   COMMAND test_aiger_fixtures ${CMAKE_CURRENT_BINARY_DIR}/fixtures_out)
 add_test(NAME aig.canon COMMAND test_canon)
+add_test(NAME aig.dont_care COMMAND test_dont_care)

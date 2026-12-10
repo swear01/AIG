@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "aig/aig.hpp"
+#include "aig/dont_care.hpp"
 #include "refactor/factor.hpp"
 #include "refactor/options.hpp"
 
@@ -29,6 +30,9 @@ struct View {
   // fall along every edge, there are no reverse levels, and a replacement needs positive
   // gain and a level no higher than its root.
   bool follow_up = false;
+  // Leaf bound of the support window that proves which assignments of a cut's leaves can
+  // occur; 0 factors the exact function.
+  unsigned dc_support = 0;
 
   // Whether a precedes b in a topological order.
   AIG_RF_HD bool before(NodeId a, NodeId b) const {
@@ -241,8 +245,18 @@ struct Cone {
 // device buffer: a kernel that keeps them in its frame makes the CUDA runtime reserve that
 // frame for every thread the device can hold. The window and cone stay in the frame, where
 // the compiler knows their fields cannot alias the graph.
-template <unsigned LocalCapacity, unsigned Words = kMaxWords>
-struct Workspace {
+// With Dc, also the care set and the interval of the don't-care factoring (dcrefactor). Plain
+// refactor kernels leave them out, so their scratch does not grow.
+template <unsigned Words, bool Dc>
+struct DcWorkspace {};
+template <unsigned Words>
+struct DcWorkspace<Words, true> {
+  sop::Word care[Words], on[Words], allowed[Words];
+  dc_detail::SupportScratch support;
+};
+
+template <unsigned LocalCapacity, unsigned Words = kMaxWords, bool Dc = false>
+struct Workspace : DcWorkspace<Words, Dc> {
   PackedReplacement<LocalCapacity> trial;
   std::uint64_t value[kMaxWindow + 1];
   sop::Word truth[Words], base[Words];
@@ -385,13 +399,14 @@ class Builder {
   unsigned* remap_;
 };
 
-template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords>
+template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords, bool Dc = false>
 AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
-                               Workspace<LocalCapacity, Words>& ws, NodeId root,
+                               Workspace<LocalCapacity, Words, Dc>& ws, NodeId root,
                                std::uint32_t max_depth, bool zero_gain, unsigned max_local,
                                Lookup lookup, PackedReplacement<LocalCapacity>& out, bool found,
                                bool* covered = nullptr) {
-  if (window.n_nodes <= 1 + window.n_leaves) return found;
+  // A cone of one AND has no smaller exact form, but don't-cares can make it a literal.
+  if (window.n_nodes <= 1 + window.n_leaves && !Dc) return found;
   const Cone cone(g, window);
   auto& trial = ws.trial;
   trial.root = root;
@@ -415,10 +430,36 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
   cone.truth(window, truth, ws.value);
   const unsigned affine = window.n_leaves > 3 ? sop::affine_support(truth, window.n_leaves) : 0;
   const auto* reduced = affine_base(truth, window.n_leaves, affine, ws.base);
-  for (unsigned polarity = 0; polarity < 2; ++polarity) {
+  const unsigned truth_words = window.n_leaves <= 6 ? 1 : 1u << (window.n_leaves - 6);
+  bool dc = false;
+  if constexpr (Dc) {
+    static_assert(kMaxLeaves <= dc_detail::kMaxCut);
+    NodeId* cut = ws.support.cut;
+    for (unsigned i = 0; i < window.n_leaves; ++i) cut[i] = window.nodes[window.leaves[i]];
+    dc = dc_detail::satisfiable_rows(g, cut, window.n_leaves, g.dc_support, ws.care, ws.support);
+  }
+  for (unsigned mode = 0; mode < (dc ? 4u : 2u); ++mode) {
+    const unsigned polarity = mode & 1u;
     Builder builder(g, window, lookup, trial, budget, ws.levels, ws.remap);
-    const Lit output = factor_truth<Words>(reduced, window.n_leaves, affine, polarity != 0, builder,
-                                           ws.factor);
+    Lit output;
+    if constexpr (Dc) {
+      // One factoring call site for the exact and the don't-care modes keeps a single copy
+      // of the ISOP and factoring frames in the kernel.
+      const bool exact = mode < 2;
+      const auto flip = std::uint64_t{0} - polarity;
+      for (unsigned i = 0; i < truth_words; ++i) {
+        const auto f = (exact ? reduced[i] : truth[i]) ^ flip;
+        ws.on[i] = exact ? f : f & ws.care[i];
+        ws.allowed[i] = exact ? f : f | ~ws.care[i];
+      }
+      output = factor_interval<Words>(ws.on, ws.allowed, window.n_leaves, builder, ws.factor);
+      if (output != kLitInvalid) {
+        output = sop::combine_affine(builder, output ^ polarity, exact ? affine : 0u);
+      }
+    } else {
+      output = factor_truth<Words>(reduced, window.n_leaves, affine, polarity != 0, builder,
+                                   ws.factor);
+    }
     if (output == kLitInvalid) continue;
     const auto level = builder.level(output);
     if (g.follow_up ? level > g.level[root]
@@ -455,11 +496,11 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
 
 // Words bounds the truth-table storage: callers with max_leaves <= 10 use 16 to keep
 // the GPU stack frame small.
-template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords>
+template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords, bool Dc = false>
 AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
                              std::uint32_t max_depth, bool zero_gain, unsigned max_local,
                              Lookup lookup, PackedReplacement<LocalCapacity>& out,
-                             Workspace<LocalCapacity, Words>& ws,
+                             Workspace<LocalCapacity, Words, Dc>& ws,
                              unsigned first_cut_leaves = kRefactorFirstCutLeaves,
                              bool mffc_cut = false) {
   if (g.fanout[root] == 0) return false;
@@ -468,13 +509,13 @@ AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
     window.mffc = true;
     window.start(g, root);
     window.grow_mffc(g, max_leaves);
-    return evaluate_window<Lookup, LocalCapacity, Words>(g, window, ws, root, max_depth, zero_gain,
+    return evaluate_window<Lookup, LocalCapacity, Words, Dc>(g, window, ws, root, max_depth, zero_gain,
                                                          max_local, lookup, out, false);
   }
   window.start(g, root);
   window.grow(g, max_leaves < first_cut_leaves ? max_leaves : first_cut_leaves);
   bool covered = false;
-  const bool found = evaluate_window<Lookup, LocalCapacity, Words>(g, window, ws, root, max_depth, zero_gain,
+  const bool found = evaluate_window<Lookup, LocalCapacity, Words, Dc>(g, window, ws, root, max_depth, zero_gain,
                                      max_local, lookup, out, false, &covered);
   if (max_leaves <= first_cut_leaves) return found;
   // The first window already holds the whole MFFC, so a wider cut cannot own more nodes.
@@ -482,7 +523,7 @@ AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
   const unsigned size = window.n_nodes - window.n_leaves;
   window.grow(g, max_leaves);
   if (window.n_nodes - window.n_leaves == size) return found;
-  return evaluate_window<Lookup, LocalCapacity, Words>(g, window, ws, root, max_depth, zero_gain,
+  return evaluate_window<Lookup, LocalCapacity, Words, Dc>(g, window, ws, root, max_depth, zero_gain,
                                                        max_local, lookup, out, found);
 }
 

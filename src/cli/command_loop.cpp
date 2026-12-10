@@ -1,5 +1,7 @@
 #include "command_loop.hpp"
 
+#include "aig/dont_care.hpp"
+
 #include <CLI/CLI.hpp>
 
 #include <algorithm>
@@ -103,6 +105,25 @@ Result<> cmd_refactor(Engine& engine, const std::vector<std::string>& args, std:
   RefactorOptions options;
   app.add_option("-N", options.max_leaves, "Maximum cut leaves (default 10)")
       ->check(CLI::Range(kRefactorMinLeaves, kRefactorMaxLeaves));
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  app.add_flag("-z", options.zero_gain, "Also accept replacements that remove no AND");
+  app.add_flag("-l", options.allow_deeper, "Allow depth growth within the global limit");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  return engine.refactor(options);
+}
+
+Result<> cmd_dcrefactor(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
+  CLI::App app("Factor single-output cuts over their satisfiability don't-cares", "dcrefactor");
+  RefactorOptions options;
+  options.dc_support = dc_detail::kDefaultSupport;
+  app.add_option("-N", options.max_leaves, "Maximum cut leaves (2 to 12, default 10)")
+      ->check(CLI::Range(kRefactorMinLeaves, kRefactorMaxLeaves));
+  app.add_option("-S", options.dc_support,
+                 "Leaves of the window that proves which leaf values occur (6 to 16, default 12)")
+      ->check(CLI::Range(dc_detail::kMinSupport, dc_detail::kMaxSupport));
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
   app.add_flag("-z", options.zero_gain, "Also accept replacements that remove no AND");
   app.add_flag("-l", options.allow_deeper, "Allow depth growth within the global limit");
@@ -317,6 +338,7 @@ Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::os
 const Command kCommands[] = {
     {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
+    {"dcrefactor", cmd_dcrefactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
     {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs}, {"fraig", cmd_fraig},
     {"checkpoint", cmd_checkpoint}, {"restore", cmd_restore}, {"discard", cmd_discard},

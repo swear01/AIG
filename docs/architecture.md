@@ -8,7 +8,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 ## 首版指令
 
-對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。本專案只支援 CUDA：沒有 CPU 建置，也沒有 `--backend` 選項，所有指令（`balance`、`rewrite`、`rewrite -d`、`refactor`、`resub`、`resyn2rs`、`fraig` 與檢查點）都在 GPU 上執行。`-t N` 或 `--threads N` 只限制 `fraig` 的 SAT 階段使用的 CPU 執行緒數，N 為正整數，省略時用程序可用的所有 CPU。各指令依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步；`tools/explore/` 提供這個流程的 driver 與 MCP 工具（不含呼叫 LLM 的 runner）。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
+對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。本專案只支援 CUDA：沒有 CPU 建置，也沒有 `--backend` 選項，所有指令（`balance`、`rewrite`、`rewrite -d`、`refactor`、`dcrefactor`、`resub`、`resyn2rs`、`fraig` 與檢查點）都在 GPU 上執行。`-t N` 或 `--threads N` 只限制 `fraig` 的 SAT 階段使用的 CPU 執行緒數，N 為正整數，省略時用程序可用的所有 CPU。各指令依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步；`tools/explore/` 提供這個流程的 driver 與 MCP 工具（不含呼叫 LLM 的 runner）。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
 
 命令迴圈約百行，自行撰寫：讀一行、切 token、查指令表，再交給該指令的 CLI11 `CLI::App` 解析參數。CLI11 固定在 v2.7.2，只用 header。 [CLI11](https://github.com/CLIUtils/CLI11)
 
@@ -20,6 +20,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `rewrite` | `[--max-depth N] [--rounds N] [-z \| -d [--relax L] [-v]]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。`-d` 改以深度為目標，見下方 `rewrite -d`。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。也接受能縮短根的零增益 MFFC cut，最多 10 葉。 |
+| `dcrefactor` | `[-N N] [-S S] [-l] [-z] [--max-depth N]` | 同 `refactor`，另把 cut 葉子在圖中不會出現的取值組合當 don't-care 再因式分解。這些組合由 cut 下方最多 S 個葉子（6–16，預設 12）的窗口窮舉模擬證明。 |
 | `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
 | `fraig` | `[-K K] [-N N] [-W W] [-C N] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。 |
 | `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步；省略時每一步以它開始時的深度為上限，同 ABC 各 pass 的保層，`balance` 降下的層數不會被後面的 pass 用掉。F 用於每個 `resub`（預設 0）。 |
@@ -200,6 +201,18 @@ GPU 先建立 AND 的唯一正相使用者連結，循連結計算各樹的葉�
 Gain 是 cut 內的 MFFC 大小減去替換需要的相異新 AND。MFFC 的 fanout 包含 PO 引用。替換只重用 MFFC 外且 ID 小於根的舊節點，讓整批替換維持拓撲方向。各根優先選 gain 較高的候選，同 gain 時選新根較淺者。GPU 的零增益縮深候選在新根層數相同時，可用擁有更多 AND 的 cut。批次選擇先依 gain 排序。在零增益中優先選縮深的 MFFC cut，用固定的根 ID 置換打散平手，讓路徑上相隔的候選能在同一輪獲選。ABC 逐根立即更新圖。本指令在每批唯讀快照上並行評估不同的根，符合共用框架的正增益 pass 在提交後重評受影響的根。
 
 CUDA 的每個執行緒依序處理分到的根，留在裝置上計算 cut、真值表、因式分解與 gain。勝出者沿用裝置選擇、提交與深度修復，供後續 GPU 指令直接讀取已發布的快照。裝置的替換描述每筆最多容納 16 個新 AND。
+
+### `dcrefactor`
+
+`dcrefactor [-N N] [-S S] [-z] [-l] [--max-depth N]` 和 `refactor` 走同一條路徑：同樣的 cut、gain、深度條件、批次選擇、提交與追加回合，旗標意義相同。差別在因式分解的對象。`refactor` 分解根在 cut 葉子上的完整真值表；`dcrefactor` 先找出葉子在圖中不可能同時取到的值（satisfiability don't-care），再分解任何一個在其餘列上與根相同的函數。
+
+不可能的列用窮舉模擬證明，不用 SAT。從 cut 葉子往 fanin 再長一個窗口，每步展開新增葉子最少的節點（同分取層數較高者），直到窗口有 S 個葉子或 64 個節點。窗口葉子的每一組值都模擬一次，記下 cut 葉子出現過的組合。圖中任何一組 PI 值都會讓窗口葉子取到其中一組，所以沒出現過的組合在圖中不會發生；替換只在這些列上和根不同，根在圖中的函數不變。因此 `dcrefactor` 的勝者和 `refactor` 一樣，不需要另外的衝突規則：其他勝者改寫的節點保持原函數，cut 葉子能取到的組合也不變。這也讓追加回合可以照常使用 don't-care。
+
+兩個 cut 葉子若在窗口裡沒有共用的節點，它們的值互不相關。cut 葉子依共用節點分組，每組只對自己的窗口葉子模擬，care 集合是各組的乘積：一組只有一個葉子時不必模擬，整個 cut 都沒有共用節點時直接回到精確分解。某組出現過全部組合時提早結束。
+
+每個 cut 依序試精確函數的兩個相位，再試 don't-care 區間（根在 care 列上的值為下界，加上所有 don't-care 列為上界）的兩個相位，以 Morreale ISOP 求區間內的覆蓋，再沿用 `refactor` 的因式分解與建構。精確結果在同 gain 時優先。只有一個 AND 的 cone 對 `refactor` 沒有更小的寫法，對 `dcrefactor` 可能變成常數或一個葉子，所以也會評估。
+
+care 集合、區間與窗口的陣列放在 `refactor` 的裝置工作區，`dcrefactor` 的 kernel frame 和 `refactor` 一樣大，不會讓 CUDA 為每個執行緒保留更多 stack；`refactor` 用另外實例化的 kernel，工作區大小不變。窗口模擬每個 cut 最多 2^(S−6) 個 word，`dcrefactor` 單條指令的時間約為 `refactor -z` 的 1.5–4 倍。
 
 ### `resub`
 
