@@ -1,7 +1,7 @@
 # 給 agent 與貢獻者的規則
 
 - 權威規格是 [docs/architecture.md](docs/architecture.md)。改到行為時，同一個 PR 更新它。
-- 使用說明在 [GitHub wiki](https://github.com/swear01/AIG/wiki)。wiki 描述工具現在是什麼、怎麼用，必須跟著 `main` 走。
+- 使用說明在 [GitHub wiki](https://github.com/swear01/AIG/wiki)。wiki 只記兩件事：怎麼用這個工具，以及它內部怎麼實作；不記 PR 歷史、逐 PR 的量測或決策紀錄。它描述 `main` 現在的樣子，必須跟著 `main` 走。
 
 ## Wiki 必須跟著 PR 更新
 
@@ -9,10 +9,10 @@
 
 | 改了什麼 | 要更新的頁面 |
 | --- | --- |
-| 指令、旗標、預設值、輸出格式 | `Command-Reference`、該指令的頁面；用 `tools/wiki/command-help.sh build/aig > Command-Help.md` 重新產生 `Command-Help` |
+| 指令、旗標、預設值、輸出格式、別名 | `Command-Reference`、該指令的頁面；用 `tools/wiki/command-help.sh build/aig > Command-Help.md` 重新產生 `Command-Help` |
 | 協定、`stats`、檢查點、`tools/explore` 的 driver 或 MCP 工具 | `Usage`、`LLM-Interface`、`Command-Checkpoints` |
-| 品質或速度（AND、深度、時間、顯存） | `Benchmarks` 與受影響的指令頁，註明量測日期與 commit |
-| 建置需求、CMake 選項、測試 | `Build-and-Install`、`Development` |
-| 重大設計決策 | `Decision-Log`，附日期、理由與 PR |
+| 演算法、資料表示、提交或深度控制、記憶體配置、設計原則 | `Architecture`、`Architecture-Passes` |
+| 建置需求、CMake 選項、測試 | `Build-and-Install` |
+| 品質或速度（AND、深度、時間、顯存）的目前結果 | 只改 `Benchmarks`，並更新頁首的 commit 與日期；指令頁和內部設計頁不放數字 |
 
 wiki 是公開的：不要寫入個人資訊、帳號、金鑰、機器名稱或本機路徑。
