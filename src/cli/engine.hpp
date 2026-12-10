@@ -65,6 +65,7 @@ struct SopBalanceOptions {
   std::optional<std::uint32_t> max_depth;
   std::uint32_t relax = 0;   // levels allowed above the best depth the covers reach
   std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
+  bool area = false;         // `cover`: least ANDs under the depth limit instead
 };
 
 // One named checkpoint. `bytes` is the memory the checkpoint holds by itself: 0 for the

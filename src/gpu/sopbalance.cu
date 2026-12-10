@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "commit.cuh"
+#include "rwr/rwr.hpp"
 #include "internal.cuh"
 #include "sopbalance.cuh"
 #include "tiles.cuh"
@@ -340,6 +341,11 @@ struct State {
   std::uint32_t* pending;
   std::uint32_t* choice;
   Counters* counters;
+  // The area cover only.
+  const std::uint32_t* library = nullptr;  // see build_library
+  std::uint32_t* best = nullptr;           // kBestWords per node: the chosen cut and structure
+  int* refs = nullptr;                     // uses in the current cover
+  float* estimate = nullptr;               // expected uses, for the area flow
 };
 
 struct Leaves {
@@ -822,6 +828,589 @@ __global__ void recovered_walk(State s) {
   if (records) atomicAdd(&s.counters->records[1], records);
 }
 
+// ---- area cover -------------------------------------------------------------------------
+// `cover` maps the graph to a cover of 4-input cuts with the fewest cuts under the depth bound
+// and rebuilds every cut of the cover from the structure of its function with the fewest ANDs
+// that meets the cut's required time: the node's own AND, a balanced sum of products (as
+// above), or one of the structures of the 4-input NPN library that no other beats in ANDs and
+// in every leaf's depth (kLibraryImpls at most).
+//
+//   delay walk -> cover -> area-flow walk -> cover -> area-flow walk -> cover
+//              -> exact-area walk -> cover -> exact-area walk -> cover -> commit
+//
+// A cut costs one, whatever its ANDs. Counted in ANDs, the cover keeps the existing structure
+// almost everywhere and removes a few dozen ANDs from a resyn2rs result; the fewest cuts
+// restructure most of the graph, and a resyn2rs after it reaches fewer ANDs than it does from
+// the unchanged graph.
+//
+// Every walk keeps the node's previous choice as a candidate, so a node of the cover still
+// meets the required time the last cover gave it, and the outputs stay within the bound.
+// The exact-area walks evaluate a candidate on private use counts (see Local) and update the
+// shared counts only for the choice, so the result can vary between runs.
+
+constexpr unsigned kLibraryImpls = 4;
+constexpr unsigned kSopPositive = kLibraryImpls, kSopNegative = kLibraryImpls + 1;
+constexpr unsigned kPlainImpl = 15;
+constexpr unsigned kBestWords = kCutWords + 1;  // the cut, then impl | area << 8
+constexpr std::size_t kLibraryShapes = std::size_t{1} << 16;           // word per (truth, impl)
+constexpr std::size_t kLibraryPrograms = kLibraryShapes * kLibraryImpls;  // subgraph | perm | phase
+constexpr std::size_t kLibraryPerms = 2 * kLibraryPrograms;
+constexpr std::size_t kLibraryEdges = kLibraryPerms + rwr::kNumPerms;  // where the edges start
+constexpr std::size_t kLibraryGraphs = kLibraryEdges + 1;
+constexpr std::uint32_t kShapeValid = 1u << 5;
+constexpr unsigned kNoDepth = 15;
+
+// The library structures of every truth table: ANDs and leaf depths (kLibraryShapes words per
+// implementation slot), how to instantiate them, the permutations, the subgraphs and their
+// edges. The structures kept for a class are those no other one beats in ANDs and in every
+// input's depth, fewest ANDs first and always the shallowest; a truth table takes its class's
+// structures with the inputs permuted.
+std::vector<std::uint32_t> build_library() {
+  struct Shape {
+    std::uint32_t id;    // global subgraph index
+    std::uint32_t area;  // ANDs
+    std::array<std::uint8_t, 4> depth;  // per canonical input; kNoDepth when not read
+  };
+  const auto deepest = [](const Shape& a) {
+    int d = 0;
+    for (auto x : a.depth) d = x == kNoDepth ? d : std::max(d, int{x});
+    return d;
+  };
+  const auto no_worse = [](const Shape& a, const Shape& b) {
+    if (a.area > b.area) return false;
+    for (int i = 0; i < 4; ++i) {
+      const int da = a.depth[i] == kNoDepth ? -1 : a.depth[i];
+      const int db = b.depth[i] == kNoDepth ? -1 : b.depth[i];
+      if (da > db) return false;
+    }
+    return true;
+  };
+  std::vector<std::uint32_t> graphs, edges;
+  std::vector<std::vector<Shape>> kept(rwr::kNumClasses);
+  std::vector<const rwr::Subgraph*> subgraph;
+  for (std::uint32_t cls = 0; cls < rwr::kNumClasses; ++cls) {
+    std::vector<Shape> shapes;
+    for (const auto& g : rwr::class_subgraphs(static_cast<std::uint8_t>(cls))) {
+      const auto id = static_cast<std::uint32_t>(graphs.size());
+      graphs.push_back(static_cast<std::uint32_t>(edges.size()) |
+                       (static_cast<std::uint32_t>(g.nodes.size()) << 16) |
+                       (std::uint32_t{g.root} << 24));
+      subgraph.push_back(&g);
+      std::vector<std::array<int, 4>> depth(rwr::kSubgraphFirstNode + g.nodes.size());
+      for (auto& d : depth) d.fill(-1);
+      for (int i = 0; i < 4; ++i) depth[rwr::kSubgraphFirstInput + i][i] = 0;
+      for (std::size_t k = 0; k < g.nodes.size(); ++k) {
+        const auto& node = g.nodes[k];
+        edges.push_back(node.lit0 | (node.lit1 << 8));
+        for (int i = 0; i < 4; ++i) {
+          const int deeper = std::max(depth[node.lit0 >> 1][i], depth[node.lit1 >> 1][i]);
+          depth[rwr::kSubgraphFirstNode + k][i] = deeper < 0 ? -1 : deeper + 1;
+        }
+      }
+      if (g.nodes.size() > kMaxLocal) continue;
+      Shape shape{id, static_cast<std::uint32_t>(g.nodes.size()), {}};
+      for (int i = 0; i < 4; ++i) {
+        const int d = depth[g.root >> 1][i];
+        shape.depth[i] = d < 0 ? kNoDepth : static_cast<std::uint8_t>(d);
+      }
+      shapes.push_back(shape);
+    }
+    auto& out = kept[cls];
+    for (std::size_t i = 0; i < shapes.size(); ++i) {
+      bool beaten = false;
+      for (std::size_t j = 0; j < shapes.size() && !beaten; ++j)
+        beaten = j != i && no_worse(shapes[j], shapes[i]) && (!no_worse(shapes[i], shapes[j]) || j < i);
+      if (!beaten) out.push_back(shapes[i]);
+    }
+    std::stable_sort(out.begin(), out.end(), [&](const Shape& a, const Shape& b) {
+      return a.area != b.area ? a.area < b.area : deepest(a) < deepest(b);
+    });
+    if (out.size() > kLibraryImpls) {
+      const auto shallow = *std::min_element(out.begin(), out.end(), [&](const Shape& a, const Shape& b) {
+        return deepest(a) != deepest(b) ? deepest(a) < deepest(b) : a.area < b.area;
+      });
+      out.resize(kLibraryImpls);
+      if (std::none_of(out.begin(), out.end(), [&](const Shape& x) { return x.id == shallow.id; }))
+        out.back() = shallow;
+    }
+  }
+  if (edges.size() > 0xffffu || graphs.size() > 0xffffu) return {};
+  std::vector<std::uint32_t> library(kLibraryGraphs + graphs.size() + edges.size(), 0);
+  for (std::uint8_t i = 0; i < rwr::kNumPerms; ++i) {
+    const auto& p = rwr::permutation(i);
+    library[kLibraryPerms + i] = p[0] | (p[1] << 2) | (p[2] << 4) | (p[3] << 6);
+  }
+  library[kLibraryEdges] = static_cast<std::uint32_t>(kLibraryGraphs + graphs.size());
+  std::copy(graphs.begin(), graphs.end(), library.begin() + kLibraryGraphs);
+  std::copy(edges.begin(), edges.end(), library.begin() + kLibraryGraphs + graphs.size());
+
+  for (std::uint32_t t = 0; t < kLibraryShapes; ++t) {
+    const auto info = rwr::npn_lookup(static_cast<std::uint16_t>(t));
+    const auto cls = info.cls ? info.cls : rwr::npn_lookup(static_cast<std::uint16_t>(t ^ 0xffffu)).cls;
+    const auto& perm = rwr::permutation(info.perm);
+    unsigned slot = 0;
+    for (const auto& shape : kept[cls]) {
+      const auto& g = *subgraph[shape.id];
+      // Check the instance on truth tables. ABC leaves the output phase of the complemented
+      // representatives unset, so the other output phase is tried too.
+      std::uint32_t phase = info.phase;
+      bool found = false;
+      for (int attempt = 0; attempt < 2 && !found; ++attempt) {
+        if (attempt) phase ^= 16u;
+        std::uint16_t value[rwr::kSubgraphFirstNode + rwr::kMaxSubgraphNodes] = {};
+        for (int i = 0; i < 4; ++i)
+          value[rwr::kSubgraphFirstInput + i] =
+              rwr::kVarTruth[perm[i]] ^ (((phase >> i) & 1u) ? 0xffffu : 0u);
+        const auto lit = [&](std::uint8_t l) {
+          return static_cast<std::uint16_t>(value[l >> 1] ^ ((l & 1u) ? 0xffffu : 0u));
+        };
+        for (std::size_t k = 0; k < g.nodes.size(); ++k)
+          value[rwr::kSubgraphFirstNode + k] = lit(g.nodes[k].lit0) & lit(g.nodes[k].lit1);
+        found = static_cast<std::uint16_t>(lit(g.root) ^ (((phase >> 4) & 1u) ? 0xffffu : 0u)) == t;
+      }
+      if (!found) continue;
+      std::uint32_t word = shape.area | kShapeValid;
+      for (int i = 0; i < 4; ++i) word |= std::uint32_t{shape.depth[i]} << (8 + 4 * perm[i]);
+      library[slot * kLibraryShapes + t] = word;
+      library[kLibraryPrograms + slot * kLibraryShapes + t] =
+          shape.id | (std::uint32_t{info.perm} << 16) | (phase << 24);
+      ++slot;
+    }
+  }
+  return library;
+}
+
+struct Choice {
+  std::uint32_t delay = kUnset;
+  std::uint32_t area = 0;
+  unsigned impl = kPlainImpl;
+};
+
+// The cheapest structure of `truth` arriving by `limit` (fewest ANDs, then earliest); the
+// earliest one when none does.
+__device__ Choice choose(const State& s, unsigned truth, const std::uint32_t* times, unsigned size,
+                         std::uint32_t limit) {
+  Choice best;
+  bool feasible = false;
+  const auto consider = [&](std::uint32_t delay, std::uint32_t area, unsigned impl) {
+    if (delay == kUnset) return;
+    const bool ok = delay <= limit;
+    bool better;
+    if (best.delay == kUnset || ok != feasible) better = best.delay == kUnset || ok;
+    else if (ok) better = area < best.area || (area == best.area && delay < best.delay);
+    else better = delay < best.delay || (delay == best.delay && area < best.area);
+    if (!better) return;
+    best = {delay, area, impl};
+    feasible = ok;
+  };
+  for (unsigned k = 0; k < kLibraryImpls; ++k) {
+    const auto word = s.library[k * kLibraryShapes + truth];
+    if (!(word & kShapeValid)) break;
+    std::uint32_t delay = 0;
+    for (unsigned v = 0; v < size; ++v) {
+      const auto depth = (word >> (8 + 4 * v)) & 15u;
+      if (depth != kNoDepth) delay = max(delay, times[v] + depth);
+    }
+    consider(delay, word & 31u, k);
+  }
+  std::uint32_t delay, area;
+  sop_time(s.table, truth, times, delay, area);
+  consider(delay, area, kSopPositive);
+  sop_time(s.table, truth ^ 0xffffu, times, delay, area);
+  consider(delay, area, kSopNegative);
+  return best;
+}
+
+struct Option {
+  Leaves cut;
+  Choice choice;
+  float flow = 0;
+};
+
+__device__ void leaf_times(const State& s, const Leaves& cut, std::uint32_t* times) {
+  for (unsigned i = 0; i < kMaxCutLeaves; ++i) times[i] = i < cut.size ? s.arrival[cut.node[i]] : 0u;
+}
+
+__device__ Option cut_option(const State& s, const Leaves& cut, std::uint32_t limit) {
+  Option o;
+  o.cut = cut;
+  std::uint32_t times[kMaxCutLeaves];
+  leaf_times(s, cut, times);
+  o.choice = choose(s, cut.truth, times, cut.size, limit);
+  if (o.choice.delay == kUnset) return o;
+  o.flow = 1.f;
+  for (unsigned i = 0; i < cut.size; ++i) o.flow += s.flow[cut.node[i]];
+  return o;
+}
+
+__device__ Option plain_option(const State& s, NodeId node) {
+  Option o;
+  o.cut = plain_cut(s, node);
+  o.choice = {1 + max(s.arrival[o.cut.node[0]], s.arrival[o.cut.node[1]]), 1, kPlainImpl};
+  o.flow = 1 + s.flow[o.cut.node[0]] + s.flow[o.cut.node[1]];
+  return o;
+}
+
+__device__ Leaves load_best(const State& s, NodeId node, std::uint32_t& impl_word) {
+  const auto* word = s.best + std::size_t{node} * kBestWords;
+  Leaves cut;
+  const auto meta = word[kMaxCutLeaves];
+  cut.size = meta >> 16;
+  cut.truth = meta & 0xffffu;
+  for (unsigned i = 0; i < kMaxCutLeaves; ++i) cut.node[i] = i < cut.size ? word[i] : 0;
+  impl_word = word[kCutWords];
+  return cut;
+}
+
+__device__ void store_best(const State& s, NodeId node, const Option& o) {
+  auto* word = s.best + std::size_t{node} * kBestWords;
+  for (unsigned i = 0; i < kMaxCutLeaves; ++i) word[i] = o.cut.node[i];
+  word[kMaxCutLeaves] = (o.cut.size << 16) | o.cut.truth;
+  word[kCutWords] = o.choice.impl;
+}
+
+// The depth of every leaf in structure `impl` of the cut.
+__device__ void impl_depths(const State& s, const Leaves& cut, unsigned impl, const std::uint32_t* times,
+                            std::uint8_t* depth) {
+  for (unsigned i = 0; i < kMaxCutLeaves; ++i) depth[i] = kAbsent;
+  if (impl == kPlainImpl) {
+    depth[0] = depth[1] = 1;
+  } else if (impl < kLibraryImpls) {
+    const auto word = s.library[impl * kLibraryShapes + cut.truth];
+    for (unsigned v = 0; v < cut.size; ++v) {
+      const auto d = (word >> (8 + 4 * v)) & 15u;
+      depth[v] = d == kNoDepth ? kAbsent : static_cast<std::uint8_t>(d);
+    }
+  } else {
+    const auto tree = sop_tree<false>(s.table, cut.truth ^ (impl == kSopNegative ? 0xffffu : 0u),
+                                      times, nullptr, nullptr);
+    for (unsigned i = 0; i < kMaxCutLeaves; ++i) depth[i] = tree.depth[i];
+  }
+}
+
+// Adds `delta` to the uses of the leaves of `cut` and follows the chosen cuts of nodes whose
+// use count crosses zero. The walk stops after kAreaVisits nodes: the cover walk recounts the
+// uses after every pass, so a truncated walk only misjudges later costs in this pass.
+constexpr unsigned kAreaVisits = 64;
+__device__ void ref_area(const State& s, const Leaves& cut, int delta) {
+  NodeId stack[kAreaVisits + kMaxCutLeaves];
+  unsigned top = 0, visits = 0;
+  for (unsigned i = 0; i < cut.size; ++i)
+    if (cut.node[i] >= s.g.first_and) stack[top++] = cut.node[i];
+  while (top) {
+    const NodeId node = stack[--top];
+    const int before = atomicAdd(s.refs + node, delta);
+    if (delta > 0 ? before != 0 : before != 1) continue;
+    if (++visits == kAreaVisits) break;
+    std::uint32_t word;
+    const auto leaves = load_best(s, node, word);
+    for (unsigned i = 0; i < leaves.size && top < kAreaVisits; ++i)
+      if (leaves.node[i] >= s.g.first_and) stack[top++] = leaves.node[i];
+  }
+}
+
+// The exact area of a candidate, simulated with private use counts so that nodes evaluated at
+// the same time do not see each other's trial dereferences. `Local` holds the changes to the
+// shared counts this node's simulation made.
+struct Local {
+  NodeId node[kAreaVisits];
+  int delta[kAreaVisits];
+  unsigned size = 0;
+  __device__ int* find(NodeId id, bool add) {
+    for (unsigned i = 0; i < size; ++i)
+      if (node[i] == id) return delta + i;
+    if (!add || size == kAreaVisits) return nullptr;
+    node[size] = id;
+    delta[size] = 0;
+    return delta + size++;
+  }
+};
+
+// Moves the uses of the leaves of `cut` by `step` in `local` and follows the nodes whose
+// count crosses zero. Returns the ANDs that become used or unused.
+__device__ std::uint32_t simulate(const State& s, Local& local, const Leaves& cut, int step) {
+  NodeId stack[kAreaVisits + kMaxCutLeaves];
+  unsigned top = 0;
+  std::uint32_t area = 0;
+  for (unsigned i = 0; i < cut.size; ++i)
+    if (cut.node[i] >= s.g.first_and) stack[top++] = cut.node[i];
+  while (top) {
+    const NodeId node = stack[--top];
+    int* delta = local.find(node, true);
+    if (!delta) return area;  // out of room: the rest is not counted
+    const int before = s.refs[node] + *delta;
+    *delta += step;
+    if (step > 0 ? before > 0 : before != 1) continue;
+    std::uint32_t word;
+    const auto leaves = load_best(s, node, word);
+    ++area;
+    for (unsigned i = 0; i < leaves.size && top < kAreaVisits; ++i)
+      if (leaves.node[i] >= s.g.first_and) stack[top++] = leaves.node[i];
+  }
+  return area;
+}
+
+enum class AreaMode : unsigned { delay, flow, exact };
+
+__device__ bool ranks_before(const Ranked& a, const Ranked& b, bool by_delay) {
+  if (by_delay) return earlier(a, b);
+  if (a.flow != b.flow) return a.flow < b.flow;
+  if (a.delay != b.delay) return a.delay < b.delay;
+  return a.cut.size < b.cut.size;
+}
+
+struct AreaForward {
+  State s;
+  AreaMode mode;
+  __device__ bool operator()(NodeId node) const {
+    const Lit l0 = s.g.fanin0[node], l1 = s.g.fanin1[node];
+    const NodeId left = l0 >> 1, right = l1 >> 1;
+    if (DeviceAtomic(s.arrival[left]).load(cuda::memory_order_acquire) == kUnset ||
+        DeviceAtomic(s.arrival[right]).load(cuda::memory_order_acquire) == kUnset)
+      return false;
+    const auto limit = s.required[node];
+    const bool by_delay = mode == AreaMode::delay;
+    Leaves lefts[2 + kStoredCuts];
+    const auto left_count = fanin_cuts(s, left, lefts);
+    const auto plain = plain_cut(s, node);
+    Ranked kept[kStoredCuts];
+    unsigned count = 0;
+    const auto right_count = right < s.g.first_and ? 1 : 2 + ((s.choice[right] >> 12) & 15u);
+    for (unsigned j = 0; j < right_count; ++j) {
+      const auto other = j == 0 ? trivial_cut(right) : j == 1 ? plain_cut(s, right)
+                                                              : load_cut(s, right, j - 1);
+      for (unsigned i = 0; i < left_count; ++i) {
+        Leaves cut;
+        if (!merge_leaves(lefts[i], other, cut)) continue;
+        bool seen = same_leaves(cut, plain);
+        for (unsigned k = 0; k < count && !seen; ++k) seen = same_leaves(kept[k].cut, cut);
+        if (seen) continue;
+        const auto size = cut.size;
+        merge_truth(lefts[i], other, l0 & 1u ? 0xffffu : 0u, l1 & 1u ? 0xffffu : 0u, cut);
+        if (cut.size != size) {
+          seen = same_leaves(cut, plain);
+          for (unsigned k = 0; k < count && !seen; ++k) seen = same_leaves(kept[k].cut, cut);
+          if (seen) continue;
+        }
+        bool dominated = false;
+        for (unsigned k = 0; k < count && !dominated; ++k) dominated = dominates(kept[k].cut, cut);
+        if (dominated) continue;
+        const auto o = cut_option(s, cut, limit);
+        if (o.choice.delay == kUnset || (limit != kFree && o.choice.delay > limit)) continue;
+        const Ranked ranked{cut, o.choice.delay, o.flow};
+        unsigned remaining = 0;
+        for (unsigned k = 0; k < count; ++k)
+          if (!dominates(cut, kept[k].cut)) kept[remaining++] = kept[k];
+        count = remaining;
+        unsigned at = count;
+        if (count == kStoredCuts) {
+          if (!ranks_before(ranked, kept[count - 1], by_delay)) continue;
+          at = count - 1;
+        } else {
+          ++count;
+        }
+        while (at > 0 && ranks_before(ranked, kept[at - 1], by_delay)) {
+          kept[at] = kept[at - 1];
+          --at;
+        }
+        kept[at] = ranked;
+      }
+    }
+    for (unsigned k = 0; k < count; ++k) store_cut(s, node, k + 1, kept[k].cut);
+    s.choice[node] = count << 12;
+
+    // The candidates: the plain AND, the stored cuts and the previous choice.
+    const bool exact = mode == AreaMode::exact;
+    const int uses = exact ? s.refs[node] : 0;
+    std::uint32_t old_word = 0;
+    Leaves old_cut{};
+    const bool has_old = mode != AreaMode::delay;
+    if (has_old) old_cut = load_best(s, node, old_word);
+    Local freed;
+    if (exact && uses > 0) simulate(s, freed, old_cut, -1);
+    Option best;
+    float best_cost = 0;
+    bool best_ok = false;
+    const auto consider = [&](const Option& o) {
+      if (o.choice.delay == kUnset) return;
+      const bool ok = limit == kFree || o.choice.delay <= limit;
+      float cost;
+      if (by_delay) cost = static_cast<float>(o.choice.delay);
+      else if (exact && ok) {
+        Local trial = freed;
+        cost = static_cast<float>(1 + simulate(s, trial, o.cut, 1));
+      } else cost = o.flow;
+      bool better;
+      if (best.choice.delay == kUnset || ok != best_ok) better = best.choice.delay == kUnset || ok;
+      else if (!ok) better = o.choice.delay < best.choice.delay;
+      else better = cost < best_cost || (cost == best_cost && (by_delay ? o.flow < best.flow
+                                                                         : o.choice.delay < best.choice.delay));
+      if (!better) return;
+      best = o;
+      best_cost = cost;
+      best_ok = ok;
+    };
+    consider(plain_option(s, node));
+    for (unsigned k = 0; k < count; ++k) consider(cut_option(s, kept[k].cut, limit));
+    if (has_old && (old_word & 15u) != kPlainImpl) consider(cut_option(s, old_cut, limit));
+    // Reference the new structure before releasing the old one, so that the leaves they share
+    // never look unused to the nodes evaluated at the same time.
+    if (exact && uses > 0 && !same_leaves(best.cut, old_cut)) {
+      ref_area(s, best.cut, 1);
+      ref_area(s, old_cut, -1);
+    }
+    store_best(s, node, best);
+    s.flow[node] = best.flow / max(1.f, s.estimate[node]);
+    DeviceAtomic(s.arrival[node]).store(best.choice.delay, cuda::memory_order_release);
+    return true;
+  }
+};
+
+struct AreaCounters {
+  std::uint32_t tiles;    // the tile counter of the running walk
+  std::uint32_t late;     // cover nodes whose structure misses the required time
+  std::uint32_t records;  // cover nodes that do not keep their AND
+  std::uint32_t emitted;
+  unsigned long long luts;
+  std::uint32_t new_ands;
+  std::uint32_t depth;
+};
+
+__global__ void area_forward(State s, AreaMode mode, AreaCounters* counters) {
+  detail::tile_traverse<false>(s.g.node_count, s.g.first_and, &counters->tiles,
+                               ByLevel<AreaForward>{AreaForward{s, mode}, s.order, s.g.first_and});
+}
+
+// From the outputs down: the nodes of the cover, their uses and required times, and the cuts
+// of the cover. The expected uses blend in this cover's.
+struct AreaCover {
+  State s;
+  AreaCounters* counters;
+  unsigned long long* luts;
+  std::uint32_t* records;
+  __device__ bool operator()(NodeId node) const {
+    if (DeviceAtomic(s.pending[node]).load(cuda::memory_order_acquire)) return false;
+    const int uses = DeviceAtomic(reinterpret_cast<std::uint32_t&>(s.refs[node])).load(cuda::memory_order_relaxed);
+    if (uses > 0) {
+      const auto limit = DeviceAtomic(s.required[node]).load(cuda::memory_order_relaxed);
+      std::uint32_t word;
+      const auto cut = load_best(s, node, word);
+      std::uint32_t times[kMaxCutLeaves];
+      leaf_times(s, cut, times);
+      std::uint8_t depth[kMaxCutLeaves];
+      const auto impl = word & 15u;
+      impl_depths(s, cut, impl, times, depth);
+      if (s.arrival[node] > limit) atomicAdd(&counters->late, 1u);
+      for (unsigned i = 0; i < cut.size; ++i) {
+        const auto leaf = cut.node[i];
+        if (depth[i] == kAbsent || leaf < s.g.first_and) continue;
+        atomicAdd(s.refs + leaf, 1);
+        atomicMin(s.required + leaf, limit >= depth[i] ? limit - depth[i] : 0u);
+      }
+      ++*luts;
+      *records += impl != kPlainImpl;
+    }
+    s.estimate[node] = (2.f * s.estimate[node] + static_cast<float>(max(uses, 0))) / 3.f;
+    release_fanins(s, node);
+    return true;
+  }
+};
+
+__global__ void area_cover(State s, AreaCounters* counters) {
+  unsigned long long luts = 0;
+  std::uint32_t records = 0;
+  detail::tile_traverse<true>(s.g.node_count, s.g.first_and, &counters->tiles,
+                              ByLevel<AreaCover>{AreaCover{s, counters, &luts, &records}, s.order,
+                                                 s.g.first_and});
+  if (luts) atomicAdd(&counters->luts, luts);
+  if (records) atomicAdd(&counters->records, records);
+}
+
+__global__ void area_initialize(State s) {
+  const NodeId node = thread_index();
+  if (node >= s.g.node_count) return;
+  const bool input = node < s.g.first_and;
+  s.arrival[node] = input ? 0u : kUnset;
+  s.flow[node] = 0.f;
+  s.required[node] = kFree;
+  s.choice[node] = 0;
+  s.refs[node] = 0;
+  s.estimate[node] = static_cast<float>(s.fanout[node]);
+}
+
+// Before a forward walk: arrivals unknown above the inputs.
+__global__ void area_unset(State s) {
+  const NodeId node = s.g.first_and + thread_index();
+  if (node < s.g.node_count) s.arrival[node] = kUnset;
+}
+
+// Before a cover walk: no uses, no required times, then the outputs at the bound.
+__global__ void area_clear(State s) {
+  const NodeId node = thread_index();
+  if (node >= s.g.node_count) return;
+  s.refs[node] = 0;
+  s.required[node] = kFree;
+  s.pending[node] = 0;
+}
+
+__global__ void area_outputs(State s, std::uint32_t bound, AreaCounters* counters) {
+  const auto i = thread_index();
+  if (i >= s.g.po_count) return;
+  const NodeId node = s.g.pos[i] >> 1;
+  atomicMax(&counters->depth, s.arrival[node]);
+  if (node < s.g.first_and) return;
+  atomicAdd(s.refs + node, 1);
+  atomicMin(s.required + node, bound);
+}
+
+// One replacement per node of the cover that does not keep its AND.
+__global__ void area_emit(State s, ReplacementRecord* records, std::uint32_t* winner_by_root,
+                          AreaCounters* counters) {
+  const NodeId node = s.g.first_and + thread_index();
+  if (node >= s.g.node_count || s.refs[node] <= 0) return;
+  std::uint32_t word;
+  const auto cut = load_best(s, node, word);
+  const auto impl = word & 15u;
+  if (impl == kPlainImpl) return;
+  std::uint32_t times[kMaxCutLeaves];
+  leaf_times(s, cut, times);
+  const auto index = atomicAdd(&counters->emitted, 1u);
+  auto& record = records[index];
+  Emitter emitter{record.ands, s.g.node_count, 0};
+  Lit output;
+  if (impl < kLibraryImpls) {
+    const auto program = s.library[kLibraryPrograms + impl * kLibraryShapes + cut.truth];
+    const auto perm = s.library[kLibraryPerms + ((program >> 16) & 0xffu)];
+    const auto phase = program >> 24;
+    const auto rec = s.library[kLibraryGraphs + (program & 0xffffu)];
+    Lit map[rwr::kSubgraphFirstNode + kMaxLocal];
+    map[0] = kLitFalse;
+    for (unsigned i = 0; i < 4; ++i) {
+      const auto leaf = (perm >> (2 * i)) & 3u;
+      map[1 + i] = leaf < cut.size ? (cut.node[leaf] << 1) ^ ((phase >> i) & 1u) : kLitFalse;
+    }
+    const auto* program_edges = s.library + s.library[kLibraryEdges] + (rec & 0xffffu);
+    const auto nodes = (rec >> 16) & 0xffu;
+    for (unsigned k = 0; k < nodes; ++k) {
+      const auto edge = program_edges[k];
+      const Lit a = map[(edge & 0xffu) >> 1] ^ (edge & 1u);
+      const Lit b = map[(edge >> 8) >> 1] ^ ((edge >> 8) & 1u);
+      map[rwr::kSubgraphFirstNode + k] = emitter.make(a, b);
+    }
+    const auto root = rec >> 24;
+    output = map[root >> 1] ^ (root & 1u) ^ ((phase >> 4) & 1u);
+  } else {
+    const bool negated = impl == kSopNegative;
+    const auto tree = sop_tree<true>(s.table, cut.truth ^ (negated ? 0xffffu : 0u), times, cut.node, &emitter);
+    output = tree.output ^ (negated ? 1u : 0u);
+  }
+  record.match = {node, 1 - static_cast<std::int32_t>(emitter.count), s.arrival[node], impl + 1, 0};
+  record.output = output;
+  record.and_count = emitter.count;
+  winner_by_root[node] = index + 1;
+  atomicAdd(&counters->new_ands, emitter.count);
+}
+
 // ---- small kernels ----------------------------------------------------------------------
 
 __global__ void initialize(State s) {
@@ -1090,6 +1679,133 @@ Status RewriteEngine::sop_balance_round(DeviceAig& graph, const SopBalanceOption
   return lap(stats.select_ns, "GPU sopbalance");
 }
 
+Status RewriteEngine::area_cover_round(DeviceAig& graph, std::uint32_t bound,
+                                       SopBalanceStats& stats, bool timed) {
+  auto& work = *sop_balance_;
+  const auto g = graph.view();
+  const auto ands = g.node_count - g.first_and;
+  auto phase = Clock::now();
+  const auto lap = [&](std::uint64_t& out, const char* what) -> Status {
+    if (!timed) return {};
+    if (auto status = detail::check(cudaStreamSynchronize(nullptr), what); !status) return status;
+    out = ns_since(phase);
+    phase = Clock::now();
+    return {};
+  };
+  evaluator_.selected_view_ = {};
+
+  if (auto status = prepare_schedule(graph, analysis_); !status) return status;
+  if (!work.table.data()) {
+    const auto table = build_table();
+    if (auto status = work.table.reserve(table.size() * 2); !status) return status;
+    if (auto status = detail::copy_and_wait(work.table.data(), table.data(),
+                                            table.size() * sizeof(table[0]),
+                                            cudaMemcpyHostToDevice, nullptr);
+        !status) return status;
+  }
+  if (!work.library.data()) {
+    const auto library = build_library();
+    if (library.empty()) return std::unexpected("cover library offsets exceed 16 bits");
+    if (auto status = work.library.reserve(library.size()); !status) return status;
+    if (auto status = detail::copy_and_wait(work.library.data(), library.data(),
+                                            library.size() * sizeof(library[0]),
+                                            cudaMemcpyHostToDevice, nullptr);
+        !status) return status;
+  }
+  const std::size_t n = g.node_count;
+  constexpr std::size_t cut_words = kStoredCuts * kCutWords;
+  constexpr std::size_t counter_words = sizeof(AreaCounters) / sizeof(std::uint32_t);
+  constexpr std::size_t node_arrays = 7;
+  if (auto status = work.nodes.reserve_released((node_arrays + kBestWords + cut_words) * n + counter_words);
+      !status) return status;
+  auto* counters = reinterpret_cast<AreaCounters*>(work.nodes.data());
+  auto* base = work.nodes.data() + counter_words;
+  State s{g,
+          graph.and_by_level_,
+          analysis_.view().fanout,
+          base + (node_arrays + kBestWords) * n,
+          reinterpret_cast<const unsigned long long*>(work.table.data()),
+          base,
+          reinterpret_cast<float*>(base + n),
+          base + 2 * n,
+          nullptr,
+          nullptr,
+          nullptr,
+          base + 3 * n,
+          base + 4 * n,
+          nullptr};
+  s.library = work.library.data();
+  s.refs = reinterpret_cast<int*>(base + 5 * n);
+  s.estimate = reinterpret_cast<float*>(base + 6 * n);
+  s.best = base + node_arrays * n;
+  const auto walkers = detail::scaled_tile_blocks(ands);
+  int device = 0, processors = 0;
+  if (auto status = detail::check(cudaGetDevice(&device), "cudaGetDevice"); !status) return status;
+  if (auto status = detail::check(
+          cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device),
+          "cudaDeviceGetAttribute"); !status) return status;
+  const auto walkers_heavy = std::min(2u * static_cast<std::uint32_t>(processors), std::max(1u, blocks(ands)));
+  const auto po_blocks = std::max(1u, blocks(g.po_count));
+
+  const auto forward = [&](AreaMode mode) -> Status {
+    if (auto status = detail::check(cudaMemsetAsync(&counters->tiles, 0, sizeof(std::uint32_t)),
+                                    "clear tiles"); !status) return status;
+    if (mode != AreaMode::delay) area_unset<<<blocks(ands), kBlockSize>>>(s);
+    area_forward<<<walkers_heavy, kBlockSize>>>(s, mode, counters);
+    return launched("cover forward walk");
+  };
+  const auto cover = [&]() -> Status {
+    if (auto status = detail::check(cudaMemsetAsync(counters, 0, sizeof(AreaCounters)),
+                                    "clear cover counters"); !status) return status;
+    area_clear<<<blocks(g.node_count), kBlockSize>>>(s);
+    count_uses<<<blocks(ands), kBlockSize>>>(s);
+    area_outputs<<<po_blocks, kBlockSize>>>(s, bound, counters);
+    area_cover<<<walkers, kBlockSize>>>(s, counters);
+    return launched("cover walk");
+  };
+
+  area_initialize<<<blocks(g.node_count), kBlockSize>>>(s);
+  // Delay first, so every output has a required time; then area flow twice and exact area
+  // twice. Fewer passes leave more LUTs, and the gain of a third pass of either kind is small.
+  constexpr AreaMode plan[] = {AreaMode::delay, AreaMode::flow, AreaMode::flow, AreaMode::exact,
+                               AreaMode::exact};
+  for (const auto mode : plan) {
+    if (auto status = forward(mode); !status) return status;
+    if (auto status = cover(); !status) return status;
+  }
+  AreaCounters summary{};
+  if (auto status = detail::copy_and_wait(&summary, counters, sizeof(summary),
+                                          cudaMemcpyDeviceToHost, nullptr); !status) return status;
+  stats.target = bound;
+  stats.best_depth = summary.depth;
+  stats.cost_required = summary.luts;
+  stats.cover = 1;
+  const auto count = summary.records;
+  stats.rebuilt = count;
+  if (!count || summary.late || summary.depth > bound) return lap(stats.select_ns, "GPU cover");
+
+  constexpr auto record_size = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
+  if (auto status = evaluator_.selected_.reserve_released(std::size_t{count} * record_size + n + 1);
+      !status) return status;
+  auto* winner_by_root = evaluator_.selected_.data();
+  auto* candidate_count = winner_by_root + n;
+  auto* records = reinterpret_cast<ReplacementRecord*>(candidate_count + 1);
+  if (auto status = detail::check(cudaMemsetAsync(winner_by_root, 0, n * sizeof(std::uint32_t)),
+                                  "clear cover winners"); !status) return status;
+  if (auto status = detail::check(cudaMemcpyAsync(candidate_count, &counters->records,
+                                                  sizeof(std::uint32_t), cudaMemcpyDeviceToDevice),
+                                  "copy cover count"); !status) return status;
+  area_emit<<<blocks(ands), kBlockSize>>>(s, records, winner_by_root, counters);
+  if (auto status = launched("cover replacements"); !status) return status;
+  std::uint32_t new_ands = 0;
+  if (auto status = detail::copy_and_wait(&new_ands, &counters->new_ands, sizeof(new_ands),
+                                          cudaMemcpyDeviceToHost, nullptr);
+      !status) return status;
+  evaluator_.selected_view_ = {candidate_count, candidate_count, records, winner_by_root, 0,
+                               ~0u, new_ands};
+  return lap(stats.select_ns, "GPU cover");
+}
+
 Result<Snapshot> RewriteEngine::sop_balance_impl(const Aig* input, std::uint32_t max_depth,
                                                  const SopBalanceOptions& options,
                                                  std::vector<SopBalanceStats>* profile) {
@@ -1127,8 +1843,9 @@ Result<Snapshot> RewriteEngine::sop_balance_impl(const Aig* input, std::uint32_t
     stats.ands_before = stats.ands_after = graph.view().node_count - graph.view().first_and;
     stats.depth_before = stats.depth_after = graph.depth();
     if (!stats.ands_before) break;
-    if (auto status = sop_balance_round(graph, options, stats, profile != nullptr); !status)
-      return backend_error(status);
+    if (auto status = options.area ? area_cover_round(graph, max_depth, stats, profile != nullptr)
+                                   : sop_balance_round(graph, options, stats, profile != nullptr);
+        !status) return backend_error(status);
     // The commit does not read the cuts or the per-node arrays. WordBuffer::discard waits for
     // the kernels that read them.
     if (auto status = sop_balance_->discard(); !status) return backend_error(status);
@@ -1162,7 +1879,7 @@ Result<Snapshot> RewriteEngine::sop_balance_impl(const Aig* input, std::uint32_t
     }
     stats.total_ns = ns_since(start);
     if (profile) profile->push_back(stats);
-    if (stats.depth_after >= stats.depth_before) break;
+    if (options.area || stats.depth_after >= stats.depth_before) break;
   }
 
   const auto ands = graphs_[current].view().node_count - graphs_[current].view().first_and;

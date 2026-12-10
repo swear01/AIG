@@ -109,7 +109,7 @@ Result<> GraphEngine::fraig(const FraigOptions& options, std::string* report) {
 
 Result<> GraphEngine::sop_balance(const SopBalanceOptions& options, std::string* report) {
   if (!has_graph()) return no_graph();
-  if (!device_.sop_balance) return unavailable("rewrite -d");
+  if (!device_.sop_balance) return unavailable(options.area ? "cover" : "rewrite -d");
   auto bound = depth_bound(options.max_depth);
   if (!bound) return std::unexpected(bound.error());
   return run_pass([&](const Aig* g) { return device_.sop_balance(g, *bound, options, report); });

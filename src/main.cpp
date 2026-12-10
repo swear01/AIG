@@ -106,13 +106,21 @@ int main(int argc, char** argv) {
                        const aig::cli::SopBalanceOptions& options, std::string* report)
         -> aig::cli::Result<GraphEngine::RewriteSummary> {
       std::vector<aig::gpu::SopBalanceStats> rounds;
-      auto r = gpu.sop_balance(g, max_depth, {.relax = options.relax, .rounds = options.rounds},
+      auto r = gpu.sop_balance(g, max_depth, {.relax = options.relax, .rounds = options.rounds, .area = options.area},
                                 report ? &rounds : nullptr);
       if (report) {
         std::ostringstream text;
         const auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) / 1e6; };
         for (std::size_t i = 0; i < rounds.size(); ++i) {
           const auto& s = rounds[i];
+          if (options.area) {
+            text << "cover: ands=" << s.ands_before << "->" << s.ands_after << " depth="
+                 << s.depth_before << "->" << s.depth_after << " bound=" << s.target
+                 << " luts=" << s.cost_required
+                 << " rebuilt=" << s.rebuilt << " select_ms=" << ms(s.select_ns)
+                 << " commit_ms=" << ms(s.commit_ns) << " total_ms=" << ms(s.total_ns) << '\n';
+            continue;
+          }
           text << "rewrite -d: round=" << i + 1 << " ands=" << s.ands_before << "->"
                << s.ands_after << " depth=" << s.depth_before << "->" << s.depth_after
                << " best=" << s.best_depth << " target=" << s.target
