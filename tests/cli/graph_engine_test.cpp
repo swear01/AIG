@@ -68,6 +68,7 @@ int main() {
     std::optional<Aig> device;
     std::map<std::string, Aig> saved;
     bool with_checkpoints = false;
+    bool with_adopt = true;
     std::vector<std::uint32_t> bounds;
     bool zero = false;
     std::function<cli::Result<Aig>(const Aig&)> transform = [](const Aig& g) { return g; };
@@ -89,11 +90,12 @@ int main() {
         const auto summary = [](const Aig& g) {
           return GraphEngine::RewriteSummary{g.num_ands(), depth(g)};
         };
-        backend.adopt = [this, summary](const Aig& g) -> cli::Result<GraphEngine::RewriteSummary> {
+        if (with_adopt) backend.adopt = [this, summary](const Aig& g) -> cli::Result<GraphEngine::RewriteSummary> {
           device = g;
           return summary(g);
         };
         backend.checkpoint = [this](const std::string& name) -> cli::Result<> {
+          if (!device) return std::unexpected(std::string("no device snapshot"));
           saved.insert_or_assign(name, *device);
           return {};
         };
@@ -113,7 +115,7 @@ int main() {
           for (const auto& [name, g] : saved)
             list.lines.push_back({.name = name, .ands = g.num_ands(), .depth = depth(g),
                                   .bytes = 1, .storage = "full"});
-          list.total_bytes = saved.size();
+          list.total_bytes = list.lines.size();
           return list;
         };
       }
@@ -211,6 +213,19 @@ int main() {
     EXPECT(e.discard("input").has_value() && fake.saved.empty(), "discard");
     EXPECT(!e.discard("input"), "discard of a missing name fails");
     EXPECT(!e.restore("input"), "restore of a missing name fails");
+  }
+
+  // Without adopt, a host graph cannot be checkpointed, but a device snapshot can.
+  {
+    Fake fake;
+    fake.with_checkpoints = true;
+    fake.with_adopt = false;
+    auto e = fake.engine();
+    EXPECT(e.read(kDir / "and2.aig").has_value(), "read");
+    auto host = e.checkpoint("a");
+    EXPECT(!host && host.error() == "checkpoint is not available", "host graph needs adopt");
+    EXPECT(e.rewrite({}).has_value(), "rewrite publishes a device snapshot");
+    EXPECT(e.checkpoint("a").has_value() && fake.saved.contains("a"), "device snapshot saved");
   }
 
   // read -> write -> CEC against the original, for each fixture with a binary.

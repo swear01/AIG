@@ -25,8 +25,6 @@ inline DeviceState cuda_device_state() {
   return DeviceState::error;
 }
 
-inline bool has_cuda_device() { return cuda_device_state() == DeviceState::present; }
-
 inline void skip_without_cuda_device() {
   switch (cuda_device_state()) {
     case DeviceState::present: return;

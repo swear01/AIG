@@ -120,8 +120,7 @@ int main() {
   verify_snapshot("refactor_chain_positive.aig", chain, 3, false);
   verify_snapshot("refactor_chain_zero.aig", chain, 3, false);
   {
-    CHECK_OK(aig::write_aiger_file(chain, "refactor_chain_input.aig"));
-    const auto input_bytes = read_bytes("refactor_chain_input.aig");
+    const auto input_bytes = read_bytes("refactor_chain.aig");
     CHECK(read_bytes("refactor_chain_positive.aig") != input_bytes);
     CHECK(read_bytes("refactor_chain_zero.aig") != input_bytes);
   }

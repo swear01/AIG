@@ -149,7 +149,7 @@ Result<CheckpointList> GraphEngine::checkpoints() {
   auto list = device_.checkpoints();
   // A graph read since the last pass is still on the host; report its size instead.
   if (graph_)
-    list.graph_bytes = sizeof(Lit) * (2 * std::uint64_t{graph_->num_nodes()} + graph_->num_pos());
+    list.graph_bytes = graph_bytes(graph_->num_nodes(), graph_->num_pos());
   return list;
 }
 

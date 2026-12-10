@@ -75,6 +75,11 @@ struct CheckpointLine {
   std::string storage;  // live, delta or full
 };
 
+// Bytes of a full graph copy: two fanin literals per node and one literal per PO.
+inline std::uint64_t graph_bytes(std::uint64_t nodes, std::uint64_t pos) {
+  return sizeof(Lit) * (2 * nodes + pos);
+}
+
 struct CheckpointList {
   std::vector<CheckpointLine> lines;
   std::uint64_t total_bytes = 0;  // every stored version, named or not
