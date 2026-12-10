@@ -49,9 +49,9 @@ systemctl --user stop aig-gpu-runner      # stop until the next start or boot
 ci/runner/runner.sh uninstall             # stop and remove the service
 ```
 
-Stopping the service stops the container; GitHub drops an ephemeral runner
-that has gone away. A job that was running is cancelled. To remove a leftover
-entry by hand:
+Stopping the service stops the container. A job that was running fails, and
+the runner stays listed as offline until the next start, which deletes offline
+`aig-gpu-*` entries before registering a new one. To remove an entry by hand:
 
 ```bash
 gh api repos/OWNER/REPO/actions/runners --jq '.runners[] | [.id, .name, .status] | @tsv'
@@ -89,7 +89,7 @@ used at `install` time):
 | Variable | Default |
 | --- | --- |
 | `AIG_RUNNER_REPO` | `swear01/AIG` |
-| `AIG_RUNNER_NAME` | `aig-gpu` (also the container name) |
+| `AIG_RUNNER_NAME` | `aig-gpu` (container name; each registration is `aig-gpu-<timestamp>`) |
 | `AIG_RUNNER_IMAGE` | `aig-gpu-runner:latest` |
 | `AIG_RUNNER_VOLUME` | `aig-runner-work` |
 | `AIG_GPU_LOCK` | `/tmp/aig-ge-gpu.lock` |

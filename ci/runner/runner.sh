@@ -22,7 +22,13 @@ cmd_build() {
 run_once() {
   # The lock must exist as a file; a missing bind source would fail the run.
   [[ -f "$LOCK" ]] || { touch "$LOCK"; chmod 0666 "$LOCK"; }
-  local token
+  local token id
+  # A runner killed mid-job (stop, reboot) leaves an offline entry whose
+  # session lingers on GitHub; remove those and register under a new name.
+  for id in $(gh api "repos/$REPO/actions/runners" --paginate \
+      --jq ".runners[] | select(.status == \"offline\" and (.name | startswith(\"$NAME-\"))) | .id"); do
+    gh api -X DELETE "repos/$REPO/actions/runners/$id" || true
+  done
   token="$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token)"
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   printf '%s\n' "$token" | docker run --rm -i --init --name "$NAME" \
@@ -31,7 +37,7 @@ run_once() {
     --mount "type=volume,src=$VOLUME,dst=/work" \
     --mount "type=bind,src=$LOCK,dst=/tmp/aig-ge-gpu.lock" \
     -e RUNNER_URL="https://github.com/$REPO" \
-    -e RUNNER_NAME="$NAME" \
+    -e RUNNER_NAME="$NAME-$(date +%Y%m%d-%H%M%S)" \
     -e RUNNER_LABELS="self-hosted,linux,x64,gpu" \
     "$IMAGE"
 }
@@ -84,7 +90,7 @@ cmd_status() {
   systemctl --user --no-pager status "$UNIT" | head -5 || true
   docker ps --filter "name=^${NAME}\$" --format 'container: {{.Names}} {{.Status}}'
   gh api "repos/$REPO/actions/runners" \
-    --jq ".runners[] | select(.name == \"$NAME\") | \"github: \(.name) \(.status) busy=\(.busy) labels=\([.labels[].name] | join(\",\"))\""
+    --jq ".runners[] | select(.name | startswith(\"$NAME-\")) | \"github: \(.name) \(.status) busy=\(.busy) labels=\([.labels[].name] | join(\",\"))\""
 }
 
 case "${1:-}" in
