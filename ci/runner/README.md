@@ -18,8 +18,8 @@ The runner lives in a Docker container:
   fresh container. A systemd user service runs that loop and restarts it if it
   dies.
 - The registration token goes to the container on stdin. It does not appear in
-  the environment, the command line or `docker inspect`, and is not stored on
-  the host.
+  the container's environment, the host's process list or `docker inspect`,
+  and is not stored on the host.
 
 ## Requirements on the host
 
@@ -89,7 +89,7 @@ used at `install` time):
 | Variable | Default |
 | --- | --- |
 | `AIG_RUNNER_REPO` | `swear01/AIG` |
-| `AIG_RUNNER_NAME` | `aig-gpu` (container name; each registration is `aig-gpu-<timestamp>`) |
+| `AIG_RUNNER_NAME` | `aig-gpu` (container name; each registration is `aig-gpu-<timestamp>`). Use a distinct value per host if several hosts serve one repo: each host deletes offline runners with its prefix. |
 | `AIG_RUNNER_IMAGE` | `aig-gpu-runner:latest` |
 | `AIG_RUNNER_VOLUME` | `aig-runner-work` |
 | `AIG_GPU_LOCK` | `/tmp/aig-ge-gpu.lock` |

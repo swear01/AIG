@@ -19,7 +19,10 @@ jobs:
     # for pull requests from forks. Fork PRs also need maintainer approval.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, gpu]
-    timeout-minutes: 45
+    timeout-minutes: 100
+    defaults:
+      run:
+        shell: bash  # -eo pipefail
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -27,8 +30,8 @@ jobs:
         run: |
           nvidia-smi
           nvcc --version | tail -1
-          g++-16 --version | head -1
-          cmake --version | head -1
+          g++-16 --version | sed -n 1p
+          cmake --version | sed -n 1p
           command -v abc
 
       # The runner image (ci/runner/Dockerfile) provides CUDA 13.5, GCC 16.2,
@@ -45,7 +48,9 @@ jobs:
         run: cmake --build build --parallel
 
       # Hold the machine-wide GPU lock so tests do not overlap benchmarks.
+      # Wait up to an hour for a running benchmark, then fail with a message.
       - name: Test
         run: |
-          flock /tmp/aig-ge-gpu.lock \
-            timeout 30m ctest --test-dir build --output-on-failure --parallel 8
+          flock -w 3600 -E 75 /tmp/aig-ge-gpu.lock \
+            timeout 30m ctest --test-dir build --output-on-failure --parallel 8 \
+            || { rc=$?; [[ $rc -ne 75 ]] || echo '::error::GPU lock held for over an hour'; exit "$rc"; }

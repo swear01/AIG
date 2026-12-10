@@ -25,11 +25,13 @@ run_once() {
   local token id
   # A runner killed mid-job (stop, reboot) leaves an offline entry whose
   # session lingers on GitHub; remove those and register under a new name.
+  # Hosts serving the same repo need distinct AIG_RUNNER_NAME values.
   for id in $(gh api "repos/$REPO/actions/runners" --paginate \
       --jq ".runners[] | select(.status == \"offline\" and (.name | startswith(\"$NAME-\"))) | .id"); do
     gh api -X DELETE "repos/$REPO/actions/runners/$id" || true
   done
   token="$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token)"
+  [[ -n "$token" && "$token" != null ]] || { echo 'no registration token (gh needs repo admin rights)' >&2; return 1; }
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   printf '%s\n' "$token" | docker run --rm -i --init --name "$NAME" \
     --gpus all \
@@ -64,7 +66,7 @@ Description=AIG self-hosted GPU runner (ephemeral, one job per container)
 After=network-online.target
 
 [Service]
-ExecStart=$HERE/runner.sh loop
+ExecStart="$HERE/runner.sh" loop
 Restart=always
 RestartSec=30
 Environment=PATH=${gh_bin%/*}:${docker_bin%/*}:/usr/local/bin:/usr/bin:/bin
