@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -650,7 +651,12 @@ Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
     std::ifstream status_file("/proc/self/status");
     for (std::string line; std::getline(status_file, line);) {
       if (line.starts_with("Umask:")) {
-        mask = static_cast<mode_t>(std::stoul(line.substr(6), nullptr, 8));
+        const auto digits = line.find_first_not_of(" \t", 6);
+        unsigned value = 0;
+        if (digits != std::string::npos &&
+            std::from_chars(line.data() + digits, line.data() + line.size(), value, 8).ec ==
+                std::errc{})
+          mask = static_cast<mode_t>(value);
         break;
       }
     }
