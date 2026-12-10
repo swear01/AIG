@@ -191,7 +191,8 @@ class Explorer:
                 break
             ms = st.last_ms
             if not r.ok:
-                out.append(f"{c} -> error: {r.error} (graph unchanged: {st.short()})")
+                state = "graph unchanged" if self.sess.stats is prev else "finished steps kept"
+                out.append(f"{c} -> error: {r.error} ({state}: {st.short()})")
                 break
             mark = ""
             s = self._score(st.ands, st.depth)

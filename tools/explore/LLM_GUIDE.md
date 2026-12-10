@@ -27,6 +27,13 @@
 | `resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]` | Boolean resubstitution，最多 N 個新 AND；`-F` 加入可觀察性 don't-care。 |
 | `fraig [-K K] [-N N] [-W W] [-C N] [--rounds N]` | 合併已證明功能等價的節點；`-C` 是裝置留下的配對交給 CPU SAT 時每次的衝突上限（0 = 不跑 SAT）。 |
 | `resyn2rs [-F F]` | 18 個 pass 的 resyn2rs 腳本，一條指令。 |
+| `kick3` | 具名流程：`resyn2rs -F 3` 後接三輪擾動（`rewrite -d`、`refactor -z`、`resub -z`、`fraig`）加回收。AND 最少，花費比 `resyn2rs` 高很多。 |
+| `qualrs` | 具名流程：`resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs`。AND 與深度都比 `resyn2rs` 少。 |
+| `depthrs` | 具名流程：`resyn2rs; rewrite -d --rounds 0; resyn2rs`。深度最低，通常多花一些 AND。 |
+| `cleanrs` | 具名流程：`resyn2rs; refactor; rewrite -z; balance`。幾乎不加時間地再省一些 AND。 |
+| `polish` | 具名流程：`resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z`，每一步以流程開始時的深度為上限。給已最佳化的圖在同一深度內再省 AND；重複到 AND 不再減少。 |
+
+具名流程是好的起點：先跑一條，再從它的結果分支探索。每一步都受 `--max-depth` 約束。
 
 在深度上限以下降低深度，可以替之後的面積操作騰出空間，因為每個 pass 都可使用到 `--max-depth` 為止的餘裕。
 
@@ -68,6 +75,12 @@ Commands (every command accepts --max-depth N, default = the engine cap; a pass 
 - resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]: Boolean resubstitution with up to N new ANDs; -F adds observability don't-cares.
 - fraig [-K K] [-N N] [-W W] [-C N] [--rounds N]: merge proven functionally-equivalent nodes.
 - resyn2rs [-F F]: the 18-pass resyn2rs script in one command.
+- Named flows, good starting points (each a fixed sequence run as one command):
+  kick3 (resyn2rs -F 3, then three rounds of depth kick + refactor -z/resub -z/fraig + recovery; fewest ANDs, up to tens of times the cost of resyn2rs),
+  qualrs (resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs: fewer ANDs and levels),
+  depthrs (resyn2rs; rewrite -d --rounds 0; resyn2rs: lowest depth, usually more ANDs),
+  cleanrs (resyn2rs; refactor; rewrite -z; balance: a few ANDs fewer at almost no cost),
+  polish (resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z: area polish of an already optimized graph within its depth; repeat while ANDs fall).
 Passes take ~1-500 ms. Lowering depth below the limit early can open room for area moves later,
 because each pass may use slack up to --max-depth.
 Only states within the objective's depth limit count; `run` marks a new best with *best* and the

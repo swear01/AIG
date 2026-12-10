@@ -29,7 +29,8 @@ import time
 from dataclasses import dataclass, field
 
 # Commands that change the graph and may appear in an exploration flow.
-OPT_COMMANDS = {"balance", "b", "rewrite", "refactor", "resub", "fraig", "resyn2rs"}
+OPT_COMMANDS = {"balance", "b", "rewrite", "refactor", "resub", "fraig", "resyn2rs",
+                "kick3", "qualrs", "depthrs", "cleanrs", "polish"}
 _TOKEN = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _NAME = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
 _STATS = re.compile(r"ands=(\d+) depth=(\d+) pis=(\d+) pos=(\d+) last_ms=([0-9.eE+\-]+)")
@@ -316,10 +317,13 @@ class Session:
         r = self.proc.send(line)
         st = self.read_stats()
         self.engine_ms += st.last_ms
-        if r.ok:
+        # A named flow that fails part-way keeps the steps it finished; record it so the flow
+        # and stats still describe the current graph.
+        changed = r.ok or (st.ands, st.depth) != (self.stats.ands, self.stats.depth)
+        if changed:
             self.flow.append(line)
             self.stats = st
-        if r.ok and self.checkpoints:  # a pass turns the previous graph into a delta record
+        if changed and self.checkpoints:  # a pass turns the previous graph into a delta record
             self.checkpoint_usage()
         self.log("opt", line, r, st, engine_cmd_ms=round(st.last_ms, 3))
         return r, st
