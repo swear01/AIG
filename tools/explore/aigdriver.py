@@ -29,8 +29,8 @@ import time
 from dataclasses import dataclass, field
 
 # Commands that change the graph and may appear in an exploration flow.
-OPT_COMMANDS = {"balance", "b", "rewrite", "cover", "refactor", "resub", "fraig", "resyn2rs",
-                "kick3", "qualrs", "depthrs", "cleanrs", "polish"}
+OPT_COMMANDS = {"balance", "b", "rewrite", "cover", "refactor", "dcrefactor", "resub", "fraig",
+                "resyn2rs", "kick3", "qualrs", "depthrs", "cleanrs", "polish"}
 _TOKEN = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _NAME = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
 _STATS = re.compile(r"ands=(\d+) depth=(\d+) pis=(\d+) pos=(\d+) last_ms=([0-9.eE+\-]+)")

@@ -116,7 +116,8 @@ struct SopBalanceStats {
   std::uint32_t depth_before = 0, best_depth = 0, target = 0, depth_after = 0;
   // ANDs of the two covers before structural hashing; the cheaper one is committed.
   // cover: 0 = none (the target is the input depth), 1 = keep-or-restructure from the
-  // outputs, 2 = area recovery under the required times of the fastest cover.
+  // outputs, 2 = area recovery under the required times of the fastest cover, 3 = the cut
+  // cover of `cover` (cost_required then counts its cuts).
   std::uint64_t cost_required = 0, cost_recovered = 0;
   std::uint32_t cover = 0;
   std::uint32_t rebuilt = 0;  // nodes replaced by a balanced sum of products
@@ -213,8 +214,10 @@ class RewriteEngine {
                            bool allow_zero_gain, std::vector<RoundStats>* profile = nullptr);
   // Uses the same canonical input and transactional snapshot contract.
   Result<Snapshot> balance(const Aig* input, std::uint32_t max_depth, bool prefer_sharing);
+  // dc_support above 0 factors each cut over its satisfiability don't-cares, proven by a
+  // support window of that many leaves (see `dcrefactor` in docs/architecture.md).
   Result<Snapshot> refactor(const Aig* input, std::uint32_t max_depth, unsigned max_leaves,
-                            bool allow_zero_gain);
+                            bool allow_zero_gain, unsigned dc_support = 0);
   Result<Snapshot> resub(const Aig* input, std::uint32_t max_depth,
                          const ResubSearchOptions& options, RoundStats* stats = nullptr);
   // Merges functionally equivalent nodes, each merge proven. See docs/architecture.md.

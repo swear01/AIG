@@ -47,6 +47,7 @@ Outcome run(const Aig& input, std::uint32_t slack = 0) {
   CHECK(rounds.size() <= 1);
   if (!rounds.empty()) {
     out.stats = rounds.front();
+    CHECK(out.stats.cover == 3);
     CHECK(out.stats.target == bound);
     CHECK(out.stats.best_depth <= bound);
     CHECK(out.stats.rebuilt <= out.stats.cost_required);

@@ -1090,6 +1090,18 @@ __device__ void impl_depths(const State& s, const Leaves& cut, unsigned impl, co
   }
 }
 
+// The use count of `node`, read atomically: other threads of an exact-area walk update it.
+__device__ int load_uses(const State& s, NodeId node) {
+  return static_cast<int>(
+      DeviceAtomic(reinterpret_cast<std::uint32_t&>(s.refs[node])).load(cuda::memory_order_relaxed));
+}
+
+// Every structure of a cut reads all of its leaves: merge_truth drops the leaves the function
+// does not depend on, the plain cut's two fanins differ, and an irredundant sum of products or
+// a library structure of a function reads every variable it depends on. So the walks below
+// follow all leaves of a cut, and AreaCover, which references only the leaves its structure's
+// depths name, references the same set.
+//
 // Adds `delta` to the uses of the leaves of `cut` and follows the chosen cuts of nodes whose
 // use count crosses zero. The walk stops after kAreaVisits nodes: the cover walk recounts the
 // uses after every pass, so a truncated walk only misjudges later costs in this pass.
@@ -1140,7 +1152,7 @@ __device__ std::uint32_t simulate(const State& s, Local& local, const Leaves& cu
     const NodeId node = stack[--top];
     int* delta = local.find(node, true);
     if (!delta) return area;  // out of room: the rest is not counted
-    const int before = s.refs[node] + *delta;
+    const int before = load_uses(s, node) + *delta;
     *delta += step;
     if (step > 0 ? before > 0 : before != 1) continue;
     std::uint32_t word;
@@ -1223,7 +1235,7 @@ struct AreaForward {
 
     // The candidates: the plain AND, the stored cuts and the previous choice.
     const bool exact = mode == AreaMode::exact;
-    const int uses = exact ? s.refs[node] : 0;
+    const int uses = exact ? load_uses(s, node) : 0;
     std::uint32_t old_word = 0;
     Leaves old_cut{};
     const bool has_old = mode != AreaMode::delay;
@@ -1292,7 +1304,7 @@ struct AreaCover {
   std::uint32_t* records;
   __device__ bool operator()(NodeId node) const {
     if (DeviceAtomic(s.pending[node]).load(cuda::memory_order_acquire)) return false;
-    const int uses = DeviceAtomic(reinterpret_cast<std::uint32_t&>(s.refs[node])).load(cuda::memory_order_relaxed);
+    const int uses = load_uses(s, node);
     if (uses > 0) {
       const auto limit = DeviceAtomic(s.required[node]).load(cuda::memory_order_relaxed);
       std::uint32_t word;
@@ -1781,7 +1793,7 @@ Status RewriteEngine::area_cover_round(DeviceAig& graph, std::uint32_t bound,
   stats.target = bound;
   stats.best_depth = summary.depth;
   stats.cost_required = summary.luts;
-  stats.cover = 1;
+  stats.cover = 3;
   const auto count = summary.records;
   // A late node or a cover above the bound leaves the graph unchanged; nothing is rebuilt.
   if (!count || summary.late || summary.depth > bound) return lap(stats.select_ns, "GPU cover");

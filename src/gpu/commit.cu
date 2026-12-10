@@ -1007,6 +1007,8 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
     std::uint32_t max_level = 0;
     if (auto status = copy_and_wait(&max_level, &b.state->result.depth, sizeof(max_level),
                                     cudaMemcpyDeviceToHost, nullptr); !status) return status;
+    // An over-depth rebuild skips writing the sort keys.
+    if (max_level > b.bound) return std::unexpected("GPU root order exceeds depth bound");
     const int end_bit = 32 + std::bit_width(max_level);
     if (auto status = check(cub::DeviceRadixSort::SortKeys(temp, sort_bytes, sort_in, sorted,
                                                            live, 0, end_bit), "sort root order");

@@ -130,10 +130,10 @@ __global__ void seed_po_frontier(View g, const Lit* pos, std::uint32_t count, st
 
 // What one thread keeps while it evaluates a root. Each thread walks its share of the roots,
 // so a kernel needs one per launched thread.
-template <class Evaluation, unsigned Words>
+template <class Evaluation, unsigned Words, bool Dc = false>
 struct RootScratch {
   Evaluation packed;
-  refactor_detail::Workspace<Evaluation::kCapacity, Words> workspace;
+  refactor_detail::Workspace<Evaluation::kCapacity, Words, Dc> workspace;
 };
 
 // Where a thread's scratch lives. The CUDA runtime reserves the largest kernel frame for every
@@ -153,23 +153,23 @@ struct ScratchSlot<Scratch, true> {
 // falls behind the kernels, the runtime grows its reservation instead.
 constexpr std::size_t kRootFrameBytes = 1168;
 
-template <unsigned Words, bool InFrame>
+template <unsigned Words, bool InFrame, bool Dc>
 __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsigned max_leaves,
                                          std::uint32_t max_depth, bool zero_gain,
                                          unsigned first_cut_leaves, bool mffc_cut, const RefactorClaim* claims,
                                          const std::uint32_t* slots, std::uint32_t winners,
                                          ReplacementRecord* records,
-                                         RootScratch<PackedReplacement<kLocalAndCapacity>, Words>* scratch,
+                                         RootScratch<PackedReplacement<kLocalAndCapacity>, Words, Dc>* scratch,
                                          std::uint32_t threads) {
   const auto thread = detail::thread_index();
   if (thread >= threads) return;
-  ScratchSlot<RootScratch<PackedReplacement<kLocalAndCapacity>, Words>, InFrame> slot;
+  ScratchSlot<RootScratch<PackedReplacement<kLocalAndCapacity>, Words, Dc>, InFrame> slot;
   auto& [packed, workspace] = slot.get(scratch, thread);
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
   for (std::uint64_t i = thread; i < winners; i += threads) {
     const auto& claim = claims[slots[i]];
     auto& replacement = records[i];
-    if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, kLocalAndCapacity, Words>(
+    if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, kLocalAndCapacity, Words, Dc>(
             graph, claim.replacement.match.root, max_leaves, max_depth, zero_gain, kLocalAndCapacity,
             lookup, packed, workspace, first_cut_leaves, mffc_cut)) {
       replacement = {};
@@ -188,18 +188,18 @@ __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsi
   }
 }
 
-template <unsigned Words, class Evaluation, bool InFrame, class Candidate>
+template <unsigned Words, class Evaluation, bool InFrame, bool Dc, class Candidate>
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
                                        std::uint32_t max_depth, bool zero_gain,
                                        unsigned first_cut_leaves, bool mffc_cut, std::uint32_t capacity,
                                        std::uint32_t* count, Candidate* candidates,
                                        const std::uint8_t* active,
-                                       RootScratch<Evaluation, Words>* scratch,
+                                       RootScratch<Evaluation, Words, Dc>* scratch,
                                        std::uint32_t threads, std::uint8_t* found = nullptr,
                                        const NodeId* list = nullptr, std::uint32_t listed = 0) {
   const auto thread = detail::thread_index();
   if (thread >= threads) return;
-  ScratchSlot<RootScratch<Evaluation, Words>, InFrame> slot;
+  ScratchSlot<RootScratch<Evaluation, Words, Dc>, InFrame> slot;
   auto& [packed, workspace] = slot.get(scratch, thread);
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
   constexpr auto own_capacity = std::extent_v<decltype(Candidate::own)>;
@@ -209,7 +209,7 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
     const auto root = list ? list[index] : graph.first_and + static_cast<NodeId>(index);
     if (active && !active[root]) continue;
     if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, Evaluation::kCapacity,
-                                        Words>(graph, root, max_leaves, max_depth, zero_gain,
+                                        Words, Dc>(graph, root, max_leaves, max_depth, zero_gain,
                                                kLocalAndCapacity, lookup, packed, workspace,
                                                first_cut_leaves, mffc_cut)) continue;
     if (packed.n_local > kLocalAndCapacity) continue;
@@ -362,7 +362,8 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   if (auto status = detail::prepare_hash(g, hash_, hash, stream, reuse_hash); !status)
     return status;
   hash_revision_ = graph.revision_;
-  const View view{g.fanin0, g.fanin1, a.fanout, a.level, a.rev_level, g.first_and, g.node_count};
+  View view{g.fanin0, g.fanin1, a.fanout, a.level, a.rev_level, g.first_and, g.node_count};
+  view.dc_support = refactor_dc_support_;
   // The smaller first cut exposes more factoring opportunities in wide, shallow graphs.
   const unsigned first_cut_leaves =
       graph.depth() <= 32 && ands >= 8192 ? 5 : kRefactorFirstCutLeaves;
@@ -409,12 +410,12 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
       const auto words = std::size_t{capacity} * candidate_words;
       if (auto status = results_.reserve_released(words); !status) return status;
       auto* records = reinterpret_cast<Candidate*>(results_.data());
-      const auto launch = [&]<unsigned Words>() -> Status {
-        RootScratch<Evaluation, Words>* scratch = nullptr;
+      const auto launch = [&]<unsigned Words, bool Dc>() -> Status {
+        RootScratch<Evaluation, Words, Dc>* scratch = nullptr;
         std::uint32_t threads = 0;
         if (auto status = reserve_scratch(ands, scratch, threads); !status) return status;
         const auto run = [&]<bool InFrame>() {
-          evaluate_refactor_roots<Words, Evaluation, InFrame>
+          evaluate_refactor_roots<Words, Evaluation, InFrame, Dc>
               <<<detail::blocks(threads), detail::kBlockSize, 0, stream>>>(
                   view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, mffc_cut,
                   capacity, count, records, active, scratch, threads, found);
@@ -423,8 +424,11 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
         else run.template operator()<true>();
         return detail::check(cudaGetLastError(), "evaluate_refactor_roots");
       };
-      if (max_leaves <= kSmallLeaves) return launch.template operator()<kSmallWords>();
-      return launch.template operator()<refactor_detail::kMaxWords>();
+      const auto sized = [&]<bool Dc>() -> Status {
+        if (max_leaves <= kSmallLeaves) return launch.template operator()<kSmallWords, Dc>();
+        return launch.template operator()<refactor_detail::kMaxWords, Dc>();
+      };
+      return view.dc_support ? sized.template operator()<true>() : sized.template operator()<false>();
     };
     std::uint32_t size = ands;
     if constexpr (Sparse) {
@@ -512,12 +516,12 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     return status;
   }
   auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
-  const auto rebuild = [&]<unsigned Words>() -> Status {
-    RootScratch<PackedReplacement<kLocalAndCapacity>, Words>* scratch = nullptr;
+  const auto rebuild = [&]<unsigned Words, bool Dc>() -> Status {
+    RootScratch<PackedReplacement<kLocalAndCapacity>, Words, Dc>* scratch = nullptr;
     std::uint32_t threads = 0;
     if (auto status = reserve_scratch(winners, scratch, threads); !status) return status;
     const auto run = [&]<bool InFrame>() {
-      rebuild_refactor_winners<Words, InFrame>
+      rebuild_refactor_winners<Words, InFrame, Dc>
           <<<detail::blocks(threads), detail::kBlockSize, 0, stream>>>(
               view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, mffc_cut,
               reinterpret_cast<const RefactorClaim*>(results_.data()), saved + nodes, winners,
@@ -527,9 +531,12 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     else run.template operator()<true>();
     return detail::check(cudaGetLastError(), "rebuild_refactor_winners");
   };
-  if (auto status = max_leaves <= kSmallLeaves
-                        ? rebuild.template operator()<kSmallWords>()
-                        : rebuild.template operator()<refactor_detail::kMaxWords>();
+  const auto rebuild_sized = [&]<bool Dc>() -> Status {
+    return max_leaves <= kSmallLeaves ? rebuild.template operator()<kSmallWords, Dc>()
+                                      : rebuild.template operator()<refactor_detail::kMaxWords, Dc>();
+  };
+  if (auto status = view.dc_support ? rebuild_sized.template operator()<true>()
+                                    : rebuild_sized.template operator()<false>();
       !status) {
     cudaStreamSynchronize(stream);
     cudaFree(saved);
@@ -557,11 +564,12 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
   // Every listed root is evaluated with the cut of the full scan, on every graph.
   View view{g.fanin0, g.fanin1, a.fanout, a.level, nullptr, g.first_and, g.node_count};
   view.follow_up = true;
+  view.dc_support = refactor_dc_support_;
   constexpr auto candidate_words = sizeof(RefactorCandidate) / sizeof(std::uint32_t);
   const auto stack = reserved_stack();
   RefactorCandidate* records = nullptr;
-  const auto launch = [&]<unsigned Words>(std::uint32_t capacity) -> Status {
-    using Scratch = RootScratch<Packed, Words>;
+  const auto launch = [&]<unsigned Words, bool Dc>(std::uint32_t capacity) -> Status {
+    using Scratch = RootScratch<Packed, Words, Dc>;
     if (auto status = detail::scratch_thread_cap(scratch_threads_); !status) return status;
     const auto threads = std::min(n, scratch_threads_);
     Scratch* scratch = nullptr;
@@ -572,7 +580,7 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
       scratch = reinterpret_cast<Scratch*>(kernel_scratch_.data());
     }
     const auto run = [&]<bool InFrame>() {
-      evaluate_refactor_roots<Words, Packed, InFrame>
+      evaluate_refactor_roots<Words, Packed, InFrame, Dc>
           <<<detail::blocks(threads), detail::kBlockSize>>>(
               view, hash, max_leaves, max_depth, false, kRefactorFirstCutLeaves, false, capacity,
               count, records, nullptr, scratch, threads, in.found, in.roots, n);
@@ -588,8 +596,11 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
       return status;
     records = reinterpret_cast<RefactorCandidate*>(results_.data());
     if (auto status = max_leaves <= kSmallLeaves
-                          ? launch.template operator()<kSmallWords>(capacity)
-                          : launch.template operator()<refactor_detail::kMaxWords>(capacity);
+                          ? (view.dc_support ? launch.template operator()<kSmallWords, true>(capacity)
+                                             : launch.template operator()<kSmallWords, false>(capacity))
+                          : (view.dc_support
+                                 ? launch.template operator()<refactor_detail::kMaxWords, true>(capacity)
+                                 : launch.template operator()<refactor_detail::kMaxWords, false>(capacity));
         !status) return status;
     if (auto status = detail::copy_and_wait(&candidates, count, sizeof(candidates),
                                             cudaMemcpyDeviceToHost, nullptr); !status)
