@@ -949,6 +949,8 @@ __global__ void list_root_keys(Build b, const std::uint32_t* key, unsigned long 
 
 __global__ void rank_roots(Build b, const unsigned long long* sorted, std::uint32_t live,
                            std::uint32_t* rank) {
+  // An AND without a root left its key at ~0 and marked the commit unresolved.
+  if (b.state->result.unresolved) return;
   const auto i = thread_index();
   if (i < live) rank[static_cast<std::uint32_t>(sorted[i])] = i;
 }
