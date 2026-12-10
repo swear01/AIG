@@ -895,7 +895,8 @@ __global__ void flag_retained(Build b) {
   b.live[node] = b.first[node] != kLitInvalid && b.pending[node] != kWaiting;
 }
 
-__global__ void compact(Build b, Lit* first, Lit* second, Lit* pos, std::uint32_t* info) {
+__global__ void compact(Build b, Lit* first, Lit* second, Lit* pos, std::uint32_t* info,
+                        bool counted) {
   if (!*b.selected.count || b.state->result.unresolved || b.state->result.depth > b.bound) return;
   const auto i = thread_index();
   const auto translate = [&](Lit lit) {
@@ -914,27 +915,120 @@ __global__ void compact(Build b, Lit* first, Lit* second, Lit* pos, std::uint32_
     if (info) info[id] = b.info[i];
   }
   if (i < b.graph.po_count) pos[i] = translate(output_lit(b, i));
-  if (i == 0) {
+  if (i == 0 && !counted) {
     const auto last = b.capacity - 1;
     b.state->result.nodes = b.graph.first_and + b.dense[last] + b.live[last];
   }
 }
 
+// Numbering by root (see commit_device): per new AND, the lowest old node rebuilt as it;
+// the live ANDs go by (level, that node).
+__global__ void clear_root_keys(Build b, std::uint32_t* key) {
+  const auto i = thread_index();
+  if (i < b.capacity - b.graph.first_and) key[i] = ~0u;
+}
+
+__global__ void key_by_root(Build b, std::uint32_t* key) {
+  const NodeId root = b.graph.first_and + thread_index();
+  if (!*b.selected.count || b.state->result.unresolved || root >= b.graph.node_count) return;
+  const auto mapped = b.mapping[root];
+  if (mapped == kWaiting || (mapped >> 1) < b.graph.first_and) return;
+  atomicMin(key + (mapped >> 1) - b.graph.first_and, root);
+}
+
+// `dense` holds the allocation rank of each live AND here.
+__global__ void list_root_keys(Build b, const std::uint32_t* key, unsigned long long* sort_keys) {
+  const NodeId node = b.graph.first_and + thread_index();
+  if (!*b.selected.count || b.state->result.unresolved || b.state->result.depth > b.bound ||
+      node >= b.state->allocated || !b.live[node]) return;
+  const auto root = key[node - b.graph.first_and];
+  // Every new AND is some old node's image; one that is not has no place in the order.
+  if (root == ~0u) atomicExch(&b.state->result.unresolved, 1u);
+  sort_keys[b.dense[node]] = (static_cast<unsigned long long>(b.level[node]) << 32) | root;
+}
+
+__global__ void rank_roots(Build b, const unsigned long long* sorted, std::uint32_t live,
+                           std::uint32_t* rank) {
+  const auto i = thread_index();
+  if (i < live) rank[static_cast<std::uint32_t>(sorted[i])] = i;
+}
+
+__global__ void place_by_root(Build b, const std::uint32_t* key, const std::uint32_t* rank) {
+  const NodeId node = b.graph.first_and + thread_index();
+  if (!*b.selected.count || b.state->result.unresolved || b.state->result.depth > b.bound ||
+      node >= b.state->allocated || !b.live[node]) return;
+  b.dense[node] = rank[key[node - b.graph.first_and]];
+}
+
 Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& view,
-                     CommitResult& result, std::uint32_t* info = nullptr) {
+                     CommitResult& result, std::uint32_t* info = nullptr,
+                     bool root_order = false) {
   std::size_t bytes = 0;
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, b.live, b.dense, b.capacity),
-                          "size GPU compaction"); !status) return status;
-  if (auto status = scan.reserve((bytes + sizeof(*b.dense) - 1) / sizeof(*b.dense)); !status)
-    return status;
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(scan.data(), bytes, b.live, b.dense, b.capacity),
-                          "scan live GPU nodes"); !status) return status;
+  if (root_order) {
+    // The rank of each live AND by allocation, then the same ANDs sorted by (level, lowest
+    // root). The pending counts (one word per new node), the hash (two) and the parents
+    // (one per old node) are free by now.
+    auto* key = b.pending + b.graph.first_and;
+    // The hash has a spare word for the alignment of 64-bit keys.
+    auto* sort_in = reinterpret_cast<unsigned long long*>(
+        b.hash + (reinterpret_cast<std::uintptr_t>(b.hash) % 8 ? 1 : 0));
+    auto* rank = b.parent;
+    const auto new_ands = b.capacity - b.graph.first_and;
+    clear_root_keys<<<blocks(new_ands), kBlockSize>>>(b, key);
+    key_by_root<<<blocks(b.graph.node_count - b.graph.first_and), kBlockSize>>>(b, key);
+    std::size_t scan_bytes = 0, sort_bytes = 0;
+    if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, b.live, b.dense,
+                                                          b.capacity), "size GPU compaction");
+        !status) return status;
+    unsigned long long* none = nullptr;
+    if (auto status = check(cub::DeviceRadixSort::SortKeys(nullptr, sort_bytes, none, none,
+                                                           new_ands), "size root order");
+        !status) return status;
+    // The sorted keys, then the scan or sort workspace on a 256-byte boundary.
+    constexpr std::size_t kAlign = 64;  // words
+    const std::size_t sorted_words = (2 * std::size_t{new_ands} + kAlign - 1) / kAlign * kAlign;
+    const auto temp_bytes = std::max(scan_bytes, sort_bytes);
+    if (auto status = scan.reserve(sorted_words + (temp_bytes + 3) / 4); !status) return status;
+    auto* sorted = reinterpret_cast<unsigned long long*>(scan.data());
+    void* temp = scan.data() + sorted_words;
+    if (auto status = check(cub::DeviceScan::ExclusiveSum(temp, scan_bytes, b.live, b.dense,
+                                                          b.capacity), "scan live GPU nodes");
+        !status) return status;
+    // The number of live ANDs, as the plain compaction counts them.
+    std::uint32_t tail[2] = {};
+    if (auto status = copy_and_wait(tail, b.dense + b.capacity - 1, sizeof(tail[0]),
+                                    cudaMemcpyDeviceToHost, nullptr); !status) return status;
+    if (auto status = copy_and_wait(tail + 1, b.live + b.capacity - 1, sizeof(tail[1]),
+                                    cudaMemcpyDeviceToHost, nullptr); !status) return status;
+    const auto live = tail[0] + tail[1];
+    list_root_keys<<<blocks(new_ands), kBlockSize>>>(b, key, sort_in);
+    std::uint32_t max_level = 0;
+    if (auto status = copy_and_wait(&max_level, &b.state->result.depth, sizeof(max_level),
+                                    cudaMemcpyDeviceToHost, nullptr); !status) return status;
+    const int end_bit = 32 + std::bit_width(max_level);
+    if (auto status = check(cub::DeviceRadixSort::SortKeys(temp, sort_bytes, sort_in, sorted,
+                                                           live, 0, end_bit), "sort root order");
+        !status) return status;
+    if (live) rank_roots<<<blocks(live), kBlockSize>>>(b, sorted, live, rank);
+    place_by_root<<<blocks(new_ands), kBlockSize>>>(b, key, rank);
+    const std::uint32_t nodes = b.graph.first_and + live;
+    if (auto status = check(cudaMemcpyAsync(&b.state->result.nodes, &nodes, sizeof(nodes),
+                                            cudaMemcpyHostToDevice), "count root order");
+        !status) return status;
+  } else {
+    if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, b.live, b.dense, b.capacity),
+                            "size GPU compaction"); !status) return status;
+    if (auto status = scan.reserve((bytes + sizeof(*b.dense) - 1) / sizeof(*b.dense)); !status)
+      return status;
+    if (auto status = check(cub::DeviceScan::ExclusiveSum(scan.data(), bytes, b.live, b.dense, b.capacity),
+                            "scan live GPU nodes"); !status) return status;
+  }
 
   auto* first = output.data();
   auto* second = first + b.capacity;
   auto* pos = second + b.capacity;
   const auto grid = blocks(std::max(b.capacity, b.graph.po_count));
-  compact<<<grid, kBlockSize>>>(b, first, second, pos, info);
+  compact<<<grid, kBlockSize>>>(b, first, second, pos, info, root_order);
   if (auto status = check(cudaGetLastError(), "GPU compact"); !status) return status;
   if (auto status = copy_and_wait(&result, &b.state->result, sizeof(result),
                                   cudaMemcpyDeviceToHost, nullptr); !status) return status;
@@ -951,7 +1045,9 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
                      std::uint32_t max_depth, DepthRetry retry, WordBuffer& scratch,
                      WordBuffer& scan, WordBuffer& output, AigView& view, CommitResult& result,
                      RankedCommit* ranked, const BalanceView* balance,
-                     FollowupInfo followup) {
+                     FollowupInfo followup, bool root_order) {
+  if (root_order && (balance || followup.storage))
+    return std::unexpected("GPU commit orders by root only for merges");
   if (!selected.count ||
       (!balance && (!selected.candidate_count ||
                     (g.node_count > g.first_and && (!selected.records || !selected.winner_by_root))))) {
@@ -1074,7 +1170,8 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
       flag_retained<<<width, kBlockSize>>>(b);
     }
     if (auto status = compact_graph(b, scan, output, view, result,
-                                    b.info ? followup.storage->data() : nullptr); !status)
+                                    b.info ? followup.storage->data() : nullptr, root_order);
+        !status)
       return status;
     result.has_info = b.info && result.winners && !result.unresolved && result.depth <= max_depth;
     return Status{};
