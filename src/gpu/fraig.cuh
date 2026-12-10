@@ -36,6 +36,8 @@ struct Fraig {
     bool over_budget;
   };
   std::vector<OpenPair> open_pairs;
+  // Per conflict limit of the SAT stage, the proofs near it in the rounds so far.
+  std::vector<std::uint32_t> near_limit;
   // Signatures are folded from every sweep of the command, each with its own number, and
   // carried across the commits. `signatures_valid` says they describe the current graph with
   // every counterexample folded in but the kept ones.
@@ -53,6 +55,7 @@ struct Fraig {
     sat_offsets.assign(1, 0);
     sat_literals = {};
     open_pairs = {};
+    near_limit = {};
     for (auto* buffer : {&signatures, &carried, &representative, &candidates, &status, &scan, &patterns,
                          &owners, &sat_patterns, &open, &pairs}) {
       if (auto status = buffer->discard(); !status) return status;

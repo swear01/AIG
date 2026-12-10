@@ -65,8 +65,11 @@ class SatStage {
   // `known_open` marks, per job, a pair the round before left open: kKnownOpen runs at the
   // first level only; kKnownOverBudget, whose encoding passed the literal budget, stays open
   // without a call.
+  // `near_limit` counts, per limit, the proofs near it, from the rounds before; the stage adds
+  // its own when it ends. Empty on the first round.
   SatStage(const SatGraph& graph, std::span<const NodeId> jobs,
-           std::span<const std::uint8_t> known_open, unsigned threads, std::uint32_t conflict_limit);
+           std::span<const std::uint8_t> known_open, unsigned threads, std::uint32_t conflict_limit,
+           std::vector<std::uint32_t>& near_limit);
   ~SatStage();
   SatStage(const SatStage&) = delete;
   SatStage& operator=(const SatStage&) = delete;

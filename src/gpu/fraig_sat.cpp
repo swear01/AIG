@@ -322,7 +322,7 @@ std::uint32_t first_limit(std::uint32_t limit) { return std::max<std::uint32_t>(
 
 struct SatStage::State {
   State(const SatGraph& g, std::span<const NodeId> j, std::span<const std::uint8_t> known,
-        unsigned t, std::uint32_t limit)
+        unsigned t, std::uint32_t limit, std::vector<std::uint32_t>& evidence)
       : graph(g), jobs(j), known_open(known), threads(t), top_limit(limit),
         outcome(j.size()), cex(j.size()), over_budget(j.size(), 0), job_level(j.size(), 0),
         rounds_done(t, Resume{this}) {
@@ -330,6 +330,11 @@ struct SatStage::State {
       limits.push_back(static_cast<std::uint32_t>(at));
     limits.push_back(limit);
     near_limit = std::make_unique<std::atomic<std::uint32_t>[]>(limits.size());
+    // A proof near a limit in an earlier round of the command counts too: the pairs of a
+    // graph need about the same work from round to round.
+    evidence.resize(limits.size(), 0);
+    for (std::size_t l = 0; l < limits.size(); ++l) near_limit[l] = evidence[l];
+    carried = &evidence;
     // The classes of more than one job, and their heads: the highest member, which is the
     // last job of the class since the jobs are in (level, ID) order.
     class_of.assign(jobs.size(), kNoClass);
@@ -410,6 +415,7 @@ struct SatStage::State {
   // changes, and a pair the round before left open.
   std::vector<std::uint32_t> limits;
   std::unique_ptr<std::atomic<std::uint32_t>[]> near_limit;  // per limit: proofs near it
+  std::vector<std::uint32_t>* carried = nullptr;  // the counts kept for the next round
   std::vector<std::uint8_t> job_level;  // per job: the limit of its last call
   std::vector<std::uint32_t> parked, level_jobs;
   std::atomic<std::size_t> next_level_job{0};
@@ -711,16 +717,18 @@ struct SatStage::State {
 
 SatStage::SatStage(const SatGraph& graph, std::span<const NodeId> jobs,
                    std::span<const std::uint8_t> known_open, unsigned threads,
-                   std::uint32_t conflict_limit)
+                   std::uint32_t conflict_limit, std::vector<std::uint32_t>& near_limit)
     : state_(nullptr) {
   threads = std::max(1u, std::min<unsigned>(threads, static_cast<unsigned>(jobs.size())));
-  state_ = std::make_unique<State>(graph, jobs, known_open, threads, conflict_limit);
+  state_ = std::make_unique<State>(graph, jobs, known_open, threads, conflict_limit, near_limit);
   state_->workers.reserve(threads);
   for (unsigned t = 0; t < threads; ++t) state_->workers.emplace_back([s = state_.get()] { s->work(); });
 }
 
 SatStage::~SatStage() {
   state_->workers.clear();  // join before the state goes
+  for (std::size_t l = 0; l < state_->limits.size(); ++l)
+    (*state_->carried)[l] = state_->near_limit[l].load();
 }
 
 bool SatStage::wait() {

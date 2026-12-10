@@ -2112,7 +2112,8 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
           ++stats.sat_known_open;
         }
       }
-      detail::SatStage sat(sat_graph, nodes_of, known, cpu_threads, options.conflicts);
+      detail::SatStage sat(sat_graph, nodes_of, known, cpu_threads, options.conflicts,
+                           work.near_limit);
       std::vector<std::uint32_t> refuted;
       std::vector<std::uint32_t> offsets{0};
       std::vector<Lit> literals;
