@@ -168,7 +168,7 @@ int main() {
     auto r = run("fraig\nfraig -K 8 -N 32 -W 4 --rounds 0 --max-depth 9 -v\n", Mode::batch);
     expect_eq(r.status, 0, "fraig command succeeds");
     expect_eq(r.out, std::string("ok\nfraig: round=1\nok\n"), "fraig -v prints the report before the marker");
-    expect_eq(join(r.calls), std::string("fraig - 16 256 64 1;fraig 9 8 32 4 0;finish;"),
+    expect_eq(join(r.calls), std::string("fraig - 16 256 64 0;fraig 9 8 32 4 0;finish;"),
               "fraig forwards its options");
     for (const char* bad : {"fraig -K 1\n", "fraig -K 17\n", "fraig -N 0\n", "fraig -N 1025\n",
                             "fraig -W 0\n", "fraig -W 4097\n"}) {

@@ -57,8 +57,8 @@ struct FraigOptions {
   std::uint32_t max_leaves = 16;   // -K: leaf limit of a proof window
   std::uint32_t max_window = 256;  // -N: ANDs a window may expand
   std::uint32_t words = 64;        // -W: random simulation words per round
-  std::uint32_t rounds = 1;        // 0 = until a round neither merges nor refutes anything new
-  std::uint32_t conflicts = 1000;  // -C: conflict limit of one SAT call; 0 = no SAT stage
+  std::uint32_t rounds = 0;        // 0 = until a round merges nothing
+  std::uint32_t conflicts = 100000;  // -C: conflict limit of one SAT call; 0 = no SAT stage
 };
 
 struct SopBalanceOptions {

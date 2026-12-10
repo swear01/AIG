@@ -136,8 +136,8 @@ void equal_to_own_fanin() {
 }
 
 // A minterm of sixteen inputs looks like the constant under random patterns. The window
-// reaches all sixteen inputs, so the difference is a real pattern: no merge, and the
-// pattern removes the candidate from the next round.
+// reaches all sixteen inputs, so the difference is a real pattern: no merge, which ends the
+// command by default, and the patterns split the class for a second round.
 void refuted_pair() {
   Aig g = Aig::with_inputs(16);
   Lit minterm = g.pi_lit(0);
@@ -151,13 +151,15 @@ void refuted_pair() {
   CHECK(out.rounds.size() == 1 && out.rounds[0].candidates > 0);
   CHECK(out.rounds[0].refuted > 0 && out.rounds[0].patterns > 0);
 
-  out = run(g, {.rounds = 0});
+  out = run(g, {.rounds = 2});
   if (!out.ok) return;
   CHECK(out.graph.num_ands() == 15);
   CHECK(out.merged == 0);
-  CHECK(out.rounds.size() >= 2);
-  // Every refutation becomes a pattern, so the last round has no candidate left.
-  CHECK(out.rounds.back().candidates == 0);
+  CHECK(out.rounds.size() == 2);
+  // Every refutation is folded into the signatures, so the second round has fewer
+  // candidates. The patterns of the prefixes agree, so packed they share one position: the
+  // members leave the constant's class together.
+  CHECK(out.rounds.back().candidates < out.rounds.front().candidates);
 }
 
 // Two functions that differ on one of 2^16 assignments, and are not constant.
@@ -302,15 +304,16 @@ void sat_stage() {
     CHECK(limited.graph == *graph);
   }
   // A pair below the conflict limit is decided by its functions, so with no pair left open
-  // the result does not depend on the CPU threads.
+  // one round does not depend on the CPU threads. Later rounds may: their classes fold in
+  // the SAT counterexamples, and which ones a thread finds first depends on timing.
   std::uint32_t decided = 0;
   for (std::uint32_t trial = 0; trial < 6; ++trial) {
     const Aig input = test::random_aig(rng, 20 + trial, 600, 14);
     auto graph = canonicalize(input);
     CHECK_OK(graph);
     if (!graph) return;
-    const auto one = run(input, {.max_leaves = 6, .threads = 1});
-    const auto many = run(input, {.max_leaves = 6, .threads = 8});
+    const auto one = run(input, {.max_leaves = 6, .rounds = 1, .threads = 1});
+    const auto many = run(input, {.max_leaves = 6, .rounds = 1, .threads = 8});
     if (!one.ok || !many.ok) return;
     CHECK(one.sat_open == 0 && many.sat_open == 0);
     decided += one.sat_proved + one.sat_refuted;

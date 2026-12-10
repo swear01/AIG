@@ -15,28 +15,34 @@ struct Fraig {
   WordBuffer representative;
   // Candidate nodes, their proof status and the scan that lists them.
   WordBuffer candidates, status, scan;
-  // Counterexample patterns kept for the next round, and which candidate fills each new one.
+  // The counterexamples the window proof of a round stores, and which candidate fills each.
   WordBuffer patterns, owners;
-  std::uint32_t pattern_count = 0;
-  // Counterexamples of the SAT stage, uploaded for one simulation: record offsets, then the
-  // input literals. The host keeps those stored for the later rounds of the command.
+  // Counterexamples uploaded for simulation: record offsets, then the input literals.
   WordBuffer sat_patterns;
   // The candidates the SAT stage works on: their keys, indices, nodes and states.
   WordBuffer open;
   // The proved and the open candidates with their representatives, for the host.
   WordBuffer pairs;
+  // The counterexamples a round found but did not simulate, kept on the host for the next.
   std::vector<std::uint32_t> sat_offsets{0};
   std::vector<Lit> sat_literals;
+  // Signatures are folded from every sweep of the command, each with its own number, and
+  // carried across the commits. `signatures_valid` says they describe the current graph with
+  // every counterexample folded in but the kept ones.
+  WordBuffer carried;  // the signatures of the next graph, during a transfer
+  std::uint32_t next_sweep = 0;
+  bool signatures_valid = false;
 
   std::size_t bytes() const {
-    return signatures.bytes() + representative.bytes() + candidates.bytes() + status.bytes() +
+    return signatures.bytes() + carried.bytes() + representative.bytes() + candidates.bytes() + status.bytes() +
            scan.bytes() + patterns.bytes() + owners.bytes() + sat_patterns.bytes() + open.bytes() + pairs.bytes();
   }
   Status discard() {
-    pattern_count = 0;
+    next_sweep = 0;
+    signatures_valid = false;
     sat_offsets.assign(1, 0);
     sat_literals = {};
-    for (auto* buffer : {&signatures, &representative, &candidates, &status, &scan, &patterns,
+    for (auto* buffer : {&signatures, &carried, &representative, &candidates, &status, &scan, &patterns,
                          &owners, &sat_patterns, &open, &pairs}) {
       if (auto status = buffer->discard(); !status) return status;
     }
