@@ -144,8 +144,8 @@ Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::os
   app.add_option("--rounds", options.rounds,
                  "Rounds in this command (default 0 = until a round proves no merge)");
   app.add_option("-C", options.conflicts,
-                 "Conflict limit of one CPU SAT call for the pairs the device leaves open\n"
-                 "(default 100000; 0 = no SAT stage)")
+                 "Conflict limit of the CPU SAT stage for the pairs the device leaves open;\n"
+                 "calls start at a tenth of it (default 100000; 0 = no SAT stage)")
       ->check(CLI::Range(0u, 1u << 30));
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
   bool verbose = false;

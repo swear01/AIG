@@ -1,6 +1,7 @@
 // Device buffers of the fraig pass. They live for one command and are discarded at its end.
 #pragma once
 
+#include <utility>
 #include <vector>
 
 #include "gpu/rewrite.hpp"
@@ -26,6 +27,17 @@ struct Fraig {
   // The counterexamples a round found but did not simulate, kept on the host for the next.
   std::vector<std::uint32_t> sat_offsets{0};
   std::vector<Lit> sat_literals;
+  // The pairs the SAT stage of the last round left open, carried to the graph its commit
+  // built. The next round runs them at the first level only, or not at all when their
+  // encoding passed the literal budget.
+  struct OpenPair {
+    NodeId node;
+    Lit representative;
+    bool over_budget;
+  };
+  std::vector<OpenPair> open_pairs;
+  // Per conflict limit of the SAT stage, the proofs near it in the rounds so far.
+  std::vector<std::uint32_t> near_limit;
   // Signatures are folded from every sweep of the command, each with its own number, and
   // carried across the commits. `signatures_valid` says they describe the current graph with
   // every counterexample folded in but the kept ones.
@@ -42,6 +54,8 @@ struct Fraig {
     signatures_valid = false;
     sat_offsets.assign(1, 0);
     sat_literals = {};
+    open_pairs = {};
+    near_limit = {};
     for (auto* buffer : {&signatures, &carried, &representative, &candidates, &status, &scan, &patterns,
                          &owners, &sat_patterns, &open, &pairs}) {
       if (auto status = buffer->discard(); !status) return status;

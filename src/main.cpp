@@ -89,7 +89,8 @@ int main(int argc, char** argv) {
                << " pre_refuted=" << s.pre_refuted << " patterns=" << s.patterns << " justified=" << s.justified << " split=" << s.split
                << " sat_calls=" << s.sat_calls << " sat_proved=" << s.sat_proved
                << " sat_refuted=" << s.sat_refuted << " sat_open=" << s.sat_open
-               << " sat_waves=" << s.sat_waves << " sat_cancelled=" << s.sat_cancelled << " sat_heads=" << s.sat_heads << " sat_patterns=" << s.sat_patterns
+               << " sat_waves=" << s.sat_waves << " sat_cancelled=" << s.sat_cancelled << " sat_heads=" << s.sat_heads
+               << " sat_escalated=" << s.sat_escalated << " sat_known_open=" << s.sat_known_open << " sat_patterns=" << s.sat_patterns
                << " merged=" << s.merged
                << " simulate_ms=" << ms(s.simulate_ns) << " classes_ms=" << ms(s.classes_ns) << " pre_ms=" << ms(s.pre_ns)
                << " prove_ms=" << ms(s.prove_ns) << " sat_ms=" << ms(s.sat_ns)

@@ -39,6 +39,11 @@ enum class SatOutcome : std::uint8_t { kWaiting, kRunning, kProved, kRefuted, kO
 // on `threads` CPU threads, each with its own solver, one pair per job. The threads start at
 // construction and are joined at destruction.
 //
+// A pair starts at a tenth of the conflict limit. Left open, it runs again at once, encoded
+// anew, at ten times that, up to the limit, provided some pair has been proved at its limit
+// with more than a tenth of the limit's ticks; else it is parked until every thread is done
+// and then goes on or stays open by the same test.
+//
 // A job encodes the cone of its pair with every merge proven so far applied, and a lower node
 // whose job is not finished as it is. Either encoding keeps the functions of the two roots,
 // so UNSAT and SAT are final. A job that reaches the conflict limit after passing over such a
@@ -53,10 +58,18 @@ enum class SatOutcome : std::uint8_t { kWaiting, kRunning, kProved, kRefuted, kO
 // counterexample can cancel them.
 // Which pairs reach the limit can depend on timing; the others are decided by their
 // functions alone.
+inline constexpr std::uint8_t kKnownOpen = 1, kKnownOverBudget = 2;
+
 class SatStage {
  public:
-  SatStage(const SatGraph& graph, std::span<const NodeId> jobs, unsigned threads,
-           std::uint32_t conflict_limit);
+  // `known_open` marks, per job, a pair the round before left open: kKnownOpen runs at the
+  // first level only; kKnownOverBudget, whose encoding passed the literal budget, stays open
+  // without a call.
+  // `near_limit` counts, per limit, the proofs near it, from the rounds before; the stage adds
+  // its own when it ends. Empty on the first round.
+  SatStage(const SatGraph& graph, std::span<const NodeId> jobs,
+           std::span<const std::uint8_t> known_open, unsigned threads, std::uint32_t conflict_limit,
+           std::vector<std::uint32_t>& near_limit);
   ~SatStage();
   SatStage(const SatStage&) = delete;
   SatStage& operator=(const SatStage&) = delete;
@@ -73,8 +86,12 @@ class SatStage {
   bool finished() const;
   // Class heads run ahead of their members.
   std::uint32_t heads() const;
+  // Calls of the levels after the first.
+  std::uint32_t escalated() const;
 
   SatOutcome outcome(std::size_t job) const;
+  // For an open job: whether its encoding passed the literal budget.
+  bool over_budget(std::size_t job) const;
   std::span<const Lit> counterexample(std::size_t job) const;  // input literals, value in bit 0
 
  private:
