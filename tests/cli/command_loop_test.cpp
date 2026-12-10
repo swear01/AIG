@@ -213,6 +213,17 @@ int main() {
     expected += "stats;balance " + std::to_string(depth--) + ";";
     expect_eq(join(unbounded.calls), expected + "finish;",
               "named flow bounds each step by the depth it starts from");
+    // polish bounds every step by the depth the flow starts from.
+    FakeEngine polish_engine;
+    polish_engine.depth = 40;
+    polish_engine.shrink = 1;
+    auto polish = run("polish\n", Mode::batch, polish_engine);
+    expect_eq(polish.status, 0, "polish succeeds");
+    expected = "stats;";
+    for (const auto& step : resyn2rs_steps) expected += bound(step, 40) + ";";
+    expect_eq(join(polish.calls),
+              expected + "resub 40 12 2;rewrite 40 z;refactor 40 z;resub 40 10 2;finish;",
+              "polish keeps the depth it starts from for every step");
     auto help = run("cleanrs -h\n", Mode::batch);
     expect_eq(help.status, 0, "named flow help succeeds");
     expect_eq(help.out.find("Steps: resyn2rs; refactor; rewrite -z; balance") != std::string::npos,

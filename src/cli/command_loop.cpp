@@ -324,12 +324,14 @@ const Command kCommands[] = {
 };
 
 // Named flows: fixed sequences of other commands, run as one command. Steps are separated by
-// "; ". `--max-depth D` is added to every step; without it every step keeps the depth it starts
-// from, as in resyn2rs.
+// "; ". `--max-depth D` is added to every step. Without it every step keeps the depth it starts
+// from, as in resyn2rs, or with `keep_start_depth` every step may use the depth the flow starts
+// from (for graphs already at their target depth).
 struct Flow {
   std::string_view name;
   std::string_view description;
   std::string_view steps;
+  bool keep_start_depth = false;
 };
 
 const Flow kFlows[] = {
@@ -347,6 +349,9 @@ const Flow kFlows[] = {
      "resyn2rs; rewrite -d --rounds 0; resyn2rs"},
     {"cleanrs", "resyn2rs followed by a cheap sharing cleanup",
      "resyn2rs; refactor; rewrite -z; balance"},
+    {"polish", "Area polish within the depth the flow starts from; repeat while ANDs fall",
+     "resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z",
+     true},
 };
 
 Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::string>& args,
@@ -354,10 +359,18 @@ Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::strin
   CLI::App app(std::string(flow.description), std::string(flow.name));
   app.footer("Steps: " + std::string(flow.steps));
   std::optional<std::uint32_t> max_depth;
-  app.add_option("--max-depth", max_depth, "Global logic depth limit for every step (default: the depth each step starts from)");
+  app.add_option("--max-depth", max_depth,
+                 flow.keep_start_depth
+                     ? "Global logic depth limit for every step (default: the depth the flow starts from)"
+                     : "Global logic depth limit for every step (default: the depth each step starts from)");
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};
+  if (!max_depth && flow.keep_start_depth) {
+    auto now = engine.stats();
+    if (!now) return std::unexpected(now.error());
+    max_depth = static_cast<std::uint32_t>(now->depth);
+  }
   for (auto part : std::views::split(flow.steps, std::string_view("; "))) {
     const std::string_view step(part.begin(), part.end());
     auto tokens = tokenize(step);

@@ -73,7 +73,7 @@ for line in sys.stdin:
             del cps[t[1]]
             out("ok")
     elif c in ("balance", "b", "rewrite", "refactor", "resub", "fraig", "resyn2rs",
-               "kick3", "qualrs", "depthrs", "cleanrs"):
+               "kick3", "qualrs", "depthrs", "cleanrs", "polish"):
         if "--crash" in t:
             sys.exit(3)
         if "--hang" in t:
