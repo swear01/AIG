@@ -21,7 +21,7 @@ struct FakeEngine final : aig::cli::Engine {
   // Depth reported by stats; each pass lowers it by `shrink` (a pass that removes levels).
   std::uint64_t depth = 3;
   std::uint64_t shrink = 0;
-  void pass_done() { depth -= depth > shrink ? shrink : 0; }
+  void pass_done() { depth = depth > shrink ? depth - shrink : 0; }
 
   Result<> read(const std::filesystem::path& p) override {
     calls.push_back("read " + p.string());
