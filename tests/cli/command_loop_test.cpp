@@ -242,6 +242,65 @@ int main() {
     }
   }
   {
+    // A named flow runs its steps in order and adds its depth bound to every step.
+    auto r = run("cleanrs --max-depth 7\n", Mode::batch);
+    expect_eq(r.status, 0, "named flow succeeds");
+    expect_eq(r.out, std::string("ok\n"), "named flow sends one marker");
+    std::string expected;
+    for (const auto& step : resyn2rs_steps) expected += bound(step, 7) + ";";
+    expect_eq(join(r.calls), expected + "refactor 7;rewrite 7 z;balance 7;finish;",
+              "named flow forwards its depth bound to every step");
+    // Without a bound every step keeps the depth it starts from; resyn2rs bounds its own passes.
+    FakeEngine engine;
+    engine.depth = 40;
+    engine.shrink = 1;
+    auto unbounded = run("cleanrs\n", Mode::batch, engine);
+    expect_eq(unbounded.status, 0, "named flow without a bound succeeds");
+    expected.clear();
+    std::uint64_t depth = 40;
+    for (const auto& step : resyn2rs_steps) expected += "stats;" + bound(step, depth--) + ";";
+    expected += "stats;refactor " + std::to_string(depth--) + ";";
+    expected += "stats;rewrite " + std::to_string(depth--) + " z;";
+    expected += "stats;balance " + std::to_string(depth--) + ";";
+    expect_eq(join(unbounded.calls), expected + "finish;",
+              "named flow bounds each step by the depth it starts from");
+    // polish bounds every step by the depth the flow starts from.
+    FakeEngine polish_engine;
+    polish_engine.depth = 40;
+    polish_engine.shrink = 1;
+    auto polish = run("polish\n", Mode::batch, polish_engine);
+    expect_eq(polish.status, 0, "polish succeeds");
+    expected = "stats;";
+    for (const auto& step : resyn2rs_steps)
+      expected += bound(step, 40) + (step.starts_with("resub") ? " F2;" : ";");
+    expect_eq(join(polish.calls),
+              expected + "resub 40 12 2 F4;rewrite 40 z;refactor 40 z;resub 40 10 2 F2 z;finish;",
+              "polish keeps the depth it starts from for every step");
+    // Every flow's steps parse and run.
+    for (const char* flow : {"kick3", "qualrs", "depthrs", "cleanrs", "polish"}) {
+      auto all = run(std::string(flow) + " --max-depth 7\n", Mode::batch);
+      expect_eq(all.status, 0, (std::string("flow runs: ") + flow).c_str());
+      expect_eq(all.out, std::string("ok\n"), (std::string("flow marker: ") + flow).c_str());
+    }
+    auto help = run("cleanrs -h\n", Mode::batch);
+    expect_eq(help.status, 0, "named flow help succeeds");
+    expect_eq(help.out.find("Steps: resyn2rs; refactor; rewrite -z; balance") != std::string::npos,
+              true, "named flow help lists its steps");
+    // A failing step: the steps before it, and the passes its own resyn2rs finished, are listed.
+    FakeEngine failing;
+    failing.fail_resub = 9;  // the first resub of the second resyn2rs in qualrs (8 per resyn2rs)
+    auto partial = run("qualrs --max-depth 7\n", Mode::batch, failing);
+    expect_eq(partial.out, std::string("committed resyn2rs --max-depth 7\n"
+                                       "committed fraig --max-depth 7\n"
+                                       "committed rewrite -d --relax 1 --max-depth 7\n"
+                                       "committed balance --max-depth 7\n"
+                                       "error: qualrs: resyn2rs: resub failed\n"),
+              "a named flow lists its committed steps, then those of the failed step");
+    auto bad = run("cleanrs -z\n", Mode::batch);
+    expect_eq(bad.status, 1, "named flow rejects other options");
+    expect_eq(join(bad.calls), std::string(), "a rejected flow option reaches no engine");
+  }
+  {
     auto r = run("fraig\nfraig -K 8 -N 32 -W 4 --rounds 0 --max-depth 9 -v\n", Mode::batch);
     expect_eq(r.status, 0, "fraig command succeeds");
     expect_eq(r.out, std::string("ok\nfraig: round=1\nok\n"), "fraig -v prints the report before the marker");

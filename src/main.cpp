@@ -46,8 +46,9 @@ int main(int argc, char** argv) {
       return GraphEngine::RewriteSummary{r->ands, r->depth};
     },
     .refactor = [&](const aig::Aig* g, std::uint32_t max_depth, unsigned max_leaves,
-                    bool zero_gain) -> aig::cli::Result<GraphEngine::RewriteSummary> {
-      auto r = gpu.refactor(g, max_depth, max_leaves, zero_gain);
+                    bool zero_gain,
+                    unsigned dc_support) -> aig::cli::Result<GraphEngine::RewriteSummary> {
+      auto r = gpu.refactor(g, max_depth, max_leaves, zero_gain, dc_support);
       if (!r) return std::unexpected(r.error().message);
       return GraphEngine::RewriteSummary{r->ands, r->depth};
     },

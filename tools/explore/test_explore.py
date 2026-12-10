@@ -58,6 +58,8 @@ class Parsing(unittest.TestCase):
 
     def test_validate(self):
         self.assertEqual(validate_command(" resub  -K 8 -N 2 "), ["resub", "-K", "8", "-N", "2"])
+        for flow in ["kick3", "qualrs", "depthrs", "cleanrs", "polish"]:
+            self.assertEqual(validate_command(flow), [flow])
         for bad in ["", "read x.aig", "write /tmp/x", "rewrite\nwrite /x", "rewrite # c", "rewrite ;ls",
                     "fraig $(x)", "quit"]:
             with self.assertRaises(ValueError, msg=bad):
@@ -124,6 +126,14 @@ class FakeSession(unittest.TestCase):
         self.assertEqual([r["kind"] for r in recs], ["read", "opt", "opt"])
         self.assertEqual(recs[2]["ok"], False)
         self.assertEqual(recs[1]["engine_cmd_ms"], 1.5)
+
+    def test_partial_failure_keeps_flow(self):
+        s = self.session()
+        r, st = s.run("kick3 --partial")
+        self.assertFalse(r.ok)
+        self.assertEqual((st.ands, s.stats.ands), (900, 900))
+        self.assertEqual(s.flow, ["kick3 --partial --max-depth 20"])
+        s.close()
 
     def test_checkpoints(self):
         s = self.session()

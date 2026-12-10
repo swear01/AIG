@@ -3,7 +3,8 @@
 
 Each successful optimization command removes 10% of the ANDs (rounded down)
 and `balance` lowers depth by one.  Special commands: `rewrite --hang` never
-answers, `rewrite --crash` exits.  `--max-depth N` below the current depth is
+answers, `rewrite --crash` exits, `--partial` changes the graph and then
+reports an error (a named flow failing part-way).  `--max-depth N` below the current depth is
 an error, as in the engine.  `stats` reports `last_ms` (the previous command
 takes 1.5 ms).  Checkpoints are full copies here; `checkpoints` prints the
 engine's format and charges each one 8 bytes per AND, plus `live` for the
@@ -17,6 +18,8 @@ import json
 import os
 import re
 import sys
+
+from aigdriver import OPT_COMMANDS
 
 has_checkpoints = os.environ.get("FAKE_AIG_NO_CHECKPOINTS") != "1"
 g = None
@@ -90,7 +93,7 @@ for line in sys.stdin:
         else:
             del cps[t[1]]
             out("ok")
-    elif c in ("balance", "b", "rewrite", "refactor", "resub", "fraig", "resyn2rs"):
+    elif c in OPT_COMMANDS:
         if "--crash" in t:
             sys.exit(3)
         if "--hang" in t:
@@ -104,6 +107,10 @@ for line in sys.stdin:
                 step(sc.split()[0])
                 out(f"committed {sc} --max-depth {md}")
             out("error: resub failed")
+            continue
+        if "--partial" in t:  # a named flow whose later step fails keeps the finished steps
+            step(c)
+            out("error: a later step failed")
             continue
         step(c)
         out("ok")

@@ -1926,6 +1926,14 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     OpenCounts counts_now{};
     if (auto status = read_counts(counts_now); !status) return status;
     const std::uint32_t listed = counts_now.open;
+    if (!listed) {
+      if (auto status = detail::copy_and_wait(&stats.split, split, sizeof(stats.split),
+                                              cudaMemcpyDeviceToHost, nullptr); !status)
+        return status;
+      stats.refine_ns = ns_since(stage_start);
+      phase = Clock::now();
+      return {};
+    }
     // Keys, indices, two work lists, then one state byte per open candidate.
     if (auto status = work.open.reserve_released(std::size_t{listed} * 5 + listed / 4 + 4); !status)
       return status;
@@ -2181,6 +2189,15 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
           continue;
         }
         sat.wait();
+      }
+      if (auto error = sat.join()) {
+        try {
+          std::rethrow_exception(error);
+        } catch (const std::exception& e) {
+          return std::unexpected(std::string("fraig SAT: ") + e.what());
+        } catch (...) {
+          return std::unexpected("fraig SAT: unknown worker exception");
+        }
       }
       // In job order, so that the stored patterns do not depend on the schedule.
       for (std::uint32_t k = 0; k < open; ++k) {

@@ -1,5 +1,7 @@
 #include "command_loop.hpp"
 
+#include "aig/dont_care.hpp"
+
 #include <CLI/CLI.hpp>
 
 #include <algorithm>
@@ -7,8 +9,10 @@
 #include <format>
 #include <functional>
 #include <istream>
+#include <optional>
 #include <ostream>
 #include <ranges>
+#include <sstream>
 
 namespace aig::cli {
 
@@ -102,6 +106,25 @@ Result<> cmd_refactor(Engine& engine, const std::vector<std::string>& args, std:
   RefactorOptions options;
   app.add_option("-N", options.max_leaves, "Maximum cut leaves (2 to 12, default 10)")
       ->check(CLI::Range(kRefactorMinLeaves, kRefactorMaxLeaves));
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  app.add_flag("-z", options.zero_gain, "Also accept replacements that remove no AND");
+  app.add_flag("-l", options.allow_deeper, "Allow depth growth within the global limit");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  return engine.refactor(options);
+}
+
+Result<> cmd_dcrefactor(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
+  CLI::App app("Factor single-output cuts over their satisfiability don't-cares", "dcrefactor");
+  RefactorOptions options;
+  options.dc_support = dc_detail::kDefaultSupport;
+  app.add_option("-N", options.max_leaves, "Maximum cut leaves (2 to 12, default 10)")
+      ->check(CLI::Range(kRefactorMinLeaves, kRefactorMaxLeaves));
+  app.add_option("-S", options.dc_support,
+                 "Leaves of the window that proves which leaf values occur, cut leaves included\n(6 to 16, default 12; a cut with S or more leaves is factored exactly)")
+      ->check(CLI::Range(dc_detail::kMinSupport, dc_detail::kMaxSupport));
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
   app.add_flag("-z", options.zero_gain, "Also accept replacements that remove no AND");
   app.add_flag("-l", options.allow_deeper, "Allow depth growth within the global limit");
@@ -348,11 +371,105 @@ Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::os
 const Command kCommands[] = {
     {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
+    {"dcrefactor", cmd_dcrefactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
     {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs}, {"fraig", cmd_fraig},
     {"checkpoint", cmd_checkpoint}, {"restore", cmd_restore}, {"discard", cmd_discard},
     {"checkpoints", cmd_checkpoints},
 };
+
+// Named flows: fixed sequences of other commands, run as one command. Steps are separated by
+// "; ". `--max-depth D` is added to every step. Without it every step keeps the depth it starts
+// from, as in resyn2rs, or with `keep_start_depth` every step may use the depth the flow starts
+// from (for graphs already at their target depth). Every step must be a command that takes
+// `--max-depth` and must not set it itself, since the flow appends the bound to each step.
+struct Flow {
+  std::string_view name;
+  std::string_view description;
+  std::string_view steps;
+  bool keep_start_depth = false;
+};
+
+// The one step command that bounds each of its own passes by the depth that pass starts from.
+constexpr std::string_view kResyn2rs = "resyn2rs";
+
+const Flow kFlows[] = {
+    {"kick3", "resyn2rs, then three rounds of depth kick, area recovery and fraig: fewest ANDs",
+     "resyn2rs -F 3; "
+     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
+     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
+     "rewrite -d --relax 2; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "resyn2rs -F 3"},
+    {"qualrs", "resyn2rs, fraig, a depth kick and two more resyn2rs: fewer ANDs and levels",
+     "resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs"},
+    {"depthrs", "resyn2rs, depth restructuring until the depth stops dropping, then resyn2rs",
+     "resyn2rs; rewrite -d --rounds 0; resyn2rs"},
+    {"cleanrs", "resyn2rs followed by a cheap sharing cleanup",
+     "resyn2rs; refactor; rewrite -z; balance"},
+    {"polish", "Area polish within the depth the flow starts from; rerun it until ANDs stop falling",
+     "resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z",
+     true},
+};
+
+Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::string>& args,
+                  std::ostream& out, const CommandContext& context) {
+  CLI::App app(std::string(flow.description), std::string(flow.name));
+  app.footer("Steps: " + std::string(flow.steps));
+  std::optional<std::uint32_t> max_depth;
+  app.add_option("--max-depth", max_depth,
+                 flow.keep_start_depth
+                     ? "Global logic depth limit for every step (default: the depth the flow starts from)"
+                     : "Global logic depth limit for every step (default: the depth each step starts from)");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  if (!max_depth && flow.keep_start_depth) {
+    auto now = engine.stats();
+    if (!now) return std::unexpected(now.error());
+    max_depth = static_cast<std::uint32_t>(now->depth);
+  }
+  std::vector<std::string> committed;
+  for (auto part : std::views::split(flow.steps, std::string_view("; "))) {
+    const std::string_view step(part.begin(), part.end());
+    auto tokens = tokenize(step);
+    if (!tokens) return std::unexpected(tokens.error());
+    if (tokens->empty()) return std::unexpected(std::string(flow.name) + ": empty step");
+    // Steps are plain commands (no nested flow) that take the bound from the flow.
+    if (std::ranges::find(kCommands, tokens->front(), &Command::name) == std::ranges::end(kCommands) ||
+        std::ranges::find(*tokens, "--max-depth") != tokens->end()) {
+      return std::unexpected(std::string(flow.name) + ": bad step '" + std::string(step) + "'");
+    }
+    // Like resyn2rs, a step without D keeps the depth it starts from; a resyn2rs step bounds
+    // each of its own passes that way already.
+    auto bound = max_depth;
+    if (!bound && tokens->front() != kResyn2rs) {
+      auto now = engine.stats();
+      if (!now) return std::unexpected(now.error());
+      bound = static_cast<std::uint32_t>(now->depth);
+    }
+    if (bound) {
+      tokens->push_back("--max-depth");
+      tokens->push_back(std::to_string(*bound));
+    }
+    // A failed step leaves the steps before it committed: they are listed before the step's own
+    // output (where a resyn2rs step lists its own committed passes), as in resyn2rs.
+    std::ostringstream step_out;
+    auto status = execute(engine, *tokens, step_out, context);
+    if (!status) {
+      for (const auto& line : committed) out << "committed " << line << '\n';
+      out << step_out.str();
+      return std::unexpected(std::string(flow.name) + ": " + std::string(step) + ": " +
+                             status.error());
+    }
+    out << step_out.str();
+    std::string line;
+    for (const auto& token : *tokens) line += (line.empty() ? "" : " ") + token;
+    committed.push_back(std::move(line));
+  }
+  return {};
+}
 
 // The marker must stay on one line.
 std::string one_line(std::string message) {
@@ -398,6 +515,15 @@ Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::os
   if (tokens.empty()) return std::unexpected("empty command");
   auto it = std::ranges::find(kCommands, tokens.front(), &Command::name);
   if (it == std::ranges::end(kCommands)) {
+    auto flow = std::ranges::find(kFlows, tokens.front(), &Flow::name);
+    if (flow != std::ranges::end(kFlows)) {
+      std::vector<std::string> args(tokens.begin() + 1, tokens.end());
+      try {
+        return run_flow(*flow, engine, args, out, context);
+      } catch (const std::exception& e) {
+        return std::unexpected(std::string(tokens.front()) + ": " + e.what());
+      }
+    }
     return std::unexpected("unknown command '" + tokens.front() + "'");
   }
   std::vector<std::string> args(tokens.begin() + 1, tokens.end());

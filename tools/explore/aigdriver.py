@@ -29,7 +29,8 @@ import time
 from dataclasses import dataclass, field
 
 # Commands that change the graph and may appear in an exploration flow.
-OPT_COMMANDS = {"balance", "b", "rewrite", "refactor", "resub", "fraig", "resyn2rs"}
+OPT_COMMANDS = {"balance", "b", "rewrite", "refactor", "dcrefactor", "resub", "fraig", "resyn2rs",
+                "kick3", "qualrs", "depthrs", "cleanrs", "polish"}
 _TOKEN = re.compile(r"^[A-Za-z0-9_.\-]+$")
 # One grammar for checkpoint names, the same as the CLI's.
 _NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.\-]*")  # no leading "-": it would parse as an option
@@ -334,12 +335,9 @@ class Session:
         r = self.proc.send(line)
         st = self.read_stats()
         self.engine_ms += st.last_ms
-        if r.ok:
-            self.flow.append(line)
-            self.stats = st
-        else:
-            # A composite command that fails after committing steps reports each as `committed <cmd>`
-            # before the error; the graph did change, so record them as if run one by one.
+        if not r.ok:
+            # A composite command (resyn2rs, a named flow) that fails after committing steps lists
+            # each as `committed <cmd>` before the error; record them as if run one by one.
             for l in r.lines:
                 if l.startswith("committed "):
                     step = l[len("committed "):].strip()
@@ -348,10 +346,18 @@ class Session:
                     except ValueError as e:
                         self.kill_on_bad_commit(l, e)
                     r.committed.append(step)
-            if r.committed:
-                self.flow += r.committed
-                self.stats = st
-        if (r.ok or r.committed) and self.checkpoints:  # a pass turns the previous graph into a delta record
+        changed = (st.ands, st.depth) != (self.stats.ands, self.stats.depth)
+        if r.ok:
+            self.flow.append(line)
+            self.stats = st
+        elif r.committed:
+            self.flow += r.committed
+            self.stats = st
+        elif changed:
+            # Changed without naming its steps: record the command so stats match the engine.
+            self.flow.append(line)
+            self.stats = st
+        if (r.ok or r.committed or changed) and self.checkpoints:  # a pass turns the previous graph into a delta record
             self.checkpoint_usage()
         self.log("opt", line, r, st, engine_cmd_ms=round(st.last_ms, 3), committed=len(r.committed))
         return r, st

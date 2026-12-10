@@ -55,7 +55,7 @@ if(TARGET aig)
   # Checks one command section, the alias note for b, that b has no own section, and that
   # the fraig section holds its option help (the script itself fails on an empty one).
   add_test(NAME wiki_command_help
-    COMMAND bash -c "page=$(bash \"$0\" \"$1\") && grep -qx '## fraig' <<<\"$page\" && grep -qx '別名：`b`' <<<\"$page\" && ! grep -qx '## b' <<<\"$page\" && sed -n '/^## fraig$/,/^## /p' <<<\"$page\" | grep -q -- '-C UINT'"
+    COMMAND bash -c "page=$(bash \"$0\" \"$1\") && grep -qx '## fraig' <<<\"$page\" && grep -qx '別名：`b`' <<<\"$page\" && ! grep -qx '## b' <<<\"$page\" && grep -qx '### cleanrs' <<<\"$page\" && grep -q '^Steps: resyn2rs; refactor; rewrite -z; balance' <<<\"$page\" && sed -n '/^## fraig$/,/^## /p' <<<\"$page\" | grep -q -- '-C UINT'"
       ${PROJECT_SOURCE_DIR}/tools/wiki/command-help.sh $<TARGET_FILE:aig>)
 endif()
 

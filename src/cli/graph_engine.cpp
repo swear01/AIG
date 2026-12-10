@@ -82,7 +82,7 @@ Result<> GraphEngine::refactor(const RefactorOptions& options) {
   const auto bound = options.allow_deeper
       ? options.max_depth.value_or(std::max(read_depth_, current)) : current;
   return run_pass([&](const Aig* g) {
-    return device_.refactor(g, bound, options.max_leaves, options.zero_gain);
+    return device_.refactor(g, bound, options.max_leaves, options.zero_gain, options.dc_support);
   });
 }
 

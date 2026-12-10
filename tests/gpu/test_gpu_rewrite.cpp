@@ -166,7 +166,7 @@ void device_commit_policy() {
                       unsigned bound, gpu::detail::DepthRetry mode,
                       std::string_view expected_error = {}, gpu::detail::RankedCommit* ranked = nullptr,
                       std::vector<std::uint32_t>* info = nullptr,
-                      std::span<const std::uint8_t> found = {}) {
+                      std::span<const std::uint8_t> found = {}, bool root_order = false) {
     gpu::DeviceAig source;
     gpu::DeviceAnalysis analysis;
     gpu::detail::WordBuffer selected, scratch, scan, output, device_info, device_found;
@@ -202,7 +202,7 @@ void device_commit_policy() {
     }
     auto status = gpu::detail::commit_device(source.view(), analysis.view(),
         {data, data + 1, replacements, data + 2}, source.depth(), bound, mode, scratch, scan, output,
-        view, result, ranked, nullptr, {info ? &device_info : nullptr, marks});
+        view, result, ranked, nullptr, {info ? &device_info : nullptr, marks}, root_order);
     if (!expected_error.empty()) {
       CHECK(!status && status.error() == expected_error);
       return std::pair{result, Aig{}};
@@ -246,6 +246,23 @@ void device_commit_policy() {
   CHECK(initial.depth == 3);
   const auto [filtered, shallow] = run(graph, deeper, 2, DepthRetry::budget);
   CHECK(filtered.depth == 2 && filtered.committed == 1 && shallow.num_ands() == 2);
+
+  {
+    // Inject a merge to a deeper equivalent node, so root-order compaction must reject
+    // the rebuild before it sorts keys for the over-depth outputs.
+    Aig merges = Aig::with_inputs(4);
+    const auto d = merges.pi_lit(3);
+    const auto ab = merges.add_and(a, b);
+    const auto left = merges.add_and(merges.add_and(a, c), b);
+    const auto right = merges.add_and(merges.add_and(a, lit_not(c)), b);
+    const auto equivalent = lit_not(merges.add_and(lit_not(left), lit_not(right)));
+    merges.add_po(merges.add_and(ab, d));
+    merges.add_po(equivalent);
+    const auto bound = depth(merges);
+    const gpu::ReplacementRecord merge{{lit_id(ab), 1, bound, 0, 0}, equivalent, 0, {}};
+    (void)run(merges, std::span{&merge, 1}, bound, DepthRetry::none,
+              "GPU root order exceeds depth bound", nullptr, nullptr, {}, true);
+  }
 
   {
     // The words the first follow-up round starts from: which nodes are new, which stand
