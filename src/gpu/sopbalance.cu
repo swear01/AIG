@@ -909,11 +909,13 @@ std::vector<std::uint32_t> build_library() {
       }
       if (g.nodes.size() > kMaxLocal) continue;
       Shape shape{id, static_cast<std::uint32_t>(g.nodes.size()), {}};
+      bool packs = true;  // every depth fits the four bits it is stored in, below kNoDepth
       for (int i = 0; i < 4; ++i) {
         const int d = depth[g.root >> 1][i];
+        packs &= d < static_cast<int>(kNoDepth);
         shape.depth[i] = d < 0 ? kNoDepth : static_cast<std::uint8_t>(d);
       }
-      shapes.push_back(shape);
+      if (packs) shapes.push_back(shape);
     }
     auto& out = kept[cls];
     for (std::size_t i = 0; i < shapes.size(); ++i) {
