@@ -52,9 +52,10 @@ if(TARGET aig)
     SKIP_RETURN_CODE 77)
 
   # The wiki's Command-Help page is generated from every command's -h output.
-  # Checks one command section, the alias note for b, and that b has no own section.
+  # Checks one command section, the alias note for b, that b has no own section, and that
+  # the fraig section holds its option help (the script itself fails on an empty one).
   add_test(NAME wiki_command_help
-    COMMAND bash -c "page=$(bash \"$0\" \"$1\") && grep -qx '## fraig' <<<\"$page\" && grep -qx '別名：`b`' <<<\"$page\" && ! grep -qx '## b' <<<\"$page\""
+    COMMAND bash -c "page=$(bash \"$0\" \"$1\") && grep -qx '## fraig' <<<\"$page\" && grep -qx '別名：`b`' <<<\"$page\" && ! grep -qx '## b' <<<\"$page\" && sed -n '/^## fraig$/,/^## /p' <<<\"$page\" | grep -q -- '-C UINT'"
       ${PROJECT_SOURCE_DIR}/tools/wiki/command-help.sh $<TARGET_FILE:aig>)
 endif()
 

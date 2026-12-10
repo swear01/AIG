@@ -865,6 +865,8 @@ Result<Snapshot> RewriteEngine::adopt(const Aig& input) {
 
 Result<void> RewriteEngine::checkpoint(const std::string& name) {
   if (published_ < 0) return std::unexpected(Error{ErrorCode::kInvalidGraph, "no AIG loaded"});
+  // The empty name pins a version during a restore.
+  if (name.empty()) return std::unexpected(Error{ErrorCode::kInvalidGraph, "empty checkpoint name"});
   if (!versions_) versions_.reset(new Versions);
   auto& vs = *versions_;
   if (vs.root < 0) {
@@ -1051,6 +1053,8 @@ Result<void> RewriteEngine::reroot_child(int child) {
   for (int s = 0; s < static_cast<int>(graphs_.size()); ++s) {
     if (s != published_ && graphs_[s].storage_.bytes() >= graphs_[slot].storage_.bytes()) slot = s;
   }
+  if (restore_fault_ >= 0 && restore_fault_-- == 0)
+    return std::unexpected(Error{ErrorCode::kUnsupported, "injected restore failure"});
   auto& graph = graphs_[slot];
   const auto old_view = graphs_[published_].view();
   const bool keep = !old_root.names.empty() || old_root.children >= 2;
@@ -1097,9 +1101,34 @@ Result<Snapshot> RewriteEngine::restore(const std::string& name) {
   const int target = it->second;
   std::vector<int> path;
   for (int v = target; v != vs.root; v = vs.all[v]->parent) path.push_back(v);
+  // A restore of several hops is all or nothing: the old root stays pinned (by a name no
+  // command can give) until the last hop, so a failed hop can walk back to it.
+  const int origin = vs.root;
+  const bool pin = path.size() > 1;
+  if (pin) vs.all[origin]->names.emplace_back();
+  const auto unpin = [&] {
+    if (!pin || !versions_) return;
+    std::erase(versions_->all[origin]->names, std::string());
+    prune(origin);
+  };
   for (std::size_t i = path.size(); i-- > 0;) {
-    if (auto moved = reroot_child(path[i]); !moved) return std::unexpected(moved.error());
+    auto moved = reroot_child(path[i]);
+    if (moved) continue;
+    auto error = moved.error();
+    std::vector<int> back;
+    for (int v = origin; v != vs.root; v = vs.all[v]->parent) back.push_back(v);
+    for (std::size_t j = back.size(); j-- > 0;) {
+      if (auto undone = reroot_child(back[j]); !undone) {
+        // The published graph is still a valid version, but not the one before the restore.
+        versions_.reset();
+        error.message += "; undoing the restore failed too, so the checkpoints were dropped";
+        break;
+      }
+    }
+    unpin();
+    return std::unexpected(error);
   }
+  unpin();
   const auto view = graphs_[published_].view();
   return Snapshot{view.node_count - view.first_and, graphs_[published_].depth()};
 }

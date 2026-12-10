@@ -69,6 +69,7 @@ int main() {
     std::map<std::string, Aig> saved;
     bool with_checkpoints = false;
     bool with_adopt = true;
+    bool fail_restore = false;
     std::vector<std::uint32_t> bounds;
     bool zero = false;
     std::function<cli::Result<Aig>(const Aig&)> transform = [](const Aig& g) { return g; };
@@ -104,6 +105,12 @@ int main() {
           auto it = saved.find(name);
           if (it == saved.end()) return std::unexpected("no checkpoint named '" + name + "'");
           device = it->second;
+          // A failure that could not be undone: the device keeps the graph it reached.
+          if (fail_restore) return std::unexpected(std::string("restore failed"));
+          return summary(*device);
+        };
+        backend.current = [this, summary]() -> std::optional<GraphEngine::RewriteSummary> {
+          if (!device) return std::nullopt;
           return summary(*device);
         };
         backend.discard = [this](const std::string& name) -> cli::Result<> {
@@ -213,6 +220,15 @@ int main() {
     EXPECT(e.discard("input").has_value() && fake.saved.empty(), "discard");
     EXPECT(!e.discard("input"), "discard of a missing name fails");
     EXPECT(!e.restore("input"), "restore of a missing name fails");
+    // A failed restore that left another graph published: stats describe that graph.
+    EXPECT(e.rewrite({}).has_value() && e.checkpoint("small").has_value() &&
+               e.stats()->ands == 0,
+           "checkpoint small");
+    fake.saved["big"] = *read_aiger_file(kDir / "redundant.aig");
+    fake.fail_restore = true;
+    EXPECT(!e.restore("big"), "restore fails");
+    EXPECT(e.stats()->ands == ands0 && e.stats()->ands == fake.device->num_ands(),
+           "stats follow the published graph after a failed restore");
   }
 
   // Without adopt, a host graph cannot be checkpointed, but a device snapshot can.

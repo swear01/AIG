@@ -1,10 +1,15 @@
 // AIGER parsing and writing on hand-written inputs, including malformed ones.
+#include <csignal>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <random>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <sys/resource.h>
+#include <unistd.h>
 
 #include "aig/aiger.hpp"
 #include "aig/canon.hpp"
@@ -211,5 +216,43 @@ int main() {
 
   // read_aiger propagates parse errors.
   CHECK_ERR(read_aiger("aag 1 0 1 0 0\n2 3\n"), ErrorCode::kUnsupported);
+
+  // A failed write leaves the previous file whole and no temporary file behind.
+  {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / std::format("aig_test_write_{}", ::getpid());
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto path = dir / "out.aig";
+    auto small = parse_aiger("aag 3 2 0 1 1\n2\n4\n6\n6 2 4\n");
+    CHECK_OK(small);
+    if (!small) return finish("test_aiger");
+    CHECK_OK(write_aiger_file(*small, path));
+    auto before = read_aiger_file(path);
+    CHECK_OK(before);
+    Aig big = Aig::with_inputs(8);
+    for (std::uint32_t k = 0; k < 1000; ++k)
+      big.add_and(make_lit(1 + k % 8), make_lit(big.num_nodes() - 1, k & 1));
+    big.add_po(make_lit(big.num_nodes() - 1));
+    rlimit saved{};
+    getrlimit(RLIMIT_FSIZE, &saved);
+    auto* old_handler = std::signal(SIGXFSZ, SIG_IGN);
+    rlimit tiny = saved;
+    tiny.rlim_cur = 8;
+    setrlimit(RLIMIT_FSIZE, &tiny);
+    auto failed = write_aiger_file(big, path);
+    setrlimit(RLIMIT_FSIZE, &saved);
+    std::signal(SIGXFSZ, old_handler);
+    CHECK_ERR(failed, ErrorCode::kIo);
+    auto after = read_aiger_file(path);
+    CHECK_OK(after);
+    CHECK(before && after && *before == *after);
+    CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 1);
+    // Without the limit the same write replaces the file.
+    CHECK_OK(write_aiger_file(big, path));
+    auto replaced = read_aiger_file(path);
+    CHECK(replaced && replaced->num_ands() > 0 && replaced->num_ands() != small->num_ands());
+    fs::remove_all(dir);
+  }
   return finish("test_aiger");
 }

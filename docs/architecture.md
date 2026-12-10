@@ -16,18 +16,18 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 | 指令 | 參數 | 用途 |
 | --- | --- | --- |
-| `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫或檔案無法解析時回報錯誤，原圖與佇列保留。 |
+| `read` | `<input.aig>` | 讀入組合 AIGER，保留 PI／PO 的順序與對應。檔案無法解析時回報錯誤，原圖保留。路徑含空白時用雙引號括起；引號內不能再有雙引號。 |
 | `rewrite` | `[--max-depth N] [--rounds N] [-z \| -d [--relax L] [-v]]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。`-d` 改以深度為目標，見下方 `rewrite -d`。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
-| `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。也接受能縮短根的零增益 MFFC cut，最多 10 葉。 |
+| `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。也接受能縮短根的零增益 MFFC cut。預設最多 10 葉，`-N` 可設為 2 到 12。 |
 | `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
 | `fraig` | `[-K K] [-N N] [-W W] [-C N] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。 |
-| `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步；省略時每一步以它開始時的深度為上限，同 ABC 各 pass 的保層，`balance` 降下的層數不會被後面的 pass 用掉。F 用於每個 `resub`（預設 0）。 |
-| `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
-| `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
-| `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度，以及前一條指令的牆鐘時間。 |
-| `write` | `<output.aig>` | 先完成待提交的改寫，再將目前圖輸出為 AIGER。 |
-| `checkpoint` | `<name>` | 以名稱記住目前的圖；名稱已存在時改指目前的圖。見「檢查點」。 |
+| `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步；省略時每一步以它開始時的深度為上限，同 ABC 各 pass 的保層，`balance` 降下的層數不會被後面的 pass 用掉。F 用於每個 `resub`（預設 0）。某一步失敗時，之前的步驟已經提交、不會撤銷：錯誤標記之前每個已提交的步驟各印一行 `committed <指令>`，該指令單獨執行就重現那一步（例如 `committed resub -K 6 -N 1 -F 0 --max-depth 7`），client 據此記錄目前的圖。 |
+| `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | **尚未實作**：目前解析參數後回報 `rewrite_pair is not implemented`。以下是第二階段的設計：聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
+| `run` | 無 | 目前沒有佇列，`run` 直接回報成功；佇列是 `rewrite_pair` 的未來設計，見「指令排程與自動 kernel fusion」。 |
+| `stats` | 無 | 回報目前圖的 AND 數與深度，以及前一條指令的牆鐘時間。 |
+| `write` | `<output.aig>` | 將目前圖輸出為 binary AIGER。一般檔案先寫到同目錄的暫存檔再改名覆蓋，寫入失敗時原有檔案保持完整、不留暫存檔；裝置或管線直接寫入。 |
+| `checkpoint` | `<name>` | 以名稱記住目前的圖；名稱已存在時改指目前的圖。名稱只能由英數字、`_`、`-`、`.` 組成。見「檢查點」。 |
 | `restore` | `<name>` | 讓該檢查點成為目前的圖，與記住時逐位元相同；檢查點保留，可重複還原。 |
 | `discard` | `<name>` | 刪除檢查點。 |
 | `checkpoints` | 無 | 列出檢查點與各自佔用的記憶體。 |
@@ -36,7 +36,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 每條改寫指令預設執行一個 pass。各 pass 先在當前快照評估、選擇並提交一批候選，符合條件的 pass 會在同一指令內重評受影響的根（見「Resyn2 類腳本的共用框架」）。`rewrite --rounds N` 最多連做 N 個 pass，每個 pass 採用前一個的結果，深度上限固定。沒有減少 AND 時提前停止。`--rounds 0` 持續到第一個未減少 AND 的 pass。
 
-每條指令結束時在 stdout 輸出恰好一行結束標記：成功為 `ok`，失敗為 `error: <訊息>`，指令本身的輸出都在標記之前，印出標記後立即 flush stdout。`stats` 先輸出一行 `ands=<N> depth=<N> pis=<N> pos=<N> last_ms=<ms>`，`last_ms` 是前一條指令（含失敗的指令）從讀入到結束的牆鐘毫秒數，小數三位，第一條指令之前為 0。只有 stdin 是終端機時才在 stderr 印提示字元，管線讀取端只要讀到結束標記就知道指令完成。尚未載入圖時，`read` 以外的指令都回報錯誤。
+每條指令結束時在 stdout 輸出恰好一行結束標記：成功為 `ok`，失敗為 `error: <訊息>`，指令本身的輸出都在標記之前，印出標記後立即 flush stdout。`stats` 先輸出一行 `ands=<N> depth=<N> pis=<N> pos=<N> last_ms=<ms>`，`last_ms` 是前一條指令（含失敗的指令）從讀入到結束的牆鐘毫秒數，小數三位，第一條指令之前為 0。只有 stdin 是終端機時才在 stderr 印提示字元，管線讀取端只要讀到結束標記就知道指令完成。尚未載入圖時，`read` 與 `checkpoints`（回報空清單）以外的指令都回報錯誤。
 
 `--max-depth` 是全圖的邏輯層數上限，可指定整數層數。未指定時取 `max(最近一次 read 的深度, 目前深度)`，兩者都以規範化後的圖計算，所以放寬過一次之後，不帶參數的指令仍可執行。指定值只對該條指令有效，不會延續到後續指令；要持續放寬就每條都指定。指定值在執行時與當下快照比較，小於目前深度時回報錯誤。`rewrite` 的候選數由 cut 與子圖庫限定，不另設預算。`--max-candidates` 只用於 `rewrite_pair`，限制該指令評估的候選總數：按 window 順序依次分配，每個 window 依候選編號取前 `min(自身候選數, 剩餘額度)` 個，用完即停，後面的 window 不評估。拆分與融合的 GPU 路徑共用同一份分配。實驗用同一份輸入 AIG 和相同深度上限分別跑兩種改寫，`rewrite_pair` 另記錄所用的候選預算，輸出由外部 ABC CEC 驗等價。
 
@@ -277,9 +277,9 @@ GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA th
 
 ## 檢查點
 
-AI 探索時要能存下目前的圖，試錯後回到它。`checkpoint NAME` 記住目前發布的圖，`restore NAME` 讓它成為目前的圖，後續指令從它繼續；檢查點保留，可重複還原。`discard NAME` 刪除，`checkpoints` 每個名稱一行 `checkpoint name=<N> ands=<N> depth=<N> bytes=<B> storage=live|delta|full`，最後一行 `checkpoints count=<K> bytes=<B> graph_bytes=<B>`。`bytes` 是該檢查點自己的紀錄大小，`live` 表示它就是目前的圖，不佔額外空間；總計含沒有名稱但仍被需要的中間版本，`graph_bytes` 是目前的圖完整複製一份的大小（每節點 8 bytes 加每個 PO 4 bytes）。名稱不存在時 `restore`、`discard` 回報錯誤。成功的 `read` 清除所有檢查點，因為新圖的 PI 可能不同。
+AI 探索時要能存下目前的圖，試錯後回到它。`checkpoint NAME` 記住目前發布的圖，`restore NAME` 讓它成為目前的圖，後續指令從它繼續；檢查點保留，可重複還原。`discard NAME` 刪除，`checkpoints` 每個名稱一行 `checkpoint name=<N> ands=<N> depth=<N> bytes=<B> storage=live|delta|full`，最後一行 `checkpoints count=<K> bytes=<B> graph_bytes=<B>`。`bytes` 是該檢查點自己的紀錄大小，`live` 表示它就是目前的圖，不佔額外空間；總計含沒有名稱但仍被需要的中間版本，`graph_bytes` 是目前的圖完整複製一份的大小（每節點 8 bytes 加每個 PO 4 bytes）。名稱只能由英數字、`_`、`-`、`.` 組成，其他名稱在 `checkpoint`、`restore`、`discard` 都回報錯誤，所以清單的每個欄位都是一個 token。名稱不存在時 `restore`、`discard` 回報錯誤。成功的 `read` 清除所有檢查點，因為新圖的 PI 可能不同。
 
-檢查點全部留在裝置上。版本組成一棵樹，根是目前發布的圖；其餘每個版本只存一份紀錄，說明如何從樹上往根方向的相鄰版本重建自己。`checkpoint` 只替根加上名稱，不做任何複製。有版本存在時，每個 pass 發布新圖後，舊圖（仍完整留在原槽位）以新圖為基準存成紀錄，新圖成為根；舊圖沒有名稱且只剩一個子版本時改存那個子版本相對於新圖的紀錄，舊圖本身不留。`restore` 沿樹走到目標，每跨一條邊就在空閒槽位重建子版本並發布，再把舊根存成相對於它的紀錄（沒有名稱也沒有其他子版本時直接丟掉），所以樹的方向一路跟著目前的圖。重建出的圖要符合紀錄建立時的 64-bit 檢查和，新的快照版本使分析、cut 與結構雜湊全部失效，下一個 pass 從頭分析。沒有任何檢查點時，pass 完全不做額外工作。`discard` 後沒有名稱、沒有子版本的版本刪除；剩一個子版本時把子版本改存成相對於祖父版本的紀錄。
+檢查點全部留在裝置上。版本組成一棵樹，根是目前發布的圖；其餘每個版本只存一份紀錄，說明如何從樹上往根方向的相鄰版本重建自己。`checkpoint` 只替根加上名稱，不做任何複製。有版本存在時，每個 pass 發布新圖後，舊圖（仍完整留在原槽位）以新圖為基準存成紀錄，新圖成為根；舊圖沒有名稱且只剩一個子版本時改存那個子版本相對於新圖的紀錄，舊圖本身不留。`restore` 沿樹走到目標，每跨一條邊就在空閒槽位重建子版本並發布，再把舊根存成相對於它的紀錄（沒有名稱也沒有其他子版本時直接丟掉），所以樹的方向一路跟著目前的圖。跨多條邊的 `restore` 是全有或全無：走訪期間出發的根暫時保留（以一個指令無法使用的空名稱釘住），某一步失敗時沿原路走回出發的圖，圖與所有檢查點恢復成還原前的樣子並回報錯誤；連走回都失敗時，目前發布的圖仍是有效版本，但所有檢查點被丟棄，錯誤訊息會說明，`stats` 讀取實際發布的圖。重建出的圖要符合紀錄建立時的 64-bit 檢查和，新的快照版本使分析、cut 與結構雜湊全部失效，下一個 pass 從頭分析。沒有任何檢查點時，pass 完全不做額外工作。`discard` 後沒有名稱、沒有子版本的版本刪除；剩一個子版本時把子版本改存成相對於祖父版本的紀錄。
 
 紀錄以結構對應建立。新圖的 AND 依無序 fanin 對建雜湊表；舊圖依節點順序由低往高，兩個 fanin 都已對應時查表，命中且新節點尚未被佔用就記為複製。kernel 依 ticket 順序領取節點區段，節點只等編號更小的 fanin，所以等待的都是已在執行或完成的區段。兩張圖的 AND 都把較小的 fanin 放前面時，fanin 順序對調也算複製，重建時再排回去。紀錄列出舊圖每個節點的來源：複製節點的來源是新圖節點，其 fanin 經對應換回舊編號；其餘節點直接存兩個 fanin。PO 以對應預測，只存預測不中的例外。來源有兩種存法，取較小者：逐節點存「來源減去前一個複製節點來源加一」，或逐段存長度與起點的跳距。所有欄位都以 32 個值一塊、各塊自選位元寬度打包，連續複製的節點每個只佔 1 bit。沒有任何節點可複製時（例如 PI 數不同），紀錄只含明確節點與 PO，不讀基準圖。
 
@@ -334,7 +334,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 只有 CUDA 建置，沒有 CPU-only 建置（2026-12-10 移除，CPU 實作太慢）。必須有 nvcc，找不到時 CMake 設定階段即報錯，沒有 `AIG_ENABLE_CUDA` 選項。CaDiCaL 一律取得。
 
-- **工具鏈**採用 GCC 16.2、C++23 + CUDA Toolkit 13.5。athena 上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在主機和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/) · [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
+- **工具鏈**採用 GCC 16.2、C++23 + CUDA Toolkit 13.5。開發用 GPU 機器上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在主機和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/) · [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 
 建置一律包含 `aig_gpu` 與裝置回讀測試。常駐分析按拓撲編號在裝置計算 fanout 和正反向層數。等候依賴的 tile 若在輪詢期間發現其他工作者也幾乎停止領取 tile，就中止走訪，改在裝置上以排名求層數。每個節點指向目前最深的 fanin 與 fanout，沿指標鏈做非同步 pointer jumping 得到路徑長度，再由每 128 個連續編號一組的執行緒依序鬆弛一遍。寫入的值都是實際路徑的長度，只會往正確值上升；沒有節點與其 fanin、fanout 不一致時結果即為精確值。每一輪至少多一層變成精確值，無環的圖必定在深度輪內結束，輪數只影響時間。編號不必是拓撲序，遇到環會回報。切換只看走訪當下的實際進度，不看 AND 數或深度。由排名過的快照提交出來的新快照直接排名。分析與提交都不把圖讀回主機。GPU 提交回收從零 fanout 開始，逐步移除不被 PO 保留的節點。
 

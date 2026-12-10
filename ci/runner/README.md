@@ -100,8 +100,14 @@ The repository is public. A self-hosted runner runs whatever a workflow tells
 it to, so:
 
 - the CI job runs only for pushes and for pull requests whose head branch is in
-  this repository (`if:` in `ci.yml`); fork pull requests never reach the
-  runner;
+  this repository (`if:` in `ci.yml`);
+- a fork pull request can edit `ci.yml`, so the runner checks too: the image
+  sets `ACTIONS_RUNNER_HOOK_JOB_STARTED` to `job-started.sh`, which runs before
+  every job and fails it when the event is a pull request (or a `workflow_run`)
+  whose head repository is not this one. The check lives in the image, which is
+  built on the host from a trusted checkout, so a pull request cannot remove it.
+  After changing `job-started.sh`, rebuild the image and restart the service
+  (see "Re-register or update");
 - the repository requires maintainer approval before workflows run for any
   outside contributor (Settings → Actions → General → "Require approval for
   all external contributors");

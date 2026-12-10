@@ -112,6 +112,8 @@ void relax() {
   std::uint32_t previous_ands = ~0u, best = 0;
   for (std::uint32_t slack : {0u, 1u, 2u, 100u}) {
     const auto out = run(input, {.relax = slack});
+    // The fixture has a cover to relax: an empty report would test nothing.
+    CHECK(out.ok && !out.rounds.empty());
     if (!out.ok || out.rounds.empty()) return;
     const auto& round = out.rounds.front();
     if (slack == 0) best = round.best_depth;

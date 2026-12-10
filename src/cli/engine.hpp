@@ -166,6 +166,8 @@ class GraphEngine final : public Engine {
     std::function<Result<>(const std::string&)> checkpoint{};
     std::function<Result<RewriteSummary>(const std::string&)> restore{};
     std::function<Result<>(const std::string&)> discard{};
+    // The shape of the published graph, read after a failed restore.
+    std::function<std::optional<RewriteSummary>()> current{};
     std::function<CheckpointList()> checkpoints{};
   };
 

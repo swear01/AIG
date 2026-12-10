@@ -1,7 +1,11 @@
 #include "aig/aiger.hpp"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <filesystem>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -561,16 +565,44 @@ Result<std::string> write_aiger(const Aig& g) {
 }
 
 Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
+  namespace fs = std::filesystem;
   auto bytes = write_aiger(g);
   if (!bytes) return std::unexpected(bytes.error());
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (!out) {
-    return std::unexpected(
-        Error{ErrorCode::kIo, std::format("cannot open '{}'", path.string())});
+  const auto put = [&](const fs::path& file) -> Result<void> {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      return std::unexpected(
+          Error{ErrorCode::kIo, std::format("cannot open '{}'", path.string())});
+    }
+    out.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
+    out.close();
+    if (!out) {
+      return std::unexpected(
+          Error{ErrorCode::kIo, std::format("cannot write '{}'", path.string())});
+    }
+    return {};
+  };
+  // A device or pipe is written in place. A file is written beside its destination and then
+  // renamed over it, so a failed write leaves the previous file whole.
+  std::error_code ec;
+  auto target = path;
+  if (fs::is_symlink(path, ec)) {
+    if (auto resolved = fs::canonical(path, ec); !ec) target = resolved;
   }
-  out.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
-  out.close();
-  if (!out) {
+  const auto status = fs::status(target, ec);
+  if (fs::exists(status) && !fs::is_regular_file(status)) return put(target);
+  static std::atomic<unsigned> serial{0};
+  auto temp = target;
+  temp.replace_filename(std::format(".{}.{}-{}.tmp", target.filename().string(),
+                                    static_cast<long>(::getpid()), serial++));
+  if (auto written = put(temp); !written) {
+    fs::remove(temp, ec);
+    return written;
+  }
+  if (fs::exists(status)) fs::permissions(temp, status.permissions(), ec);
+  fs::rename(temp, target, ec);
+  if (ec) {
+    fs::remove(temp, ec);
     return std::unexpected(
         Error{ErrorCode::kIo, std::format("cannot write '{}'", path.string())});
   }

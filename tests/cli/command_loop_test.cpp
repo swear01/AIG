@@ -6,6 +6,8 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <chrono>
 #include <vector>
 
 #include "command_loop.hpp"
@@ -21,6 +23,7 @@ struct FakeEngine final : aig::cli::Engine {
   // Depth reported by stats; each pass lowers it by `shrink` (a pass that removes levels).
   std::uint64_t depth = 3;
   std::uint64_t shrink = 0;
+  int resubs = 0, fail_resub = 0;  // the resub call that fails, counting from 1; 0 = none
   void pass_done() { depth = depth > shrink ? depth - shrink : 0; }
 
   Result<> read(const std::filesystem::path& p) override {
@@ -47,14 +50,18 @@ struct FakeEngine final : aig::cli::Engine {
   }
   Result<> resub(const aig::cli::ResubOptions& o) override {
     calls.push_back("resub " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
-                    std::to_string(o.max_leaves) + " " + std::to_string(o.max_new_nodes));
+                    std::to_string(o.max_leaves) + " " + std::to_string(o.max_new_nodes) +
+                    (o.odc_levels ? " F" + std::to_string(o.odc_levels) : "") +
+                    (o.preserve_levels ? " l" : "") + (o.zero_gain ? " z" : ""));
+    if (++resubs == fail_resub) return std::unexpected(std::string("resub failed"));
     pass_done();
     return {};
   }
   Result<> fraig(const aig::cli::FraigOptions& o, std::string* report) override {
     calls.push_back("fraig " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
                     std::to_string(o.max_leaves) + " " + std::to_string(o.max_window) + " " +
-                    std::to_string(o.words) + " " + std::to_string(o.rounds));
+                    std::to_string(o.words) + " " + std::to_string(o.rounds) +
+                    (o.conflicts != 100000 ? " C" + std::to_string(o.conflicts) : ""));
     if (report) *report = "fraig: round=1\n";
     return {};
   }
@@ -90,8 +97,10 @@ struct FakeEngine final : aig::cli::Engine {
         .total_bytes = 24,
         .graph_bytes = 88};
   }
+  int run_sleep_ms = 0;
   Result<> run() override {
     calls.push_back("run");
+    std::this_thread::sleep_for(std::chrono::milliseconds(run_sleep_ms));
     return {};
   }
   Result<aig::cli::Stats> stats() override {
@@ -189,6 +198,48 @@ int main() {
     for (const auto& step : resyn2rs_steps) expected += "stats;" + bound(step, depth--) + ";";
     expect_eq(join(r.calls), expected + "finish;",
               "resyn2rs bounds each step by the depth it starts from");
+  }
+  {
+    auto r = run("resyn2rs -F 2 --max-depth 7\n", Mode::batch);
+    std::string expected;
+    for (const auto& step : resyn2rs_steps)
+      expected += bound(step, 7) + (step.starts_with("resub") ? " F2;" : ";");
+    expect_eq(join(r.calls), expected + "finish;", "resyn2rs forwards -F to every resub");
+  }
+  {
+    // A failed step leaves the steps before it committed; they are listed before the error,
+    // each as the command that repeats it.
+    FakeEngine engine;
+    engine.fail_resub = 2;
+    auto r = run("resyn2rs --max-depth 7\n", Mode::batch, engine);
+    expect_eq(r.status, 1, "resyn2rs fails with its step");
+    expect_eq(r.out, std::string("committed balance --max-depth 7\n"
+                                 "committed resub -K 6 -N 1 -F 0 --max-depth 7\n"
+                                 "committed rewrite --max-depth 7\n"
+                                 "error: resub failed\n"),
+              "resyn2rs lists the committed prefix");
+    auto replay = run("balance --max-depth 7\nresub -K 6 -N 1 -F 0 --max-depth 7\n"
+                      "rewrite --max-depth 7\n", Mode::batch);
+    expect_eq(join(replay.calls), std::string("balance 7;resub 7 6 1;rewrite 7;finish;"),
+              "the committed lines replay the same steps");
+  }
+  {
+    auto r = run("resub -K 10 -N 2 -F 3 -l -z --max-depth 9\nresub --zero-gain\n"
+                 "fraig -C 500\nfraig -C 0\nrewrite --zero-gain\nrewrite --depth\n",
+                 Mode::batch);
+    expect_eq(r.status, 0, "options succeed");
+    expect_eq(join(r.calls),
+              std::string("resub 9 10 2 F3 l z;resub - 8 1 z;fraig - 16 256 64 0 C500;"
+                          "fraig - 16 256 64 0 C0;rewrite - z;sopbalance - 0 1;finish;"),
+              "resub, fraig and long rewrite options reach the engine");
+    for (const char* bad : {"resub -F 10\n", "resub -K 3\n", "resub -N 3\n", "fraig -C -1\n",
+                            "write\n", "write a b\n", "run x\n", "read\n", "read a b\n",
+                            "resyn2rs -F 10\n", "refactor -N 1\n", "refactor -N 13\n"}) {
+      auto rejected = run(bad, Mode::batch);
+      expect_eq(rejected.status, 1, bad);
+      expect_eq(rejected.out.starts_with("error: "), true, bad);
+      expect_eq(join(rejected.calls), std::string(), bad);
+    }
   }
   {
     auto r = run("fraig\nfraig -K 8 -N 32 -W 4 --rounds 0 --max-depth 9 -v\n", Mode::batch);
@@ -294,10 +345,26 @@ int main() {
               std::string("checkpoint a;restore b;restore missing;discard a;checkpoints;finish;"),
               "checkpoint calls");
   }
+  // Names are one token of the listing: letters, digits, '_', '-' and '.'.
+  {
+    auto r = run("checkpoint \"trial one\"\ncheckpoint a=b\nrestore \"x y\"\ndiscard \"\"\n"
+                 "checkpoint run-2.best_A\n",
+                 Mode::interactive);
+    std::istringstream lines(r.out);
+    std::string line;
+    int errors = 0;
+    while (std::getline(lines, line)) errors += line.starts_with("error: ") &&
+                                                line.find("invalid checkpoint name") != std::string::npos;
+    expect_eq(errors, 4, "invalid names rejected");
+    expect_eq(r.out.ends_with("\nok\n"), true, "a valid name is accepted");
+    expect_eq(join(r.calls), std::string("checkpoint run-2.best_A;finish;"),
+              "invalid names reach no engine");
+  }
 
   // stats reports the wall time of the previous command, 0 before any.
   {
     FakeEngine engine;
+    engine.run_sleep_ms = 20;
     std::istringstream in("stats\nrun\nstats\n");
     std::ostringstream out, err;
     aig::cli::run_command_loop(engine, in, out, err, {.mode = Mode::batch});
@@ -307,6 +374,10 @@ int main() {
     expect_eq(std::regex_match(text, std::regex("(ands=7 depth=3 pis=2 pos=1 last_ms=[0-9]+\\.[0-9]{3}\nok\n"
                                                  ")ok\n(?:ands=7 depth=3 pis=2 pos=1 last_ms=[0-9]+\\.[0-9]{3}\nok\n)")),
               true, "stats line format");
+    std::smatch last;
+    expect_eq(std::regex_search(text, last, std::regex("last_ms=([0-9.]+)\nok\n$")) &&
+                  std::stod(last[1]) >= 20.0,
+              true, "stats reports the time of the previous command");
   }
 
   // Tokenizer.

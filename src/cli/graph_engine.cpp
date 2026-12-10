@@ -132,7 +132,17 @@ Result<> GraphEngine::restore(const std::string& name) {
   if (!device_.restore) return unavailable("restore");
   if (!device_stats_) return std::unexpected("no checkpoint named '" + name + "'");
   auto restored = device_.restore(name);
-  if (!restored) return std::unexpected(restored.error());
+  if (!restored) {
+    // A failed restore leaves the graph it started from, unless undoing it failed too; the
+    // stats follow whatever is published.
+    if (device_.current) {
+      if (auto now = device_.current()) {
+        device_stats_->ands = now->ands;
+        device_stats_->depth = now->depth;
+      }
+    }
+    return std::unexpected(restored.error());
+  }
   // Only a device snapshot holds checkpoints, so the shape is that of the current one.
   device_stats_->ands = restored->ands;
   device_stats_->depth = restored->depth;
