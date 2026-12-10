@@ -40,14 +40,17 @@ cmd_loop() {
   trap 'docker stop -t 30 "$NAME" >/dev/null 2>&1; exit 0' TERM INT
   while true; do
     run_once &
-    wait $! || echo "runner exited with status $?; restarting in 10 s" >&2
-    sleep 10 &
+    wait $! || echo "runner exited with status $?; restarting in 30 s" >&2
+    sleep 30 &
     wait $!
   done
 }
 
 cmd_install() {
-  local dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  local dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user" gh_bin docker_bin
+  # systemd user services get a minimal PATH; keep the directories of gh and docker.
+  gh_bin="$(command -v gh)" || { echo 'gh not found' >&2; exit 1; }
+  docker_bin="$(command -v docker)" || { echo 'docker not found' >&2; exit 1; }
   mkdir -p "$dir"
   cat > "$dir/$UNIT" <<UNIT_EOF
 [Unit]
@@ -58,6 +61,7 @@ After=network-online.target
 ExecStart=$HERE/runner.sh loop
 Restart=always
 RestartSec=30
+Environment=PATH=${gh_bin%/*}:${docker_bin%/*}:/usr/local/bin:/usr/bin:/bin
 Environment=AIG_RUNNER_REPO=$REPO AIG_RUNNER_NAME=$NAME AIG_RUNNER_IMAGE=$IMAGE AIG_RUNNER_VOLUME=$VOLUME AIG_GPU_LOCK=$LOCK
 
 [Install]
