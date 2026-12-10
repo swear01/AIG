@@ -122,7 +122,7 @@ Result<> cmd_dcrefactor(Engine& engine, const std::vector<std::string>& args, st
   app.add_option("-N", options.max_leaves, "Maximum cut leaves (2 to 12, default 10)")
       ->check(CLI::Range(kRefactorMinLeaves, kRefactorMaxLeaves));
   app.add_option("-S", options.dc_support,
-                 "Leaves of the window that proves which leaf values occur, cut leaves included\n(6 to 16, default 12; must exceed -N to find any)")
+                 "Leaves of the window that proves which leaf values occur, cut leaves included\n(6 to 16, default 12; a cut with S or more leaves is factored exactly)")
       ->check(CLI::Range(dc_detail::kMinSupport, dc_detail::kMaxSupport));
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
   app.add_flag("-z", options.zero_gain, "Also accept replacements that remove no AND");

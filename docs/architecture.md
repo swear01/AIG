@@ -20,7 +20,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `rewrite` | `[--max-depth N] [--rounds N] [-z \| -d [--relax L] [-v]]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。`-d` 改以深度為目標，見下方 `rewrite -d`。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。也接受能縮短根的零增益 MFFC cut，最多 10 葉。 |
-| `dcrefactor` | `[-N N] [-S S] [-l] [-z] [--max-depth N]` | 同 `refactor`，另把 cut 葉子在圖中不會出現的取值組合當 don't-care 再因式分解。這些組合由 cut 下方的窗口窮舉模擬證明；窗口連同尚未展開的 cut 葉子最多 S 個葉子（6–16，預設 12），所以 S 須大於 cut 葉數才會展開（`-N` 不小於 `-S` 時等同 `refactor`）。 |
+| `dcrefactor` | `[-N N] [-S S] [-l] [-z] [--max-depth N]` | 同 `refactor`，另把 cut 葉子在圖中不會出現的取值組合當 don't-care 再因式分解。這些組合由 cut 下方的窗口窮舉模擬證明；窗口連同尚未展開的 cut 葉子最多 S 個葉子（6–16，預設 12），葉數不小於 S 的 cut 照精確函數分解。 |
 | `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
 | `fraig` | `[-K K] [-N N] [-W W] [-C N] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。 |
 | `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步；省略時每一步以它開始時的深度為上限，同 ABC 各 pass 的保層，`balance` 降下的層數不會被後面的 pass 用掉。F 用於每個 `resub`（預設 0）。 |
