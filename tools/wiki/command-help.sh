@@ -45,7 +45,13 @@ parsed=$(grep -c . <<<"$pairs" || true)
 # Named flows: entries in kFlows start a line with {"name", "description".
 flow_block=$(sed -n '/^const Flow kFlows\[\]/,/^};/p' "$table")
 flow_names=$(grep -o '^ *{"[a-z_0-9]*",' <<<"$flow_block" | sed 's/^ *{"\([a-z_0-9]*\)",/\1/' || true)
-[[ -n $flow_names ]] || fail "found no named flow in $table; update the parser"
+flow_entries=$(grep -c '^ *{"' <<<"$flow_block" || true)
+flow_parsed=$(grep -c . <<<"$flow_names" || true)
+[[ $flow_parsed -gt 0 && $flow_parsed -eq $flow_entries ]] ||
+  fail "parsed $flow_parsed of $flow_entries named flows in $table; update the parser"
+while read -r name; do
+  ! grep -qx "cmd_[a-z_0-9]* $name" <<<"$pairs" || fail "named flow $name shadows a command"
+done <<<"$flow_names"
 
 # Names sharing a handler are one command. Its main name equals the handler's
 # suffix (cmd_balance -> balance), else it is the first name; the other names

@@ -375,6 +375,7 @@ Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::strin
     const std::string_view step(part.begin(), part.end());
     auto tokens = tokenize(step);
     if (!tokens) return std::unexpected(tokens.error());
+    if (tokens->empty()) return std::unexpected(std::string(flow.name) + ": empty step");
     // Like resyn2rs, a step without D keeps the depth it starts from; a resyn2rs step bounds
     // each of its own passes that way already.
     auto bound = max_depth;

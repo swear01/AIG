@@ -27,7 +27,7 @@
 | `resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]` | Boolean resubstitution，最多 N 個新 AND；`-F` 加入可觀察性 don't-care。 |
 | `fraig [-K K] [-N N] [-W W] [-C N] [--rounds N]` | 合併已證明功能等價的節點；`-C` 是裝置留下的配對交給 CPU SAT 時每次的衝突上限（0 = 不跑 SAT）。 |
 | `resyn2rs [-F F]` | 18 個 pass 的 resyn2rs 腳本，一條指令。 |
-| `kick3` | 具名流程：`resyn2rs -F 3` 後接三輪擾動（`rewrite -d`、`refactor -z`、`resub -z`、`fraig`）加回收。AND 最少，花費是 `resyn2rs` 的數倍到數十倍。 |
+| `kick3` | 具名流程：`resyn2rs -F 3` 後接三輪擾動（`rewrite -d`、`refactor -z`、`resub -z`、`fraig`）加回收。AND 最少，花費比 `resyn2rs` 高很多。 |
 | `qualrs` | 具名流程：`resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs`。AND 與深度都比 `resyn2rs` 少。 |
 | `depthrs` | 具名流程：`resyn2rs; rewrite -d --rounds 0; resyn2rs`。深度最低，通常多花一些 AND。 |
 | `cleanrs` | 具名流程：`resyn2rs; refactor; rewrite -z; balance`。幾乎不加時間地再省一些 AND。 |
