@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <barrier>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -324,8 +323,7 @@ struct SatStage::State {
   State(const SatGraph& g, std::span<const NodeId> j, std::span<const std::uint8_t> known,
         unsigned t, std::uint32_t limit, std::vector<std::uint32_t>& evidence)
       : graph(g), jobs(j), known_open(known), threads(t), top_limit(limit),
-        outcome(j.size()), cex(j.size()), over_budget(j.size(), 0), job_level(j.size(), 0),
-        rounds_done(t, Resume{this}) {
+        outcome(j.size()), cex(j.size()), over_budget(j.size(), 0), job_level(j.size(), 0) {
     for (std::uint64_t at = first_limit(limit); at < limit; at *= 10)
       limits.push_back(static_cast<std::uint32_t>(at));
     limits.push_back(limit);
@@ -376,7 +374,7 @@ struct SatStage::State {
   std::vector<std::jthread> workers;
 
   std::mutex mutex;
-  std::condition_variable changed, settled_all, probed;
+  std::condition_variable changed, settled_all, probed, round_done;
   std::exception_ptr failure;
   std::atomic<bool> failed{false};
   std::vector<std::uint32_t> refuted;  // since the last take_refuted()
@@ -422,18 +420,8 @@ struct SatStage::State {
   std::vector<std::uint32_t> parked, level_jobs;
   std::atomic<std::size_t> next_level_job{0};
   std::atomic<std::uint32_t> escalated{0};
-  struct Resume {
-    State* s;
-    void operator()() noexcept {
-      if (s->stopping()) return;
-      try {
-        s->resume_parked();
-      } catch (...) {
-        s->fail(std::current_exception());
-      }
-    }
-  };
-  std::barrier<Resume> rounds_done;
+  unsigned round = 0;
+  unsigned round_arrivals = 0;
 
   bool stopping() const { return failed.load(std::memory_order_relaxed); }
 
@@ -444,6 +432,7 @@ struct SatStage::State {
     changed.notify_one();
     settled_all.notify_all();
     probed.notify_all();
+    round_done.notify_all();
   }
 
   // Runs `job` from limit `level` up. Returns its outcome; `park` tells whether it stopped
@@ -479,10 +468,24 @@ struct SatStage::State {
     if (first_pass) settle_locked();
   }
 
-  // Runs once every thread is done: the parked jobs whose limit has proved a pair go on,
-  // the others stay open.
-  void resume_parked() {
-    std::lock_guard lock(mutex);
+  // Once all workers arrive, release the parked jobs whose limit has proved a pair.
+  // Failure wakes waiters even if some workers never arrive.
+  bool next_round() {
+    std::unique_lock lock(mutex);
+    if (stopping()) return false;
+    const auto current = round;
+    if (++round_arrivals == threads) {
+      resume_parked_locked();
+      round_arrivals = 0;
+      ++round;
+      round_done.notify_all();
+    } else {
+      round_done.wait(lock, [&] { return stopping() || round != current; });
+    }
+    return !stopping() && !level_jobs.empty();
+  }
+
+  void resume_parked_locked() {
     level_jobs.clear();
     next_level_job.store(0, std::memory_order_relaxed);
     for (const auto job : parked) {
@@ -665,8 +668,6 @@ struct SatStage::State {
     } catch (...) {
       fail(std::current_exception());
     }
-    // A stopped worker may leave before reaching the next escalation barrier.
-    if (stopping()) rounds_done.arrive_and_drop();
   }
 
   void solve_jobs() {
@@ -732,9 +733,7 @@ struct SatStage::State {
       else finish(job, result, false);
     }
     // The parked pairs, in (level, ID) order, against every merge proved so far.
-    while (!stopping()) {
-      rounds_done.arrive_and_wait();
-      if (stopping() || level_jobs.empty()) return;
+    while (next_round()) {
       while (!stopping()) {
         const auto i = next_level_job.fetch_add(1, std::memory_order_relaxed);
         if (i >= level_jobs.size()) break;
@@ -766,8 +765,6 @@ SatStage::SatStage(const SatGraph& graph, std::span<const NodeId> jobs,
     for (unsigned t = 0; t < threads; ++t) s.workers.emplace_back([&s] { s.work(); });
   } catch (...) {
     s.fail(std::current_exception());
-    // No worker will arrive for the slots whose thread could not start.
-    for (auto t = s.workers.size(); t < threads; ++t) s.rounds_done.arrive_and_drop();
   }
 }
 
