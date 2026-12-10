@@ -351,8 +351,9 @@ void sat_stage() {
     CHECK(out.rounds[0].merged == 1 && out.rounds[0].sat_open == 1);
     CHECK(out.rounds[1].sat_known_open == 1 && out.rounds[1].sat_open == 1);
     CHECK(out.rounds[1].sat_escalated == 0);
+    std::mt19937_64 carry_rng(13);  // keeps `rng` for the graphs below
     std::vector<std::uint64_t> input_words(input.num_pis);
-    for (auto& word : input_words) word = rng();
+    for (auto& word : input_words) word = carry_rng();
     CHECK(test::simulate(out.graph, input_words) == test::simulate(*graph, input_words));
   }
   // A pair below the conflict limit is decided by its functions, so with no pair left open
