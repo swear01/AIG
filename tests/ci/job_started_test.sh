@@ -27,9 +27,13 @@ check 1 "{$repo,\"pull_request\":{\"head\":{\"repo\":{\"full_name\":\"fork/repo\
 check 1 "{$repo,\"pull_request\":{\"head\":{\"repo\":null}}}" deleted-fork-pr
 check 0 "{$repo,\"workflow_run\":{\"head_repository\":{\"full_name\":\"owner/repo\"}}}" same-repo-workflow-run
 check 1 "{$repo,\"workflow_run\":{\"head_repository\":{\"full_name\":\"fork/repo\"}}}" fork-workflow-run
+check 1 "{$repo,\"workflow_run\":{\"head_repository\":null}}" deleted-fork-workflow-run
 check 0 "{$repo,\"issue\":{\"number\":1}}" issue-comment
 check 1 "{$repo,\"issue\":{\"pull_request\":{\"url\":\"x\"}}}" pr-comment
 check 1 '[]' non-object
 check 1 '{' malformed
-GITHUB_EVENT_PATH= bash "$hook" >/dev/null 2>&1 && { echo "FAIL: no payload"; fail=1; }
+if GITHUB_EVENT_PATH= bash "$hook" >/dev/null 2>"$dir/err" || ! grep -q '^::error::' "$dir/err"; then
+  echo "FAIL: no payload"
+  fail=1
+fi
 exit $fail

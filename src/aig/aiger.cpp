@@ -8,9 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <cstdlib>
 #include <cstring>
-#include <random>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -18,6 +16,8 @@
 #include <iterator>
 #include <optional>
 #include <queue>
+#include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -622,8 +622,8 @@ Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
       target = link.is_absolute() ? link : target.parent_path() / link;
     }
   }
-  // The temporary file is created exclusively: owner-only when it replaces a file, whose mode
-  // it then takes, else with the mode a new file gets under the umask.
+  // The temporary file is created exclusively and owner-only, and takes its final mode just
+  // before the rename: the replaced file's, or what a new file gets under the umask.
   const bool replace = fs::exists(status);
   static std::atomic<unsigned> serial{0};
   std::random_device random;
@@ -631,16 +631,32 @@ Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
   int fd = -1;
   for (int attempt = 0; fd < 0 && attempt < 100; ++attempt) {
     auto name = target;
-    name.replace_filename(std::format(".{}.{}-{}-{:08x}.tmp", target.filename().string(),
-                                      static_cast<long>(::getpid()), serial++, random()));
+    // Short, so any destination name fits: the pid, a serial and a random word keep it unique.
+    name.replace_filename(std::format(".aig-{}-{}-{:08x}.tmp", static_cast<long>(::getpid()),
+                                      serial++, random()));
     temp = name.string();
-    fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                replace ? 0600 : 0666);
+    fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0 && errno != EEXIST) return io_error("open", errno);
   }
-  if (fd < 0) return io_error("open", EEXIST);
-  const auto mode = static_cast<mode_t>(status.permissions() & fs::perms::mask);
-  int error = put(fd, mode, replace);
+  if (fd < 0) {
+    return std::unexpected(Error{ErrorCode::kIo,
+                                 std::format("cannot create a temporary file beside '{}'",
+                                             path.string())});
+  }
+  auto mode = static_cast<mode_t>(status.permissions() & fs::perms::mask);
+  if (!replace) {
+    // The umask, read without changing it (umask() would, for every thread); 022 if unknown.
+    mode_t mask = 022;
+    std::ifstream status_file("/proc/self/status");
+    for (std::string line; std::getline(status_file, line);) {
+      if (line.starts_with("Umask:")) {
+        mask = static_cast<mode_t>(std::stoul(line.substr(6), nullptr, 8));
+        break;
+      }
+    }
+    mode = 0666 & ~mask;
+  }
+  int error = put(fd, mode, true);
   if (error == 0 && ::rename(temp.c_str(), target.c_str()) != 0) error = errno;
   if (error != 0) {
     ::unlink(temp.c_str());

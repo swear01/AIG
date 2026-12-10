@@ -9,6 +9,7 @@
 #include <vector>
 
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "aig/aiger.hpp"
@@ -266,6 +267,14 @@ int main() {
     auto through = read_aiger_file(linked);
     CHECK(fs::is_symlink(link) && through && through->num_ands() == replaced->num_ands());
     CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 3);
+    // A new file gets the umask mode; a long destination name still fits its temp name.
+    const auto fresh = dir / (std::string(200, 'n') + ".aig");
+    CHECK_OK(write_aiger_file(*small, fresh));
+    const auto mask = ::umask(0);
+    ::umask(mask);
+    CHECK((fs::status(fresh).permissions() & fs::perms::mask) ==
+          static_cast<fs::perms>(0666 & ~mask));
+    fs::remove(fresh);
     // A pipe behind a magic link (/dev/fd/N, like /dev/stdout) is written in place.
     int fds[2];
     CHECK(::pipe(fds) == 0);
