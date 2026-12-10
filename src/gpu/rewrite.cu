@@ -81,7 +81,7 @@ void RewriteEngine::FollowupDeleter::operator()(detail::Followup* rounds) const 
 
 Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uint32_t max_depth,
                                 const unsigned* refactor_leaves, bool release_records,
-                                RoundStats& stats) {
+                                RoundStats& stats, const ResubSearchOptions* resub_options) {
   if (!followup_) followup_.reset(new detail::Followup);
   auto& rounds = *followup_;
   bool restarted = false;
@@ -117,7 +117,8 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       if (auto status = rounds.make_room(); !status) return status;
       std::uint32_t candidates = 0, winners = 0;
       if (auto status = evaluator_.run_followup(rounds.input(), hash, max_depth, refactor_leaves,
-                                                candidates, winners); !status) return status;
+                                                candidates, winners, resub_options);
+          !status) return status;
       if (!winners) break;
       bool fits = false;
       if (auto status = rounds.fits(evaluator_.selected_view().records, winners, fits); !status)
@@ -137,7 +138,10 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       bool shrank = false;
       if (auto status = rounds.commit(evaluator_.selected_view().records, winners, shrank); !status)
         return status;
-      if (!shrank) break;
+      // Resub searches the batch's neighbourhood once, as ABC visits each node once.
+      // Further rounds walk long chains one step at a time, and the chains they leave
+      // keep later passes from cutting depth.
+      if (!shrank || resub_options) break;
     }
     stats.followup_rounds += rounds.counts().rounds;
     stats.followup_committed += rounds.counts().committed;
@@ -330,8 +334,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   if (current >= 0 && max_depth < graphs_[current].depth())
     return invalid("max depth is below the current depth");
 
-  // A plain pass follows each accepted batch with rounds on the region it changed.
-  const bool with_followups = rounds == 1 && !allow_zero_gain && !resub_options;
+  // A single-round pass follows each accepted batch with rounds on the region it changed.
+  const bool with_followups = rounds == 1;
   std::uint32_t round_start_ands = 0;
   bool recycled = false;
   RoundStats total;
@@ -373,7 +377,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
           !status) return backend_error(status);
     }
     if (resub_options) {
-      if (auto status = evaluator_.run_resub_device(graph, analysis_, max_depth, *resub_options);
+      if (auto status = evaluator_.run_resub_device(graph, analysis_, max_depth, *resub_options,
+                                                    nullptr, found);
           !status) return backend_error(status);
     } else if (refactor_leaves) {
       if (auto status = evaluator_.run_refactor_device(graph, analysis_, max_depth,
@@ -500,7 +505,8 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       if (result.has_info) {
         if (auto status = follow_up(current, graph.view().node_count, max_depth,
                                     refactor_leaves ? &*refactor_leaves : nullptr,
-                                    previous.ands >= detail::kSparseCandidateAnds, stats); !status) return backend_error(status);
+                                    previous.ands >= detail::kSparseCandidateAnds, stats,
+                                    resub_options); !status) return backend_error(status);
       }
     }
     if (with_followups) {

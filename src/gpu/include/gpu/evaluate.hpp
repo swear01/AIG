@@ -72,12 +72,12 @@ class CandidateEvaluator {
                              std::uint8_t* found = nullptr);
   Status run_resub_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
                           std::uint32_t max_depth, const ResubSearchOptions& options,
-                          cudaStream_t stream = nullptr);
+                          cudaStream_t stream = nullptr, std::uint8_t* found = nullptr);
   // Evaluates the listed roots and selects winners. Every candidate has positive gain and
-  // a level no higher than its root. `leaves` selects refactor.
+  // a level no higher than its root. `leaves` selects refactor and `resub` resub.
   Status run_followup(const FollowupInput& in, const detail::HashView& hash,
                       std::uint32_t max_depth, const unsigned* leaves, std::uint32_t& candidates,
-                      std::uint32_t& winners);
+                      std::uint32_t& winners, const ResubSearchOptions* resub = nullptr);
   SelectedView selected_view() const { return selected_view_; }
 
   // Commit has finished reading this pass. Drop the claim tables so the next operator does
@@ -111,6 +111,14 @@ class CandidateEvaluator {
                           std::uint32_t max_depth, std::uint32_t& candidates);
   Status refactor_followup(const FollowupInput& in, const detail::HashView& hash,
                            std::uint32_t max_depth, unsigned leaves, std::uint32_t& candidates);
+  Status resub_followup(const FollowupInput& in, std::uint32_t max_depth,
+                        const ResubSearchOptions& options, std::uint32_t& candidates);
+  // Resub on every AND, or on the listed roots of a follow-up round (`follow_up`), selecting
+  // winners over `select_nodes` node slots.
+  Status resub_core(AigView graph, AnalysisView analysis, std::uint32_t max_depth,
+                    const ResubSearchOptions& options, const NodeId* roots,
+                    std::uint32_t root_count, std::uint8_t* found, std::uint32_t select_nodes,
+                    bool follow_up, cudaStream_t stream, std::uint32_t& candidates);
 
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
   detail::WordBuffer resub_fanouts_, resub_scan_;

@@ -21,11 +21,12 @@ static_assert(sizeof(RootCandidate::ands) <= sizeof(ReplacementRecord::ands));
 
 // Only ANDs occur in the fanout index. PO references stay in the analysis
 // counts used by MFFC extraction.
+// Removed nodes of a follow-up round (an invalid fanin) stay out of the index.
 template <bool Scatter>
-__global__ void fanout_index(AigView graph, std::uint32_t* cursor,
-                             const std::uint32_t* begin, NodeId* fanouts) {
+__global__ void fanout_index(AigView graph, std::uint32_t* cursor, const std::uint32_t* begin,
+                             NodeId* fanouts) {
   const auto node = graph.first_and + detail::thread_index();
-  if (node >= graph.node_count) return;
+  if (node >= graph.node_count || graph.fanin0[node] == kLitInvalid) return;
   const NodeId fanins[] = {graph.fanin0[node] >> 1, graph.fanin1[node] >> 1};
   for (const auto fanin : fanins) {
     const auto index = atomicAdd(cursor + fanin, 1u);
@@ -154,17 +155,28 @@ struct ScratchSlots {
 // Shared memory of a root kernel block: the index of the slot it holds.
 constexpr std::size_t kSlotBytes = sizeof(std::uint32_t);
 
+// The roots a one-lane kernel evaluates: the listed ones, or every AND when there is no
+// list. `found` marks each root that has a candidate.
+struct RootList {
+  const NodeId* roots;
+  std::uint32_t count;
+  std::uint8_t* found;
+};
+
 template <unsigned MaxLeaves, unsigned Lanes, bool Screen, bool Odc>
 __device__ void evaluate_resub_root(resub_detail::GraphView graph, std::uint32_t max_depth,
                                     const ResubSearchOptions& options, std::uint32_t capacity,
                                     std::uint32_t* count, ResubCandidate* candidates,
                                     NodeId* pending, std::uint32_t pending_size,
-                                    std::uint32_t* pending_count, WarpStore store) {
+                                    std::uint32_t* pending_count, RootList list, WarpStore store) {
   const auto index = blockIdx.x * (blockDim.x / Lanes) + threadIdx.x / Lanes;
   NodeId root;
   if constexpr (Lanes > 1) {
     if (index >= pending_size) return;
     root = pending[index];
+  } else if (list.roots) {
+    if (index >= list.count) return;
+    root = list.roots[index];
   } else {
     root = graph.first_and + index;
     if (root >= graph.node_count) return;
@@ -178,6 +190,7 @@ __device__ void evaluate_resub_root(resub_detail::GraphView graph, std::uint32_t
     }
     return;
   }
+  if (list.found) list.found[root] = 1;
   const auto slot = atomicAdd(count, 1u);
   if (slot >= capacity) return;
   auto& out = candidates[slot];
@@ -205,7 +218,8 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
                                      ResubSearchOptions options, std::uint32_t capacity,
                                      std::uint32_t* count, ResubCandidate* candidates,
                                      NodeId* pending, std::uint32_t pending_size,
-                                     std::uint32_t* pending_count, ScratchSlots scratch) {
+                                     std::uint32_t* pending_count, RootList list,
+                                     ScratchSlots scratch) {
   extern __shared__ std::uint32_t held[];
   if (threadIdx.x == 0) {
     auto slot = blockIdx.x % scratch.count;
@@ -225,7 +239,7 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
                            threadIdx.x % WarpStore::kLanes, lists}};
   evaluate_resub_root<MaxLeaves, Lanes, Screen, Odc>(graph, max_depth, options, capacity, count,
                                                 candidates, pending, pending_size, pending_count,
-                                                store);
+                                                list, store);
   // The next holder of the slot may run on another multiprocessor. Every thread makes its
   // own writes visible to the device before the slot is returned.
   __threadfence();
@@ -237,12 +251,37 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
 
 Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const DeviceAnalysis& analysis,
                                             std::uint32_t max_depth,
-                                            const ResubSearchOptions& options, cudaStream_t stream) {
+                                            const ResubSearchOptions& options, cudaStream_t stream,
+                                            std::uint8_t* found) {
   selected_view_ = {};
-  const auto g = graph.view();
-  if (!g.node_count || !analysis.view().node_count || analysis.revision_ != graph.revision_) {
+  if (!graph.view().node_count || !analysis.view().node_count ||
+      analysis.revision_ != graph.revision_) {
     return std::unexpected("GPU resub requires analysis of the current graph");
   }
+  std::uint32_t candidates = 0;
+  return resub_core(graph.view(), analysis.view(), max_depth, options, nullptr, 0, found,
+                    graph.view().node_count, false, stream, candidates);
+}
+
+Status CandidateEvaluator::resub_followup(const FollowupInput& in, std::uint32_t max_depth,
+                                          const ResubSearchOptions& options,
+                                          std::uint32_t& candidates) {
+  // Rounds keep exact replacements only: a don't-care window is not part of the conflict
+  // rules of the in-place commit.
+  auto exact = options;
+  exact.odc_levels = 0;
+  exact.zero_gain = false;
+  return resub_core(in.graph, in.analysis, max_depth, exact, in.roots, in.count, in.found,
+                    in.capacity, true, nullptr, candidates);
+}
+
+Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t max_depth,
+                                      const ResubSearchOptions& options, const NodeId* roots,
+                                      std::uint32_t root_count, std::uint8_t* found,
+                                      std::uint32_t select_nodes, bool follow_up,
+                                      cudaStream_t stream, std::uint32_t& candidates) {
+  selected_view_ = {};
+  candidates = 0;
   if (options.max_leaves < 4 || options.max_leaves > 12 || options.max_new_nodes > 2) {
     return std::unexpected("GPU resub requires 4 <= K <= 12 and 0 <= N <= 2");
   }
@@ -250,6 +289,8 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
   if (ands && g.node_count > (kMaxNodeId >> 1)) {
     return std::unexpected("GPU candidate old node IDs exceed the replacement reference limit");
   }
+  // The roots the one-lane kernels visit.
+  const auto visited = roots ? root_count : ands;
   if (auto status = matches_.reserve(3); !status) return status;
   auto* count = matches_.data();
   auto* selected = count + 1;
@@ -257,10 +298,11 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
   if (auto status = detail::check(cudaMemsetAsync(count, 0, 3 * sizeof(*count), stream),
                                   "initialize GPU candidate and winner counts"); !status)
     return status;
-  if (!ands) {
+  if (!visited) {
     selected_view_ = {count, selected, nullptr, nullptr};
     return {};
   }
+  const RootList list{roots, root_count, found};
 
   const auto offsets = g.node_count + 1;
   const bool wide = options.max_leaves > 8;
@@ -293,9 +335,8 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
   if (auto status = detail::check(cudaGetLastError(), "scatter resub fanouts"); !status) return status;
 
   constexpr auto candidate_words = sizeof(ResubCandidate) / sizeof(std::uint32_t);
-  const auto a = analysis.view();
   const resub_detail::GraphView input{g.fanin0, g.fanin1, a.fanout, a.level, a.rev_level,
-                                     begin, fanouts, g.first_and, g.node_count};
+                                     begin, fanouts, g.first_and, g.node_count, follow_up};
   if (wide) {
     sort_resub_fanouts<<<blocks(g.node_count), kBlockSize, 0, stream>>>(input, fanouts);
     if (auto status = detail::check(cudaGetLastError(), "sort resub fanouts"); !status) return status;
@@ -333,14 +374,16 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
       return status;
     auto* candidates = reinterpret_cast<ResubCandidate*>(results_.data());
     if (!wide) {
-      evaluate_resub_roots<8, 1, false, Odc><<<blocks(ands), kBlockSize, kSlotBytes, stream>>>(
-          input, max_depth, options, capacity, count, candidates, nullptr, 0, nullptr, scratch);
+      evaluate_resub_roots<8, 1, false, Odc><<<blocks(visited), kBlockSize, kSlotBytes, stream>>>(
+          input, max_depth, options, capacity, count, candidates, nullptr, 0, nullptr, list,
+          scratch);
       return detail::check(cudaGetLastError(), "evaluate_resub_roots");
     }
     if (auto status = detail::check(cudaMemsetAsync(pending_count, 0, sizeof(*pending_count), stream),
                                     "reset GPU resub screen count"); !status) return status;
-    evaluate_resub_roots<12, 1, true, Odc><<<blocks(ands), kBlockSize, kSlotBytes, stream>>>(
-        input, max_depth, options, capacity, count, candidates, pending, 0, pending_count, scratch);
+    evaluate_resub_roots<12, 1, true, Odc><<<blocks(visited), kBlockSize, kSlotBytes, stream>>>(
+        input, max_depth, options, capacity, count, candidates, pending, 0, pending_count, list,
+        scratch);
     if (auto status = detail::check(cudaGetLastError(), "screen resub roots"); !status) return status;
     std::uint32_t survivors = 0;
     if (auto status = detail::copy_and_wait(&survivors, pending_count, sizeof(survivors),
@@ -351,7 +394,7 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
       const auto grid = survivors / roots_per_block + (survivors % roots_per_block != 0);
       evaluate_resub_roots<MaxLeaves, Lanes, false, Odc><<<grid, kBlockSize, kSlotBytes, stream>>>(
           input, max_depth, options, capacity, count, candidates, pending, survivors, nullptr,
-          scratch);
+          list, scratch);
     };
     // Both exact kernels keep at most four 64-bit truth words per lane.
     if (options.max_leaves <= 10) launch.template operator()<10, 4>();
@@ -365,11 +408,10 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
   // These bounds size scratch only. Replay the same snapshot if more roots
   // qualify than fit, before selecting any replacement.
   const auto existing_slots = results_.bytes() / sizeof(ResubCandidate);
-  const auto estimated_slots = std::size_t{ands / 16 + 1};
+  const auto estimated_slots = std::size_t{visited / 16 + 1};
   const auto capacity = static_cast<std::uint32_t>(
-      std::min(std::size_t{ands}, std::max(estimated_slots, existing_slots)));
+      std::min(std::size_t{visited}, std::max(estimated_slots, existing_slots)));
   if (auto status = evaluate(capacity); !status) return status;
-  std::uint32_t candidates = 0;
   if (auto status = detail::copy_and_wait(&candidates, count, sizeof(candidates),
                                          cudaMemcpyDeviceToHost, stream); !status) return status;
   if (candidates == 0) {
@@ -381,9 +423,13 @@ Status CandidateEvaluator::run_resub_device(const DeviceAig& graph, const Device
                                     "reset GPU resub candidate count"); !status) return status;
     if (auto status = evaluate(candidates); !status) return status;
   }
-  return detail::choose_candidates(g.node_count, candidates,
-                                   reinterpret_cast<ResubCandidate*>(results_.data()), count, selected,
-                                   claims_, selected_, true, selected_view_, stream, true);
+  auto* records = reinterpret_cast<ResubCandidate*>(results_.data());
+  if (follow_up) {
+    return detail::choose_candidates(select_nodes, candidates, records, count, selected, claims_,
+                                     selected_, false, selected_view_, nullptr, false, true);
+  }
+  return detail::choose_candidates(select_nodes, candidates, records, count, selected, claims_,
+                                   selected_, true, selected_view_, stream, true);
 }
 
 }  // namespace aig::gpu

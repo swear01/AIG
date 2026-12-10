@@ -49,8 +49,17 @@ struct GraphView {
   const NodeId* fanout_nodes;
   NodeId first_and;
   NodeId node_count;
+  // A follow-up round of a device pass: IDs are no longer topological but levels still
+  // fall along every edge, there are no reverse levels, and a replacement needs positive
+  // gain and a level no higher than its root.
+  bool follow_up = false;
 
   AIG_RESUB_HD std::uint32_t fanout_limit() const { return kMaxFanoutScan; }
+  // Whether a precedes b in a topological order.
+  AIG_RESUB_HD bool before(NodeId a, NodeId b) const {
+    if (!follow_up) return a < b;
+    return level[a] != level[b] ? level[a] < level[b] : a < b;
+  }
 };
 
 struct RootCandidate {
@@ -179,7 +188,7 @@ struct Window : Store::WindowArrays {
           static_cast<std::uint8_t>(g.fanout[n] < kManyRefs ? g.fanout[n] : kManyRefs);
       // Expansion is driven by reconvergence. Simulation needs topology.
       auto i = ni++;
-      while (i != 0 && id(inside(i - 1)) > n) {
+      while (i != 0 && g.before(n, id(inside(i - 1)))) {
         inside(i) = inside(i - 1);
         --i;
       }
@@ -651,7 +660,7 @@ struct Divisors : Store::template MatchArrays<Words> {
         w.id(base + count++) = x;
       }
     }
-    // Node IDs are topological.
+    // Sort the window topologically.
     const auto move = [](std::uint64_t& bits, std::uint32_t from, std::uint32_t to) {
       bits = (bits & ~(std::uint64_t{1} << to)) | (((bits >> from) & 1u) << to);
     };
@@ -659,7 +668,7 @@ struct Divisors : Store::template MatchArrays<Words> {
       const auto v = w.id(base + i);
       const auto output = (outputs >> i) & 1u, in = (inside >> i) & 1u;
       auto j = i;
-      while (j != 0 && w.id(base + j - 1) > v) {
+      while (j != 0 && g.before(v, w.id(base + j - 1))) {
         w.id(base + j) = w.id(base + j - 1);
         move(outputs, j - 1, j);
         move(inside, j - 1, j);
@@ -1033,10 +1042,13 @@ AIG_RESUB_HD inline bool search_root(GraphView g, NodeId root, std::uint32_t max
                                     const ResubSearchOptions& options, RootCandidate& out,
                                     bool* needs_exact = nullptr, Store store = {}) {
   if (g.fanout[root] == 0 || g.node_count >= (1u << 30)) return false;
-  const std::uint64_t bound = static_cast<std::uint64_t>(max_depth) + 1;
-  if (g.rev_level[root] > bound) return false;
-  auto required = static_cast<std::uint32_t>(bound - g.rev_level[root]);
-  if (options.preserve_levels && required > g.level[root]) required = g.level[root];
+  std::uint32_t required = g.level[root];
+  if (!g.follow_up) {
+    const std::uint64_t bound = static_cast<std::uint64_t>(max_depth) + 1;
+    if (g.rev_level[root] > bound) return false;
+    required = static_cast<std::uint32_t>(bound - g.rev_level[root]);
+    if (options.preserve_levels && required > g.level[root]) required = g.level[root];
+  }
 
   Window<Store> w(store);
   w.build(g, root, options.max_leaves);
