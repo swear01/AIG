@@ -67,13 +67,13 @@ inline constexpr unsigned kFraigMinLeaves = 2, kFraigMaxLeaves = 16, kFraigDefau
 inline constexpr unsigned kFraigMinWindow = 1, kFraigMaxWindow = 1024, kFraigDefaultWindow = 256;
 inline constexpr unsigned kFraigMaxWords = 4096, kFraigDefaultWords = 64;
 // Conflict limit of one call of the SAT stage; 0 turns the stage off.
-inline constexpr unsigned kFraigMaxConflicts = 1u << 30, kFraigDefaultConflicts = 1000;
+inline constexpr unsigned kFraigMaxConflicts = 1u << 30, kFraigDefaultConflicts = 100000;
 
 struct FraigOptions {
   unsigned max_leaves = kFraigDefaultLeaves;
   unsigned max_window = kFraigDefaultWindow;
   unsigned words = kFraigDefaultWords;
-  std::uint32_t rounds = 1;  // 0 = until a round neither merges nor refutes anything new
+  std::uint32_t rounds = 0;  // 0 = until a round merges nothing
   // The SAT stage: conflicts per call (0 = no SAT stage) and CPU threads (0 = all).
   unsigned conflicts = kFraigDefaultConflicts;
   unsigned threads = 0;

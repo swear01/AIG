@@ -65,11 +65,16 @@ class LiteralMap {
   std::size_t mask_ = 0;
 };
 
-// The work one call may do: the literals of its clauses, then the solver's ticks, each at
-// most this many per conflict of the limit. A conflict on a cone of a few thousand nodes
-// costs about a thousand ticks; on a cone of most of a deep graph, one decision costs more.
+// The work one call may do: the solver's ticks, at most this many per conflict of the
+// limit, and the literals of its clauses, at most kLiteralBudget whatever the limit. A
+// conflict on a cone of a few thousand nodes costs about a thousand ticks; on a cone of most
+// of a deep graph, one decision costs more. The literal budget does not grow with the
+// conflict limit: an encoding past a million literals rarely ends within any limit (on
+// oski15a08b00s-comb a larger budget only spends longer encoding the same open pairs),
+// while the pairs of 6s163-comb that need more than a million ticks are small cones.
 // CaDiCaL, for class heads, has no ticks limit; their stop rule bounds them instead.
 constexpr std::size_t kTicksPerConflict = 1000;
+constexpr std::size_t kLiteralBudget = 1'000'000;
 
 class PairSolver {
  public:
@@ -116,7 +121,8 @@ class PairSolver {
 
     const std::uint64_t conflicts =
         std::min<std::uint64_t>(std::uint64_t{conflict_limit} * calls, INT32_MAX);
-    budget_ = static_cast<std::size_t>(conflicts * kTicksPerConflict);
+    budget_ = static_cast<std::size_t>(std::min<std::uint64_t>(calls, INT32_MAX) * kLiteralBudget);
+    ticks_ = static_cast<std::size_t>(conflicts * kTicksPerConflict);
     const int a = encode(make_lit(node));
     const int b = a ? encode(g_.representative[node]) : 0;
     if (!a || !b) {
@@ -136,7 +142,7 @@ class PairSolver {
       at = end + 1;
     }
     citten_set_conflict_limit(citten_, conflicts);
-    citten_set_ticks_limit(citten_, budget_);
+    citten_set_ticks_limit(citten_, ticks_);
     const int result = citten_solve(citten_);
     if (result == 20) return SatOutcome::kProved;
     if (result != 10) return SatOutcome::kOpen;
@@ -275,7 +281,7 @@ class PairSolver {
   std::vector<std::uint8_t> marks_;
   int variables_ = 0;
   NodeId self_ = 0;
-  std::size_t budget_ = 0;
+  std::size_t budget_ = 0, ticks_ = 0;
   CaDiCaL::Terminator* stop_ = nullptr;
   std::unique_ptr<CaDiCaL::Solver> head_;
   std::size_t flushed_ = 0;  // literals already in head_
