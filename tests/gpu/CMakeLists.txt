@@ -56,3 +56,7 @@ if(EXISTS "${AIG_BENCH_DIR}/b19.aig")
   add_test(NAME gpu_checkpoint_b19 COMMAND test_gpu_checkpoint "${AIG_BENCH_DIR}/b19.aig" 138)
   set_tests_properties(gpu_checkpoint_b19 PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+aig_add_gpu_test(test_gpu_cover test_gpu_cover.cpp)
+target_include_directories(test_gpu_cover PRIVATE ../aig)
+target_link_libraries(test_gpu_cover PRIVATE aig_gpu)

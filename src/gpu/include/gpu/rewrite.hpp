@@ -107,6 +107,7 @@ struct FraigStats {
 struct SopBalanceOptions {
   std::uint32_t relax = 0;
   std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
+  bool area = false;         // `cover`: as few 4-input cuts as possible, one round
 };
 
 // One round of `sopbalance`. The times are filled only when a profile is requested.
@@ -115,7 +116,8 @@ struct SopBalanceStats {
   std::uint32_t depth_before = 0, best_depth = 0, target = 0, depth_after = 0;
   // ANDs of the two covers before structural hashing; the cheaper one is committed.
   // cover: 0 = none (the target is the input depth), 1 = keep-or-restructure from the
-  // outputs, 2 = area recovery under the required times of the fastest cover.
+  // outputs, 2 = area recovery under the required times of the fastest cover, 3 = the cut
+  // cover of `cover` (cost_required then counts its cuts).
   std::uint64_t cost_required = 0, cost_recovered = 0;
   std::uint32_t cover = 0;
   std::uint32_t rebuilt = 0;  // nodes replaced by a balanced sum of products
@@ -280,6 +282,7 @@ class RewriteEngine {
   // evaluator. Leaves no selection when the round cannot lower the depth.
   Status sop_balance_round(DeviceAig& graph, const SopBalanceOptions& options,
                            SopBalanceStats& stats, bool timed);
+  Status area_cover_round(DeviceAig& graph, std::uint32_t bound, SopBalanceStats& stats, bool timed);
 
   // A host graph is checked and measured on the device after its upload. upload_input
   // leaves the depth unknown; the caller measures it and passes it to admit_input, which

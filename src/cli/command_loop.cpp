@@ -87,6 +87,25 @@ Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::
   return result;
 }
 
+Result<> cmd_cover(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
+  CLI::App app(
+      "Rebuild the graph from a 4-input cut cover with the fewest cuts under the depth limit",
+      "cover");
+  SopBalanceOptions options;
+  options.area = true;
+  bool verbose = false;
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  app.add_flag("-v", verbose, "Print the counts and times when the command ends");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  std::string report;
+  auto result = engine.sop_balance(options, verbose ? &report : nullptr);
+  out << report;
+  return result;
+}
+
 Result<> cmd_balance(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
              [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Rebalance AND trees", "balance");
@@ -337,6 +356,7 @@ Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::os
 
 const Command kCommands[] = {
     {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
+    {"cover", cmd_cover},
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
     {"dcrefactor", cmd_dcrefactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},

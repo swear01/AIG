@@ -59,9 +59,10 @@ struct FakeEngine final : aig::cli::Engine {
     return {};
   }
   Result<> sop_balance(const aig::cli::SopBalanceOptions& o, std::string* report) override {
-    calls.push_back("sopbalance " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
+    calls.push_back((o.area ? "cover " : "sopbalance ") +
+                    (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
                     std::to_string(o.relax) + " " + std::to_string(o.rounds));
-    if (report) *report = "rewrite -d: round=1\n";
+    if (report) *report = o.area ? "cover: ands=1->1\n" : "rewrite -d: round=1\n";
     return {};
   }
   Result<> rewrite_pair(const aig::cli::RewritePairOptions& o) override {
@@ -260,6 +261,18 @@ int main() {
               "rewrite -d forwards its options to the depth pass");
     for (const auto* bad : {"rewrite -d --relax -1\n", "rewrite -d -z\n", "rewrite --relax 1\n",
                             "rewrite -v\n", "sopbalance\n"}) {
+      auto rejected = run(bad, Mode::batch);
+      expect_eq(rejected.status, 1, (std::string("rejected: ") + bad).c_str());
+      expect_eq(join(rejected.calls), std::string(), (std::string("no engine call: ") + bad).c_str());
+    }
+  }
+  {
+    auto r = run("cover\ncover --max-depth 9 -v\n", Mode::batch);
+    expect_eq(r.status, 0, "cover succeeds");
+    expect_eq(r.out, std::string("ok\ncover: ands=1->1\nok\n"), "cover -v prints its report");
+    expect_eq(join(r.calls), std::string("cover - 0 1;cover 9 0 1;finish;"),
+              "cover forwards its depth limit");
+    for (const auto* bad : {"cover --relax 1\n", "cover --rounds 2\n", "cover -z\n"}) {
       auto rejected = run(bad, Mode::batch);
       expect_eq(rejected.status, 1, (std::string("rejected: ") + bad).c_str());
       expect_eq(join(rejected.calls), std::string(), (std::string("no engine call: ") + bad).c_str());
