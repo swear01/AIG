@@ -279,7 +279,7 @@ GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA th
 
 ### `cover`
 
-`cover [--max-depth N] [-v]` 把圖映射成 4 輸入 cut 的覆蓋，使 cut 數最少且深度不超過上限 D（同其他指令，省略時取最近一次 `read` 和當下深度的較大值），再把覆蓋裡的每個 cut 以它的函數重建。單獨執行時 AND 數會增加（resyn2rs 後的圖約增 1%–17%）：它刻意重組大部分結構，讓接下來的 `resyn2rs` 從不同的起點出發。用法是 keep-best 迴圈：`cover; resyn2rs; fraig; resyn2rs`，AND 較少才採用。`-v` 在指令結束時印一行 `cover: …`，列出 AND 數、深度、上限、cut 數、重建的節點數與時間。整個 pass 在裝置上執行。
+`cover [--max-depth N] [-v]` 把圖映射成 4 輸入 cut 的覆蓋，使 cut 數最少且深度不超過上限 D（同其他指令，省略時取最近一次 `read` 和當下深度的較大值），再把覆蓋裡的每個 cut 以它的函數重建。單獨執行時 AND 數會增加（八張 resyn2rs 後的量測圖增加 0.4%–19%）：它刻意重組大部分結構，讓接下來的 `resyn2rs` 從不同的起點出發。用法是 keep-best 迴圈：`cover; resyn2rs; fraig; resyn2rs`，AND 較少才採用。`-v` 在指令結束時印一行 `cover: …`，列出 AND 數、深度、上限、cut 數、重建的節點數與時間。整個 pass 在裝置上執行。
 
 cut 的列舉、合併、支配過濾與 priority cut 和 `rewrite -d` 共用（每節點 7 個 4 輸入 cut）。一個 cut 的結構從三種裡挑：節點原本的 AND（只限 2 葉的 plain cut）、`rewrite -d` 的平衡積之和（正反兩種極性），以及 4 輸入 NPN 子圖庫的結構。子圖庫每個類別只留在 AND 數與每個輸入深度上都沒有被別的結構全面勝過的結構，最多 4 個，AND 數少的優先，且一定保留最淺的一個；真值表照 NPN 置換對應到葉子，在主機上以真值表逐一驗證。給定葉子的到達時間與 cut 的需求時間，取符合需求時間、AND 最少的結構，同數時取較早到達者。
 
