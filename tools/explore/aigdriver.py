@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 OPT_COMMANDS = {"balance", "b", "rewrite", "refactor", "resub", "fraig", "resyn2rs"}
 _TOKEN = re.compile(r"^[A-Za-z0-9_.\-]+$")
 # One grammar for checkpoint names, the same as the CLI's.
-_NAME = re.compile(r"[A-Za-z0-9_.\-]+")
+_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.\-]*")  # no leading "-": it would parse as an option
 _STATS = re.compile(r"ands=(\d+) depth=(\d+) pis=(\d+) pos=(\d+) last_ms=([0-9.eE+\-]+)")
 _CP_LINE = re.compile(r"^checkpoint name=(\S+) ands=(\d+) depth=(\d+) bytes=(\d+) storage=(\w+)$")
 _CP_TOTAL = re.compile(r"^checkpoints count=(\d+) bytes=(\d+) graph_bytes=(\d+)$")
@@ -371,7 +371,7 @@ class Session:
 
     def checkpoint(self, name: str) -> Checkpoint:
         if not _NAME.fullmatch(name):
-            raise ValueError("checkpoint names: one or more of [A-Za-z0-9_.-]")
+            raise ValueError("checkpoint names: one or more of [A-Za-z0-9_.-], not starting with -")
         r = self.proc.send(f"checkpoint {name}")
         if not r.ok:
             raise AigError(r.error)

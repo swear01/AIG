@@ -10,13 +10,22 @@ event="${GITHUB_EVENT_PATH:-}"
 python3 -I - "$event" "${GITHUB_REPOSITORY:-}" <<'PY'
 import json, sys
 path, repository = sys.argv[1], sys.argv[2]
-with open(path, encoding="utf-8") as f:
-    payload = json.load(f)
+try:
+    with open(path, encoding="utf-8") as f:
+        payload = json.load(f)
+    if not isinstance(payload, dict):
+        raise ValueError("not a JSON object")
+except (OSError, ValueError) as error:
+    print(f"::error::job-started hook: unreadable event payload: {error}", file=sys.stderr)
+    sys.exit(1)
 base = (payload.get("repository") or {}).get("full_name") or repository
 heads = []
 pr = payload.get("pull_request")
 if pr is not None:
     heads.append(((pr.get("head") or {}).get("repo") or {}).get("full_name"))
+elif (payload.get("issue") or {}).get("pull_request"):
+    # A comment on a pull request names no head repository, so it cannot be verified.
+    heads.append(None)
 run = payload.get("workflow_run")
 if run is not None:
     heads.append((run.get("head_repository") or {}).get("full_name"))

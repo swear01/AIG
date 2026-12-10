@@ -1,10 +1,12 @@
 #include "aig/aiger.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
-#include <atomic>
+#include <cerrno>
 #include <filesystem>
 #include <cstring>
 #include <format>
@@ -568,43 +570,56 @@ Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
   namespace fs = std::filesystem;
   auto bytes = write_aiger(g);
   if (!bytes) return std::unexpected(bytes.error());
-  const auto put = [&](const fs::path& file) -> Result<void> {
-    std::ofstream out(file, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      return std::unexpected(
-          Error{ErrorCode::kIo, std::format("cannot open '{}'", path.string())});
-    }
-    out.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
-    out.close();
-    if (!out) {
-      return std::unexpected(
-          Error{ErrorCode::kIo, std::format("cannot write '{}'", path.string())});
-    }
-    return {};
+  const auto io_error = [&](const char* what) {
+    return std::unexpected(Error{ErrorCode::kIo, std::format("cannot {} '{}'", what, path.string())});
   };
-  // A device or pipe is written in place. A file is written beside its destination and then
-  // renamed over it, so a failed write leaves the previous file whole.
+  const auto put = [&](int fd) -> bool {
+    const char* data = bytes->data();
+    std::size_t left = bytes->size();
+    while (left > 0) {
+      const auto n = ::write(fd, data, left);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) return false;
+      data += n;
+      left -= static_cast<std::size_t>(n);
+    }
+    return true;
+  };
+  // The destination behind any symlinks, even one that does not exist yet.
   std::error_code ec;
   auto target = path;
-  if (fs::is_symlink(path, ec)) {
-    if (auto resolved = fs::canonical(path, ec); !ec) target = resolved;
+  for (int hops = 0; hops < 40 && fs::is_symlink(target, ec); ++hops) {
+    auto link = fs::read_symlink(target, ec);
+    if (ec) break;
+    target = link.is_absolute() ? link : target.parent_path() / link;
   }
+  // A device or pipe is written in place. A file is written beside its destination and then
+  // renamed over it, so a failed write leaves the previous file whole.
   const auto status = fs::status(target, ec);
-  if (fs::exists(status) && !fs::is_regular_file(status)) return put(target);
-  static std::atomic<unsigned> serial{0};
-  auto temp = target;
-  temp.replace_filename(std::format(".{}.{}-{}.tmp", target.filename().string(),
-                                    static_cast<long>(::getpid()), serial++));
-  if (auto written = put(temp); !written) {
-    fs::remove(temp, ec);
-    return written;
+  if (fs::exists(status) && !fs::is_regular_file(status)) {
+    const int fd = ::open(target.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) return io_error("open");
+    const bool ok = put(fd);
+    if (::close(fd) != 0 || !ok) return io_error("write");
+    return {};
   }
-  if (fs::exists(status)) fs::permissions(temp, status.permissions(), ec);
-  fs::rename(temp, target, ec);
-  if (ec) {
-    fs::remove(temp, ec);
-    return std::unexpected(
-        Error{ErrorCode::kIo, std::format("cannot write '{}'", path.string())});
+  // mkstemp creates the file exclusively and owner-only; the final mode is set before the
+  // rename: the old file's, or what a new file would get under the umask.
+  auto pattern = target;
+  pattern.replace_filename("." + target.filename().string() + ".XXXXXX");
+  std::string temp = pattern.string();
+  const int fd = ::mkstemp(temp.data());
+  if (fd < 0) return io_error("open");
+  auto mode = static_cast<mode_t>(status.permissions() & fs::perms::mask);
+  if (!fs::exists(status)) {
+    const auto mask = ::umask(0);
+    ::umask(mask);
+    mode = 0666 & ~mask;
+  }
+  const bool ok = put(fd) && ::fchmod(fd, mode) == 0;
+  if (::close(fd) != 0 || !ok || ::rename(temp.c_str(), target.c_str()) != 0) {
+    ::unlink(temp.c_str());
+    return io_error("write");
   }
   return {};
 }

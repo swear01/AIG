@@ -104,7 +104,8 @@ it to, so:
 - a fork pull request can edit `ci.yml`, so the runner checks too: the image
   sets `ACTIONS_RUNNER_HOOK_JOB_STARTED` to `job-started.sh`, which runs before
   every job and fails it when the event is a pull request (or a `workflow_run`)
-  whose head repository is not this one. The check lives in the image, which is
+  whose head repository is not this one, and for a comment on a pull request
+  (its payload names no head repository). The check lives in the image, which is
   built on the host from a trusted checkout, so a pull request cannot remove it.
   After changing `job-started.sh`, rebuild the image and restart the service
   (see "Re-register or update");

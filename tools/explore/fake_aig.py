@@ -10,7 +10,7 @@ engine's format and charges each one 8 bytes per AND, plus `live` for the
 current graph.  FAKE_AIG_NO_CHECKPOINTS=1 mimics an engine without them.
 FAKE_AIG_RESYN2RS_FAIL_AFTER=N makes `resyn2rs` commit its first N steps (each printed as
 `committed <command line>` before the error) and then fail.  Tokens follow the CLI: a
-double-quoted token loses its quotes, with no escapes.  Checkpoint names are [A-Za-z0-9_.-]+.
+double-quoted token loses its quotes, with no escapes.  Checkpoint names are [A-Za-z0-9_.-]+, not starting with "-".
 """
 
 import json
@@ -57,7 +57,7 @@ for line in sys.stdin:
             out("ok")
         except OSError as e:
             out(f"error: {e}")
-    elif c in ("checkpoint", "restore", "discard") and (len(t) < 2 or not re.fullmatch(r"[A-Za-z0-9_.\-]+", t[1])):
+    elif c in ("checkpoint", "restore", "discard") and (len(t) < 2 or not re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.\-]*", t[1])):
         out("error: invalid checkpoint name")
     elif c == "checkpoints":
         total = 0

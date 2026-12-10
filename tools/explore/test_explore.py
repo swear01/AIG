@@ -171,7 +171,7 @@ class FakeSession(unittest.TestCase):
         s.write(out)
         self.assertEqual(json.load(open(out))["ands"], 900)
         s.checkpoint("a.b-c_1")
-        for bad in ["trial one", "a/b", "", 'q"', "x\n"]:
+        for bad in ["trial one", "a/b", "", 'q"', "x\n", "-z"]:
             with self.assertRaises(ValueError, msg=bad):
                 s.checkpoint(bad)
         with self.assertRaises(ValueError):

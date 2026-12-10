@@ -29,8 +29,9 @@ BEST = "best"  # checkpoint the explorer keeps on the best state
 _CURRENT = "_current"  # scratch checkpoint while writing the best state mid-session
 RESERVED = (BEST, "input", _CURRENT)
 BEST_FILE = "best_state"  # best export `best_state.aig`; the `write` tool may not use this name
-WRITE_NAME = r"[A-Za-z0-9_\-]{1,32}"
-CP_NAME = _NAME.pattern
+# JSON Schema patterns search, so they are anchored; re.fullmatch accepts them as they are.
+WRITE_NAME = r"^[A-Za-z0-9_\-]{1,32}$"
+CP_NAME = f"^{_NAME.pattern}$"
 
 TOOLS = [
     {"name": "run",

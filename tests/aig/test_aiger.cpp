@@ -252,6 +252,20 @@ int main() {
     CHECK_OK(write_aiger_file(big, path));
     auto replaced = read_aiger_file(path);
     CHECK(replaced && replaced->num_ands() > 0 && replaced->num_ands() != small->num_ands());
+    // The replacement keeps the old file's mode.
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+    CHECK_OK(write_aiger_file(*small, path));
+    CHECK((fs::status(path).permissions() & fs::perms::mask) ==
+          (fs::perms::owner_read | fs::perms::owner_write));
+    // A symlink, dangling or not, is followed: its target is written and the link stays.
+    const auto link = dir / "link.aig", linked = dir / "linked.aig";
+    fs::create_symlink("linked.aig", link);
+    CHECK_OK(write_aiger_file(*small, link));
+    CHECK(fs::is_symlink(link) && fs::is_regular_file(linked));
+    CHECK_OK(write_aiger_file(big, link));
+    auto through = read_aiger_file(linked);
+    CHECK(fs::is_symlink(link) && through && through->num_ands() == replaced->num_ands());
+    CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 3);
     fs::remove_all(dir);
   }
   return finish("test_aiger");

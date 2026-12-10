@@ -87,3 +87,10 @@ if(Python3_Interpreter_FOUND)
       "AIG_BINARY=$<TARGET_FILE:aig>;AIG_CUDA_PROBE=$<TARGET_FILE:cuda_device_probe>")
   endif()
 endif()
+
+# The self-hosted runner's job-started hook rejects fork pull requests (ci/runner/README.md).
+if(Python3_Interpreter_FOUND)
+  add_test(NAME runner_job_started_hook
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ci/job_started_test.sh
+      ${PROJECT_SOURCE_DIR}/ci/runner/job-started.sh)
+endif()

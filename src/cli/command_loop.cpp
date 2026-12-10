@@ -268,7 +268,8 @@ Result<> cmd_stats(Engine& engine, const std::vector<std::string>& args, std::os
 
 // One grammar for every client: a name prints as one token of the `checkpoints` listing.
 bool valid_checkpoint_name(std::string_view name) {
-  return !name.empty() && std::ranges::all_of(name, [](char c) {
+  // A leading '-' would parse as an option.
+  return !name.empty() && name.front() != '-' && std::ranges::all_of(name, [](char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
            c == '_' || c == '-' || c == '.';
   });
@@ -279,13 +280,15 @@ Result<std::string> parse_name(const char* command, const char* description,
                                bool& help) {
   CLI::App app(description, command);
   std::string name;
-  app.add_option("name", name, "Checkpoint name: letters, digits, '_', '-' and '.'")->required();
+  app.add_option("name", name,
+                 "Checkpoint name: letters, digits, '_', '-' and '.', not starting with '-'")
+      ->required();
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   help = *parsed == ParseOutcome::help;
   if (!help && !valid_checkpoint_name(name)) {
     return std::unexpected(std::string(command) + ": invalid checkpoint name '" + name +
-                           "' (use letters, digits, '_', '-' and '.')");
+                           "' (use letters, digits, '_', '-' and '.', not starting with '-')");
   }
   return name;
 }

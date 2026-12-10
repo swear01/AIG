@@ -26,8 +26,8 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | **尚未實作**：目前解析參數後回報 `rewrite_pair is not implemented`。以下是第二階段的設計：聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 目前沒有佇列，`run` 直接回報成功；佇列是 `rewrite_pair` 的未來設計，見「指令排程與自動 kernel fusion」。 |
 | `stats` | 無 | 回報目前圖的 AND 數與深度，以及前一條指令的牆鐘時間。 |
-| `write` | `<output.aig>` | 將目前圖輸出為 binary AIGER。一般檔案先寫到同目錄的暫存檔再改名覆蓋，寫入失敗時原有檔案保持完整、不留暫存檔；裝置或管線直接寫入。 |
-| `checkpoint` | `<name>` | 以名稱記住目前的圖；名稱已存在時改指目前的圖。名稱只能由英數字、`_`、`-`、`.` 組成。見「檢查點」。 |
+| `write` | `<output.aig>` | 將目前圖輸出為 binary AIGER。一般檔案（經過 symlink 時是它指向的檔案）先寫到同目錄、只有擁有者可讀寫的獨佔暫存檔，設好原檔的權限後再改名覆蓋，寫入失敗時原有檔案保持完整、不留暫存檔；裝置或管線直接寫入。 |
+| `checkpoint` | `<name>` | 以名稱記住目前的圖；名稱已存在時改指目前的圖。名稱只能由英數字、`_`、`-`、`.` 組成，不能以 `-` 開頭。見「檢查點」。 |
 | `restore` | `<name>` | 讓該檢查點成為目前的圖，與記住時逐位元相同；檢查點保留，可重複還原。 |
 | `discard` | `<name>` | 刪除檢查點。 |
 | `checkpoints` | 無 | 列出檢查點與各自佔用的記憶體。 |
@@ -277,7 +277,7 @@ GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA th
 
 ## 檢查點
 
-AI 探索時要能存下目前的圖，試錯後回到它。`checkpoint NAME` 記住目前發布的圖，`restore NAME` 讓它成為目前的圖，後續指令從它繼續；檢查點保留，可重複還原。`discard NAME` 刪除，`checkpoints` 每個名稱一行 `checkpoint name=<N> ands=<N> depth=<N> bytes=<B> storage=live|delta|full`，最後一行 `checkpoints count=<K> bytes=<B> graph_bytes=<B>`。`bytes` 是該檢查點自己的紀錄大小，`live` 表示它就是目前的圖，不佔額外空間；總計含沒有名稱但仍被需要的中間版本，`graph_bytes` 是目前的圖完整複製一份的大小（每節點 8 bytes 加每個 PO 4 bytes）。名稱只能由英數字、`_`、`-`、`.` 組成，其他名稱在 `checkpoint`、`restore`、`discard` 都回報錯誤，所以清單的每個欄位都是一個 token。名稱不存在時 `restore`、`discard` 回報錯誤。成功的 `read` 清除所有檢查點，因為新圖的 PI 可能不同。
+AI 探索時要能存下目前的圖，試錯後回到它。`checkpoint NAME` 記住目前發布的圖，`restore NAME` 讓它成為目前的圖，後續指令從它繼續；檢查點保留，可重複還原。`discard NAME` 刪除，`checkpoints` 每個名稱一行 `checkpoint name=<N> ands=<N> depth=<N> bytes=<B> storage=live|delta|full`，最後一行 `checkpoints count=<K> bytes=<B> graph_bytes=<B>`。`bytes` 是該檢查點自己的紀錄大小，`live` 表示它就是目前的圖，不佔額外空間；總計含沒有名稱但仍被需要的中間版本，`graph_bytes` 是目前的圖完整複製一份的大小（每節點 8 bytes 加每個 PO 4 bytes）。名稱只能由英數字、`_`、`-`、`.` 組成且不以 `-` 開頭，其他名稱在 `checkpoint`、`restore`、`discard` 都回報錯誤，所以清單的每個欄位都是一個 token。名稱不存在時 `restore`、`discard` 回報錯誤。成功的 `read` 清除所有檢查點，因為新圖的 PI 可能不同。
 
 檢查點全部留在裝置上。版本組成一棵樹，根是目前發布的圖；其餘每個版本只存一份紀錄，說明如何從樹上往根方向的相鄰版本重建自己。`checkpoint` 只替根加上名稱，不做任何複製。有版本存在時，每個 pass 發布新圖後，舊圖（仍完整留在原槽位）以新圖為基準存成紀錄，新圖成為根；舊圖沒有名稱且只剩一個子版本時改存那個子版本相對於新圖的紀錄，舊圖本身不留。`restore` 沿樹走到目標，每跨一條邊就在空閒槽位重建子版本並發布，再把舊根存成相對於它的紀錄（沒有名稱也沒有其他子版本時直接丟掉），所以樹的方向一路跟著目前的圖。跨多條邊的 `restore` 是全有或全無：走訪期間出發的根暫時保留（以一個指令無法使用的空名稱釘住），某一步失敗時沿原路走回出發的圖，圖與所有檢查點恢復成還原前的樣子並回報錯誤；連走回都失敗時，目前發布的圖仍是有效版本，但所有檢查點被丟棄，錯誤訊息會說明，`stats` 讀取實際發布的圖。重建出的圖要符合紀錄建立時的 64-bit 檢查和，新的快照版本使分析、cut 與結構雜湊全部失效，下一個 pass 從頭分析。沒有任何檢查點時，pass 完全不做額外工作。`discard` 後沒有名稱、沒有子版本的版本刪除；剩一個子版本時把子版本改存成相對於祖父版本的紀錄。
 
