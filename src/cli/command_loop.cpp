@@ -7,6 +7,7 @@
 #include <format>
 #include <functional>
 #include <istream>
+#include <optional>
 #include <ostream>
 #include <ranges>
 
@@ -322,6 +323,65 @@ const Command kCommands[] = {
     {"checkpoints", cmd_checkpoints},
 };
 
+// Named flows: fixed sequences of other commands, run as one command. Steps are separated by
+// "; ". `--max-depth D` is added to every step; without it every step keeps the depth it starts
+// from, as in resyn2rs.
+struct Flow {
+  std::string_view name;
+  std::string_view description;
+  std::string_view steps;
+};
+
+const Flow kFlows[] = {
+    {"kick3", "resyn2rs, then three rounds of depth kick, area recovery and fraig: fewest ANDs",
+     "resyn2rs -F 3; "
+     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
+     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
+     "rewrite -d --relax 2; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "resyn2rs -F 3"},
+    {"qualrs", "resyn2rs, fraig, a depth kick and two more resyn2rs: fewer ANDs and levels",
+     "resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs"},
+    {"depthrs", "resyn2rs, depth restructuring until the depth stops dropping, then resyn2rs",
+     "resyn2rs; rewrite -d --rounds 0; resyn2rs"},
+    {"cleanrs", "resyn2rs followed by a cheap sharing cleanup",
+     "resyn2rs; refactor; rewrite -z; balance"},
+};
+
+Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::string>& args,
+                  std::ostream& out, const CommandContext& context) {
+  CLI::App app(std::string(flow.description), std::string(flow.name));
+  app.footer("Steps: " + std::string(flow.steps));
+  std::optional<std::uint32_t> max_depth;
+  app.add_option("--max-depth", max_depth, "Global logic depth limit for every step (default: the depth each step starts from)");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  for (auto part : std::views::split(flow.steps, std::string_view("; "))) {
+    const std::string_view step(part.begin(), part.end());
+    auto tokens = tokenize(step);
+    if (!tokens) return std::unexpected(tokens.error());
+    // Like resyn2rs, a step without D keeps the depth it starts from; a resyn2rs step bounds
+    // each of its own passes that way already.
+    auto bound = max_depth;
+    if (!bound && tokens->front() != "resyn2rs") {
+      auto now = engine.stats();
+      if (!now) return std::unexpected(now.error());
+      bound = static_cast<std::uint32_t>(now->depth);
+    }
+    if (bound) {
+      tokens->push_back("--max-depth");
+      tokens->push_back(std::to_string(*bound));
+    }
+    if (auto status = execute(engine, *tokens, out, context); !status) {
+      return std::unexpected(std::string(flow.name) + ": " + std::string(step) + ": " +
+                             status.error());
+    }
+  }
+  return {};
+}
+
 // The marker must stay on one line.
 std::string one_line(std::string message) {
   std::ranges::replace(message, '\n', ' ');
@@ -366,6 +426,11 @@ Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::os
   if (tokens.empty()) return std::unexpected("empty command");
   auto it = std::ranges::find(kCommands, tokens.front(), &Command::name);
   if (it == std::ranges::end(kCommands)) {
+    auto flow = std::ranges::find(kFlows, tokens.front(), &Flow::name);
+    if (flow != std::ranges::end(kFlows)) {
+      std::vector<std::string> args(tokens.begin() + 1, tokens.end());
+      return run_flow(*flow, engine, args, out, context);
+    }
     return std::unexpected("unknown command '" + tokens.front() + "'");
   }
   std::vector<std::string> args(tokens.begin() + 1, tokens.end());

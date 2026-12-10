@@ -13,7 +13,7 @@
 # Aliases are names that only stand for another command (a second name for the
 # same handler, such as b -> balance) or for a fixed sequence of other commands
 # (a handler that calls at least two distinct engine methods, all of them other
-# commands' methods, such as resyn2rs).
+# commands' methods, such as resyn2rs), plus every named flow in kFlows.
 set -euo pipefail
 
 if [[ $# -ne 1 || ! -f $1 || ! -x $1 ]]; then
@@ -41,6 +41,11 @@ entries=$(grep -o '{"' <<<"$block" | wc -l || true)
 parsed=$(grep -c . <<<"$pairs" || true)
 [[ $parsed -gt 0 && $parsed -eq $entries ]] ||
   fail "parsed $parsed of $entries entries in $table; update the parser"
+
+# Named flows: entries in kFlows start a line with {"name", "description".
+flow_block=$(sed -n '/^const Flow kFlows\[\]/,/^};/p' "$table")
+flow_names=$(grep -o '^ *{"[a-z_0-9]*",' <<<"$flow_block" | sed 's/^ *{"\([a-z_0-9]*\)",/\1/' || true)
+[[ -n $flow_names ]] || fail "found no named flow in $table; update the parser"
 
 # Names sharing a handler are one command. Its main name equals the handler's
 # suffix (cmd_balance -> balance), else it is the first name; the other names
@@ -117,6 +122,8 @@ for handler in "${order[@]}"; do
     commands+=("$main")
   fi
 done
+
+while read -r name; do sequences+=("$name"); done <<<"$flow_names"
 
 page=$(
   echo "# 指令說明（自動產生）"

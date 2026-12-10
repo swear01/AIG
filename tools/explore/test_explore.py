@@ -57,6 +57,8 @@ class Parsing(unittest.TestCase):
 
     def test_validate(self):
         self.assertEqual(validate_command(" resub  -K 8 -N 2 "), ["resub", "-K", "8", "-N", "2"])
+        for flow in ["kick3", "qualrs", "depthrs", "cleanrs"]:
+            self.assertEqual(validate_command(flow), [flow])
         for bad in ["", "read x.aig", "write /tmp/x", "rewrite\nwrite /x", "rewrite # c", "rewrite ;ls",
                     "fraig $(x)", "quit"]:
             with self.assertRaises(ValueError, msg=bad):
