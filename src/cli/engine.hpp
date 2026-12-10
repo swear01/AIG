@@ -36,6 +36,9 @@ struct RefactorOptions {
   unsigned max_leaves = kRefactorDefaultLeaves;
   bool zero_gain = false;
   bool allow_deeper = false;
+  // Leaves of the window that proves which cut-leaf assignments occur; 0 factors the exact
+  // function (`refactor`), above 0 uses the other rows as don't-cares (`dcrefactor`).
+  unsigned dc_support = 0;
 };
 
 struct RewritePairOptions {
@@ -149,7 +152,8 @@ class GraphEngine final : public Engine {
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                          std::uint32_t rounds, bool zero_gain)> rewrite{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
-                                         unsigned max_leaves, bool zero_gain)> refactor{};
+                                         unsigned max_leaves, bool zero_gain,
+                                         unsigned dc_support)> refactor{};
     std::function<Result<Aig>()> download{};
     std::function<void()> reset{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,

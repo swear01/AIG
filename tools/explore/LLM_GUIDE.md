@@ -24,6 +24,7 @@
 | `rewrite [-z] [--rounds N]` | 4 輸入 cut 改寫（預算好的函式庫）；`-z` 接受零增益改寫，擾動結構給後續 pass 空間。 |
 | `rewrite -d [--relax L] [--rounds N]` | 深度導向 SOP balancing（類似 ABC `&if -g`）；降深度，通常多花 AND。 |
 | `refactor [-z] [-N 2..12]` | 錐收合加 ISOP 分解（預設 10 個葉）。 |
+| `dcrefactor [-z] [-N 2..12] [-S 6..16]` | 同 `refactor`，但 cut 葉子不會出現的取值組合當 don't-care（由連同 cut 葉子共 S 個葉子的窗口窮舉模擬證明；葉數不小於 S 的 cut 照精確函數分解）；較慢，與 `resyn2rs` 交替時比多跑 `resyn2rs` 更省 AND。 |
 | `resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]` | Boolean resubstitution，最多 N 個新 AND；`-F` 加入可觀察性 don't-care。 |
 | `fraig [-K K] [-N N] [-W W] [-C N] [--rounds N]` | 合併已證明功能等價的節點；`-C` 是裝置留下的配對交給 CPU SAT 時每次的衝突上限（0 = 不跑 SAT）。 |
 | `resyn2rs [-F F]` | 18 個 pass 的 resyn2rs 腳本，一條指令。 |
@@ -72,6 +73,7 @@ Commands (every command accepts --max-depth N, default = the engine cap; a pass 
 - rewrite [-z] [--rounds N]: 4-input cut rewriting with a precomputed library; -z accepts zero-gain moves (perturbs structure for later passes).
 - rewrite -d [--relax L] [--rounds N]: depth-oriented SOP balancing (like ABC &if -g); lowers depth, usually costs ANDs.
 - refactor [-z] [-N 2..12]: cone collapse + ISOP factoring (default 10 leaves).
+- dcrefactor [-z] [-N 2..12] [-S 6..16]: refactor that treats leaf-value combinations the graph never produces as don't-cares (proven by exhaustively simulating a window of S leaves, cut leaves included; a cut with S or more leaves is factored exactly); slower than refactor, alternating it with resyn2rs saves more ANDs than extra resyn2rs.
 - resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]: Boolean resubstitution with up to N new ANDs; -F adds observability don't-cares.
 - fraig [-K K] [-N N] [-W W] [-C N] [--rounds N]: merge proven functionally-equivalent nodes.
 - resyn2rs [-F F]: the 18-pass resyn2rs script in one command.

@@ -575,6 +575,19 @@ AIG_REFACTOR_HD Lit factor_truth(const sop::Word* truth, unsigned leaves, unsign
   return sop::combine_affine(builder, lit ^ static_cast<Lit>(complement), affine);
 }
 
+// Factor any function f with on <= f <= allowed: the rows outside the care set are free.
+template <unsigned Words = kMaxWords, class Builder>
+AIG_REFACTOR_HD Lit factor_interval(const sop::Word* on, const sop::Word* allowed, unsigned leaves,
+                                    Builder& builder, sop::FactorScratch<Words>& scratch) {
+  auto& cover = scratch.cover;
+  cover.size = 0;
+  if (leaves <= 6) sop::isop_word(on[0], allowed[0], leaves, 0, cover);
+  else sop::isop_words(on, allowed, scratch.result, leaves, 0, cover, scratch.words);
+  if (cover.overflow()) return kLitInvalid;
+  sop::sort_cubes(cover.cubes, cover.size);
+  return sop::Factor<Builder>(builder, scratch.cubes, scratch.joins).run(cover.cubes, cover.size);
+}
+
 }  // namespace aig::refactor_detail
 
 #undef AIG_REFACTOR_HD

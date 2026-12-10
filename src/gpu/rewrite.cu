@@ -10,6 +10,7 @@
 #include "sopbalance.cuh"
 #include "hash.cuh"
 #include "internal.cuh"
+#include "aig/dont_care.hpp"
 #include "refactor/options.hpp"
 
 namespace aig::gpu {
@@ -287,10 +288,19 @@ Result<Snapshot> RewriteEngine::rewrite(const Aig* input, std::uint32_t max_dept
 }
 
 Result<Snapshot> RewriteEngine::refactor(const Aig* input, std::uint32_t max_depth,
-                                          unsigned max_leaves, bool allow_zero_gain) {
+                                          unsigned max_leaves, bool allow_zero_gain,
+                                          unsigned dc_support) {
   if (max_leaves < kRefactorMinLeaves || max_leaves > kRefactorMaxLeaves)
     return invalid("refactor cut size is outside the supported range");
+  if (dc_support != 0 &&
+      (dc_support < dc_detail::kMinSupport || dc_support > dc_detail::kMaxSupport))
+    return invalid("dcrefactor support size is outside the supported range");
 
+  struct Support {
+    unsigned& value;
+    ~Support() { value = 0; }
+  } support{evaluator_.refactor_dc_support_};
+  support.value = dc_support;
   return tracked([&] {
     return with_memory_retry([&]() {
       return rewrite_impl(input, max_depth, 1, allow_zero_gain, nullptr, max_leaves);
