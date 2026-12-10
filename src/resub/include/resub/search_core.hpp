@@ -403,6 +403,14 @@ struct Divisors : Store::template MatchArrays<Words> {
     }
   }
 
+  // Whether some row of `rows` is one in each of the n literals. No AND of two of them
+  // is then zero on all of `rows`, so the pair loop over them can be skipped.
+  AIG_RESUB_HD bool common_row(const Table& rows, List lits, std::uint32_t n) const {
+    auto kept = rows;
+    for (std::uint32_t i = 0; i < n; ++i) kept = kept & phased(lits[i] >> 1, lits[i] & 1u);
+    return !(kept == Table{});
+  }
+
   AIG_RESUB_HD std::uint32_t find_unates(GraphView g, const Window<Store>& w,
                                         const Table& required_rows, std::uint32_t max_level,
                                         std::uint32_t exclude, List out) const {
@@ -412,12 +420,13 @@ struct Divisors : Store::template MatchArrays<Words> {
         0, count,
         [&](std::uint32_t i) {
           const std::uint32_t index = divisor(i);
-          if (index == exclude || g.level[w.id(index)] > max_level) return false;
+          if (index == exclude) return false;
           if constexpr (kUseSamples) {
+            // The sample is local; the level is a global load.
             const auto bits = Arrays::sample(index);
-            return (rows & ~bits) == 0 || (rows & bits) == 0;
+            if ((rows & ~bits) != 0 && (rows & bits) != 0) return false;
           }
-          return true;
+          return g.level[w.id(index)] <= max_level;
         },
         [&](std::uint32_t i) {
           const std::uint32_t index = divisor(i);
@@ -857,6 +866,7 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
           if (!c_deep || !deep(outer[i])) factors[n++] = outer[i];
         }
       }
+      if (divs.common_row(clear, factors, n)) continue;
       for (std::uint32_t i = 0; i < n; ++i) {
         const auto ai = factors[i] >> 1;
         const auto al = make_lit(w.id(ai), factors[i] & 1u);
@@ -990,6 +1000,7 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
     [[maybe_unused]] const auto other_rows = divs.kUseSamples ? other.sample() : 0;
     const auto unate = divs.unates(phase);
     const auto count = counts[phase] = divs.find_unates(g, w, t, required - 1, 0, unate);
+    if (divs.common_row(other, unate, count)) continue;
     for (std::uint32_t i = 0; i < count; ++i) {
       const auto a = make_lit(w.id(unate[i] >> 1), unate[i] & 1u);
       const auto at = divs.phased(unate[i] >> 1, unate[i] & 1u);
