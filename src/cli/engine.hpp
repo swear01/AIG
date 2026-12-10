@@ -65,7 +65,7 @@ struct SopBalanceOptions {
   std::optional<std::uint32_t> max_depth;
   std::uint32_t relax = 0;   // levels allowed above the best depth the covers reach
   std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
-  bool area = false;         // `cover`: least ANDs under the depth limit instead
+  bool area = false;         // `cover`: as few 4-input cuts as possible under the depth limit
 };
 
 // One named checkpoint. `bytes` is the memory the checkpoint holds by itself: 0 for the
@@ -112,8 +112,8 @@ class Engine {
   virtual Result<> fraig(const FraigOptions&, std::string* = nullptr) {
     return std::unexpected("fraig is not available");
   }
-  virtual Result<> sop_balance(const SopBalanceOptions&, std::string* = nullptr) {
-    return std::unexpected("rewrite -d is not available");
+  virtual Result<> sop_balance(const SopBalanceOptions& options, std::string* = nullptr) {
+    return std::unexpected(options.area ? "cover is not available" : "rewrite -d is not available");
   }
   // Named snapshots of the current graph (docs/architecture.md, 檢查點).
   virtual Result<> checkpoint(const std::string&) {

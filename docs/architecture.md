@@ -18,7 +18,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | --- | --- | --- |
 | `read` | `<input.aig>` | 佇列為空時讀入組合 AIGER，保留 PI／PO 的順序與對應。有待執行的改寫或檔案無法解析時回報錯誤，原圖與佇列保留。 |
 | `rewrite` | `[--max-depth N] [--rounds N] [-z \| -d [--relax L] [-v]]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。`-d` 改以深度為目標，見下方 `rewrite -d`。 |
-| `cover` | `[--max-depth N] [-v]` | 把圖映射成 cut 數最少的 4 輸入 cut 覆蓋（深度不超過上限），再從每個 cut 的函數重建整張圖，見下方 `cover`。單獨用會增加 AND，是給 keep-best 迴圈用的重組步驟。 |
+| `cover` | `[--max-depth N] [-v]` | 把圖映射成 cut 數盡量少的 4 輸入 cut 覆蓋（啟發式，深度不超過上限），再從每個 cut 的函數重建整張圖，見下方 `cover`。單獨用會增加 AND，是給 keep-best 迴圈用的重組步驟。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。也接受能縮短根的零增益 MFFC cut，最多 10 葉。 |
 | `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
@@ -292,7 +292,7 @@ cut 的列舉、合併、支配過濾與 priority cut 和 `rewrite -d` 共用（
 
 每一趟正向都保留節點上一趟的選擇當候選。它的葉子上一趟都在覆蓋裡、到達時間不晚於各自的需求時間，所以這個候選仍符合節點的需求時間，輸出的深度不會超過 D。每趟正向之後都重做第 2 步。cut 的代價是 1 而不是它的 AND 數：以 AND 數計算時，覆蓋幾乎處處保留原結構，在 resyn2rs 的結果上只少幾十個 AND，也不改變後續 resyn2rs 的結果；以 cut 數計算時大部分節點被重建，迴圈的收益來自這裡。只用 3 輸入的 cut 或少走 exact area，迴圈的結果較差。
 
-最後的覆蓋中不保留 AND 的節點各產生一筆替換記錄（根、葉子、所選結構的 AND），交給和其他 pass 相同的裝置提交；提交後再檢查深度，高於 D 就回報錯誤、不發布結果。共用計數由多個 thread 同時更新，結果可能隨執行而略有不同。
+覆蓋中有節點的結構趕不上需求時間、覆蓋深度超過 D，或沒有節點需要重建時，不產生替換，圖保持不變（`-v` 顯示 AND 數與深度不變）。否則最後的覆蓋中不保留 AND 的節點各產生一筆替換記錄（根、葉子、所選結構的 AND），交給和其他 pass 相同的裝置提交；提交後再檢查深度，高於 D 就回報錯誤、不發布結果。共用計數由多個 thread 同時更新，結果可能隨執行而略有不同。
 
 每節點的工作陣列是到達時間、flow、需求時間、反向計數、cut 數、使用次數、預期使用次數、所選的 cut 與結構，以及 7 個 cut（每節點共 192 bytes），全部在提交前釋放；子圖庫表在第一次使用時建立並保留。
 
