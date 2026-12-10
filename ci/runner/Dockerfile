@@ -40,7 +40,7 @@ RUN git clone --filter=blob:none https://github.com/berkeley-abc/abc.git /tmp/ab
     && git -C /tmp/abc checkout -q "${ABC_COMMIT}" \
     && make -C /tmp/abc -j"$(nproc)" ABC_USE_NO_READLINE=1 ABC_USE_PIC=1 abc \
     && install -m 0755 /tmp/abc/abc /usr/local/bin/abc \
-    && abc -q "version" \
+    && abc -q "version" | grep -q "UC Berkeley, ABC" \
     && rm -rf /tmp/abc
 
 WORKDIR /opt/actions-runner

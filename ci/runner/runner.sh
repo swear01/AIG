@@ -30,7 +30,7 @@ run_once() {
       --jq ".runners[] | select(.status == \"offline\" and (.name | startswith(\"$NAME-\"))) | .id"); do
     gh api -X DELETE "repos/$REPO/actions/runners/$id" || true
   done
-  token="$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token)"
+  token="$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token)" || token=
   [[ -n "$token" && "$token" != null ]] || { echo 'no registration token (gh needs repo admin rights)' >&2; return 1; }
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   printf '%s\n' "$token" | docker run --rm -i --init --name "$NAME" \

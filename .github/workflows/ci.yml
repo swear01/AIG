@@ -19,7 +19,7 @@ jobs:
     # for pull requests from forks. Fork PRs also need maintainer approval.
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, gpu]
-    timeout-minutes: 100
+    timeout-minutes: 110  # build + up to 60 min lock wait + 30 min tests
     defaults:
       run:
         shell: bash  # -eo pipefail
