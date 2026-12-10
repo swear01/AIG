@@ -7,7 +7,7 @@ GPU and CEC tests included, on a self-hosted runner with labels
 The runner lives in a Docker container:
 
 - Image (`Dockerfile`): CUDA 13.5 devel on Ubuntu 26.04, GCC 16.2 from
-  conda-forge in `/opt/gcc-16.2` (`g++-16`/`gcc-16` on `PATH`), CMake, Ninja,
+  conda-forge in `/opt/gcc-16.2` (`g++-16`/`gcc-16` on `PATH`), Kitware CMake 4.4, Ninja,
   Python 3, Berkeley ABC built from source, and the GitHub Actions runner.
 - It runs as an unprivileged user with all capabilities dropped and
   `no-new-privileges`. There is no Docker socket in the container. The only

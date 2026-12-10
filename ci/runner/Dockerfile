@@ -1,5 +1,5 @@
 # Self-hosted GitHub Actions runner for AIG CI: CUDA 13.5 devel toolkit,
-# GCC 16.2 (conda-forge, the same build the project targets), CMake, Ninja,
+# GCC 16.2 (conda-forge, the same build the project targets), CMake 4.4, Ninja,
 # Python 3, Berkeley ABC for the CEC tests, and the Actions runner.
 # Build and run with ci/runner/runner.sh; see README.md.
 FROM nvidia/cuda:13.5.0-devel-ubuntu26.04
@@ -8,13 +8,15 @@ ARG RUNNER_VERSION=2.338.2
 ARG RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
 ARG ABC_COMMIT=ff1075f95038593c34c2303d537c2643d83e3f2f
 ARG MICROMAMBA_VERSION=2.4.0-0
+ARG CMAKE_VERSION=4.4.2
+ARG CMAKE_SHA256=3ada9a3f5d8a85413579bdd0ea6aa8e8da86efdd6d15c91a1afa517f2021956c
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     PATH=/usr/local/cuda/bin:$PATH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      bash bzip2 ca-certificates cmake curl git jq make ninja-build \
+      bash bzip2 ca-certificates curl git jq make ninja-build \
       python3 tar util-linux xz-utils zstd \
       build-essential \
     && rm -rf /var/lib/apt/lists/*
@@ -56,6 +58,16 @@ RUN (userdel -r ubuntu 2>/dev/null || true) \
     && mkdir -p /work \
     && chown runner:runner /work \
     && chown -R runner:runner /opt/actions-runner
+
+# Kitware CMake: Ubuntu's 4.2 does not know the CUDA23 dialect for nvcc.
+RUN curl -fsSL -o /tmp/cmake.tgz \
+      "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" \
+    && echo "${CMAKE_SHA256}  /tmp/cmake.tgz" | sha256sum -c - \
+    && mkdir -p /opt/cmake \
+    && tar -xzf /tmp/cmake.tgz -C /opt/cmake --strip-components=1 \
+    && rm /tmp/cmake.tgz \
+    && ln -s /opt/cmake/bin/cmake /opt/cmake/bin/ctest /opt/cmake/bin/cpack /usr/local/bin/ \
+    && cmake --version | head -1
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint
 
