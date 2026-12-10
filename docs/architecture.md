@@ -22,7 +22,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。也接受能縮短根的零增益 MFFC cut，最多 10 葉。 |
 | `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
 | `fraig` | `[-K K] [-N N] [-W W] [-C N] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。 |
-| `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步，F 用於每個 `resub`（預設 0）。 |
+| `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步；省略時每一步以它開始時的深度為上限，同 ABC 各 pass 的保層，`balance` 降下的層數不會被後面的 pass 用掉。F 用於每個 `resub`（預設 0）。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | 第二階段。聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 執行排隊的改寫，完成驗證和提交後回報結果。第一階段沒有佇列，`run` 直接回報成功。 |
 | `stats` | 無 | 先完成待提交的改寫，再回報目前圖的 AND 數與深度，以及前一條指令的牆鐘時間。 |
@@ -204,17 +204,17 @@ CUDA 的每個執行緒依序處理分到的根，留在裝置上計算 cut、�
 
 `resub [-K K] [-N N] [-F F] [-l] [-z] [--max-depth D]` 在當前快照搜尋並提交一輪單根替換。`-K` 是 cut 的葉數上限（4–12，預設 8），`-N` 是新增 AND 上限（0–2，預設 1），`-F` 是 don't-care 的 fanout 層數（0–9，預設 0 表示不用）。預設只接受正增益，`-z` 也接受零增益。候選和提交皆遵守全圖上限 D。`-l` 另外要求替換後的根層數不高於快照上的原根。ABC 的 `-l` 會關閉預設的保層，本指令採用 CULS-fast 的旗標方向。 [ABC resub 旗標](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/src/base/abcc/abcResub.c#L808-L821)
 
-從根往 fanin 展開 cut，優先展開新增葉子較少的節點，讓重匯合分支落在同一個 window。求出 cut 內可回收的 MFFC。Divisor 來自 cut 葉子、MFFC 外的共享節點，以及 fanin 都能由 cut 葉子表示的鄰近 AND。每個 window 最多展開 48 個 AND。少於 65,536 個 AND 的圖最多收集 96 個 divisor，掃描單列 fanout 時跳過超過 256 個使用者的訊號。較大的圖採 64 個 divisor 和 32 個使用者的上限，降低搜尋成本。
+從根往 fanin 展開 cut，優先展開新增葉子較少的節點，讓重匯合分支落在同一個 window。求出 cut 內可回收的 MFFC。Divisor 來自 cut 葉子、MFFC 外的共享節點，以及 fanin 都能由 cut 葉子表示的鄰近 AND。每個 window 最多展開 48 個 AND，最多收集 96 個 divisor（含 cut 葉子與 cone 內的節點），掃描 fanout 時跳過超過 32 個使用者的訊號。每張圖用同一組上限。
 
-列舉常數或現成 literal、兩個 divisor 組成的單一 AND／OR，以及三個 divisor 組成的兩層 AND／OR。以 cut 葉子的完整真值表驗證，位元寬度隨實際葉數增加。正反相皆納入比對，OR 以反相的 AND 表示。兩層式先用外層 divisor 的有效列限制內層真值，再配對符合的 divisor。Gain 是可回收 MFFC 扣除新增 AND；由其他候選保留的引用經共用衝突規則檢查。ABC 可使用更多葉子與三個新增節點，並逐根更新圖。本實作限制搜尋範圍，讓每個根讀同一快照獨立評估。
+列舉常數或現成 literal、兩個 divisor 組成的單一 AND／OR，以及三個 divisor 組成的兩層 AND／OR。以 cut 葉子的完整真值表驗證，位元寬度隨實際葉數增加。正反相皆納入比對，OR 以反相的 AND 表示。兩層式先用外層 divisor 的有效列限制內層真值，再配對符合的 divisor。兩層 AND 的三個 divisor 地位對稱，每組只檢查一次，命中後再試三種接法。Gain 是可回收 MFFC 扣除新增 AND；由其他候選保留的引用經共用衝突規則檢查。ABC 可使用更多葉子與三個新增節點，並逐根更新圖。本實作限制搜尋範圍，讓每個根讀同一快照獨立評估。
 
 `-F F` 對應 ABC `resub -F`。window 是根往上 F 層內的 fanout：從根沿 fanout 收集層數不超過根加 F 的 AND，最多 48 個節點。根的所有引用都要在 window 內，否則不用 don't-care。window 節點只要有一個引用不在 window 內（含 PO），就是輸出。window 節點的另一個輸入若不在 cut 內，就往 fanin 展開到 cut 節點，展開的節點和 window 合計也以 48 個為限。展不到的輸入在每一列都視為未知。若 window 因上限沒收完、而該輸入的層數高於根，就假設它可能隨根翻轉。每個節點記錄兩列：在根取 0 和取 1 時都確定的值，以及可能翻轉的列。根翻轉時可能改變任一輸出的列是 care 列，比對只要求替換在 care 列上和根相同。ABC 對旁支輸入做存在量化，本實作改用三值模擬，結果較保守。
 
 同一輪的勝者同時提交，don't-care 替換因此另有衝突規則。只在 care 列上相同的候選，把 window 節點列在 MFFC 之後，與根一起不讓其他勝者保留、刪除或改寫。它展開讀過的旁支節點列為保留節點。這樣其他勝者不會讀到函數改變的節點，也不會改動這個 window 的結構或輸入。在 care 列外，根的翻轉只停在 window 內，window 輸出和其他節點的函數都不變。同 gain 時完全等價的候選優先。少了這條規則，`b19` 上的 `-K 12 -N 0 -F 3` 會輸出不等價的圖，隨機圖測試也有 29 個等價檢查失敗。GPU 的 `-F` 用另外實例化的 kernel，`-F 0` 的 kernel frame 不變。
 
-GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA thread 完成一個根的真值表搜尋。更寬的 cut 先在最多 256 列共同指派上篩選，該階段只保留可能命中的根。篩選列除了全 0、全 1 及其單一變數翻轉與隨機列，還放入讓根為 0 與為 1 的葉子指派（各最多四組）及其單一葉子翻轉：從根往葉子以位元遮罩同時追 64 條需求，要 1 的節點要求兩個 fanin literal 為 1，要 0 的節點依雜湊挑一個 fanin literal 為 0，同一節點被要求兩種值的那條失敗。很少為 0 或很少為 1 的根在隨機列上看似常數或等於某個 divisor，少了這些列就幾乎全數進入完整搜尋。篩選列仍是真實指派的子集，完整搜尋會命中的根一定通過。篩選中的兩閘配對每個根最多試 4,096 對，超過就交給完整搜尋：一個根一個 thread，配對空間大的根會讓同一 warp 的其他 lanes 空等，完整搜尋則把同一個根分給多個 lanes。這個上限只決定根在哪一段被搜尋，不影響結果。接著用四個 lanes（`-K 9/10`）或十六個 lanes（`-K 11/12`）分攤完整真值表，每個 lane 最多保留四個 64-bit words。每次等價或包含關係比對，都要通過組內所有 lanes 的檢查。寬 cut 沿用既有的 fanout 節點順序，保持有上限的 divisor 列舉順序。
+GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA thread 完成一個根的真值表搜尋。更寬的 cut 先在最多 256 列共同指派上篩選，該階段只保留可能命中的根。篩選列除了全 0、全 1 及其單一變數翻轉與隨機列，還放入讓根為 0 與為 1 的葉子指派（各最多四組）及其單一葉子翻轉：從根往葉子以位元遮罩同時追 64 條需求，要 1 的節點要求兩個 fanin literal 為 1，要 0 的節點依雜湊挑一個 fanin literal 為 0，同一節點被要求兩種值的那條失敗。很少為 0 或很少為 1 的根在隨機列上看似常數或等於某個 divisor，少了這些列就幾乎全數進入完整搜尋。篩選列仍是真實指派的子集，完整搜尋會命中的根一定通過。篩選中的兩閘配對每個根最多試 4,096 對，超過就交給完整搜尋：一個根一個 thread，配對空間大的根會讓同一 warp 的其他 lanes 空等，完整搜尋則把同一個根分給多個 lanes。這個上限只決定根在哪一段被搜尋，不影響結果。接著用四個 lanes（`-K 9/10`）或十六個 lanes（`-K 11/12`）分攤完整真值表，每個 lane 最多保留四個 64-bit words。每次等價或包含關係比對，都要通過組內所有 lanes 的檢查。多於一個 word 的真值表另存每個 divisor 的 32 列樣本：每張表取同樣的列，分散在各 lane 與各 word，收集完 divisor 後算一次。單閘與兩閘的配對、以及 unate 的收集，都先比樣本：兩個 divisor 在必須為 0 的列上，樣本已有交集，就不做完整比對。lane 組把同一層迴圈的候選分給各 lane 比樣本，以 ballot 收集通過者，再一起做完整比對。樣本是真實的列，所以篩掉的配對一定不成立。寬 cut 沿用既有的 fanout 節點順序，保持有上限的 divisor 列舉順序。
 
-根搜尋 kernel 的 window、節點雜湊、divisor 清單和真值表（每個執行緒 6,352 bytes）放在和 `refactor` 共用的裝置緩衝區，kernel frame 只留候選、unate 清單和配對清單。放在 frame 裡時 frame 是 7,888 bytes，CUDA 要替 196,608 個執行緒各保留一份，共約 1.3 GiB；這些 kernel 用 80 個暫存器，每個 multiprocessor 只能同時容納六個 block，只有一半的執行緒會用到。緩衝區按同時在裝置上的 block 數配置（`cudaOccupancyMaxActiveBlocksPerMultiprocessor` 乘上 multiprocessor 數，RTX 4090 是 768 個 block、596 MiB）。每個 block 開始時用 atomic 佔一個空位，結束時歸還，每個執行緒仍只處理一個根。緩衝區照 CUDA 排 stack 的方式交錯：一個 warp 的 32 個 lane 的同一個元素相鄰，同時讀寫同一個元素時落在同一條 cache line。每個執行緒各佔一段連續空間的排法會讓 `resub` 慢 1.6–2 倍。`resub.cu` 以 `--maxrregcount=80` 編譯；不設上限時 kernel 用 108–120 個暫存器，每個 multiprocessor 剩四個 block，千萬 AND 的圖上 `-K 10/12 -N 2` 慢約 20%。
+根搜尋 kernel 的 window、節點雜湊、divisor 清單和真值表與樣本（每個執行緒 6,976 bytes）放在和 `refactor` 共用的裝置緩衝區，kernel frame 只留候選、unate 清單和配對清單。放在 frame 裡時 frame 是 7,888 bytes，CUDA 要替 196,608 個執行緒各保留一份，共約 1.3 GiB；這些 kernel 用 80 個暫存器，每個 multiprocessor 只能同時容納六個 block，只有一半的執行緒會用到。緩衝區按同時在裝置上的 block 數配置（`cudaOccupancyMaxActiveBlocksPerMultiprocessor` 乘上 multiprocessor 數，RTX 4090 是 768 個 block、654 MiB）。每個 block 開始時用 atomic 佔一個空位，結束時歸還，每個執行緒仍只處理一個根。緩衝區照 CUDA 排 stack 的方式交錯：一個 warp 的 32 個 lane 的同一個元素相鄰，同時讀寫同一個元素時落在同一條 cache line。每個執行緒各佔一段連續空間的排法會讓 `resub` 慢 1.6–2 倍。`resub.cu` 以 `--maxrregcount=80` 編譯；不設上限時 kernel 用 108–120 個暫存器，每個 multiprocessor 剩四個 block，千萬 AND 的圖上 `-K 10/12 -N 2` 慢約 20%。
 
 候選保留在裝置上，host 讀回根和候選數量等摘要來安排後續 kernel。候選超過現有容量時依實數配置，對同一快照重跑評估再選擇。提交沿用共用的裝置快照與深度修復流程。
 

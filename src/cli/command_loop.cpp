@@ -164,7 +164,8 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
   CLI::App app("Run the balance, rewrite, refactor and resubstitution sequence", "resyn2rs");
   std::optional<std::uint32_t> max_depth;
   std::uint32_t odc_levels = 0;
-  app.add_option("--max-depth", max_depth, "Global logic depth limit for every pass");
+  app.add_option("--max-depth", max_depth,
+                 "Global logic depth limit for every pass (default: the depth each pass starts from)");
   app.add_option("-F", odc_levels,
                  "Fanout levels of observability don't-cares in every resub (0 to 9, default 0)")
       ->check(CLI::Range(0, 9));
@@ -186,18 +187,26 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
   };
   for (const auto step : steps) {
     Result<> status;
+    // Like ABC, each step keeps the depth it starts from unless D is given, so the levels a
+    // balance removes stay removed.
+    auto bound = max_depth;
+    if (!bound) {
+      auto now = engine.stats();
+      if (!now) return std::unexpected(now.error());
+      bound = static_cast<std::uint32_t>(now->depth);
+    }
     switch (step.pass) {
-      case balance: status = engine.balance({.max_depth = max_depth}); break;
+      case balance: status = engine.balance({.max_depth = bound}); break;
       case rewrite:
       case rewrite_zero:
-        status = engine.rewrite({.max_depth = max_depth, .zero_gain = step.pass == rewrite_zero});
+        status = engine.rewrite({.max_depth = bound, .zero_gain = step.pass == rewrite_zero});
         break;
       case refactor:
       case refactor_zero:
-        status = engine.refactor({.max_depth = max_depth, .zero_gain = step.pass == refactor_zero});
+        status = engine.refactor({.max_depth = bound, .zero_gain = step.pass == refactor_zero});
         break;
       case resub:
-        status = engine.resub({.max_depth = max_depth, .max_leaves = step.leaves,
+        status = engine.resub({.max_depth = bound, .max_leaves = step.leaves,
                                .max_new_nodes = step.new_nodes, .odc_levels = odc_levels});
         break;
     }
