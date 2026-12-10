@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cub/device/device_scan.cuh>
 #include <memory>
+#include <unordered_map>
 #include <thread>
 #include <tuple>
 
@@ -1437,6 +1438,11 @@ __global__ void transfer_narrow(Transfer t, const NodeId* nodes, const std::uint
   }
 }
 
+__global__ void gather_images(const Lit* image, const NodeId* nodes, std::uint32_t count, Lit* out) {
+  const auto i = thread_index();
+  if (i < count) out[i] = image[nodes[i]];
+}
+
 __global__ void count_missing(Transfer t, std::uint32_t* missing) {
   const NodeId node = t.to.first_and + thread_index();
   if (node < t.to.node_count && t.new_signatures[node] == kNoSignature) atomicAdd(missing, 1u);
@@ -1449,14 +1455,17 @@ __global__ void count_missing(Transfer t, std::uint32_t* missing) {
 Status transfer_signatures(AigView g, const std::vector<std::uint32_t>& level_end,
                            const NodeId* by_level, const std::uint32_t* device_level_end,
                            AigView to, std::uint32_t* selection, const Word* signatures,
-                           detail::WordBuffer& out, detail::WordBuffer& scratch, bool& complete) {
+                           detail::WordBuffer& out, detail::WordBuffer& scratch, bool& complete,
+                           std::vector<detail::Fraig::OpenPair>& pairs) {
   constexpr auto word_ratio = sizeof(Word) / sizeof(std::uint32_t);
   const auto new_ands = to.node_count - to.first_and;
   const std::size_t capacity = std::bit_ceil(2 * std::size_t{new_ands} + 2);
-  // The images, the keys, the values, then the count of ANDs left without a signature.
+  // The images, the keys, the values, the count of ANDs left without a signature, then the
+  // nodes of the open pairs and their images.
   if (auto status = out.reserve_released(std::size_t{to.node_count} * word_ratio); !status)
     return status;
-  if (auto status = scratch.reserve_released(std::size_t{g.node_count} + 3 * capacity + 2);
+  if (auto status = scratch.reserve_released(std::size_t{g.node_count} + 3 * capacity + 2 +
+                                             4 * pairs.size());
       !status) return status;
   auto* image = scratch.data();
   auto* keys = reinterpret_cast<Word*>(image + g.node_count + (g.node_count % 2));
@@ -1493,6 +1502,33 @@ Status transfer_signatures(AigView g, const std::vector<std::uint32_t>& level_en
   if (auto status = detail::copy_and_wait(&left, missing, sizeof(left), cudaMemcpyDeviceToHost, nullptr);
       !status) return status;
   complete = left == 0;
+  if (pairs.empty()) return {};
+  // The pairs, as the images of their two nodes. One whose node is no longer an AND of its
+  // own, or now shares its representative's node, is dropped.
+  std::vector<NodeId> old_nodes(2 * pairs.size());
+  for (std::size_t k = 0; k < pairs.size(); ++k) {
+    old_nodes[2 * k] = pairs[k].node;
+    old_nodes[2 * k + 1] = lit_id(pairs[k].representative);
+  }
+  auto* listed = missing + 1;
+  if (auto status = detail::check(cudaMemcpyAsync(listed, old_nodes.data(), old_nodes.size() * 4,
+                                                  cudaMemcpyHostToDevice), "copy open pairs");
+      !status) return status;
+  const auto count = static_cast<std::uint32_t>(old_nodes.size());
+  gather_images<<<blocks(count), kBlockSize>>>(image, listed, count, listed + count);
+  if (auto status = detail::check(cudaGetLastError(), "gather_images"); !status) return status;
+  std::vector<Lit> images(count);
+  if (auto status = detail::copy_and_wait(images.data(), listed + count, count * 4,
+                                          cudaMemcpyDeviceToHost, nullptr); !status) return status;
+  std::size_t kept = 0;
+  for (std::size_t k = 0; k < pairs.size(); ++k) {
+    const Lit node = images[2 * k], rep = images[2 * k + 1];
+    if (node == kLitInvalid || rep == kLitInvalid || (node >> 1) < to.first_and ||
+        (node >> 1) == (rep >> 1)) continue;
+    pairs[kept++] = {node >> 1, rep ^ (pairs[k].representative & 1u) ^ (node & 1u),
+                     pairs[k].over_budget};
+  }
+  pairs.resize(kept);
   return {};
 }
 
@@ -1525,6 +1561,9 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   const auto g = graph.view();
   const auto a = analysis_.view();
   const std::size_t nodes = g.node_count;
+  // The pairs the last round left open; this round lists its own.
+  const auto known_open = std::move(work.open_pairs);
+  work.open_pairs.clear();
   const auto ands = g.node_count - g.first_and;
   constexpr auto word_ratio = sizeof(Word) / sizeof(std::uint32_t);
   auto phase = Clock::now();
@@ -2062,7 +2101,18 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
                                      node_state, g.first_and};
     const auto solve_start = Clock::now();
     {
-      detail::SatStage sat(sat_graph, nodes_of, cpu_threads, options.conflicts);
+      std::vector<std::uint8_t> known(open, 0);
+      if (!known_open.empty()) {
+        std::unordered_map<NodeId, const detail::Fraig::OpenPair*> left_open;
+        for (const auto& pair : known_open) left_open.emplace(pair.node, &pair);
+        for (std::uint32_t k = 0; k < open; ++k) {
+          const auto at = left_open.find(nodes_of[k]);
+          if (at == left_open.end() || at->second->representative != target[nodes_of[k]]) continue;
+          known[k] = at->second->over_budget ? detail::kKnownOverBudget : detail::kKnownOpen;
+          ++stats.sat_known_open;
+        }
+      }
+      detail::SatStage sat(sat_graph, nodes_of, known, cpu_threads, options.conflicts);
       std::vector<std::uint32_t> refuted;
       std::vector<std::uint32_t> offsets{0};
       std::vector<Lit> literals;
@@ -2156,11 +2206,13 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
           default:
             state[k] = kUnknown;
             ++stats.sat_open;
+            work.open_pairs.push_back({nodes_of[k], target[nodes_of[k]], sat.over_budget(k)});
             break;
         }
       }
       stats.sat_calls = stats.sat_proved + stats.sat_refuted + stats.sat_open;
       stats.sat_heads = sat.heads();
+      stats.sat_escalated = sat.escalated();
     }
     const auto sat_ns = ns_since(solve_start);
     if (auto status = detail::check(cudaMemcpyAsync(open_state, state.data(), open,
@@ -2286,7 +2338,7 @@ Result<Snapshot> RewriteEngine::fraig_impl(const Aig* input, std::uint32_t max_d
               graph.view(), graph.level_begin_, graph.and_by_level_, graph.device_level_begin_,
               view, evaluator_.selected_.data(),
               reinterpret_cast<const Word*>(fraig_->signatures.data()), fraig_->carried,
-              evaluator_.results_, complete);
+              evaluator_.results_, complete, fraig_->open_pairs);
           !status) return backend_error(status);
       fraig_->signatures.swap(fraig_->carried);
       fraig_->signatures_valid = complete;

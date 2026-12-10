@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -94,10 +95,12 @@ class PairSolver {
     // A head's clauses go to CaDiCaL as they come, so that a cone of most of the graph is
     // not buffered first. The solver goes with the call.
     if (stop) head_ = std::make_unique<CaDiCaL::Solver>();
+    ticks_used_ = 0;
     const auto result = run(node, conflict_limit, cex, calls);
     head_.reset();
     return result;
   }
+
 
  private:
   SatOutcome run(NodeId node, std::uint32_t conflict_limit, std::vector<Lit>& cex,
@@ -143,7 +146,9 @@ class PairSolver {
     }
     citten_set_conflict_limit(citten_, conflicts);
     citten_set_ticks_limit(citten_, ticks_);
+    const auto ticks = citten_current_ticks(citten_);
     const int result = citten_solve(citten_);
+    ticks_used_ = citten_current_ticks(citten_) - ticks;
     if (result == 20) return SatOutcome::kProved;
     if (result != 10) return SatOutcome::kOpen;
     const auto value = [&](int lit) { return citten_signed_value(citten_, lit) > 0; };
@@ -293,6 +298,7 @@ class PairSolver {
     clauses_.clear();
   }
   bool skipped_ = false;
+  std::uint64_t ticks_used_ = 0;  // by the last citten call
   std::vector<std::pair<int, Lit>> nested_;  // variable and target of the class's other members
   bool closed_ = false;
   bool over_budget_ = false;
@@ -303,15 +309,27 @@ class PairSolver {
   // the same representative) and the counterexample separates each of them from it too.
   bool closed() const { return closed_; }
   int vars() const { return variables_; }
+  // The solver ticks of the last call, 0 when it ran no citten.
+  std::uint64_t ticks_used() const { return ticks_used_; }
   // Whether the encoding passed the budget, before the solver ran.
   bool over_budget() const { return over_budget_; }
 };
 
 }  // namespace
 
+// The conflict limit of the first level: a tenth of the limit, at least one.
+std::uint32_t first_limit(std::uint32_t limit) { return std::max<std::uint32_t>(1, limit / 10); }
+
 struct SatStage::State {
-  State(const SatGraph& g, std::span<const NodeId> j, unsigned t, std::uint32_t limit)
-      : graph(g), jobs(j), threads(t), conflict_limit(limit), outcome(j.size()), cex(j.size()) {
+  State(const SatGraph& g, std::span<const NodeId> j, std::span<const std::uint8_t> known,
+        unsigned t, std::uint32_t limit)
+      : graph(g), jobs(j), known_open(known), threads(t), top_limit(limit),
+        outcome(j.size()), cex(j.size()), over_budget(j.size(), 0), job_level(j.size(), 0),
+        rounds_done(t, Resume{this}) {
+    for (std::uint64_t at = first_limit(limit); at < limit; at *= 10)
+      limits.push_back(static_cast<std::uint32_t>(at));
+    limits.push_back(limit);
+    near_limit = std::make_unique<std::atomic<std::uint32_t>[]>(limits.size());
     // The classes of more than one job, and their heads: the highest member, which is the
     // last job of the class since the jobs are in (level, ID) order.
     class_of.assign(jobs.size(), kNoClass);
@@ -342,10 +360,13 @@ struct SatStage::State {
 
   const SatGraph& graph;
   std::span<const NodeId> jobs;
+  std::span<const std::uint8_t> known_open;
   unsigned threads;
-  std::uint32_t conflict_limit;
+  // The limit given. Class heads run at it; the other calls escalate to it.
+  std::uint32_t top_limit;
   std::vector<std::atomic<SatOutcome>> outcome;
   std::vector<std::vector<Lit>> cex;
+  std::vector<std::uint8_t> over_budget;  // per job, written by the thread that ran it
   std::atomic<std::size_t> next{0};
   std::vector<std::jthread> workers;
 
@@ -377,6 +398,78 @@ struct SatStage::State {
   std::deque<std::uint32_t> asked;
   std::atomic<std::size_t> asked_count{0};
   std::atomic<std::uint32_t> heads_tried{0};
+
+  // Escalation. A call runs at the first limit, a tenth of the limit given. A pair it leaves
+  // open runs again, encoded anew with the merges proved since, at ten times the limit, and
+  // so on up to the limit given, while some pair has been proved at its limit with more than
+  // a tenth of the limit's ticks: proofs that came near the limit suggest that some lie just
+  // past it. Without such a proof yet, the pair is parked; once every thread is done, a
+  // parked pair goes on if such a proof has come by then and stays open otherwise. A pair
+  // goes on at once so that its proof simplifies the cones of the pairs above it. Not
+  // escalated: a pair whose encoding passed the literal budget, which no conflict limit
+  // changes, and a pair the round before left open.
+  std::vector<std::uint32_t> limits;
+  std::unique_ptr<std::atomic<std::uint32_t>[]> near_limit;  // per limit: proofs near it
+  std::vector<std::uint8_t> job_level;  // per job: the limit of its last call
+  std::vector<std::uint32_t> parked, level_jobs;
+  std::atomic<std::size_t> next_level_job{0};
+  std::atomic<std::uint32_t> escalated{0};
+  struct Resume {
+    State* s;
+    void operator()() noexcept { s->resume_parked(); }
+  };
+  std::barrier<Resume> rounds_done;
+
+  // Runs `job` from limit `level` up. Returns its outcome; `park` tells whether it stopped
+  // for want of a proof near its limit.
+  SatOutcome escalate(PairSolver& solver, std::size_t job, std::uint32_t level, bool& park) {
+    park = false;
+    for (;; ++level) {
+      cex[job].clear();
+      const auto result = solver.solve(jobs[job], limits[level], cex[job]);
+      over_budget[job] = solver.over_budget();
+      job_level[job] = static_cast<std::uint8_t>(level);
+      if (level) escalated.fetch_add(1, std::memory_order_relaxed);
+      if (result == SatOutcome::kProved &&
+          solver.ticks_used() * 10 > std::uint64_t{limits[level]} * kTicksPerConflict)
+        near_limit[level].fetch_add(1, std::memory_order_relaxed);
+      if (result != SatOutcome::kOpen || over_budget[job] || known_open[job] ||
+          level + 1 == limits.size())
+        return result;
+      if (!near_limit[level].load(std::memory_order_relaxed)) {
+        park = true;
+        return result;
+      }
+    }
+  }
+
+  // Parks an open job. Not counted as done.
+  void put_off(std::size_t job, bool first_pass) {
+    outcome[job].store(SatOutcome::kOpen, std::memory_order_release);
+    if (first_pass) graph.state[jobs[job]].store(SatNode::kEnded, std::memory_order_release);
+    std::lock_guard lock(mutex);
+    parked.push_back(static_cast<std::uint32_t>(job));
+    if (first_pass) settle_locked();
+  }
+
+  // Runs once every thread is done: the parked jobs whose limit has proved a pair go on,
+  // the others stay open.
+  void resume_parked() {
+    std::lock_guard lock(mutex);
+    level_jobs.clear();
+    next_level_job.store(0, std::memory_order_relaxed);
+    for (const auto job : parked) {
+      if (near_limit[job_level[job]].load(std::memory_order_relaxed)) {
+        level_jobs.push_back(job);
+      } else {
+        outcome[job].store(SatOutcome::kOpen, std::memory_order_release);
+        ++done;
+      }
+    }
+    parked.clear();
+    std::ranges::sort(level_jobs);
+    if (done == jobs.size()) changed.notify_one();
+  }
 
   // Ends a head's call once every other member of its class is taken: nothing is left for
   // its counterexample to cancel.
@@ -419,7 +512,13 @@ struct SatStage::State {
 
   // A job of the first pass, once this thread holds it.
   void first_try(PairSolver& solver, std::size_t job) {
-    const auto result = solver.solve(jobs[job], conflict_limit, cex[job]);
+    if (known_open[job] == kKnownOverBudget) {
+      over_budget[job] = 1;
+      finish(job, SatOutcome::kOpen, true);
+      return;
+    }
+    bool park = false;
+    const auto result = escalate(solver, job, 0, park);
     const auto c = class_of[job];
     if (c != kNoClass && heads[c] != job) {
       cost[c].variables.fetch_add(static_cast<std::uint64_t>(solver.vars()), std::memory_order_relaxed);
@@ -437,6 +536,10 @@ struct SatStage::State {
     // A cone past the encoding budget is not tried again: on every graph measured, none
     // of them fit the budget with the merges of the first pass, and each try costs the
     // encoding of the whole budget.
+    if (park) {
+      put_off(job, true);
+      return;
+    }
     if (result == SatOutcome::kOpen && solver.skipped() && !solver.over_budget()) {
       std::lock_guard lock(mutex);
       retry.push_back(static_cast<std::uint32_t>(job));
@@ -466,7 +569,7 @@ struct SatStage::State {
     const auto calls = std::max<std::uint32_t>(1, waiting_members[c].load(std::memory_order_relaxed));
     ProbeStop stop;
     stop.waiting = &waiting_members[c];
-    const auto result = solver.solve(jobs[job], conflict_limit, cex[job], calls, &stop);
+    const auto result = solver.solve(jobs[job], top_limit, cex[job], calls, &stop);
     if (result != SatOutcome::kOpen) {
       finish(job, result, true);
     } else {
@@ -575,19 +678,43 @@ struct SatStage::State {
     }
     for (;;) {
       const auto i = next_retry.fetch_add(1, std::memory_order_relaxed);
-      if (i >= retry.size()) return;
+      if (i >= retry.size()) break;
       const auto job = retry[i];
       cex[job].clear();
-      finish(job, solver.solve(jobs[job], conflict_limit, cex[job]), false);
+      bool park = false;
+      const auto result = escalate(solver, job, 0, park);
+      if (park) put_off(job, false);
+      else finish(job, result, false);
+    }
+    // The parked pairs, in (level, ID) order, against every merge proved so far.
+    for (;;) {
+      rounds_done.arrive_and_wait();
+      if (level_jobs.empty()) return;
+      for (;;) {
+        const auto i = next_level_job.fetch_add(1, std::memory_order_relaxed);
+        if (i >= level_jobs.size()) break;
+        const auto job = level_jobs[i];
+        bool park = false;
+        const auto result = escalate(solver, job, job_level[job] + 1u, park);
+        if (park) {
+          put_off(job, false);
+          continue;
+        }
+        graph.state[jobs[job]].store(
+            result == SatOutcome::kProved ? SatNode::kMerged : SatNode::kEnded,
+            std::memory_order_release);
+        finish(job, result, false);
+      }
     }
   }
 };
 
-SatStage::SatStage(const SatGraph& graph, std::span<const NodeId> jobs, unsigned threads,
+SatStage::SatStage(const SatGraph& graph, std::span<const NodeId> jobs,
+                   std::span<const std::uint8_t> known_open, unsigned threads,
                    std::uint32_t conflict_limit)
     : state_(nullptr) {
   threads = std::max(1u, std::min<unsigned>(threads, static_cast<unsigned>(jobs.size())));
-  state_ = std::make_unique<State>(graph, jobs, threads, conflict_limit);
+  state_ = std::make_unique<State>(graph, jobs, known_open, threads, conflict_limit);
   state_->workers.reserve(threads);
   for (unsigned t = 0; t < threads; ++t) state_->workers.emplace_back([s = state_.get()] { s->work(); });
 }
@@ -629,6 +756,7 @@ bool SatStage::all_taken() const {
 }
 
 std::uint32_t SatStage::heads() const { return state_->heads_tried.load(); }
+std::uint32_t SatStage::escalated() const { return state_->escalated.load(); }
 
 bool SatStage::finished() const {
   std::lock_guard lock(state_->mutex);
@@ -638,6 +766,8 @@ bool SatStage::finished() const {
 SatOutcome SatStage::outcome(std::size_t job) const {
   return state_->outcome[job].load(std::memory_order_acquire);
 }
+
+bool SatStage::over_budget(std::size_t job) const { return state_->over_budget[job]; }
 
 std::span<const Lit> SatStage::counterexample(std::size_t job) const { return state_->cex[job]; }
 

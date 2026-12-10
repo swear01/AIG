@@ -94,6 +94,9 @@ struct FraigStats {
   // heads whose call ran ahead of their members, open ones included.
   std::uint32_t justified = 0, split = 0, sat_calls = 0, sat_proved = 0, sat_refuted = 0, sat_open = 0;
   std::uint32_t sat_waves = 0, sat_patterns = 0, sat_cancelled = 0, sat_heads = 0, pre_refuted = 0;
+  // sat_escalated: calls past the first conflict level. sat_known_open: pairs the round
+  // before left open, run at the first level only.
+  std::uint32_t sat_escalated = 0, sat_known_open = 0;
   std::uint64_t simulate_ns = 0, classes_ns = 0, pre_ns = 0, prove_ns = 0, commit_ns = 0, total_ns = 0;
   // sat_ns: the solver calls. refine_ns: transfers and counterexample simulation around them.
   std::uint64_t sat_ns = 0, refine_ns = 0;

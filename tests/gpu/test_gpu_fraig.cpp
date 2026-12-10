@@ -54,6 +54,7 @@ Outcome run(const Aig& input, const gpu::FraigOptions& options = {}) {
     CHECK(round.merged == round.proved + round.sat_proved);
     CHECK(round.sat_calls == round.sat_proved + round.sat_refuted + round.sat_open);
     CHECK(round.sat_calls <= round.unknown);
+    CHECK(round.sat_known_open <= round.sat_calls);
     if (!options.conflicts) CHECK(round.sat_calls == 0 && round.justified == 0);
     out.merged += round.merged;
     out.refuted += round.refuted;
@@ -199,6 +200,25 @@ Aig two_parities(std::uint32_t inputs) {
   return g;
 }
 
+// Pairs of parities of the given widths, on disjoint inputs, one pair per width.
+Aig parity_pairs(std::initializer_list<std::uint32_t> widths) {
+  std::uint32_t total = 0;
+  for (const auto w : widths) total += w;
+  Aig g = Aig::with_inputs(total);
+  std::uint32_t first = 0;
+  for (const auto w : widths) {
+    Lit up = g.pi_lit(first), down = g.pi_lit(first + w - 1);
+    for (std::uint32_t i = 1; i < w; ++i) {
+      up = make_xor(g, up, g.pi_lit(first + i));
+      down = make_xor(g, down, g.pi_lit(first + w - 1 - i));
+    }
+    g.add_po(up);
+    g.add_po(down);
+    first += w;
+  }
+  return g;
+}
+
 void leaf_limit() {
   {
     const auto out = run(two_parities(16));
@@ -302,6 +322,20 @@ void sat_stage() {
     if (!limited.ok) return;
     CHECK(limited.merged == 0 && limited.sat_open == 1);
     CHECK(limited.graph == *graph);
+  }
+  // The first call runs at a tenth of the limit, here 100 conflicts. The wide pair needs
+  // more; it goes on to the limit only once a pair has been proved near the first limit,
+  // which the narrow pair is. Alone, it stays open.
+  {
+    const gpu::FraigOptions options{.max_leaves = 8, .rounds = 1, .conflicts = 1000};
+    const auto alone = run(parity_pairs({28}), options);
+    if (!alone.ok) return;
+    CHECK(alone.sat_open == 1 && alone.merged == 0);
+    CHECK(alone.rounds.front().sat_escalated == 0);
+    const auto both = run(parity_pairs({20, 28}), options);
+    if (!both.ok) return;
+    CHECK(both.sat_proved == 2 && both.merged == 2);
+    CHECK(both.rounds.front().sat_escalated == 1);
   }
   // A pair below the conflict limit is decided by its functions, so with no pair left open
   // one round does not depend on the CPU threads. Later rounds may: their classes fold in
