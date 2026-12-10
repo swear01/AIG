@@ -8,7 +8,8 @@
 # command appears here without editing this script. The page is printed only
 # after every command's help succeeded, so a failure never leaves a partial page.
 #
-# The page has two sections. Commands are the real passes and operations.
+# Commands (the real passes and operations) come first, one section each;
+# a final section lists the aliases.
 # Aliases are names that only stand for another command (a second name for the
 # same handler, such as b -> balance) or for a fixed sequence of other commands
 # (a handler that calls only other commands' engine methods, such as resyn2rs).
@@ -61,10 +62,10 @@ main_of() {
 # The engine methods a handler calls (engine.balance(...) -> balance).
 engine_calls() {
   awk -v h="$1" '
-    $0 ~ "^Result<> " h "\\(" { inside = 1 }
+    $0 ~ "^Result<> " h "[(]" { inside = 1; print "@found" }
     inside {
       line = $0
-      while (match(line, /engine\.[a-z_0-9]*\(/)) {
+      while (match(line, /engine[.][a-z_0-9]*[(]/)) {
         print substr(line, RSTART + 7, RLENGTH - 8)
         line = substr(line, RSTART + RLENGTH)
       }
@@ -73,12 +74,15 @@ engine_calls() {
   ' "$table" | sort -u
 }
 
-# A handler is a fixed sequence of other commands when it calls no engine
-# method of its own name and only engine methods that are other commands.
+# A handler is a fixed sequence of other commands when it calls at least two
+# distinct engine methods, none of its own name, all of them other commands.
+# A handler whose body is not found fails the page instead of guessing.
 is_sequence() {
   local handler=$1 own=${1#cmd_} calls c
   calls=$(engine_calls "$handler")
-  [[ -n $calls ]] || return 1
+  grep -qx '@found' <<<"$calls" || fail "no body for $handler in $table; update the parser"
+  calls=$(grep -vx '@found' <<<"$calls" || true)
+  [[ $(grep -c . <<<"$calls") -ge 2 ]] || return 1
   while read -r c; do
     [[ $c != "$own" && -v "names[cmd_$c]" ]] || return 1
   done <<<"$calls"
@@ -97,11 +101,14 @@ top=$("$binary" --help) || fail "'--help' exited with an error"
 commands=()
 sequences=()
 short_rows=()
+declare -A short_of=()
 for handler in "${order[@]}"; do
   main=$(main_of "$handler")
   read -r -a all <<<"${names[$handler]}"
   for n in "${all[@]}"; do
-    [[ $n == "$main" ]] || short_rows+=("| \`$n\` | \`$main\` |")
+    [[ $n == "$main" ]] && continue
+    short_rows+=("| \`$n\` | \`$main\` |")
+    short_of[$main]+="${short_of[$main]:+ }\`$n\`"
   done
   if is_sequence "$handler"; then
     sequences+=("$main")
@@ -123,11 +130,15 @@ page=$(
   strip_trailing_blanks <<<"$top"
   echo '```'
   echo
-  echo "## 指令"
+  echo "以下每個指令一節；只代表其他指令的名稱列在最後的「別名」一節。"
   for main in "${commands[@]}"; do
     echo
-    echo "### $main"
+    echo "## $main"
     echo
+    if [[ -v "short_of[$main]" ]]; then
+      echo "別名：${short_of[$main]}"
+      echo
+    fi
     echo '```text'
     help_of "$main"
     echo '```'
