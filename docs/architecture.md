@@ -26,7 +26,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | **尚未實作**：目前解析參數後回報 `rewrite_pair is not implemented`。以下是第二階段的設計：聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 目前沒有佇列，`run` 直接回報成功；佇列是 `rewrite_pair` 的未來設計，見「指令排程與自動 kernel fusion」。 |
 | `stats` | 無 | 回報目前圖的 AND 數與深度，以及前一條指令的牆鐘時間。 |
-| `write` | `<output.aig>` | 將目前圖輸出為 binary AIGER。一般檔案（經過 symlink 時是它指向的檔案）先寫到同目錄、只有擁有者可讀寫的獨佔暫存檔，設好原檔的權限後再改名覆蓋，寫入失敗時原有檔案保持完整、不留暫存檔；裝置或管線直接寫入。 |
+| `write` | `<output.aig>` | 將目前圖輸出為 binary AIGER。一般檔案（經過 symlink 時是它指向的檔案）先寫到同目錄的獨佔暫存檔再改名覆蓋：取代舊檔時暫存檔只有擁有者可讀寫，改名前設成舊檔的權限；新檔用 umask 下的一般權限，寫入失敗時原有檔案保持完整、不留暫存檔；裝置或管線直接寫入。 |
 | `checkpoint` | `<name>` | 以名稱記住目前的圖；名稱已存在時改指目前的圖。名稱只能由英數字、`_`、`-`、`.` 組成，不能以 `-` 開頭。見「檢查點」。 |
 | `restore` | `<name>` | 讓該檢查點成為目前的圖，與記住時逐位元相同；檢查點保留，可重複還原。 |
 | `discard` | `<name>` | 刪除檢查點。 |

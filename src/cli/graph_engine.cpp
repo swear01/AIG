@@ -139,8 +139,6 @@ Result<> GraphEngine::restore(const std::string& name) {
       if (auto now = device_.current()) {
         device_stats_->ands = now->ands;
         device_stats_->depth = now->depth;
-      } else {
-        device_stats_.reset();  // nothing is published any more
       }
     }
     return std::unexpected(restored.error());

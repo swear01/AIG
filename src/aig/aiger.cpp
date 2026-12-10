@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
-#include <filesystem>
+#include <cstdlib>
 #include <cstring>
+#include <random>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
@@ -570,56 +573,78 @@ Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
   namespace fs = std::filesystem;
   auto bytes = write_aiger(g);
   if (!bytes) return std::unexpected(bytes.error());
-  const auto io_error = [&](const char* what) {
-    return std::unexpected(Error{ErrorCode::kIo, std::format("cannot {} '{}'", what, path.string())});
+  const auto io_error = [&](const char* what, int error) {
+    return std::unexpected(Error{ErrorCode::kIo, std::format("cannot {} '{}': {}", what,
+                                                             path.string(), std::strerror(error))});
   };
-  const auto put = [&](int fd) -> bool {
+  // Writes everything and closes `fd`; returns 0 or the first errno.
+  const auto put = [&](int fd, mode_t mode, bool set_mode) -> int {
     const char* data = bytes->data();
     std::size_t left = bytes->size();
-    while (left > 0) {
+    int error = 0;
+    while (left > 0 && error == 0) {
       const auto n = ::write(fd, data, left);
       if (n < 0 && errno == EINTR) continue;
-      if (n <= 0) return false;
-      data += n;
-      left -= static_cast<std::size_t>(n);
+      if (n <= 0) {
+        error = n < 0 ? errno : EIO;
+      } else {
+        data += n;
+        left -= static_cast<std::size_t>(n);
+      }
     }
-    return true;
+    if (error == 0 && set_mode && ::fchmod(fd, mode) != 0) error = errno;
+    if (::close(fd) != 0 && error == 0) error = errno;
+    return error;
   };
-  // The destination behind any symlinks, even one that does not exist yet.
+
+  // What the path names, following symlinks the way open() does (so /dev/stdout is the pipe).
   std::error_code ec;
-  auto target = path;
-  for (int hops = 0; hops < 40 && fs::is_symlink(target, ec); ++hops) {
-    auto link = fs::read_symlink(target, ec);
-    if (ec) break;
-    target = link.is_absolute() ? link : target.parent_path() / link;
-  }
-  // A device or pipe is written in place. A file is written beside its destination and then
-  // renamed over it, so a failed write leaves the previous file whole.
-  const auto status = fs::status(target, ec);
+  const auto status = fs::status(path, ec);
+  if (ec && ec != std::errc::no_such_file_or_directory) return io_error("stat", ec.value());
+  // A device or pipe is written in place.
   if (fs::exists(status) && !fs::is_regular_file(status)) {
-    const int fd = ::open(target.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
-    if (fd < 0) return io_error("open");
-    const bool ok = put(fd);
-    if (::close(fd) != 0 || !ok) return io_error("write");
+    const int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) return io_error("open", errno);
+    if (const int error = put(fd, 0, false)) return io_error("write", error);
     return {};
   }
-  // mkstemp creates the file exclusively and owner-only; the final mode is set before the
-  // rename: the old file's, or what a new file would get under the umask.
-  auto pattern = target;
-  pattern.replace_filename("." + target.filename().string() + ".XXXXXX");
-  std::string temp = pattern.string();
-  const int fd = ::mkstemp(temp.data());
-  if (fd < 0) return io_error("open");
-  auto mode = static_cast<mode_t>(status.permissions() & fs::perms::mask);
-  if (!fs::exists(status)) {
-    const auto mask = ::umask(0);
-    ::umask(mask);
-    mode = 0666 & ~mask;
+  // A file is written beside its destination and renamed over it, so a failed write leaves the
+  // previous file whole. The destination is the file behind any symlinks, even a dangling one.
+  auto target = path;
+  if (fs::exists(status)) {
+    target = fs::canonical(path, ec);
+    if (ec) return io_error("resolve", ec.value());
+  } else {
+    for (int hops = 0; fs::is_symlink(target, ec); ++hops) {
+      if (hops == 40) return io_error("resolve", ELOOP);
+      auto link = fs::read_symlink(target, ec);
+      if (ec) return io_error("resolve", ec.value());
+      target = link.is_absolute() ? link : target.parent_path() / link;
+    }
   }
-  const bool ok = put(fd) && ::fchmod(fd, mode) == 0;
-  if (::close(fd) != 0 || !ok || ::rename(temp.c_str(), target.c_str()) != 0) {
+  // The temporary file is created exclusively: owner-only when it replaces a file, whose mode
+  // it then takes, else with the mode a new file gets under the umask.
+  const bool replace = fs::exists(status);
+  static std::atomic<unsigned> serial{0};
+  std::random_device random;
+  std::string temp;
+  int fd = -1;
+  for (int attempt = 0; fd < 0 && attempt < 100; ++attempt) {
+    auto name = target;
+    name.replace_filename(std::format(".{}.{}-{}-{:08x}.tmp", target.filename().string(),
+                                      static_cast<long>(::getpid()), serial++, random()));
+    temp = name.string();
+    fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                replace ? 0600 : 0666);
+    if (fd < 0 && errno != EEXIST) return io_error("open", errno);
+  }
+  if (fd < 0) return io_error("open", EEXIST);
+  const auto mode = static_cast<mode_t>(status.permissions() & fs::perms::mask);
+  int error = put(fd, mode, replace);
+  if (error == 0 && ::rename(temp.c_str(), target.c_str()) != 0) error = errno;
+  if (error != 0) {
     ::unlink(temp.c_str());
-    return io_error("write");
+    return io_error("write", error);
   }
   return {};
 }

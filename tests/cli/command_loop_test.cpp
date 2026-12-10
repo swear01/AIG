@@ -345,7 +345,8 @@ int main() {
               std::string("checkpoint a;restore b;restore missing;discard a;checkpoints;finish;"),
               "checkpoint calls");
   }
-  // Names are one token of the listing: letters, digits, '_', '-' and '.'.
+  // Names are one token of the listing: letters, digits, '_', '-' and '.', not starting with
+  // '-' (which would parse as an option).
   {
     auto r = run("checkpoint \"trial one\"\ncheckpoint a=b\nrestore \"x y\"\ndiscard \"\"\n"
                  "checkpoint run-2.best_A\n",
@@ -359,6 +360,10 @@ int main() {
     expect_eq(r.out.ends_with("\nok\n"), true, "a valid name is accepted");
     expect_eq(join(r.calls), std::string("checkpoint run-2.best_A;finish;"),
               "invalid names reach no engine");
+    auto dash = run("checkpoint -\ncheckpoint -z\nrestore --x\n", Mode::interactive);
+    expect_eq(std::regex_match(dash.out, std::regex("(error: [^\n]*\n){3}")), true,
+              "names starting with '-' are rejected");
+    expect_eq(join(dash.calls), std::string("finish;"), "a '-' name reaches no engine");
   }
 
   // stats reports the wall time of the previous command, 0 before any.

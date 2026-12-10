@@ -266,6 +266,17 @@ int main() {
     auto through = read_aiger_file(linked);
     CHECK(fs::is_symlink(link) && through && through->num_ands() == replaced->num_ands());
     CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 3);
+    // A pipe behind a magic link (/dev/fd/N, like /dev/stdout) is written in place.
+    int fds[2];
+    CHECK(::pipe(fds) == 0);
+    CHECK_OK(write_aiger_file(*small, std::format("/dev/fd/{}", fds[1])));
+    ::close(fds[1]);
+    std::string piped(256, '\0');
+    const auto got = ::read(fds[0], piped.data(), piped.size());
+    ::close(fds[0]);
+    piped.resize(got > 0 ? static_cast<std::size_t>(got) : 0);
+    auto expected = write_aiger(*small);
+    CHECK(expected && piped == *expected);
     fs::remove_all(dir);
   }
   return finish("test_aiger");
