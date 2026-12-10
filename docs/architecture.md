@@ -220,7 +220,7 @@ CUDA 的每個執行緒依序處理分到的根，留在裝置上計算 cut、�
 
 CPU 把根分批交給常駐執行緒，重用選擇和提交器。
 
-GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA thread 完成一個根的真值表搜尋。更寬的 cut 先在最多 256 列共同指派上篩選，該階段只保留可能命中的根。接著用四個 lanes（`-K 9/10`）或十六個 lanes（`-K 11/12`）分攤完整真值表，每個 lane 最多保留四個 64-bit words。每次等價或包含關係比對，都要通過組內所有 lanes 的檢查。寬 cut 沿用 CPU 的 fanout 節點順序，保持有上限的 divisor 列舉順序。
+GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA thread 完成一個根的真值表搜尋。更寬的 cut 先在最多 256 列共同指派上篩選，該階段只保留可能命中的根。篩選列除了全 0、全 1 及其單一變數翻轉與隨機列，還放入讓根為 0 與為 1 的葉子指派（各最多四組）及其單一葉子翻轉：從根往葉子以位元遮罩同時追 64 條需求，要 1 的節點要求兩個 fanin literal 為 1，要 0 的節點依雜湊挑一個 fanin literal 為 0，同一節點被要求兩種值的那條失敗。很少為 0 或很少為 1 的根在隨機列上看似常數或等於某個 divisor，少了這些列就幾乎全數進入完整搜尋。篩選列仍是真實指派的子集，完整搜尋會命中的根一定通過。篩選中的兩閘配對每個根最多試 4,096 對，超過就交給完整搜尋：一個根一個 thread，配對空間大的根會讓同一 warp 的其他 lanes 空等，完整搜尋則把同一個根分給多個 lanes。這個上限只決定根在哪一段被搜尋，不影響結果。接著用四個 lanes（`-K 9/10`）或十六個 lanes（`-K 11/12`）分攤完整真值表，每個 lane 最多保留四個 64-bit words。每次等價或包含關係比對，都要通過組內所有 lanes 的檢查。寬 cut 沿用 CPU 的 fanout 節點順序，保持有上限的 divisor 列舉順序。
 
 根搜尋 kernel 的 window、節點雜湊、divisor 清單和真值表（每個執行緒 6,352 bytes）放在和 `refactor` 共用的裝置緩衝區，kernel frame 只留候選、unate 清單和配對清單。放在 frame 裡時 frame 是 7,888 bytes，CUDA 要替 196,608 個執行緒各保留一份，共約 1.3 GiB；這些 kernel 用 80 個暫存器，每個 multiprocessor 只能同時容納六個 block，只有一半的執行緒會用到。緩衝區按同時在裝置上的 block 數配置（`cudaOccupancyMaxActiveBlocksPerMultiprocessor` 乘上 multiprocessor 數，RTX 4090 是 768 個 block、596 MiB）。每個 block 開始時用 atomic 佔一個空位，結束時歸還，每個執行緒仍只處理一個根。緩衝區照 CUDA 排 stack 的方式交錯：一個 warp 的 32 個 lane 的同一個元素相鄰，同時讀寫同一個元素時落在同一條 cache line。每個執行緒各佔一段連續空間的排法會讓 `resub` 慢 1.6–2 倍。`resub.cu` 以 `--maxrregcount=80` 編譯；不設上限時 kernel 用 108–120 個暫存器，每個 multiprocessor 剩四個 block，千萬 AND 的圖上 `-K 10/12 -N 2` 慢約 20%。
 
