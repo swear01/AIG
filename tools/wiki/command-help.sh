@@ -12,7 +12,8 @@
 # a final section lists the aliases.
 # Aliases are names that only stand for another command (a second name for the
 # same handler, such as b -> balance) or for a fixed sequence of other commands
-# (a handler that calls only other commands' engine methods, such as resyn2rs).
+# (a handler that calls at least two distinct engine methods, all of them other
+# commands' methods, such as resyn2rs).
 set -euo pipefail
 
 if [[ $# -ne 1 || ! -f $1 || ! -x $1 ]]; then
@@ -124,13 +125,13 @@ page=$(
   echo
   echo "產生時的原始碼 commit 為 \`$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)\`。各指令的白話說明見 [指令總覽](Command-Reference)。"
   echo
+  echo "每個指令一節；只代表其他指令的名稱列在最後的「別名」一節。"
+  echo
   echo "## aig"
   echo
   echo '```text'
   strip_trailing_blanks <<<"$top"
   echo '```'
-  echo
-  echo "以下每個指令一節；只代表其他指令的名稱列在最後的「別名」一節。"
   for main in "${commands[@]}"; do
     echo
     echo "## $main"
