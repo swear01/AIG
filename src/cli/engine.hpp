@@ -76,7 +76,7 @@ struct CheckpointLine {
 };
 
 // Bytes of a full graph copy: two fanin literals per node and one literal per PO.
-inline std::uint64_t graph_bytes(std::uint64_t nodes, std::uint64_t pos) {
+constexpr std::uint64_t full_graph_bytes(std::uint64_t nodes, std::uint64_t pos) {
   return sizeof(Lit) * (2 * nodes + pos);
 }
 

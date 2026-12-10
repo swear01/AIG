@@ -36,6 +36,8 @@ struct EnvGuard {
   explicit EnvGuard(std::string n) : name(std::move(n)) {
     if (const char* v = std::getenv(name.c_str())) value = v;
   }
+  EnvGuard(const EnvGuard&) = delete;
+  EnvGuard& operator=(const EnvGuard&) = delete;
   ~EnvGuard() {
     if (value) ::setenv(name.c_str(), value->c_str(), 1);
     else ::unsetenv(name.c_str());
@@ -45,26 +47,31 @@ struct EnvGuard {
 // configured_abc(): AIG_ABC wins, then the first executable regular `abc` on PATH.
 void check_configured_abc() {
   namespace fs = std::filesystem;
-  std::error_code ec;
-  const auto base = fs::temp_directory_path(ec);
-  if (ec) return expect(false, "temp directory");
-  const auto root = base / ("cec_wrapper_path." + std::to_string(::getpid()));
+  std::string pattern = (fs::current_path() / "cec_wrapper_path.XXXXXX").string();
+  if (::mkdtemp(pattern.data()) == nullptr) return expect(false, "mkdtemp");
+  const fs::path root(pattern);
   struct Cleanup {
     fs::path dir;
     ~Cleanup() { std::error_code ignored; fs::remove_all(dir, ignored); }
   } cleanup{root};
   const EnvGuard abc_env("AIG_ABC"), path_env("PATH");
   const auto make = [&](const char* dir, fs::perms perms) {
+    std::error_code ec;
     fs::create_directories(root / dir, ec);
-    const auto file = root / dir / "abc";
-    std::ofstream(file) << "#!/bin/sh\n";
-    fs::permissions(file, perms, ec);
-    return file.string();
+    if (ec) return false;
+    std::ofstream out(root / dir / "abc");
+    out << "#!/bin/sh\n";
+    out.close();
+    if (!out) return false;
+    fs::permissions(root / dir / "abc", perms, ec);
+    return !ec;
   };
-  make("plain", fs::perms::owner_read | fs::perms::owner_write);
-  const auto exec = make("exec", fs::perms::owner_all);
-  fs::create_directories(root / "dir" / "abc", ec);  // a directory named abc is skipped
-  if (ec) return expect(false, "create PATH fixtures");
+  std::error_code ec;
+  const bool ready = make("plain", fs::perms::owner_read | fs::perms::owner_write) &&
+                     make("exec", fs::perms::owner_all) &&
+                     fs::create_directories(root / "dir" / "abc", ec);  // a directory named abc is skipped
+  if (!ready) return expect(false, "create PATH fixtures");
+  const auto exec = (root / "exec" / "abc").string();
   const auto path = ":" + (root / "plain").string() + ":" + (root / "dir").string() + "::" +
                     (root / "exec").string();
   ::unsetenv("AIG_ABC");

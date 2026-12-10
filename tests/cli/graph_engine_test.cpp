@@ -223,7 +223,7 @@ int main() {
     auto e = fake.engine();
     EXPECT(e.read(kDir / "and2.aig").has_value(), "read");
     auto host = e.checkpoint("a");
-    EXPECT(!host && host.error() == "checkpoint is not available", "host graph needs adopt");
+    EXPECT(!host && host.error() == "checkpoint needs a device snapshot", "host graph needs adopt");
     EXPECT(e.rewrite({}).has_value(), "rewrite publishes a device snapshot");
     EXPECT(e.checkpoint("a").has_value() && fake.saved.contains("a"), "device snapshot saved");
   }

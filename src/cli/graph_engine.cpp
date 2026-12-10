@@ -119,7 +119,7 @@ Result<> GraphEngine::checkpoint(const std::string& name) {
   if (!has_graph()) return no_graph();
   if (!device_.checkpoint) return unavailable("checkpoint");
   if (graph_) {
-    if (!device_.adopt) return unavailable("checkpoint");
+    if (!device_.adopt) return std::unexpected("checkpoint needs a device snapshot");
     // The device keeps every checkpoint, so a host graph is published there first.
     auto adopted = device_.adopt(*graph_);
     if (!adopted) return std::unexpected(adopted.error());
@@ -149,7 +149,7 @@ Result<CheckpointList> GraphEngine::checkpoints() {
   auto list = device_.checkpoints();
   // A graph read since the last pass is still on the host; report its size instead.
   if (graph_)
-    list.graph_bytes = graph_bytes(graph_->num_nodes(), graph_->num_pos());
+    list.graph_bytes = full_graph_bytes(graph_->num_nodes(), graph_->num_pos());
   return list;
 }
 

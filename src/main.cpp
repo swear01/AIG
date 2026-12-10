@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
       }
       list.total_bytes = gpu.checkpoint_bytes();
       if (auto g = gpu.published_shape())
-        list.graph_bytes = aig::cli::graph_bytes(g->nodes, g->pos);
+        list.graph_bytes = aig::cli::full_graph_bytes(g->nodes, g->pos);
       return list;
     },
   });
