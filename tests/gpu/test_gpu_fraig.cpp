@@ -54,7 +54,7 @@ Outcome run(const Aig& input, const gpu::FraigOptions& options = {}) {
     CHECK(round.merged == round.proved + round.sat_proved);
     CHECK(round.sat_calls == round.sat_proved + round.sat_refuted + round.sat_open);
     CHECK(round.sat_calls <= round.unknown);
-    CHECK(round.sat_known_open <= round.sat_calls);
+    CHECK(round.sat_known_open <= round.unknown);
     if (!options.conflicts) CHECK(round.sat_calls == 0 && round.justified == 0);
     out.merged += round.merged;
     out.refuted += round.refuted;
@@ -336,6 +336,24 @@ void sat_stage() {
     if (!both.ok) return;
     CHECK(both.sat_proved == 2 && both.merged == 2);
     CHECK(both.rounds.front().sat_escalated == 1);
+  }
+  // A pair left open in a round that merges another is carried through the commit, which
+  // renumbers the nodes, and the next round runs it at the first level only.
+  {
+    const auto input = parity_pairs({16, 28});
+    auto graph = canonicalize(input);
+    CHECK_OK(graph);
+    if (!graph) return;
+    const auto out = run(input, {.conflicts = 1000});
+    if (!out.ok) return;
+    CHECK(out.rounds.size() >= 2);
+    if (out.rounds.size() < 2) return;
+    CHECK(out.rounds[0].merged == 1 && out.rounds[0].sat_open == 1);
+    CHECK(out.rounds[1].sat_known_open == 1 && out.rounds[1].sat_open == 1);
+    CHECK(out.rounds[1].sat_escalated == 0);
+    std::vector<std::uint64_t> input_words(input.num_pis);
+    for (auto& word : input_words) word = rng();
+    CHECK(test::simulate(out.graph, input_words) == test::simulate(*graph, input_words));
   }
   // A pair below the conflict limit is decided by its functions, so with no pair left open
   // one round does not depend on the CPU threads. Later rounds may: their classes fold in

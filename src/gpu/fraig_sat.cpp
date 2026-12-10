@@ -318,7 +318,7 @@ class PairSolver {
 }  // namespace
 
 // The conflict limit of the first level: a tenth of the limit, at least one.
-std::uint32_t first_limit(std::uint32_t limit) { return std::max<std::uint32_t>(1, limit / 10); }
+static std::uint32_t first_limit(std::uint32_t limit) { return std::max<std::uint32_t>(1, limit / 10); }
 
 struct SatStage::State {
   State(const SatGraph& g, std::span<const NodeId> j, std::span<const std::uint8_t> known,
@@ -567,7 +567,8 @@ struct SatStage::State {
   // its counterexample is simulated: a few calls, against 14,454 members cancelled on oski15a08b00s-comb.
   void probe(PairSolver& solver, std::uint32_t c) {
     const auto job = heads[c];
-    if (!take(job)) {
+    // A head the round before left open runs as a job, at the first level or not at all.
+    if (known_open[job] || !take(job)) {
       done_probing(c);
       return;
     }
