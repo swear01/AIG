@@ -1,0 +1,113 @@
+# Self-hosted GPU runner
+
+CI (`.github/workflows/ci.yml`) builds AIG with CUDA and runs the full `ctest`,
+GPU and CEC tests included, on a self-hosted runner with labels
+`self-hosted, linux, x64, gpu`. GitHub-hosted runners have no GPU.
+
+The runner lives in a Docker container:
+
+- Image (`Dockerfile`): CUDA 13.5 devel on Ubuntu 26.04, GCC 16.2 from
+  conda-forge in `/opt/gcc-16.2` (`g++-16`/`gcc-16` on `PATH`), CMake, Ninja,
+  Python 3, Berkeley ABC built from source, and the GitHub Actions runner.
+- It runs as an unprivileged user with all capabilities dropped and
+  `no-new-privileges`. There is no Docker socket in the container. The only
+  mounts are the work volume (`aig-runner-work` at `/work`, on Docker's local
+  storage) and the host GPU lock file `/tmp/aig-ge-gpu.lock`.
+- It is ephemeral: each container registers, runs one job, unregisters and
+  exits. `runner.sh loop` then fetches a new registration token and starts a
+  fresh container. A systemd user service runs that loop and restarts it if it
+  dies.
+- The registration token goes to the container on stdin. It does not appear in
+  the environment, the command line or `docker inspect`, and is not stored on
+  the host.
+
+## Requirements on the host
+
+- An NVIDIA GPU, Docker with the NVIDIA container runtime (`nvidia-ctk`), and
+  membership in the `docker` group.
+- `gh` logged in as a repository admin (registration tokens need admin rights).
+- systemd user services with lingering enabled, so the service starts at boot:
+  `loginctl enable-linger "$USER"`.
+- The GPU lock file is created if missing. Jobs on the host that use the GPU
+  should take the same lock: `flock /tmp/aig-ge-gpu.lock <command>`.
+
+## Start
+
+```bash
+ci/runner/runner.sh build     # build the image (about 15 minutes the first time)
+ci/runner/runner.sh install   # install and start the systemd user service
+ci/runner/runner.sh status    # service, container and GitHub state
+```
+
+`status` should show the container up and the runner `online` on GitHub.
+In the GitHub UI: Settings → Actions → Runners.
+
+## Stop
+
+```bash
+systemctl --user stop aig-gpu-runner      # stop until the next start or boot
+ci/runner/runner.sh uninstall             # stop and remove the service
+```
+
+Stopping the service stops the container; GitHub drops an ephemeral runner
+that has gone away. A job that was running is cancelled. To remove a leftover
+entry by hand:
+
+```bash
+gh api repos/OWNER/REPO/actions/runners --jq '.runners[] | [.id, .name, .status] | @tsv'
+gh api -X DELETE repos/OWNER/REPO/actions/runners/ID
+```
+
+## Re-register or update
+
+Every job already re-registers with a fresh token. After changing the
+`Dockerfile` or bumping a pinned version (`RUNNER_VERSION` with its
+`RUNNER_SHA256`, `ABC_COMMIT`, the CUDA base image), rebuild and restart:
+
+```bash
+ci/runner/runner.sh build
+systemctl --user restart aig-gpu-runner
+```
+
+The runner updates itself inside the container when GitHub requires a newer
+version, so a stale `RUNNER_VERSION` only costs a download per job; bump it
+when that happens.
+
+## Check
+
+```bash
+ci/runner/runner.sh status
+journalctl --user -u aig-gpu-runner -n 50     # loop and runner log
+docker logs aig-gpu                           # current container
+```
+
+## Settings
+
+`runner.sh` reads these environment variables (the service stores the values
+used at `install` time):
+
+| Variable | Default |
+| --- | --- |
+| `AIG_RUNNER_REPO` | `swear01/AIG` |
+| `AIG_RUNNER_NAME` | `aig-gpu` (also the container name) |
+| `AIG_RUNNER_IMAGE` | `aig-gpu-runner:latest` |
+| `AIG_RUNNER_VOLUME` | `aig-runner-work` |
+| `AIG_GPU_LOCK` | `/tmp/aig-ge-gpu.lock` |
+
+## Security
+
+The repository is public. A self-hosted runner runs whatever a workflow tells
+it to, so:
+
+- the CI job runs only for pushes and for pull requests whose head branch is in
+  this repository (`if:` in `ci.yml`); fork pull requests never reach the
+  runner;
+- the repository requires maintainer approval before workflows run for any
+  outside contributor (Settings → Actions → General → "Require approval for
+  all external contributors");
+- the container has no host access beyond the GPU, the work volume and the
+  lock file, and each job starts in a fresh container (the work volume
+  persists between jobs; CI deletes its build tree before configuring).
+
+Do not add `pull_request_target` workflows or other jobs that run fork code on
+`self-hosted`.

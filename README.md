@@ -16,7 +16,9 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-選項：`-DAIG_ENABLE_CUDA=ON`（nvcc 13.5，不在 PATH 時設 `CUDACXX`）、`-DABC_EXECUTABLE=<abc>`、`-DAIG_ENABLE_CEC_TESTS=OFF`（只給沒有 ABC 的 CI 用）。
+選項：`-DAIG_ENABLE_CUDA=ON`（nvcc 13.5，不在 PATH 時設 `CUDACXX`）、`-DABC_EXECUTABLE=<abc>`、`-DAIG_ENABLE_CEC_TESTS=OFF`（沒有 ABC 時用）。
+
+CI 在自架的 GPU runner 上做 CUDA Release 建置並跑完整 `ctest`（含 GPU 與 CEC 測試），runner 的映像與維運方式見 [ci/runner](ci/runner/README.md)。
 
 ## 使用
 
