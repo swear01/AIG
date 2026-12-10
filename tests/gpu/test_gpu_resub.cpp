@@ -1,5 +1,6 @@
 #include <random>
 
+#include "aig/aiger.hpp"
 #include "aig/canon.hpp"
 #include "gpu/rewrite.hpp"
 #include "test_util.hpp"
@@ -265,6 +266,22 @@ void sparse_wide_truth() {
   check_snapshot(engine, input, bound, 11);
 }
 
+void odc_root_fanouts() {
+  const auto graph = read_aiger_file(AIG_GPU_FIXTURES "/c44_f3.aag");
+  CHECK_OK(graph);
+  if (!graph) return;
+
+  const auto bound = depth(*graph);
+  gpu::RewriteEngine engine;
+  for (std::uint32_t levels = 1; levels <= 9; ++levels) {
+    // The root has a 47-AND MFFC and three fanouts, which cannot all fit.
+    const auto result = engine.resub(&*graph, bound,
+        {.max_leaves = 12, .max_new_nodes = 0, .odc_levels = levels});
+    CHECK_OK(result);
+    if (result) check_snapshot(engine, *graph, bound, result->ands);
+  }
+}
+
 // Don't-care replacements chosen together must keep every output.
 void odc_random() {
   std::mt19937_64 rng(20261209);
@@ -319,6 +336,7 @@ int main() {
     two_new_ands(leaves);
   }
   sparse_wide_truth();
+  odc_root_fanouts();
   odc_random();
   return aig::test::finish("test_gpu_resub");
 }

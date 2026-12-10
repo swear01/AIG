@@ -1926,6 +1926,14 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     OpenCounts counts_now{};
     if (auto status = read_counts(counts_now); !status) return status;
     const std::uint32_t listed = counts_now.open;
+    if (!listed) {
+      if (auto status = detail::copy_and_wait(&stats.split, split, sizeof(stats.split),
+                                              cudaMemcpyDeviceToHost, nullptr); !status)
+        return status;
+      stats.refine_ns = ns_since(stage_start);
+      phase = Clock::now();
+      return {};
+    }
     // Keys, indices, two work lists, then one state byte per open candidate.
     if (auto status = work.open.reserve_released(std::size_t{listed} * 5 + listed / 4 + 4); !status)
       return status;

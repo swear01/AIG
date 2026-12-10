@@ -634,6 +634,8 @@ struct Divisors : Store::template MatchArrays<Words> {
         const auto u = g.fanout_nodes[i];
         if (g.level[u] > limit || find(u, count) != count) continue;
         if (count == capacity) {
+          // The root is not a window output, so every direct fanout must fit.
+          if (q == 0) return false;
           complete = false;
           continue;
         }
