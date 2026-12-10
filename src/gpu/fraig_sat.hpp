@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <span>
 #include <vector>
@@ -74,16 +75,18 @@ class SatStage {
   SatStage(const SatStage&) = delete;
   SatStage& operator=(const SatStage&) = delete;
 
-  // Waits until every job is done or a job was refuted since the last take_refuted().
-  // Returns whether every job is done.
+  // Waits until solving ends or a job was refuted since the last take_refuted().
+  // Returns whether solving ended, including on failure.
   bool wait();
   // Appends the jobs refuted since the last call.
   void take_refuted(std::vector<std::uint32_t>& jobs);
   // Ends a job that no thread has taken yet, for a pair a simulated counterexample refutes.
   bool cancel(std::size_t job);
-  // Whether a thread has taken every job, and whether every job is done.
   bool all_taken() const;
+  // Solving ends when every job is done or a worker fails.
   bool finished() const;
+  // Joins all workers and returns any failure before results are used.
+  std::exception_ptr join();
   // Class heads run ahead of their members.
   std::uint32_t heads() const;
   // Calls of the levels after the first.

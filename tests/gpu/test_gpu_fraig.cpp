@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <map>
 
+#include "aig/aiger.hpp"
 #include "aig/canon.hpp"
 #include "gpu/rewrite.hpp"
 #include "test_util.hpp"
@@ -564,6 +565,31 @@ void resident_snapshot() {
   CHECK_ERR(empty.download(), ErrorCode::kInvalidGraph);
 }
 
+void no_open_candidates() {
+  // Refinement can settle every pair before the CPU receives any SAT jobs.
+  const auto small = read_aiger_file(AIG_GPU_FIXTURES "/fraig_collect_open.aag");
+  CHECK_OK(small);
+  if (small) {
+    const auto out = run(*small, {.max_leaves = 2, .max_window = 1, .words = 1, .rounds = 1});
+    if (out.ok) {
+      CHECK(out.graph == *small);
+      CHECK(out.rounds.size() == 1 && out.rounds[0].unknown > 0 && out.rounds[0].sat_calls == 0);
+    }
+  }
+
+  const auto large = read_aiger_file(AIG_GPU_FIXTURES "/fraig_collect_open_3k.aig");
+  CHECK_OK(large);
+  if (!large) return;
+  const auto out = run(*large, {.max_window = 1024, .rounds = 2, .conflicts = 100});
+  if (!out.ok) return;
+  std::mt19937_64 rng(20261211);
+  std::vector<std::uint64_t> pi_words(large->num_pis);
+  for (unsigned sweep = 0; sweep < 8; ++sweep) {
+    for (auto& word : pi_words) word = rng();
+    CHECK(test::simulate(out.graph, pi_words) == test::simulate(*large, pi_words));
+  }
+}
+
 // A single sweep of simulation leaves many false candidates; none of them may merge.
 void few_patterns() {
   std::mt19937_64 rng(5);
@@ -634,6 +660,7 @@ int main() {
   random_graphs();
   degenerate_graphs();
   resident_snapshot();
+  no_open_candidates();
   few_patterns();
   class_head();
   return aig::test::finish("test_gpu_fraig");
