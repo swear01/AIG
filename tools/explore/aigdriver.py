@@ -317,10 +317,13 @@ class Session:
         r = self.proc.send(line)
         st = self.read_stats()
         self.engine_ms += st.last_ms
-        if r.ok:
+        # A named flow that fails part-way keeps the steps it finished; record it so the flow
+        # and stats still describe the current graph.
+        changed = r.ok or (st.ands, st.depth) != (self.stats.ands, self.stats.depth)
+        if changed:
             self.flow.append(line)
             self.stats = st
-        if r.ok and self.checkpoints:  # a pass turns the previous graph into a delta record
+        if changed and self.checkpoints:  # a pass turns the previous graph into a delta record
             self.checkpoint_usage()
         self.log("opt", line, r, st, engine_cmd_ms=round(st.last_ms, 3))
         return r, st

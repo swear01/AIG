@@ -110,6 +110,14 @@ class FakeSession(unittest.TestCase):
         self.assertEqual(recs[2]["ok"], False)
         self.assertEqual(recs[1]["engine_cmd_ms"], 1.5)
 
+    def test_partial_failure_keeps_flow(self):
+        s = self.session()
+        r, st = s.run("kick3 --partial")
+        self.assertFalse(r.ok)
+        self.assertEqual((st.ands, s.stats.ands), (900, 900))
+        self.assertEqual(s.flow, ["kick3 --partial --max-depth 20"])
+        s.close()
+
     def test_checkpoints(self):
         s = self.session()
         s.checkpoint("input")

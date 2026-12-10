@@ -335,6 +335,9 @@ struct Flow {
   bool keep_start_depth = false;
 };
 
+// The one step command that bounds each of its own passes by the depth that pass starts from.
+constexpr std::string_view kResyn2rs = "resyn2rs";
+
 const Flow kFlows[] = {
     {"kick3", "resyn2rs, then three rounds of depth kick, area recovery and fraig: fewest ANDs",
      "resyn2rs -F 3; "
@@ -377,10 +380,15 @@ Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::strin
     auto tokens = tokenize(step);
     if (!tokens) return std::unexpected(tokens.error());
     if (tokens->empty()) return std::unexpected(std::string(flow.name) + ": empty step");
+    // Steps are plain commands (no nested flow) that take the bound from the flow.
+    if (std::ranges::find(kCommands, tokens->front(), &Command::name) == std::ranges::end(kCommands) ||
+        std::ranges::find(*tokens, "--max-depth") != tokens->end()) {
+      return std::unexpected(std::string(flow.name) + ": bad step '" + std::string(step) + "'");
+    }
     // Like resyn2rs, a step without D keeps the depth it starts from; a resyn2rs step bounds
     // each of its own passes that way already.
     auto bound = max_depth;
-    if (!bound && tokens->front() != "resyn2rs") {
+    if (!bound && tokens->front() != kResyn2rs) {
       auto now = engine.stats();
       if (!now) return std::unexpected(now.error());
       bound = static_cast<std::uint32_t>(now->depth);
