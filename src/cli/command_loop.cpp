@@ -326,7 +326,8 @@ const Command kCommands[] = {
 // Named flows: fixed sequences of other commands, run as one command. Steps are separated by
 // "; ". `--max-depth D` is added to every step. Without it every step keeps the depth it starts
 // from, as in resyn2rs, or with `keep_start_depth` every step may use the depth the flow starts
-// from (for graphs already at their target depth).
+// from (for graphs already at their target depth). Every step must be a command that takes
+// `--max-depth` and must not set it itself, since the flow appends the bound to each step.
 struct Flow {
   std::string_view name;
   std::string_view description;
@@ -349,7 +350,7 @@ const Flow kFlows[] = {
      "resyn2rs; rewrite -d --rounds 0; resyn2rs"},
     {"cleanrs", "resyn2rs followed by a cheap sharing cleanup",
      "resyn2rs; refactor; rewrite -z; balance"},
-    {"polish", "Area polish within the depth the flow starts from; repeat while ANDs fall",
+    {"polish", "Area polish within the depth the flow starts from; rerun it until ANDs stop falling",
      "resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z",
      true},
 };
@@ -443,7 +444,11 @@ Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::os
     auto flow = std::ranges::find(kFlows, tokens.front(), &Flow::name);
     if (flow != std::ranges::end(kFlows)) {
       std::vector<std::string> args(tokens.begin() + 1, tokens.end());
-      return run_flow(*flow, engine, args, out, context);
+      try {
+        return run_flow(*flow, engine, args, out, context);
+      } catch (const std::exception& e) {
+        return std::unexpected(std::string(tokens.front()) + ": " + e.what());
+      }
     }
     return std::unexpected("unknown command '" + tokens.front() + "'");
   }
