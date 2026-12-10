@@ -41,8 +41,7 @@ jobs:
           rm -rf build
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DAIG_WERROR=ON \
-            -DAIG_ENABLE_CUDA=ON
+            -DAIG_WERROR=ON
 
       - name: Build
         run: cmake --build build --parallel

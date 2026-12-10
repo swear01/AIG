@@ -5,7 +5,7 @@
 #include <type_traits>
 
 #include "choose.cuh"
-#include "search_core.hpp"
+#include "resub/search_core.hpp"
 
 namespace aig::gpu {
 namespace {

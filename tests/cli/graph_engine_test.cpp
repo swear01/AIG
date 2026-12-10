@@ -2,6 +2,8 @@
 // and a CEC round trip of the written file against the input.
 #include <cstdio>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <optional>
 #include <print>
 #include <string>
@@ -32,6 +34,12 @@ const std::filesystem::path kDir = AIG_FIXTURE_DIR;
 int main() {
   using namespace aig;
   using namespace aig::cli;
+#ifdef AIG_GRAPH_ENGINE_CEC
+  if (cec::configured_abc().empty()) {
+    std::println("skipped: no ABC (set AIG_ABC or put abc on PATH)");
+    return cec::kSkipNoAbc;
+  }
+#endif
 
   // No graph loaded: everything but read fails.
   {
@@ -54,44 +62,102 @@ int main() {
     EXPECT(e.run().has_value(), "run succeeds");
   }
 
-  // --max-depth resolution with a recording rewrite function.
+  // A fake device backend: rewrite records the bound and applies `transform`. With
+  // `with_checkpoints` it also keeps named copies of the device graph.
+  struct Fake {
+    std::optional<Aig> device;
+    std::map<std::string, Aig> saved;
+    bool with_checkpoints = false;
+    bool with_adopt = true;
+    std::vector<std::uint32_t> bounds;
+    bool zero = false;
+    std::function<cli::Result<Aig>(const Aig&)> transform = [](const Aig& g) { return g; };
+    GraphEngine engine() {
+      GraphEngine::DeviceBackend backend{
+          .rewrite = [this](const Aig* in, std::uint32_t bound, std::uint32_t,
+                            bool zero_gain) -> cli::Result<GraphEngine::RewriteSummary> {
+            bounds.push_back(bound);
+            zero = zero_gain;
+            auto next = transform(in ? *in : *device);
+            if (!next) return std::unexpected(next.error());
+            device = std::move(*next);
+            return GraphEngine::RewriteSummary{device->num_ands(), depth(*device)};
+          },
+          .download = [this]() -> cli::Result<Aig> { return *device; },
+          .reset = [this] { device.reset(); },
+      };
+      if (with_checkpoints) {
+        const auto summary = [](const Aig& g) {
+          return GraphEngine::RewriteSummary{g.num_ands(), depth(g)};
+        };
+        if (with_adopt) backend.adopt = [this, summary](const Aig& g) -> cli::Result<GraphEngine::RewriteSummary> {
+          device = g;
+          return summary(g);
+        };
+        backend.checkpoint = [this](const std::string& name) -> cli::Result<> {
+          if (!device) return std::unexpected(std::string("no device snapshot"));
+          saved.insert_or_assign(name, *device);
+          return {};
+        };
+        backend.restore = [this, summary](const std::string& name)
+            -> cli::Result<GraphEngine::RewriteSummary> {
+          auto it = saved.find(name);
+          if (it == saved.end()) return std::unexpected("no checkpoint named '" + name + "'");
+          device = it->second;
+          return summary(*device);
+        };
+        backend.discard = [this](const std::string& name) -> cli::Result<> {
+          if (saved.erase(name) == 0) return std::unexpected("no checkpoint named '" + name + "'");
+          return {};
+        };
+        backend.checkpoints = [this] {
+          cli::CheckpointList list;
+          for (const auto& [name, g] : saved)
+            list.lines.push_back({.name = name, .ands = g.num_ands(), .depth = depth(g),
+                                  .bytes = 1, .storage = "full"});
+          list.total_bytes = list.lines.size();
+          return list;
+        };
+      }
+      return GraphEngine(std::move(backend));
+    }
+  };
+
+  // --max-depth resolution.
   {
-    std::vector<std::uint32_t> seen;
-    GraphEngine e([&](const Aig& g, std::uint32_t d, bool) -> cli::Result<Aig> {
-      seen.push_back(d);
-      return g;
-    });
+    Fake fake;
+    auto e = fake.engine();
     EXPECT(e.read(kDir / "redundant.aig").has_value(), "read redundant");
     const auto s = e.stats();
     EXPECT(s.has_value(), "stats");
     if (!s) return 1;
     const std::uint32_t depth0 = static_cast<std::uint32_t>(s->depth);
     EXPECT(e.rewrite({}).has_value(), "rewrite default");
-    EXPECT(!seen.empty() && seen.back() == depth0, "default D = max(read, current)");
+    EXPECT(!fake.bounds.empty() && fake.bounds.back() == depth0, "default D = max(read, current)");
     EXPECT(e.rewrite({.max_depth = depth0 + 5}).has_value(), "rewrite explicit");
-    EXPECT(!seen.empty() && seen.back() == depth0 + 5, "explicit D");
+    EXPECT(!fake.bounds.empty() && fake.bounds.back() == depth0 + 5, "explicit D");
     auto bad = e.rewrite({.max_depth = depth0 - 1});
     EXPECT(!bad && bad.error().find("below the current depth") != std::string::npos,
            "D below current depth is an error");
-    EXPECT(seen.size() == 2, "rewrite not run on error");
-    bool z = false;
-    GraphEngine ez([&](const Aig& g, std::uint32_t, bool zero) -> cli::Result<Aig> { z = zero; return g; });
-    EXPECT(ez.read(kDir / "redundant.aig").has_value() && ez.rewrite({.max_depth = std::nullopt, .rounds = 1, .zero_gain = true}).has_value() && z, "zero_gain reaches the rewrite function");
+    EXPECT(fake.bounds.size() == 2, "rewrite not run on error");
+    EXPECT(e.rewrite({.max_depth = std::nullopt, .rounds = 1, .zero_gain = true}).has_value() &&
+               fake.zero,
+           "zero_gain reaches the device");
   }
 
   // Default D uses the depth at the last read when the graph got shallower.
   {
-    std::uint32_t seen = 0;
+    Fake fake;
     bool shallow = false;
-    GraphEngine e([&](const Aig& g, std::uint32_t d, bool) -> cli::Result<Aig> {
-      seen = d;
+    fake.transform = [&](const Aig& g) -> cli::Result<Aig> {
       if (!shallow) return g;
       // Replace by a single AND of the first two PIs (depth 1).
       Aig h = Aig::with_inputs(g.num_pis);
       Lit a = h.add_and(h.pi_lit(0), h.pi_lit(1));
       for (std::size_t i = 0; i < g.pos.size(); ++i) h.add_po(a);
       return h;
-    });
+    };
+    auto e = fake.engine();
     EXPECT(e.read(kDir / "redundant.aig").has_value(), "read");
     auto s0 = e.stats();
     if (!s0) return 1;
@@ -101,49 +167,65 @@ int main() {
     EXPECT(e.stats() && e.stats()->depth == 1, "graph replaced");
     shallow = false;
     EXPECT(e.rewrite({}).has_value(), "second rewrite");
-    EXPECT(seen == d0, "default D keeps depth at last read");
+    EXPECT(!fake.bounds.empty() && fake.bounds.back() == d0, "default D keeps depth at last read");
     EXPECT(!e.rewrite({.max_depth = 0}), "D=0 below depth 1");
   }
 
-  // Host checkpoints (CPU backend): full copies, restored with their depth.
+  // A failing pass keeps the previous snapshot; passes without a device callback report it.
   {
-    GraphEngine e([&](const Aig& g, std::uint32_t, bool) -> cli::Result<Aig> {
-      Aig h = Aig::with_inputs(g.num_pis);
-      Lit a = h.add_and(h.pi_lit(0), h.pi_lit(1));
-      for (std::size_t i = 0; i < g.pos.size(); ++i) h.add_po(a);
-      return h;
-    });
-    EXPECT(!e.checkpoint("a"), "checkpoint without graph");
-    EXPECT(!e.restore("a"), "restore without checkpoint");
-    EXPECT(e.read(kDir / "redundant.aig").has_value(), "read");
-    const auto s0 = e.stats();
-    EXPECT(e.checkpoint("a").has_value(), "checkpoint");
-    EXPECT(e.rewrite({}).has_value(), "rewrite");
-    EXPECT(e.stats() && e.stats()->ands == 1, "rewritten");
-    EXPECT(e.checkpoint("b").has_value(), "second checkpoint");
-    auto list = e.checkpoints();
-    EXPECT(list && list->lines.size() == 2 && list->lines[0].name == "a" &&
-               list->lines[0].ands == s0->ands && list->lines[1].ands == 1 && list->total_bytes > 0,
-           "list");
-    EXPECT(e.restore("a").has_value(), "restore a");
-    const auto s1 = e.stats();
-    EXPECT(s1 && s0 && s1->ands == s0->ands && s1->depth == s0->depth, "restored stats");
-    EXPECT(e.restore("b").has_value() && e.stats()->ands == 1, "restore b");
-    EXPECT(e.discard("b").has_value(), "discard");
-    EXPECT(!e.restore("b") && !e.discard("b"), "discarded name is gone");
-    EXPECT(e.read(kDir / "and2.aig").has_value(), "read again");
-    EXPECT(!e.restore("a"), "read clears checkpoints");
-  }
-
-  // A failing rewrite keeps the previous snapshot.
-  {
-    GraphEngine e([](const Aig&, std::uint32_t, bool) -> cli::Result<Aig> {
+    Fake fake;
+    fake.transform = [](const Aig&) -> cli::Result<Aig> {
       return std::unexpected(std::string("boom"));
-    });
+    };
+    auto e = fake.engine();
     EXPECT(e.read(kDir / "and2.aig").has_value(), "read");
     auto r = e.rewrite({});
     EXPECT(!r && r.error() == "boom", "error propagated");
     EXPECT(e.stats() && e.stats()->ands == 1, "snapshot kept");
+    auto missing = e.fraig({}, nullptr);
+    EXPECT(!missing && missing.error() == "fraig is not available", "missing device pass");
+    EXPECT(!e.checkpoint("a"), "checkpoint needs the device");
+  }
+
+  // Checkpoints: a host graph is adopted first; restore and discard reach the device.
+  {
+    Fake fake;
+    fake.with_checkpoints = true;
+    bool shrink = false;
+    fake.transform = [&](const Aig& g) -> cli::Result<Aig> {
+      if (!shrink) return g;
+      Aig h = Aig::with_inputs(g.num_pis);
+      for (std::size_t i = 0; i < g.pos.size(); ++i) h.add_po(h.pi_lit(0));
+      return h;
+    };
+    auto e = fake.engine();
+    EXPECT(e.read(kDir / "redundant.aig").has_value(), "read");
+    const auto ands0 = e.stats()->ands;
+    auto fresh = e.checkpoints();
+    EXPECT(fresh && fresh->lines.empty() && fresh->graph_bytes > 0, "host graph size reported");
+    EXPECT(e.checkpoint("input").has_value() && fake.device && fake.device->num_ands() == ands0,
+           "checkpoint adopts the host graph");
+    shrink = true;
+    EXPECT(e.rewrite({}).has_value() && e.stats()->ands == 0, "graph changed");
+    EXPECT(e.restore("input").has_value() && e.stats()->ands == ands0, "restore updates stats");
+    auto list = e.checkpoints();
+    EXPECT(list && list->lines.size() == 1 && list->lines[0].name == "input", "list");
+    EXPECT(e.discard("input").has_value() && fake.saved.empty(), "discard");
+    EXPECT(!e.discard("input"), "discard of a missing name fails");
+    EXPECT(!e.restore("input"), "restore of a missing name fails");
+  }
+
+  // Without adopt, a host graph cannot be checkpointed, but a device snapshot can.
+  {
+    Fake fake;
+    fake.with_checkpoints = true;
+    fake.with_adopt = false;
+    auto e = fake.engine();
+    EXPECT(e.read(kDir / "and2.aig").has_value(), "read");
+    auto host = e.checkpoint("a");
+    EXPECT(!host && host.error() == "checkpoint needs a device snapshot", "host graph needs adopt");
+    EXPECT(e.rewrite({}).has_value(), "rewrite publishes a device snapshot");
+    EXPECT(e.checkpoint("a").has_value() && fake.saved.contains("a"), "device snapshot saved");
   }
 
   // read -> write -> CEC against the original, for each fixture with a binary.
@@ -175,7 +257,7 @@ int main() {
     std::optional<Aig> device;
     unsigned uploads = 0, continues = 0, downloads = 0, resets = 0;
     bool fail = false;
-    GraphEngine resident(GraphEngine::ResidentBackend{
+    GraphEngine resident(GraphEngine::DeviceBackend{
         .rewrite = [&](const Aig* in, std::uint32_t bound, std::uint32_t rounds,
                        bool zero) -> cli::Result<GraphEngine::RewriteSummary> {
           if (fail) return std::unexpected(std::string("device rewrite failed"));
@@ -228,13 +310,7 @@ int main() {
     EXPECT(resident.rewrite({}).has_value() && uploads == 2 && device && device->num_ands() == 1,
            "rewrite uses second input");
 
-    EXPECT(resident.balance({}).has_value() && !device && downloads == 2 && resets == 2,
-           "balance without a device callback commits a downloaded graph on CPU");
-    EXPECT(resident.stats() && resident.stats()->ands == 1 &&
-               resident.rewrite({}).has_value() && uploads == 3,
-           "rewrite uploads the CPU balance result");
-
-    GraphEngine stats_only(GraphEngine::ResidentBackend{
+    GraphEngine stats_only(GraphEngine::DeviceBackend{
         .rewrite = [](const Aig* in, std::uint32_t, std::uint32_t, bool)
             -> cli::Result<GraphEngine::RewriteSummary> {
           return GraphEngine::RewriteSummary{in->num_ands(), depth(*in)};
@@ -245,7 +321,7 @@ int main() {
     EXPECT(stats_only.read(kDir / "shared_dup.aag").has_value(), "read stats-only input");
     EXPECT(stats_only.rewrite({}).has_value(), "rewrite without optional callbacks");
     auto unavailable = stats_only.write(resident_output);
-    EXPECT(!unavailable && unavailable.error() == "resident download is not available",
+    EXPECT(!unavailable && unavailable.error() == "device download is not available",
            "missing download reports an error");
     EXPECT(stats_only.read(kDir / "and2.aig").has_value(), "read without a reset callback");
     EXPECT(stats_only.stats() && stats_only.stats()->ands == 1, "read replaces resident stats");

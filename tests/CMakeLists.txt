@@ -5,13 +5,29 @@ function(aig_add_test name)
   add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
+# A test that needs a CUDA device: without one it exits 77 before main and is reported as
+# skipped (tests/support/require_cuda_device.cpp).
+function(aig_require_device name)
+  target_sources(${name} PRIVATE ${PROJECT_SOURCE_DIR}/tests/support/require_cuda_device.cpp)
+  target_include_directories(${name} PRIVATE ${PROJECT_SOURCE_DIR}/tests/support)
+  target_link_libraries(${name} PRIVATE CUDA::cudart)
+  set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
+endfunction()
+function(aig_add_gpu_test name)
+  aig_add_test(${name} ${ARGN})
+  aig_require_device(${name})
+endfunction()
+
+# Exits 0 with a CUDA device and 77 without; tests outside C++ use it to skip.
+add_executable(cuda_device_probe support/cuda_device_probe.cpp)
+target_include_directories(cuda_device_probe PRIVATE support)
+target_link_libraries(cuda_device_probe PRIVATE CUDA::cudart aig_warnings)
+
 aig_add_test(toolchain_smoke toolchain/toolchain_smoke.cpp)
 target_link_libraries(toolchain_smoke PRIVATE OpenMP::OpenMP_CXX)
 
-if(AIG_ENABLE_CUDA)
-  aig_add_test(cuda_smoke toolchain/cuda_smoke.cu)
-  set_target_properties(cuda_smoke PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
-endif()
+aig_add_gpu_test(cuda_smoke toolchain/cuda_smoke.cu)
+set_target_properties(cuda_smoke PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
 
 if(TARGET aig_cli)
   aig_add_test(command_loop_test cli/command_loop_test.cpp)
@@ -23,16 +39,17 @@ if(TARGET aig)
   aig_add_test(refactor_test cli/refactor_test.cpp)
   target_compile_definitions(refactor_test PRIVATE AIG_EXECUTABLE="$<TARGET_FILE:aig>")
   target_link_libraries(refactor_test PRIVATE aig_core aig_test_process)
+  aig_require_device(refactor_test)
   set_tests_properties(refactor_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
   aig_add_test(aig_binary_test cli/aig_binary_test.cpp)
   target_compile_definitions(aig_binary_test PRIVATE AIG_EXECUTABLE="$<TARGET_FILE:aig>"
     AIG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/aiger")
-  if(AIG_ENABLE_CUDA)
-    target_compile_definitions(aig_binary_test PRIVATE AIG_BINARY_TEST_CUDA)
-  endif()
-  target_link_libraries(aig_binary_test PRIVATE aig_test_process)
-  set_tests_properties(aig_binary_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+  # Runs the device-free checks everywhere; skipped (77) after them without a device.
+  target_include_directories(aig_binary_test PRIVATE support)
+  target_link_libraries(aig_binary_test PRIVATE aig_test_process CUDA::cudart)
+  set_tests_properties(aig_binary_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    SKIP_RETURN_CODE 77)
 
   # The wiki's Command-Help page is generated from every command's -h output.
   # Checks one command section, the alias note for b, and that b has no own section.
@@ -48,15 +65,14 @@ if(TARGET aig_cli)
   target_link_libraries(graph_engine_test PRIVATE aig_cli)
   set_tests_properties(graph_engine_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
-  # Same checks plus ABC CEC of read then write (aig_cec is defined in tests/cec).
-  if(AIG_ENABLE_CEC_TESTS)
-    aig_add_test(graph_engine_cec_test cli/graph_engine_test.cpp)
-    target_compile_definitions(graph_engine_cec_test PRIVATE
-      AIG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/aiger" AIG_GRAPH_ENGINE_CEC=1)
-    target_link_libraries(graph_engine_cec_test PRIVATE aig_cli aig_cec)
-    set_tests_properties(graph_engine_cec_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-      LABELS cec TIMEOUT 300)
-  endif()
+  # Same checks plus ABC CEC of read then write (aig_cec is defined in tests/cec); skipped
+  # without ABC.
+  aig_add_test(graph_engine_cec_test cli/graph_engine_test.cpp)
+  target_compile_definitions(graph_engine_cec_test PRIVATE
+    AIG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/aiger" AIG_GRAPH_ENGINE_CEC=1)
+  target_link_libraries(graph_engine_cec_test PRIVATE aig_cli aig_cec)
+  set_tests_properties(graph_engine_cec_test PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    LABELS cec TIMEOUT 300 SKIP_RETURN_CODE 77)
 endif()
 
 # LLM flow-explorer driver (tools/explore): protocol, checkpoints, MCP server; no LLM needed.
@@ -65,6 +81,8 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME explore_driver_test
     COMMAND Python3::Interpreter -m unittest discover -s ${PROJECT_SOURCE_DIR}/tools/explore -p "test_*.py")
   if(TARGET aig)
-    set_tests_properties(explore_driver_test PROPERTIES ENVIRONMENT "AIG_BINARY=$<TARGET_FILE:aig>")
+    # The real-binary tests run only where the probe finds a CUDA device.
+    set_tests_properties(explore_driver_test PROPERTIES ENVIRONMENT
+      "AIG_BINARY=$<TARGET_FILE:aig>;AIG_CUDA_PROBE=$<TARGET_FILE:cuda_device_probe>")
   endif()
 endif()

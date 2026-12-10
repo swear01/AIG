@@ -1,40 +1,40 @@
-aig_add_test(test_gpu_analysis test_gpu_analysis.cpp)
+aig_add_gpu_test(test_gpu_analysis test_gpu_analysis.cpp)
 target_include_directories(test_gpu_analysis PRIVATE ../aig)
 target_link_libraries(test_gpu_analysis PRIVATE aig_gpu)
 
-aig_add_test(test_gpu_rewrite test_gpu_rewrite.cpp)
+aig_add_gpu_test(test_gpu_rewrite test_gpu_rewrite.cpp)
 target_include_directories(test_gpu_rewrite PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_gpu_rewrite PRIVATE aig_gpu aig_rwr)
 
-aig_add_test(test_gpu_refactor test_gpu_refactor.cpp)
+aig_add_gpu_test(test_gpu_refactor test_gpu_refactor.cpp)
 target_include_directories(test_gpu_refactor PRIVATE ../aig)
 target_link_libraries(test_gpu_refactor PRIVATE aig_gpu)
 
-aig_add_test(test_gpu_resub test_gpu_resub.cpp)
+aig_add_gpu_test(test_gpu_resub test_gpu_resub.cpp)
 target_include_directories(test_gpu_resub PRIVATE ../aig)
 target_link_libraries(test_gpu_resub PRIVATE aig_gpu)
 
-aig_add_test(test_gpu_fraig test_gpu_fraig.cpp)
+aig_add_gpu_test(test_gpu_fraig test_gpu_fraig.cpp)
 target_include_directories(test_gpu_fraig PRIVATE ../aig)
 target_link_libraries(test_gpu_fraig PRIVATE aig_gpu)
 
-aig_add_test(test_gpu_sopbalance test_gpu_sopbalance.cpp)
+aig_add_gpu_test(test_gpu_sopbalance test_gpu_sopbalance.cpp)
 target_include_directories(test_gpu_sopbalance PRIVATE ../aig)
 target_link_libraries(test_gpu_sopbalance PRIVATE aig_gpu)
 
-aig_add_test(test_gpu_selection test_gpu_selection.cu)
+aig_add_gpu_test(test_gpu_selection test_gpu_selection.cu)
 target_include_directories(test_gpu_selection PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_gpu_selection PRIVATE aig_gpu aig_rwr)
 
-aig_add_test(test_gpu_followup test_gpu_followup.cu)
+aig_add_gpu_test(test_gpu_followup test_gpu_followup.cu)
 target_include_directories(test_gpu_followup PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_gpu_followup PRIVATE aig_gpu aig_rwr)
 
-aig_add_test(test_alap_schedule test_alap_schedule.cu)
+aig_add_gpu_test(test_alap_schedule test_alap_schedule.cu)
 target_include_directories(test_alap_schedule PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_alap_schedule PRIVATE aig_gpu)
 
-aig_add_test(test_gpu_deep test_gpu_deep.cpp)
+aig_add_gpu_test(test_gpu_deep test_gpu_deep.cpp)
 target_include_directories(test_gpu_deep PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_gpu_deep PRIVATE aig_gpu aig_rwr)
 
@@ -44,11 +44,13 @@ set(AIG_BENCH_DIR "$ENV{HOME}/aig-bench-real/in" CACHE PATH "Directory with the 
 if(EXISTS "${AIG_BENCH_DIR}/b19.aig")
   add_test(NAME gpu_followup_b19
            COMMAND test_gpu_deep --balance-rewrite "${AIG_BENCH_DIR}/b19.aig" 138 136600)
+  set_tests_properties(gpu_followup_b19 PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-aig_add_test(test_gpu_checkpoint test_gpu_checkpoint.cpp)
+aig_add_gpu_test(test_gpu_checkpoint test_gpu_checkpoint.cpp)
 target_include_directories(test_gpu_checkpoint PRIVATE ../aig)
 target_link_libraries(test_gpu_checkpoint PRIVATE aig_gpu)
 if(EXISTS "${AIG_BENCH_DIR}/b19.aig")
   add_test(NAME gpu_checkpoint_b19 COMMAND test_gpu_checkpoint "${AIG_BENCH_DIR}/b19.aig" 138)
+  set_tests_properties(gpu_checkpoint_b19 PROPERTIES SKIP_RETURN_CODE 77)
 endif()

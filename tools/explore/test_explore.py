@@ -1,7 +1,8 @@
-"""Driver and MCP server tests; no LLM and no GPU needed.
+"""Driver and MCP server tests; no LLM needed.
 
-Most tests use fake_aig.py.  With AIG_BINARY set to a built `aig`, the last
-class also drives the real binary on the CPU backend.
+Most tests use fake_aig.py.  With AIG_BINARY set to a built `aig`, the last class also
+drives the real binary; it needs a CUDA device and is skipped when the AIG_CUDA_PROBE
+executable reports none.
 """
 
 import json
@@ -89,7 +90,7 @@ class FakeSession(unittest.TestCase):
     def session(self, **kw):
         os.environ.pop("FAKE_AIG_NO_CHECKPOINTS", None)
         kw.setdefault("lock_path", os.path.join(self.tmp.name, "lock"))
-        return Session(FAKE, self.graph, depth_cap=20, trace_path=self.trace, backend="", **kw)
+        return Session(FAKE, self.graph, depth_cap=20, trace_path=self.trace, **kw)
 
     def test_run_and_error(self):
         s = self.session()
@@ -139,7 +140,7 @@ class FakeSession(unittest.TestCase):
         os.environ["FAKE_AIG_NO_CHECKPOINTS"] = "1"
         try:
             with self.assertRaisesRegex(AigError, "no checkpoint commands"):
-                Session(FAKE, self.graph, backend="", lock_path=None)
+                Session(FAKE, self.graph, lock_path=None)
         finally:
             os.environ.pop("FAKE_AIG_NO_CHECKPOINTS")
 
@@ -166,7 +167,7 @@ class FakeSession(unittest.TestCase):
         Session._start = spy
         try:
             with self.assertRaises(Exception):
-                Session(FAKE, os.path.join(self.tmp.name, "missing.aig"), backend="", lock_path=None)
+                Session(FAKE, os.path.join(self.tmp.name, "missing.aig"), lock_path=None)
         finally:
             Session._start = orig
         self.assertIsNotNone(procs[0].wait(timeout=10))
@@ -183,7 +184,7 @@ class Server(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             graph = os.path.join(d, "in.aig")
             open(graph, "w").write("fake")
-            cfg = {"binary": FAKE, "graph": graph, "backend": "", "depth_cap": 20, "depth_limit": 18,
+            cfg = {"binary": FAKE, "graph": graph, "depth_cap": 20, "depth_limit": 18,
                    "run_dir": d, "max_commands": 4, "lock_path": os.path.join(d, "lock"), "write_best": True}
             cfgp = os.path.join(d, "cfg.json")
             json.dump(cfg, open(cfgp, "w"))
@@ -243,7 +244,7 @@ class Server(unittest.TestCase):
             graph = os.path.join(d, "in.aig")
             open(graph, "w").write("fake")
             sock = os.path.join(d, "ctl.sock")
-            cfg = {"binary": FAKE, "graph": graph, "backend": "", "depth_cap": 20, "run_dir": d,
+            cfg = {"binary": FAKE, "graph": graph, "depth_cap": 20, "run_dir": d,
                    "lock_path": None, "write_best": True, "control_socket": sock}
             cfgp = os.path.join(d, "cfg.json")
             json.dump(cfg, open(cfgp, "w"))
@@ -272,7 +273,7 @@ class Server(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             graph = os.path.join(d, "in.aig")
             open(graph, "w").write("fake")
-            cfg = {"binary": FAKE, "graph": graph, "backend": "", "depth_cap": 20, "run_dir": d,
+            cfg = {"binary": FAKE, "graph": graph, "depth_cap": 20, "run_dir": d,
                    "lock_path": None}
             cfgp = os.path.join(d, "cfg.json")
             json.dump(cfg, open(cfgp, "w"))
@@ -287,14 +288,21 @@ class Server(unittest.TestCase):
             self.assertEqual(json.load(open(os.path.join(d, "best.json")))["ands"], 900)
 
 
+def cuda_device_present() -> bool:
+    probe = os.environ.get("AIG_CUDA_PROBE")
+    # 77 means no device; any other failure runs the test so a broken setup fails.
+    return not probe or subprocess.run([probe], capture_output=True).returncode != 77
+
+
 @unittest.skipUnless(os.environ.get("AIG_BINARY"), "set AIG_BINARY to test the real binary")
+@unittest.skipUnless(cuda_device_present(), "no CUDA device")
 class RealBinary(unittest.TestCase):
-    def test_cpu_session_and_replay(self):
+    def test_session_and_replay(self):
         binary = os.environ["AIG_BINARY"]
         graph = os.path.join(FIXTURES, "redundant.aig")
-        s = Session(binary, graph, depth_cap=None, lock_path=None, backend="")
+        s = Session(binary, graph, depth_cap=None, lock_path=None)
         s.checkpoint("input")
-        self.assertIn(s.usage.names["input"][1], ("live", "full"))  # the CPU backend keeps full copies
+        self.assertIn(s.usage.names["input"][1], ("live", "full", "delta"))
         self.assertGreater(s.usage.graph_bytes, 0)
         r, st = s.run("rewrite")
         self.assertTrue(r.ok)
@@ -305,7 +313,7 @@ class RealBinary(unittest.TestCase):
         self.assertEqual(set(s.checkpoint_usage().names), {"input"})
         self.assertEqual(s.restore("input").ands, s.input_stats.ands)
         s.close()
-        rep = replay(binary, graph, flow, None, None, backend="")
+        rep = replay(binary, graph, flow, None, None)
         self.assertEqual((rep["ands"], rep["depth"]), (final.ands, final.depth))
 
 

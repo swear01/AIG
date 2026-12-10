@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "cuda_device.hpp"
 #include "process.hpp"
 
 namespace {
@@ -53,7 +54,7 @@ std::filesystem::path write_script(const char* name, const std::string& text) {
   return path;
 }
 
-void cpu_balance_commands() {
+void balance_commands() {
   // The eight-input chain shares its first AND with an inverted PO and with
   // (shared & !d) & d. The chain itself is also exposed in both phases.
   write_script("aig_binary_test_balance.aag",
@@ -92,8 +93,9 @@ void cpu_balance_commands() {
                            std::istreambuf_iterator<char>(reimport), {}),
             true, "balanced AIG is canonical after reimport");
 
-  // Sharing the first PO (a & d) in the second (a & b & d)
-  // saves one AND and adds a level because d arrives at level 2.
+  // Sharing the first PO (a & d) in the second (a & b & d) would save one AND and add a
+  // level because d arrives at level 2. The device balance keeps the shallower trees even
+  // with the extra level allowed.
   write_script("aig_binary_test_balance_slack.aag",
                "aag 10 5 0 2 5\n2\n4\n6\n8\n10\n16\n20\n"
                "12 2 4\n14 6 12\n16 8 14\n18 8 10\n20 14 18\n");
@@ -101,8 +103,8 @@ void cpu_balance_commands() {
                          "read aig_binary_test_balance_slack.aag\nbalance -l\nstats\n"
                          "read aig_binary_test_balance_slack.aag\nbalance -l --max-depth 4\nstats\n");
   expect_eq(sharing.out, "ok\nok\nands=5 depth=3 pis=5 pos=2\nok\n"
-                         "ok\nok\nands=4 depth=4 pis=5 pos=2\nok\n",
-            "balance -l uses extra depth only within the bound");
+                         "ok\nok\nands=5 depth=3 pis=5 pos=2\nok\n",
+            "balance -l stays within the bound");
   expect_eq(sharing.exit_code.value_or(-1), 0, "balance -l exit");
 }
 
@@ -135,7 +137,6 @@ void parallel_balance_commands() {
   expect_eq(r.exit_code.value_or(-1), 0, "parallel balance exit");
 }
 
-#ifdef AIG_BINARY_TEST_CUDA
 void gpu_snapshot_commands() {
   // Disjoint (a & b) & (a & !b) cones exercise device rewrite and converge
   // to a graph containing only inputs and constant outputs.
@@ -159,7 +160,7 @@ void gpu_snapshot_commands() {
   constexpr auto rewritten_stats = "ands=0 depth=0 pis=8192 pos=4096\nok\n";
   constexpr auto tiny_stats = "ands=1 depth=1 pis=2 pos=1\nok\n";
   const std::string small = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
-  auto r = aig_run({"--backend", "gpu", "-t", "1"},
+  auto r = aig_run({"-t", "1"},
                    "read \"" + input.string() + "\"\nrewrite --rounds 0\nstats\n"
                    "read aig_binary_test_missing_input.aig\nstats\n"
                    "write aig_binary_test_gpu_result.aig\nrewrite -z --rounds 2\nstats\n"
@@ -171,22 +172,15 @@ void gpu_snapshot_commands() {
             true, "GPU snapshot survives failed read and is replaced by successful read");
   expect_eq(r.exit_code.value_or(-1), 1, "GPU interactive exit after failed read");
 
-  auto cpu = aig_run({"--backend", "cpu", "-t", "1"},
-                     "read aig_binary_test_gpu_result.aig\nstats\nread \"" + small +
-                     "\"\nrewrite\nstats\n");
-  expect_eq(cpu.out, std::string("ok\n") + rewritten_stats + "ok\nok\n" + tiny_stats,
-            "CPU backend starts independently and reads the device output");
-  expect_eq(cpu.exit_code.value_or(-1), 0, "CPU backend exit");
-
-  auto balanced = aig_run({"--backend", "gpu", "-t", "1"},
+  auto balanced = aig_run({"-t", "1"},
                         "read \"" + input.string() + "\"\nbalance\nstats\nrewrite\nstats\n"
                         "read \"" + small + "\"\nb\nstats\n");
   expect_eq(balanced.out, std::string("ok\nok\n") + rewritten_stats + "ok\n" + rewritten_stats +
               "ok\nok\n" + tiny_stats,
-          "GPU balance publishes a snapshot for rewrite and balances a small CPU graph");
+          "GPU balance publishes a snapshot for rewrite and balances a small graph");
   expect_eq(balanced.exit_code.value_or(-1), 0, "GPU balance commands exit");
 
-  auto resub = aig_run({"--backend", "gpu", "-t", "1"},
+  auto resub = aig_run({"-t", "1"},
                       "read \"" + input.string() + "\"\nresub -N 0\nstats\n"
                       "resub -K 12\nstats\nrewrite\nstats\n");
   expect_eq(resub.out, std::string("ok\nok\n") + rewritten_stats + "ok\n" + rewritten_stats +
@@ -194,7 +188,7 @@ void gpu_snapshot_commands() {
             "resub device commits and subsequent rewrite use the latest snapshot");
   expect_eq(resub.exit_code.value_or(-1), 0, "GPU resub pipeline exit");
 
-  auto fraig = aig_run({"--backend", "gpu", "-t", "1"},
+  auto fraig = aig_run({"-t", "1"},
                        "read \"" + input.string() + "\"\nfraig -v --rounds 0\nstats\n"
                        "rewrite\nstats\nfraig --max-depth 0\nstats\n");
   expect_eq(fraig.out.starts_with("ok\nfraig: round=1 "), true, "GPU fraig reports its rounds");
@@ -210,7 +204,7 @@ void gpu_snapshot_commands() {
   for (std::uint32_t i = 0; i < 6; ++i)
     chain_text += std::format("{} {} {}\n", 20 + 2 * i, 18 + 2 * i, 6 + 2 * i);
   const auto chain = write_script("aig_binary_test_chain.aag", chain_text);
-  auto sop = aig_run({"--backend", "gpu", "-t", "1"},
+  auto sop = aig_run({"-t", "1"},
                      "read \"" + chain.string() + "\"\nrewrite -d -v --rounds 0\nstats\n"
                      "rewrite\nstats\nrewrite -d --max-depth 2\nstats\n");
   constexpr auto balanced_chain = "ands=7 depth=3 pis=8 pos=1\nok\n";
@@ -224,7 +218,7 @@ void gpu_snapshot_commands() {
 
   // A checkpoint of the graph just read is taken on the device; restore returns to it and
   // later passes continue from there.
-  auto cp = aig_run({"--backend", "gpu", "-t", "1"},
+  auto cp = aig_run({"-t", "1"},
                     "read \"" + chain.string() + "\"\ncheckpoint start\nrewrite -d --rounds 0\n"
                     "checkpoint low\nstats\nrestore start\nstats\nrestore low\nstats\n"
                     "restore nope\ndiscard start\nrestore start\ncheckpoints\n");
@@ -237,28 +231,10 @@ void gpu_snapshot_commands() {
             "GPU checkpoints");
   std::filesystem::remove(chain);
 }
-#endif
 
-}  // namespace
-
-int main() {
-  // Interactive over a pipe: errors continue, prompt suppressed, exit 1.
-  {
-    auto r = aig_run({}, "# comment\n\nstats\nrun\nnope\n");
-    // Only the marker shape is pinned; messages come from the engine.
-    expect_eq(r.out.starts_with("error: ") && r.out.ends_with("error: unknown command 'nope'\n"), true,
-              "interactive markers");
-    expect_eq(std::count(r.out.begin(), r.out.end(), '\n'), 3, "one marker per command");
-    expect_eq(r.err, std::string(), "no prompt on a pipe");
-    expect_eq(r.exit_code.value_or(-1), 1, "interactive exit after errors");
-  }
-  // Interactive with only comments and blank lines: exit 0, no output.
-  {
-    auto r = aig_run({}, "# only comments\n\n   \n");
-    expect_eq(r.out, std::string(), "comments only output");
-    expect_eq(r.exit_code.value_or(-1), 0, "comments only exit");
-  }
-  // Real engine: read, stats, write through the executable.
+// Passes on the device through the executable.
+void device_commands() {
+  // Real engine: read, stats, write and a pass.
   {
     const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
     auto r = aig_run({}, "read " + fixture + "\nstats\nwrite aig_binary_test_out.aig\nrewrite\n");
@@ -280,26 +256,43 @@ int main() {
   }
   {
     const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
-    auto r = aig_run({"-t", "1"}, "read " + fixture + "\nfraig\nstats\n");
-    expect_eq(r.out, std::string("ok\nerror: fraig requires --backend gpu\n"
-                                 "ands=1 depth=1 pis=2 pos=1\nok\n"),
-              "the CPU backend refuses fraig and keeps the graph");
-    expect_eq(r.exit_code.value_or(0), 1, "refused fraig exit");
-  }
-  {
-    const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
-    auto r = aig_run({"-t", "1"}, "read " + fixture + "\nrewrite -d\nstats\n");
-    expect_eq(r.out, std::string("ok\nerror: rewrite -d requires --backend gpu\n"
-                                 "ands=1 depth=1 pis=2 pos=1\nok\n"),
-              "the CPU backend refuses rewrite -d and keeps the graph");
-    expect_eq(r.exit_code.value_or(0), 1, "refused rewrite -d exit");
-  }
-  // The global thread limit accepts positive integers.
-  {
-    const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
     auto r = aig_run({"-t", "1"}, "read " + fixture + "\nrewrite\n");
     expect_eq(r.out, std::string("ok\nok\n"), "rewrite with one thread");
     expect_eq(r.exit_code.value_or(-1), 0, "valid thread limit exit");
+  }
+  balance_commands();
+  parallel_balance_commands();
+  gpu_snapshot_commands();
+}
+
+}  // namespace
+
+int main() {
+  // Interactive over a pipe: errors continue, prompt suppressed, exit 1.
+  {
+    auto r = aig_run({}, "# comment\n\nstats\nrun\nnope\n");
+    // Only the marker shape is pinned; messages come from the engine.
+    expect_eq(r.out.starts_with("error: ") && r.out.ends_with("error: unknown command 'nope'\n"), true,
+              "interactive markers");
+    expect_eq(std::count(r.out.begin(), r.out.end(), '\n'), 3, "one marker per command");
+    expect_eq(r.err, std::string(), "no prompt on a pipe");
+    expect_eq(r.exit_code.value_or(-1), 1, "interactive exit after errors");
+  }
+  // Interactive with only comments and blank lines: exit 0, no output.
+  {
+    auto r = aig_run({}, "# only comments\n\n   \n");
+    expect_eq(r.out, std::string(), "comments only output");
+    expect_eq(r.exit_code.value_or(-1), 0, "comments only exit");
+  }
+  // Real engine without a pass: read, stats, write through the executable.
+  {
+    const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
+    auto r = aig_run({}, "read " + fixture + "\nstats\nwrite aig_binary_test_out.aig\n");
+    expect_eq(r.out, std::string("ok\nands=1 depth=1 pis=2 pos=1\nok\nok\n"), "read/stats/write");
+    expect_eq(std::filesystem::exists("aig_binary_test_out.aig"), true, "write created file");
+  }
+  // The global thread limit accepts positive integers.
+  {
     for (const char* threads : {"0", "-1", "1.5"}) {
       auto bad = aig_run({"--threads", threads}, "");
       expect_eq(bad.exit_code.value_or(0) != 0, true, "invalid thread limit exit");
@@ -328,17 +321,15 @@ int main() {
     expect_eq(u.exit_code.value_or(0) != 0, true, "unknown option exit");
   }
 
-  cpu_balance_commands();
-  parallel_balance_commands();
-
-#ifdef AIG_BINARY_TEST_CUDA
-  gpu_snapshot_commands();
-#else
-  {
-    auto no_cuda = aig_run({"--backend", "gpu"}, "");
-    expect_eq(no_cuda.exit_code.value_or(-1), 1, "GPU backend unavailable in CPU build");
+  // Everything above needs no device. Without one the rest is skipped.
+  const auto device = aig::test::cuda_device_state();
+  if (device == aig::test::DeviceState::error) return 1;
+  if (device == aig::test::DeviceState::absent) {
+    if (failures != 0) return 1;
+    std::println("skipped device checks: no CUDA device");
+    return aig::test::kSkipNoDevice;
   }
-#endif
+  device_commands();
 
   if (failures == 0) std::println("aig binary ok");
   return failures == 0 ? 0 : 1;

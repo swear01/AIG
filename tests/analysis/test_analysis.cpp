@@ -1,7 +1,6 @@
 #include <algorithm>
 
 #include "analysis/analysis.hpp"
-#include "analysis/cpu_executor.hpp"
 #include "test_util.hpp"
 
 using namespace aig;
@@ -86,14 +85,12 @@ int main() {
 
     Analysis a;
     CutSet cuts;
-    CpuExecutor executor(4);
-    CpuLayers layers;
-    analyze(g, a, executor, layers);
+    analyze(g, a);
     CHECK(a.depth == 2 && a.level[lit_id(end)] == 4);
     CHECK(a.fanout[lit_id(shared)] == width && a.fanout[lit_id(first)] == 3);
     CHECK(a.rev_level[lit_id(shared)] == 4 && a.rev_level[lit_id(first)] == 3);
     CHECK(a.rev_level[lit_id(tail)] == 2 && a.rev_level[lit_id(end)] == 1);
-    enumerate_cuts(g, a, cuts, executor, layers);
+    enumerate_cuts(g, a, cuts);
     CHECK(std::ranges::any_of(cuts.of(lit_id(first)), [](const Cut& cut) {
       return cut.size == 3 && cut.leaves == std::array<NodeId, 4>{1, 2, 3, 0} &&
              cut.truth == 0x8080;
@@ -101,13 +98,13 @@ int main() {
 
     Lit deep = end;
     for (std::uint32_t i = 0; i < width + 8; ++i) deep = g.add_and(deep, g.pi_lit(0));
-    analyze(g, a, executor, layers);
+    analyze(g, a);
     CHECK(a.depth == 2 && a.level[lit_id(deep)] == width + 12);
     CHECK(a.rev_level[lit_id(shared)] == width + 12);
 
     g = tree8();
-    analyze(g, a, executor, layers);
-    enumerate_cuts(g, a, cuts, executor, layers);
+    analyze(g, a);
+    enumerate_cuts(g, a, cuts);
     CHECK(a.depth == 3 && a.rev_level[1] == 4);
     CHECK(cuts.of(15).front().leaves[0] == 15);
   }

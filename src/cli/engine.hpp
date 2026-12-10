@@ -7,15 +7,12 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
-#include <map>
 #include <vector>
-#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 
 #include "aig/aig.hpp"
-#include "analysis/cpu_executor.hpp"
 #include "refactor/options.hpp"
 
 namespace aig::cli {
@@ -78,6 +75,11 @@ struct CheckpointLine {
   std::string storage;  // live, delta or full
 };
 
+// Bytes of a full graph copy: two fanin literals per node and one literal per PO.
+constexpr std::uint64_t full_graph_bytes(std::uint64_t nodes, std::uint64_t pos) {
+  return sizeof(Lit) * (2 * nodes + pos);
+}
+
 struct CheckpointList {
   std::vector<CheckpointLine> lines;
   std::uint64_t total_bytes = 0;  // every stored version, named or not
@@ -132,34 +134,24 @@ class Engine {
   virtual Result<> finish() = 0;
 };
 
-// Engine over a real AIG. The rewrite pass is injected so the CLI does not
-// depend on the rewrite pipeline; without one, `rewrite` reports an error.
-// Phase 1 has no work queue: every rewrite runs immediately, `run` and
-// `finish` have nothing to do.
+// Engine over a real AIG. Every pass runs on the device through the injected backend. After
+// `read` the graph is on the host until the first pass uploads it; from then on the device
+// snapshot is authoritative and only `write` downloads it.
 class GraphEngine final : public Engine {
  public:
-  // One rewrite round over a snapshot with the resolved depth bound D. The
-  // result must be a topological Aig; the engine checks it before adopting it.
-  using RewriteFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth, bool zero_gain)>;
-  using ResubFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth,
-                                           const ResubOptions& options)>;
-
-  using RefactorFn = std::function<Result<Aig>(const Aig&, std::uint32_t max_depth,
-                                              unsigned max_leaves, bool zero_gain)>;
-
   struct RewriteSummary {
     std::uint32_t ands;
     std::uint32_t depth;
   };
 
-  struct ResidentBackend {
+  struct DeviceBackend {
     // A null input continues the last committed snapshot.
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
-                                         std::uint32_t rounds, bool zero_gain)> rewrite;
+                                         std::uint32_t rounds, bool zero_gain)> rewrite{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                          unsigned max_leaves, bool zero_gain)> refactor{};
-    std::function<Result<Aig>()> download;
-    std::function<void()> reset;
+    std::function<Result<Aig>()> download{};
+    std::function<void()> reset{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                         bool prefer_sharing)> balance{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
@@ -177,14 +169,8 @@ class GraphEngine final : public Engine {
     std::function<CheckpointList()> checkpoints{};
   };
 
-  void set_threads(std::uint32_t threads) { threads_ = threads; }
-  void set_resub(ResubFn resub) { resub_fn_ = std::move(resub); }
-
   GraphEngine() = default;
-  explicit GraphEngine(RewriteFn rewrite_fn, RefactorFn refactor_fn = {})
-      : rewrite_fn_(std::move(rewrite_fn)), refactor_fn_(std::move(refactor_fn)) {}
-  explicit GraphEngine(ResidentBackend resident, RefactorFn refactor_fn = {})
-      : refactor_fn_(std::move(refactor_fn)), resident_(std::move(resident)) {}
+  explicit GraphEngine(DeviceBackend device) : device_(std::move(device)) {}
 
   Result<> read(const std::filesystem::path& input) override;
   Result<> rewrite(const RewriteOptions& options) override;
@@ -204,27 +190,20 @@ class GraphEngine final : public Engine {
   Result<> finish() override;
 
  private:
-  void publish_resident(RewriteSummary summary);
-  bool has_graph() const { return graph_ || resident_stats_; }
+  void publish(RewriteSummary summary);
+  bool has_graph() const { return graph_ || device_stats_; }
+  std::uint32_t current_depth() const;
   Result<std::uint32_t> depth_bound(std::optional<std::uint32_t> requested) const;
+  // Runs one pass on the host graph (uploaded first) or on the device snapshot.
+  template <class Pass>
+  Result<> run_pass(const Pass& pass);
 
-  RewriteFn rewrite_fn_;
-  RefactorFn refactor_fn_;
-  ResubFn resub_fn_;
-  ResidentBackend resident_;
-  // Exactly one is set when a host or resident snapshot is authoritative.
+  DeviceBackend device_;
+  // Exactly one is set when a graph is loaded: the host graph just read, or the shape of
+  // the device snapshot.
   std::optional<Aig> graph_;
-  std::optional<Stats> resident_stats_;
-  std::uint32_t threads_ = 0;
-  std::unique_ptr<CpuExecutor> balance_executor_;
-  std::optional<std::uint32_t> host_depth_;
+  std::optional<Stats> device_stats_;
   std::uint32_t read_depth_ = 0;  // depth right after the last read
-  // Host checkpoints of the CPU backend: full copies with their depth.
-  struct HostCheckpoint {
-    Aig graph;
-    std::uint32_t depth = 0;
-  };
-  std::map<std::string, HostCheckpoint> host_checkpoints_;
 };
 
 }  // namespace aig::cli

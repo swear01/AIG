@@ -1,6 +1,6 @@
 # LLM 流程探索
 
-提供讓 LLM 開著一個互動 `aig --backend gpu` 程序，逐條下單輪指令、讀統計、用 checkpoint 分支，組出比固定腳本（resyn2）更好的流程。找到的流程可以用 `aig -f` 原樣重播。AIG repo 只提供給 LLM 用的介面，不含任何呼叫 LLM 的程式；啟動 LLM、續跑與評估的 runner 在 repo 外（`~/aig-explore`）。LLM 要知道的指令、成本與提示文字見 [LLM_GUIDE.md](LLM_GUIDE.md)。
+提供讓 LLM 開著一個互動 `aig` 程序，逐條下單輪指令、讀統計、用 checkpoint 分支，組出比固定腳本（resyn2）更好的流程。找到的流程可以用 `aig -f` 原樣重播。AIG repo 只提供給 LLM 用的介面，不含任何呼叫 LLM 的程式；啟動 LLM、續跑與評估的 runner 在 repo 外（`~/aig-explore`）。LLM 要知道的指令、成本與提示文字見 [LLM_GUIDE.md](LLM_GUIDE.md)。
 
 ## 組成
 

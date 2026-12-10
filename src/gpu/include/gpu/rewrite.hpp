@@ -7,11 +7,45 @@
 #include <vector>
 
 #include "gpu/evaluate.hpp"
-#include "resub/resub.hpp"
-#include "rewrite/commit.hpp"
-#include "rewrite/select.hpp"
+#include "resub/search.hpp"
 
 namespace aig::gpu {
+
+struct SelectStats {
+  std::uint32_t rounds = 0;    // selection waves executed
+  std::uint32_t selected = 0;
+
+  SelectStats& operator+=(const SelectStats& other) {
+    rounds += other.rounds;
+    selected += other.selected;
+    return *this;
+  }
+};
+
+struct CommitStats {
+  std::uint32_t committed = 0;       // winners in the final graph
+  bool depth_fallback = false;       // the final non-deepening retry was used
+  std::int64_t gain_sum = 0;         // sum of gains of the committed winners
+  std::uint32_t dropped = 0;         // winners dropped by the canonicalizer (dependency cycle); not in committed/gain_sum
+  std::uint64_t canon_ns = 0;
+  std::uint64_t total_ns = 0;
+  std::uint32_t depth_retries = 0;   // additional commits for the depth bound
+  std::uint32_t depth_dropped = 0;   // winners excluded by depth repair
+  std::uint32_t depth_fallback_dropped = 0;  // depth_dropped when the final fallback was used
+
+  CommitStats& operator+=(const CommitStats& other) {
+    committed += other.committed;
+    depth_fallback |= other.depth_fallback;
+    gain_sum += other.gain_sum;
+    dropped += other.dropped;
+    canon_ns += other.canon_ns;
+    total_ns += other.total_ns;
+    depth_retries += other.depth_retries;
+    depth_dropped += other.depth_dropped;
+    depth_fallback_dropped += other.depth_fallback_dropped;
+    return *this;
+  }
+};
 
 struct RoundStats {
   SelectStats select;

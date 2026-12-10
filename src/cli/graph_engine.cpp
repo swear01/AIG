@@ -8,81 +8,28 @@ namespace aig::cli {
 
 namespace {
 std::unexpected<std::string> no_graph() { return std::unexpected(std::string("no AIG loaded")); }
+std::unexpected<std::string> unavailable(const char* what) {
+  return std::unexpected(std::string(what) + " is not available");
+}
 }  // namespace
 
 Result<> GraphEngine::read(const std::filesystem::path& input) {
   auto g = read_aiger_file(input);
   if (!g) return std::unexpected(g.error().message);
   read_depth_ = depth(*g);
-  host_depth_ = read_depth_;
-  if (resident_stats_ && resident_.reset) resident_.reset();
-  resident_stats_.reset();
+  // The device snapshot and its checkpoints belong to the graph that was read before.
+  if (device_stats_ && device_.reset) device_.reset();
+  device_stats_.reset();
   graph_ = std::move(*g);
-  // Checkpoints belong to the graph that was read before.
-  host_checkpoints_.clear();
   return {};
 }
 
-Result<> GraphEngine::checkpoint(const std::string& name) {
-  if (!has_graph()) return no_graph();
-  if (resident_.checkpoint) {
-    if (graph_) {
-      // The device keeps every checkpoint, so a host graph is published there first.
-      if (!resident_.adopt) return std::unexpected(std::string("checkpoint is not available"));
-      auto adopted = resident_.adopt(*graph_);
-      if (!adopted) return std::unexpected(adopted.error());
-      publish_resident(*adopted);
-    }
-    return resident_.checkpoint(name);
-  }
-  if (!graph_) return std::unexpected(std::string("checkpoint is not available"));
-  const auto current = host_depth_ ? *host_depth_ : depth(*graph_);
-  host_checkpoints_.insert_or_assign(name, HostCheckpoint{*graph_, current});
-  return {};
-}
-
-Result<> GraphEngine::restore(const std::string& name) {
-  if (resident_.restore) {
-    if (!resident_stats_) return std::unexpected("no checkpoint named '" + name + "'");
-    auto restored = resident_.restore(name);
-    if (!restored) return std::unexpected(restored.error());
-    // Only a resident snapshot can hold checkpoints, so the shape is that of the current one.
-    resident_stats_->ands = restored->ands;
-    resident_stats_->depth = restored->depth;
-    return {};
-  }
-  const auto it = host_checkpoints_.find(name);
-  if (it == host_checkpoints_.end()) return std::unexpected("no checkpoint named '" + name + "'");
-  graph_ = it->second.graph;
-  host_depth_ = it->second.depth;
-  return {};
-}
-
-Result<> GraphEngine::discard(const std::string& name) {
-  if (resident_.discard) return resident_.discard(name);
-  if (host_checkpoints_.erase(name) == 0)
-    return std::unexpected("no checkpoint named '" + name + "'");
-  return {};
-}
-
-Result<CheckpointList> GraphEngine::checkpoints() {
-  if (resident_.checkpoints) return resident_.checkpoints();
-  CheckpointList list;
-  const auto bytes = [](const Aig& g) {
-    return std::uint64_t{sizeof(Lit)} * (2 * std::uint64_t{g.num_nodes()} + g.num_pos());
-  };
-  for (const auto& [name, saved] : host_checkpoints_) {
-    list.lines.push_back({.name = name, .ands = saved.graph.num_ands(), .depth = saved.depth,
-                          .bytes = bytes(saved.graph), .storage = "full"});
-    list.total_bytes += bytes(saved.graph);
-  }
-  if (graph_) list.graph_bytes = bytes(*graph_);
-  return list;
+std::uint32_t GraphEngine::current_depth() const {
+  return device_stats_ ? static_cast<std::uint32_t>(device_stats_->depth) : read_depth_;
 }
 
 Result<std::uint32_t> GraphEngine::depth_bound(std::optional<std::uint32_t> requested) const {
-  const auto current = resident_stats_ ? static_cast<std::uint32_t>(resident_stats_->depth)
-                      : host_depth_ ? *host_depth_ : depth(*graph_);
+  const auto current = current_depth();
   if (!requested) return std::max(read_depth_, current);
   if (*requested < current) {
     return std::unexpected("--max-depth " + std::to_string(*requested) +
@@ -91,43 +38,52 @@ Result<std::uint32_t> GraphEngine::depth_bound(std::optional<std::uint32_t> requ
   return *requested;
 }
 
-Result<> GraphEngine::rewrite(const RewriteOptions& options) {
-  if (!has_graph()) return no_graph();
-  if (!rewrite_fn_ && !resident_.rewrite)
-    return std::unexpected(std::string("rewrite is not available"));
-  auto bound = depth_bound(options.max_depth);
-  if (!bound) return std::unexpected(bound.error());
-  if (resident_.rewrite) {
-    auto next = resident_.rewrite(graph_ ? &*graph_ : nullptr, *bound, options.rounds,
-                                  options.zero_gain);
-    if (!next) return std::unexpected(next.error());
-    publish_resident(*next);
-    return {};
-  }
-  // Each round starts from the previous result; the old snapshot stays on
-  // error. Rounds with 0 stop at the first round that removes no AND.
-  std::optional<Aig> work;
-  for (std::uint32_t round = 0; options.rounds == 0 || round < options.rounds; ++round) {
-    const Aig& in = work ? *work : *graph_;
-    auto next = rewrite_fn_(in, *bound, options.zero_gain);
-    if (!next) return std::unexpected(next.error());
-    if (auto ok = check_topological(*next); !ok) return std::unexpected(ok.error().message);
-    // A later round never replaces a better graph with a larger one.
-    if (work && next->num_ands() > in.num_ands()) break;
-    const bool progress = next->num_ands() < in.num_ands();
-    work = std::move(*next);
-    if (!progress) break;
-  }
-  host_depth_.reset();
-  graph_ = std::move(*work);
+void GraphEngine::publish(RewriteSummary summary) {
+  if (graph_) device_stats_ = Stats{.pis = graph_->num_pis, .pos = graph_->num_pos()};
+  device_stats_->ands = summary.ands;
+  device_stats_->depth = summary.depth;
+  graph_.reset();
+}
+
+template <class Pass>
+Result<> GraphEngine::run_pass(const Pass& pass) {
+  auto next = pass(graph_ ? &*graph_ : nullptr);
+  if (!next) return std::unexpected(next.error());
+  publish(*next);
   return {};
 }
 
-void GraphEngine::publish_resident(RewriteSummary summary) {
-  if (graph_) resident_stats_ = Stats{.pis = graph_->num_pis, .pos = graph_->num_pos()};
-  resident_stats_->ands = summary.ands;
-  resident_stats_->depth = summary.depth;
-  graph_.reset();
+Result<> GraphEngine::rewrite(const RewriteOptions& options) {
+  if (!has_graph()) return no_graph();
+  if (!device_.rewrite) return unavailable("rewrite");
+  auto bound = depth_bound(options.max_depth);
+  if (!bound) return std::unexpected(bound.error());
+  return run_pass([&](const Aig* g) {
+    return device_.rewrite(g, *bound, options.rounds, options.zero_gain);
+  });
+}
+
+Result<> GraphEngine::balance(const BalanceOptions& options) {
+  if (!has_graph()) return no_graph();
+  if (!device_.balance) return unavailable("balance");
+  auto bound = depth_bound(options.max_depth);
+  if (!bound) return std::unexpected(bound.error());
+  return run_pass([&](const Aig* g) { return device_.balance(g, *bound, options.prefer_sharing); });
+}
+
+Result<> GraphEngine::refactor(const RefactorOptions& options) {
+  if (!has_graph()) return no_graph();
+  if (!device_.refactor) return unavailable("refactor");
+  const auto current = current_depth();
+  if (options.max_depth && *options.max_depth < current) {
+    return std::unexpected("--max-depth " + std::to_string(*options.max_depth) +
+                           " is below the current depth " + std::to_string(current));
+  }
+  const auto bound = options.allow_deeper
+      ? options.max_depth.value_or(std::max(read_depth_, current)) : current;
+  return run_pass([&](const Aig* g) {
+    return device_.refactor(g, bound, options.max_leaves, options.zero_gain);
+  });
 }
 
 Result<> GraphEngine::rewrite_pair(const RewritePairOptions&) {
@@ -137,56 +93,64 @@ Result<> GraphEngine::rewrite_pair(const RewritePairOptions&) {
 
 Result<> GraphEngine::resub(const ResubOptions& options) {
   if (!has_graph()) return no_graph();
-  if (!resub_fn_ && !resident_.resub) return std::unexpected("resub is not available");
+  if (!device_.resub) return unavailable("resub");
   auto bound = depth_bound(options.max_depth);
   if (!bound) return std::unexpected(bound.error());
-  if (resident_.resub) {
-    auto next = resident_.resub(graph_ ? &*graph_ : nullptr, *bound, options);
-    if (!next) return std::unexpected(next.error());
-    publish_resident(*next);
-    return {};
-  }
-
-  std::optional<Aig> downloaded;
-  if (resident_stats_) {
-    if (!resident_.download) return std::unexpected("resident download is not available");
-    auto snapshot = resident_.download();
-    if (!snapshot) return std::unexpected(snapshot.error());
-    downloaded.emplace(std::move(*snapshot));
-  }
-  auto next = resub_fn_(downloaded ? *downloaded : *graph_, *bound, options);
-  if (!next) return std::unexpected(next.error());
-  if (auto ok = check_topological(*next); !ok) return std::unexpected(ok.error().message);
-  host_depth_.reset();
-  if (resident_.rewrite) host_depth_ = depth(*next);
-  if (resident_stats_ && resident_.reset) resident_.reset();
-  resident_stats_.reset();
-  graph_ = std::move(*next);
-  return {};
+  return run_pass([&](const Aig* g) { return device_.resub(g, *bound, options); });
 }
 
 Result<> GraphEngine::fraig(const FraigOptions& options, std::string* report) {
   if (!has_graph()) return no_graph();
-  // The pass exists on the device only.
-  if (!resident_.fraig) return std::unexpected("fraig requires --backend gpu");
+  if (!device_.fraig) return unavailable("fraig");
   auto bound = depth_bound(options.max_depth);
   if (!bound) return std::unexpected(bound.error());
-  auto next = resident_.fraig(graph_ ? &*graph_ : nullptr, *bound, options, report);
-  if (!next) return std::unexpected(next.error());
-  publish_resident(*next);
-  return {};
+  return run_pass([&](const Aig* g) { return device_.fraig(g, *bound, options, report); });
 }
 
 Result<> GraphEngine::sop_balance(const SopBalanceOptions& options, std::string* report) {
   if (!has_graph()) return no_graph();
-  // The pass exists on the device only.
-  if (!resident_.sop_balance) return std::unexpected("rewrite -d requires --backend gpu");
+  if (!device_.sop_balance) return unavailable("rewrite -d");
   auto bound = depth_bound(options.max_depth);
   if (!bound) return std::unexpected(bound.error());
-  auto next = resident_.sop_balance(graph_ ? &*graph_ : nullptr, *bound, options, report);
-  if (!next) return std::unexpected(next.error());
-  publish_resident(*next);
+  return run_pass([&](const Aig* g) { return device_.sop_balance(g, *bound, options, report); });
+}
+
+Result<> GraphEngine::checkpoint(const std::string& name) {
+  if (!has_graph()) return no_graph();
+  if (!device_.checkpoint) return unavailable("checkpoint");
+  if (graph_) {
+    if (!device_.adopt) return std::unexpected("checkpoint needs a device snapshot");
+    // The device keeps every checkpoint, so a host graph is published there first.
+    auto adopted = device_.adopt(*graph_);
+    if (!adopted) return std::unexpected(adopted.error());
+    publish(*adopted);
+  }
+  return device_.checkpoint(name);
+}
+
+Result<> GraphEngine::restore(const std::string& name) {
+  if (!device_.restore) return unavailable("restore");
+  if (!device_stats_) return std::unexpected("no checkpoint named '" + name + "'");
+  auto restored = device_.restore(name);
+  if (!restored) return std::unexpected(restored.error());
+  // Only a device snapshot holds checkpoints, so the shape is that of the current one.
+  device_stats_->ands = restored->ands;
+  device_stats_->depth = restored->depth;
   return {};
+}
+
+Result<> GraphEngine::discard(const std::string& name) {
+  if (!device_.discard) return unavailable("discard");
+  return device_.discard(name);
+}
+
+Result<CheckpointList> GraphEngine::checkpoints() {
+  if (!device_.checkpoints) return unavailable("checkpoints");
+  auto list = device_.checkpoints();
+  // A graph read since the last pass is still on the host; report its size instead.
+  if (graph_)
+    list.graph_bytes = full_graph_bytes(graph_->num_nodes(), graph_->num_pos());
+  return list;
 }
 
 Result<> GraphEngine::run() {
@@ -195,11 +159,9 @@ Result<> GraphEngine::run() {
 }
 
 Result<Stats> GraphEngine::stats() {
-  if (resident_stats_) return *resident_stats_;
+  if (device_stats_) return *device_stats_;
   if (!graph_) return no_graph();
-  return Stats{.ands = graph_->num_ands(),
-               .depth = host_depth_ ? *host_depth_ : depth(*graph_),
-               .pis = graph_->num_pis,
+  return Stats{.ands = graph_->num_ands(), .depth = read_depth_, .pis = graph_->num_pis,
                .pos = graph_->num_pos()};
 }
 
@@ -210,13 +172,11 @@ Result<> GraphEngine::write(const std::filesystem::path& output) {
     if (!r) return std::unexpected(r.error().message);
     return {};
   };
-  if (resident_stats_) {
-    if (!resident_.download) return std::unexpected(std::string("resident download is not available"));
-    auto snapshot = resident_.download();
-    if (!snapshot) return std::unexpected(snapshot.error());
-    return save(*snapshot);
-  }
-  return save(*graph_);
+  if (graph_) return save(*graph_);
+  if (!device_.download) return unavailable("device download");
+  auto snapshot = device_.download();
+  if (!snapshot) return std::unexpected(snapshot.error());
+  return save(*snapshot);
 }
 
 Result<> GraphEngine::finish() { return {}; }

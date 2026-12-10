@@ -28,43 +28,35 @@ if(AIG_WERROR)
   target_compile_options(aig_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
 endif()
 
-# ---- CUDA (optional) -------------------------------------------------------
-option(AIG_ENABLE_CUDA "Build CUDA code (requires nvcc 13.5 with GCC 16.2 as host compiler)" OFF)
-if(AIG_ENABLE_CUDA)
-  if(NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX})
-    find_program(AIG_NVCC NAMES nvcc
-      HINTS ENV CUDA_HOME ENV CUDA_PATH
-      PATH_SUFFIXES bin
-      PATHS /usr/local/cuda-13.5 /usr/local/cuda
-      DOC "nvcc from CUDA Toolkit 13.5")
-    if(NOT AIG_NVCC)
-      message(FATAL_ERROR "AIG_ENABLE_CUDA=ON but nvcc was not found; set CUDACXX or CMAKE_CUDA_COMPILER.")
-    endif()
-    set(CMAKE_CUDA_COMPILER "${AIG_NVCC}" CACHE FILEPATH "CUDA compiler")
+# ---- CUDA (required) -------------------------------------------------------
+# Every pass runs on the GPU; there is no CPU-only build.
+if(NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX})
+  find_program(AIG_NVCC NAMES nvcc
+    HINTS ENV CUDA_HOME ENV CUDA_PATH
+    PATH_SUFFIXES bin
+    PATHS /usr/local/cuda-13.5 /usr/local/cuda
+    DOC "nvcc from CUDA Toolkit 13.5")
+  if(NOT AIG_NVCC)
+    message(FATAL_ERROR "AIG needs nvcc from CUDA Toolkit 13.5 and it was not found on PATH, "
+                        "CUDA_HOME, CUDA_PATH, /usr/local/cuda-13.5 or /usr/local/cuda. "
+                        "Install the toolkit or set CUDACXX / -DCMAKE_CUDA_COMPILER.")
   endif()
-  # nvcc must use the same GCC for host code.
-  if(NOT DEFINED CMAKE_CUDA_HOST_COMPILER)
-    set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "CUDA host compiler")
-  elseif(NOT CMAKE_CUDA_HOST_COMPILER STREQUAL CMAKE_CXX_COMPILER)
-    message(FATAL_ERROR "CUDA host compiler (${CMAKE_CUDA_HOST_COMPILER}) differs from the C++ compiler (${CMAKE_CXX_COMPILER}); use a fresh build directory or matching compilers.")
-  endif()
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
-    set(CMAKE_CUDA_ARCHITECTURES 89 CACHE STRING "CUDA architectures (default 89: RTX 4090)")
-  endif()
-  enable_language(CUDA)
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.5 OR CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.6)
-    message(FATAL_ERROR "AIG targets CUDA Toolkit 13.5, found nvcc ${CMAKE_CUDA_COMPILER_VERSION} (${CMAKE_CUDA_COMPILER}).")
-  endif()
-  set(CMAKE_CUDA_STANDARD 23)
-  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-  find_package(CUDAToolkit REQUIRED)
-  message(STATUS "AIG: CUDA ${CMAKE_CUDA_COMPILER_VERSION}, host ${CMAKE_CUDA_HOST_COMPILER}, arch ${CMAKE_CUDA_ARCHITECTURES}")
+  set(CMAKE_CUDA_COMPILER "${AIG_NVCC}" CACHE FILEPATH "CUDA compiler")
 endif()
-
-# ---- External ABC for CEC tests -------------------------------------------
-find_program(ABC_EXECUTABLE NAMES abc DOC "Berkeley ABC executable used by CEC tests")
-option(AIG_ENABLE_CEC_TESTS
-  "Register CEC tests (they fail, not skip, when ABC_EXECUTABLE is missing)" ON)
-if(BUILD_TESTING AND AIG_ENABLE_CEC_TESTS AND NOT ABC_EXECUTABLE)
-  message(WARNING "ABC_EXECUTABLE not found: CEC tests are registered and will FAIL.")
+# nvcc must use the same GCC for host code.
+if(NOT DEFINED CMAKE_CUDA_HOST_COMPILER)
+  set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "CUDA host compiler")
+elseif(NOT CMAKE_CUDA_HOST_COMPILER STREQUAL CMAKE_CXX_COMPILER)
+  message(FATAL_ERROR "CUDA host compiler (${CMAKE_CUDA_HOST_COMPILER}) differs from the C++ compiler (${CMAKE_CXX_COMPILER}); use a fresh build directory or matching compilers.")
 endif()
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+  set(CMAKE_CUDA_ARCHITECTURES 89 CACHE STRING "CUDA architectures (default 89: RTX 4090)")
+endif()
+enable_language(CUDA)
+if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.5 OR CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.6)
+  message(FATAL_ERROR "AIG targets CUDA Toolkit 13.5, found nvcc ${CMAKE_CUDA_COMPILER_VERSION} (${CMAKE_CUDA_COMPILER}).")
+endif()
+set(CMAKE_CUDA_STANDARD 23)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+find_package(CUDAToolkit REQUIRED)
+message(STATUS "AIG: CUDA ${CMAKE_CUDA_COMPILER_VERSION}, host ${CMAKE_CUDA_HOST_COMPILER}, arch ${CMAKE_CUDA_ARCHITECTURES}")

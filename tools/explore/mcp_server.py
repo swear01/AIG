@@ -82,7 +82,7 @@ class Explorer:
         self.sess = Session(cfg["binary"], cfg["graph"], depth_cap=cfg.get("depth_cap", self.depth_limit),
                             trace_path=os.path.join(self.run_dir, "trace.jsonl"),
                             lock_path=cfg.get("lock_path", "/tmp/aig-ge-gpu.lock"),
-                            backend=cfg.get("backend", "gpu"), timeout_s=float(cfg.get("command_timeout_s", 180)))
+                            timeout_s=float(cfg.get("command_timeout_s", 180)))
         self.sess.checkpoint("input")
         st = self.sess.stats
         self.best = {"ands": st.ands, "depth": st.depth, "flow": [], "score": self._score(st.ands, st.depth)}
