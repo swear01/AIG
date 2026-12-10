@@ -25,7 +25,9 @@ inline constexpr std::uint32_t kMaxConeNodes = kMaxWindowAnds + kMaxLeaves;
 // saturated count stays above zero exactly when the full count does.
 inline constexpr std::uint32_t kManyRefs = 255;
 static_assert(2 * kMaxWindowAnds < kManyRefs);
-inline constexpr std::uint32_t kLargeGraphAnds = 65'536;
+// Rows of the fanout index longer than this are skipped when collecting side divisors and
+// looking up existing gates, as ABC skips divisors with many fanouts.
+inline constexpr std::uint32_t kMaxFanoutScan = 32;
 // Fanout window of observability don't-cares. Each node takes two truth rows above the
 // cone, which only side divisors fill later.
 inline constexpr std::uint32_t kMaxOdcNodes = 48;
@@ -48,8 +50,7 @@ struct GraphView {
   NodeId first_and;
   NodeId node_count;
 
-  AIG_RESUB_HD bool large() const { return node_count - first_and >= kLargeGraphAnds; }
-  AIG_RESUB_HD std::uint32_t fanout_limit() const { return large() ? 32u : 256u; }
+  AIG_RESUB_HD std::uint32_t fanout_limit() const { return kMaxFanoutScan; }
 };
 
 struct RootCandidate {
@@ -104,9 +105,11 @@ struct FrameStore {
     AIG_RESUB_HD std::uint8_t& divisor(std::uint32_t i) const { return divisor_[i]; }
     AIG_RESUB_HD List unates(std::uint32_t phase) const { return unates_[phase]; }
     AIG_RESUB_HD List factors() const { return factors_; }
+    AIG_RESUB_HD std::uint32_t& sample(std::uint32_t i) const { return sample_[i]; }
 
    private:
     mutable std::uint64_t truth_[kMaxWindowNodes + 1][Words];
+    mutable std::uint32_t sample_[kMaxWindowNodes + 1];
     mutable std::uint8_t divisor_[kMaxDivisors];
     mutable std::uint16_t unates_[2][kMaxDivisors], factors_[kMaxDivisors];
   };
@@ -226,6 +229,34 @@ AIG_RESUB_HD bool all_rows(bool condition) {
   return condition;
 }
 
+// Calls body(j) in order for each j in [begin, end) that passes the cheap check `pass`,
+// until body returns true, and returns whether it did. A lane group splits the checks over
+// its lanes and runs the passing bodies together.
+template <std::uint32_t Lanes, class Pass, class Body>
+AIG_RESUB_HD bool for_each_passing(std::uint32_t begin, std::uint32_t end, Pass pass, Body body) {
+#if defined(__CUDA_ARCH__)
+  if constexpr (Lanes > 1) {
+    constexpr auto group = (1u << Lanes) - 1;
+    const auto first = (threadIdx.x % 32) & ~(Lanes - 1);
+    for (auto base = begin; base < end; base += Lanes) {
+      const auto j = base + lane<Lanes>();
+      auto bits = (__ballot_sync(group << first, j < end && pass(j)) >> first) & group;
+      while (bits != 0) {
+        const auto t = static_cast<std::uint32_t>(__ffs(static_cast<int>(bits)) - 1);
+        bits &= bits - 1;
+        if (body(base + t)) return true;
+      }
+    }
+    return false;
+  } else
+#endif
+  {
+    for (auto j = begin; j < end; ++j)
+      if (pass(j) && body(j)) return true;
+    return false;
+  }
+}
+
 template <std::uint32_t Words, std::uint32_t Lanes, bool Sampled = false>
 struct Truth {
   std::uint64_t word[Words];
@@ -278,6 +309,31 @@ struct Truth {
     return all_rows<Lanes>(same);
   }
 
+  // The same 32 rows of every table, gathered on every lane of a group. A pair of
+  // divisors that overlaps a required-zero set on one of these rows overlaps it in the full
+  // table, so the pair loops skip it without a full compare.
+  AIG_RESUB_HD std::uint32_t sample() const {
+    constexpr std::uint32_t kPer = 32 / Lanes;
+    const auto l = lane<Lanes>();
+    std::uint32_t part = 0;
+    for (std::uint32_t k = 0; k < kPer; ++k) {
+      const auto w = k % Words;
+      const auto bit = (k * 13u + l * 7u + w * 29u) & 63u;
+      part |= static_cast<std::uint32_t>((word[w] >> bit) & 1u) << k;
+    }
+#if defined(__CUDA_ARCH__)
+    if constexpr (Lanes > 1) {
+      constexpr auto mask = (1u << Lanes) - 1;
+      const auto first = (threadIdx.x % 32) & ~(Lanes - 1);
+      std::uint32_t all = 0;
+      for (std::uint32_t s = 0; s < Lanes; ++s)
+        all |= __shfl_sync(mask << first, part, first + s) << (s * kPer);
+      return all;
+    }
+#endif
+    return part;
+  }
+
   AIG_RESUB_HD static Truth variable(std::uint32_t var) {
     const std::uint64_t vars[] = {0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL,
                                   0xf0f0f0f0f0f0f0f0ULL, 0xff00ff00ff00ff00ULL,
@@ -326,20 +382,43 @@ struct Divisors : Store::template MatchArrays<Words> {
   AIG_RESUB_HD Table phased(std::uint32_t index, bool inv) const {
     return inv ? ~truth(index) : truth(index);
   }
+  // One-word tables compare as fast as their samples.
+  static constexpr bool kSampled = Words * Lanes > 1;
+  AIG_RESUB_HD std::uint32_t sampled(std::uint32_t index, bool inv) const {
+    const auto bits = Arrays::sample(index);
+    return inv ? ~bits : bits;
+  }
+  AIG_RESUB_HD void sample_divisors() {
+    if constexpr (kSampled) {
+      for (std::uint32_t i = 0; i < count; ++i) Arrays::sample(divisor(i)) = truth(divisor(i)).sample();
+    }
+  }
 
   AIG_RESUB_HD std::uint32_t find_unates(GraphView g, const Window<Store>& w,
                                         const Table& required_rows, std::uint32_t max_level,
                                         std::uint32_t exclude, List out) const {
     std::uint32_t n = 0;
-    for (std::uint32_t i = 0; i < count; ++i) {
-      const std::uint32_t index = divisor(i);
-      if (index == exclude || g.level[w.id(index)] > max_level) continue;
-      const auto table = truth(index);
-      if (table.contains(required_rows)) out[n++] = static_cast<std::uint16_t>(index << 1);
-      else if (table.contains(required_rows, true)) {
-        out[n++] = static_cast<std::uint16_t>((index << 1) | 1u);
-      }
-    }
+    [[maybe_unused]] const auto rows = kSampled ? required_rows.sample() : 0;
+    for_each_passing<Lanes>(
+        0, count,
+        [&](std::uint32_t i) {
+          const std::uint32_t index = divisor(i);
+          if (index == exclude || g.level[w.id(index)] > max_level) return false;
+          if constexpr (kSampled) {
+            const auto bits = Arrays::sample(index);
+            return (rows & ~bits) == 0 || (rows & bits) == 0;
+          }
+          return true;
+        },
+        [&](std::uint32_t i) {
+          const std::uint32_t index = divisor(i);
+          const auto table = truth(index);
+          if (table.contains(required_rows)) out[n++] = static_cast<std::uint16_t>(index << 1);
+          else if (table.contains(required_rows, true)) {
+            out[n++] = static_cast<std::uint16_t>((index << 1) | 1u);
+          }
+          return false;
+        });
     return n;
   }
 
@@ -462,7 +541,7 @@ struct Divisors : Store::template MatchArrays<Words> {
 
   AIG_RESUB_HD void collect_sides(GraphView g, Window<Store>& w, std::uint32_t required) {
     if (g.fanout_begin == nullptr) return;
-    const auto capacity = g.large() ? 64u : kMaxDivisors;
+    constexpr auto capacity = kMaxDivisors;
     const auto fanout_limit = g.fanout_limit();
     for (std::uint32_t i = 0; i < count && count < capacity; ++i) {
       const std::uint32_t index = divisor(i);
@@ -753,50 +832,69 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
       const auto& keep = invert ? missing : target;
       const auto& clear = invert ? target : missing;
       const auto factors = divs.factors();
+      [[maybe_unused]] const auto clear_rows = divs.kSampled ? clear.sample() : 0;
       std::uint32_t n = 0;
       if (invert) {
         n = divs.find_unates(g, w, keep, required - 2, ci, factors);
       } else {
-        // In AND-AND, keep is the target for every outer divisor. These
-        // same unates were already found at the outer gate's depth bound.
-        for (std::uint32_t i = 0; i < count; ++i) {
-          const auto index = outer[i] >> 1;
-          if (index != ci && g.level[w.id(index)] <= required - 2) factors[n++] = outer[i];
-        }
+        // In AND-AND, keep is the target for every outer divisor, and the three unates
+        // play symmetric roles: each set is checked once, with C first in the outer list,
+        // and every gate order is tried on a match.
+        for (auto i = k + 1; i < count; ++i) factors[n++] = outer[i];
       }
       for (std::uint32_t i = 0; i < n; ++i) {
         const auto ai = factors[i] >> 1;
         const auto al = make_lit(w.id(ai), factors[i] & 1u);
         const auto a = divs.phased(ai, factors[i] & 1u) & clear;
-        for (std::uint32_t j = i + 1; j < n; ++j) {
-          if constexpr (Sampled) {
-            // A sampled match never publishes `best`: found only sends the root to the
-            // exact search, which is also what an exhausted budget asks for.
-            if (++trials > kScreenPairTrials) {
-              found = true;
-              return;
-            }
-          }
-          const auto bi = factors[j] >> 1;
-          if (!a.matches_and(divs.truth(bi), factors[j] & 1u, zero)) continue;
-          const auto bl = make_lit(w.id(bi), factors[j] & 1u);
-          Trial trial;
-          const auto inner = lit_not_cond(trial.gate(g, w, al, bl), invert);
-          if (Trial::matches(g, root, inner, c)) continue;
-          trial.output = lit_not_cond(trial.gate(g, w, inner, c), complement);
-          const auto inner_level = 1 + max_level(g.level[lit_id(al)], g.level[lit_id(bl)]);
-          trial.level = 1 + max_level(inner_level, g.level[lit_id(c)]);
-          if (!Sampled && exact_index != 0) {
-            auto value = divs.phased(ai, factors[i] & 1u) & divs.phased(bi, factors[j] & 1u);
-            if (invert) value = ~value;
-            value = value & divs.phased(ci, outer[k] & 1u);
-            trial.exact = (complement ? ~value : value) == divs.truth(exact_index);
-          }
-          consider(trial, required, min_gain, found, best);
-          if constexpr (Sampled) {
-            if (found) return;
+        [[maybe_unused]] const auto a_rows =
+            divs.kSampled ? divs.sampled(ai, factors[i] & 1u) & clear_rows : 0;
+        if constexpr (Sampled) {
+          // A sampled match never publishes `best`: found only sends the root to the
+          // exact search, which is also what an exhausted budget asks for.
+          trials += n - i - 1;
+          if (trials > kScreenPairTrials) {
+            found = true;
+            return;
           }
         }
+        const auto stop = for_each_passing<Lanes>(
+            i + 1, n,
+            [&](std::uint32_t j) {
+              if constexpr (divs.kSampled) {
+                return (a_rows & divs.sampled(factors[j] >> 1, factors[j] & 1u)) == 0;
+              }
+              return true;
+            },
+            [&](std::uint32_t j) {
+              const auto bi = factors[j] >> 1;
+              if (!a.matches_and(divs.truth(bi), factors[j] & 1u, zero)) return false;
+              const auto bl = make_lit(w.id(bi), factors[j] & 1u);
+              bool exact = true;
+              if (!Sampled && exact_index != 0) {
+                auto value = divs.phased(ai, factors[i] & 1u) & divs.phased(bi, factors[j] & 1u);
+                if (invert) value = ~value;
+                value = value & divs.phased(ci, outer[k] & 1u);
+                exact = (complement ? ~value : value) == divs.truth(exact_index);
+              }
+              // (x & y) & z, or its OR form.
+              const auto build = [&](Lit x, Lit y, Lit z) {
+                Trial trial;
+                const auto inner = lit_not_cond(trial.gate(g, w, x, y), invert);
+                if (Trial::matches(g, root, inner, z)) return;
+                trial.output = lit_not_cond(trial.gate(g, w, inner, z), complement);
+                const auto inner_level = 1 + max_level(g.level[lit_id(x)], g.level[lit_id(y)]);
+                trial.level = 1 + max_level(inner_level, g.level[lit_id(z)]);
+                trial.exact = exact;
+                consider(trial, required, min_gain, found, best);
+              };
+              build(al, bl, c);
+              if (!invert && !(Sampled && found)) {
+                build(al, c, bl);
+                build(bl, c, al);
+              }
+              return Sampled && found;
+            });
+        if (stop) return;
       }
     }
   }
@@ -849,6 +947,7 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
     return found;
   }
   divs.collect_sides(g, w, required);
+  divs.sample_divisors();
   for (std::uint32_t i = 0; i < divs.count; ++i) {
     const std::uint32_t idx = divs.divisor(i);
     const auto table = divs.truth(idx);
@@ -870,6 +969,7 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
   for (std::uint32_t phase = 0; phase < 2; ++phase) {
     const auto& t = phase == 0 ? target : opposite;
     const auto& other = phase == 0 ? opposite : target;
+    [[maybe_unused]] const auto other_rows = divs.kSampled ? other.sample() : 0;
     const auto unate = divs.unates(phase);
     const auto count = counts[phase] = divs.find_unates(g, w, t, required - 1, 0, unate);
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -877,22 +977,31 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
       const auto at = divs.phased(unate[i] >> 1, unate[i] & 1u);
       // Both unates cover t, so the AND matches when it clears every row of other.
       const auto blocked = at & other;
-      for (std::uint32_t j = i + 1; j < count; ++j) {
-        if (!blocked.matches_and(divs.truth(unate[j] >> 1), unate[j] & 1u, zero)) continue;
-        const auto b = make_lit(w.id(unate[j] >> 1), unate[j] & 1u);
-        if (Trial::matches(g, root, a, b)) continue;
-        Trial trial;
-        trial.output = lit_not_cond(trial.gate(g, w, a, b), phase != 0);
-        trial.level = 1 + max_level(g.level[lit_id(a)], g.level[lit_id(b)]);
-        if (!Sampled && exact_index != 0) {
-          const auto value = at & divs.phased(unate[j] >> 1, unate[j] & 1u);
-          trial.exact = exact(phase != 0 ? ~value : value);
-        }
-        consider(trial, required, min_gain, found, best);
-        if constexpr (Sampled) {
-          if (found) return true;
-        }
-      }
+      [[maybe_unused]] const auto blocked_rows =
+          divs.kSampled ? divs.sampled(unate[i] >> 1, unate[i] & 1u) & other_rows : 0;
+      const auto stop = for_each_passing<Lanes>(
+          i + 1, count,
+          [&](std::uint32_t j) {
+            if constexpr (divs.kSampled) {
+              return (blocked_rows & divs.sampled(unate[j] >> 1, unate[j] & 1u)) == 0;
+            }
+            return true;
+          },
+          [&](std::uint32_t j) {
+            if (!blocked.matches_and(divs.truth(unate[j] >> 1), unate[j] & 1u, zero)) return false;
+            const auto b = make_lit(w.id(unate[j] >> 1), unate[j] & 1u);
+            if (Trial::matches(g, root, a, b)) return false;
+            Trial trial;
+            trial.output = lit_not_cond(trial.gate(g, w, a, b), phase != 0);
+            trial.level = 1 + max_level(g.level[lit_id(a)], g.level[lit_id(b)]);
+            if (!Sampled && exact_index != 0) {
+              const auto value = at & divs.phased(unate[j] >> 1, unate[j] & 1u);
+              trial.exact = exact(phase != 0 ? ~value : value);
+            }
+            consider(trial, required, min_gain, found, best);
+            return Sampled && found;
+          });
+      if (stop) return true;
     }
   }
   if (found || max_new < 2 || best.n_own < min_gain + 2 || required < 2) return found;

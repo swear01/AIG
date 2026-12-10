@@ -81,8 +81,10 @@ struct WarpStore : WarpRows {
   static constexpr std::uint32_t kTruthWords = 4;
   // Offsets inside one thread's share, widest elements first so each stays aligned.
   static constexpr std::uint32_t kTruth = 0;
-  static constexpr std::uint32_t kSlot =
+  static constexpr std::uint32_t kSample =
       kTruth + (resub_detail::kMaxWindowNodes + 1) * kTruthWords * sizeof(std::uint64_t);
+  static constexpr std::uint32_t kSlot =
+      kSample + ((resub_detail::kMaxWindowNodes + 1) * sizeof(std::uint32_t) + 7) / 8 * 8;
   static constexpr std::uint32_t kId = kSlot + resub_detail::kSlots;
   static constexpr std::uint32_t kInside =
       kId + (resub_detail::kMaxWindowNodes + 1) * sizeof(NodeId);
@@ -129,6 +131,9 @@ struct WarpStore : WarpRows {
     }
     __device__ std::uint8_t& divisor(std::uint32_t i) const {
       return store.list<std::uint8_t>(kDivisor)[i];
+    }
+    __device__ std::uint32_t& sample(std::uint32_t i) const {
+      return store.list<std::uint32_t>(kSample)[i];
     }
     __device__ List unates(std::uint32_t phase) const {
       return store.lists + phase * resub_detail::kMaxDivisors;

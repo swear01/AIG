@@ -165,6 +165,18 @@ int main() {
               "resyn2rs forwards its depth bound to every step");
   }
   {
+    auto r = run("resyn2rs\n", Mode::batch);
+    expect_eq(r.status, 0, "resyn2rs without a bound succeeds");
+    std::string expected;
+    for (const char* step : {"balance 3", "resub 3 6 1", "rewrite 3", "resub 3 6 2", "refactor 3",
+                             "resub 3 8 1", "balance 3", "resub 3 8 2", "rewrite 3", "resub 3 10 1",
+                             "rewrite 3 z", "resub 3 10 2", "balance 3", "resub 3 12 1",
+                             "refactor 3 z", "resub 3 12 2", "rewrite 3 z", "balance 3"})
+      expected += std::string("stats;") + step + ";";
+    expect_eq(join(r.calls), expected + "finish;",
+              "resyn2rs bounds each step by the depth it starts from");
+  }
+  {
     auto r = run("fraig\nfraig -K 8 -N 32 -W 4 --rounds 0 --max-depth 9 -v\n", Mode::batch);
     expect_eq(r.status, 0, "fraig command succeeds");
     expect_eq(r.out, std::string("ok\nfraig: round=1\nok\n"), "fraig -v prints the report before the marker");
