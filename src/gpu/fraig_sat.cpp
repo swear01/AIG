@@ -278,8 +278,8 @@ class PairSolver {
   }
 
   const SatGraph& g_;
-  citten* citten_;
   LiteralMap map_;
+  citten* citten_;
   std::vector<NodeId> stack_, inputs_;
   std::vector<int> clauses_;
   std::vector<std::pair<int, int>> gates_;  // per variable: AND fanins, or {0, input} / {0, -1}
@@ -377,6 +377,8 @@ struct SatStage::State {
 
   std::mutex mutex;
   std::condition_variable changed, settled_all, probed;
+  std::exception_ptr failure;
+  std::atomic<bool> failed{false};
   std::vector<std::uint32_t> refuted;  // since the last take_refuted()
   std::size_t done = 0;
   // Jobs past the first pass: done, or put off to the second because the conflict limit
@@ -422,15 +424,33 @@ struct SatStage::State {
   std::atomic<std::uint32_t> escalated{0};
   struct Resume {
     State* s;
-    void operator()() noexcept { s->resume_parked(); }
+    void operator()() noexcept {
+      if (s->stopping()) return;
+      try {
+        s->resume_parked();
+      } catch (...) {
+        s->fail(std::current_exception());
+      }
+    }
   };
   std::barrier<Resume> rounds_done;
+
+  bool stopping() const { return failed.load(std::memory_order_relaxed); }
+
+  void fail(std::exception_ptr error) {
+    std::lock_guard lock(mutex);
+    if (!failure) failure = std::move(error);
+    failed.store(true, std::memory_order_relaxed);
+    changed.notify_one();
+    settled_all.notify_all();
+    probed.notify_all();
+  }
 
   // Runs `job` from limit `level` up. Returns its outcome; `park` tells whether it stopped
   // for want of a proof near its limit.
   SatOutcome escalate(PairSolver& solver, std::size_t job, std::uint32_t level, bool& park) {
     park = false;
-    for (;; ++level) {
+    for (; !stopping(); ++level) {
       cex[job].clear();
       const auto result = solver.solve(jobs[job], limits[level], cex[job]);
       over_budget[job] = solver.over_budget();
@@ -447,6 +467,7 @@ struct SatStage::State {
         return result;
       }
     }
+    return SatOutcome::kOpen;
   }
 
   // Parks an open job. Not counted as done.
@@ -481,7 +502,11 @@ struct SatStage::State {
   // its counterexample to cancel.
   struct ProbeStop : CaDiCaL::Terminator {
     const std::atomic<std::uint32_t>* waiting = nullptr;
-    bool terminate() override { return waiting->load(std::memory_order_relaxed) == 0; }
+    const std::atomic<bool>* failed = nullptr;
+    bool terminate() override {
+      return failed->load(std::memory_order_relaxed) ||
+             waiting->load(std::memory_order_relaxed) == 0;
+    }
   };
 
   void settle_locked() {
@@ -576,6 +601,7 @@ struct SatStage::State {
     const auto calls = std::max<std::uint32_t>(1, waiting_members[c].load(std::memory_order_relaxed));
     ProbeStop stop;
     stop.waiting = &waiting_members[c];
+    stop.failed = &failed;
     const auto result = solver.solve(jobs[job], top_limit, cex[job], calls, &stop);
     if (result != SatOutcome::kOpen) {
       finish(job, result, true);
@@ -634,10 +660,20 @@ struct SatStage::State {
   }
 
   void work() {
+    try {
+      if (!stopping()) solve_jobs();
+    } catch (...) {
+      fail(std::current_exception());
+    }
+    // A stopped worker may leave before reaching the next escalation barrier.
+    if (stopping()) rounds_done.arrive_and_drop();
+  }
+
+  void solve_jobs() {
     PairSolver solver(graph);
     // First pass: no waiting. Every outcome but the limit is final whatever the encoding
     // passed over: UNSAT is a proof and SAT a counterexample.
-    for (;;) {
+    while (!stopping()) {
       if (const auto c = asked_head(); c != kNoClass) {
         probe(solver, c);
         continue;
@@ -655,7 +691,7 @@ struct SatStage::State {
     }
     // The members held back, once their head is back. A thread still in the loop above may
     // add more; it takes them here itself.
-    for (;;) {
+    while (!stopping()) {
       if (const auto c = asked_head(); c != kNoClass) {
         probe(solver, c);
         continue;
@@ -669,7 +705,8 @@ struct SatStage::State {
         // A head asked for but not taken: this thread takes it rather than wait for it.
         auto expected = kAsked;
         if (probe_state[class_of[job]].compare_exchange_strong(expected, kOut)) own = class_of[job];
-        else probed.wait(lock, [&] { return !held_back(job); });
+        else probed.wait(lock, [&] { return stopping() || !held_back(job); });
+        if (stopping()) return;
       }
       if (own != kNoClass) probe(solver, own);
       if (take(job)) first_try(solver, job);
@@ -677,13 +714,14 @@ struct SatStage::State {
     // Second pass: these pairs see every merge of the first pass.
     {
       std::unique_lock lock(mutex);
-      settled_all.wait(lock, [&] { return settled == jobs.size(); });
+      settled_all.wait(lock, [&] { return stopping() || settled == jobs.size(); });
+      if (stopping()) return;
       if (!retry_sorted) {
         std::ranges::sort(retry);
         retry_sorted = true;
       }
     }
-    for (;;) {
+    while (!stopping()) {
       const auto i = next_retry.fetch_add(1, std::memory_order_relaxed);
       if (i >= retry.size()) break;
       const auto job = retry[i];
@@ -694,10 +732,10 @@ struct SatStage::State {
       else finish(job, result, false);
     }
     // The parked pairs, in (level, ID) order, against every merge proved so far.
-    for (;;) {
+    while (!stopping()) {
       rounds_done.arrive_and_wait();
-      if (level_jobs.empty()) return;
-      for (;;) {
+      if (stopping() || level_jobs.empty()) return;
+      while (!stopping()) {
         const auto i = next_level_job.fetch_add(1, std::memory_order_relaxed);
         if (i >= level_jobs.size()) break;
         const auto job = level_jobs[i];
@@ -723,7 +761,14 @@ SatStage::SatStage(const SatGraph& graph, std::span<const NodeId> jobs,
   threads = std::max(1u, std::min<unsigned>(threads, static_cast<unsigned>(jobs.size())));
   state_ = std::make_unique<State>(graph, jobs, known_open, threads, conflict_limit, near_limit);
   state_->workers.reserve(threads);
-  for (unsigned t = 0; t < threads; ++t) state_->workers.emplace_back([s = state_.get()] { s->work(); });
+  auto& s = *state_;
+  try {
+    for (unsigned t = 0; t < threads; ++t) s.workers.emplace_back([&s] { s.work(); });
+  } catch (...) {
+    s.fail(std::current_exception());
+    // No worker will arrive for the slots whose thread could not start.
+    for (auto t = s.workers.size(); t < threads; ++t) s.rounds_done.arrive_and_drop();
+  }
 }
 
 SatStage::~SatStage() {
@@ -735,8 +780,8 @@ SatStage::~SatStage() {
 bool SatStage::wait() {
   auto& s = *state_;
   std::unique_lock lock(s.mutex);
-  s.changed.wait(lock, [&] { return !s.refuted.empty() || s.done == s.jobs.size(); });
-  return s.done == s.jobs.size();
+  s.changed.wait(lock, [&] { return s.stopping() || !s.refuted.empty() || s.done == s.jobs.size(); });
+  return s.stopping() || s.done == s.jobs.size();
 }
 
 void SatStage::take_refuted(std::vector<std::uint32_t>& jobs) {
@@ -769,7 +814,12 @@ std::uint32_t SatStage::escalated() const { return state_->escalated.load(); }
 
 bool SatStage::finished() const {
   std::lock_guard lock(state_->mutex);
-  return state_->done == state_->jobs.size();
+  return state_->stopping() || state_->done == state_->jobs.size();
+}
+
+std::exception_ptr SatStage::join() {
+  state_->workers.clear();
+  return state_->failure;
 }
 
 SatOutcome SatStage::outcome(std::size_t job) const {

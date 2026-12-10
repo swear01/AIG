@@ -2190,6 +2190,15 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
         }
         sat.wait();
       }
+      if (auto error = sat.join()) {
+        try {
+          std::rethrow_exception(error);
+        } catch (const std::exception& e) {
+          return std::unexpected(std::string("fraig SAT: ") + e.what());
+        } catch (...) {
+          return std::unexpected("fraig SAT: unknown worker exception");
+        }
+      }
       // In job order, so that the stored patterns do not depend on the schedule.
       for (std::uint32_t k = 0; k < open; ++k) {
         switch (sat.outcome(k)) {
