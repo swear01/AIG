@@ -288,7 +288,8 @@ class RewriteEngine {
   // Runs follow-up rounds on graphs_[current] until one no longer lowers the AND count.
   // `base_nodes` is the size of the graph the batch started from.
   Status follow_up(int& current, std::uint32_t base_nodes, std::uint32_t max_depth,
-                   const unsigned* refactor_leaves, bool release_records, RoundStats& stats);
+                   const unsigned* refactor_leaves, bool release_records, RoundStats& stats,
+                   const ResubSearchOptions* resub_options = nullptr);
   bool recover_device_memory(const Error& error, int keep_slot = -1);
   // Called after a pass that may have published a new graph. `slot` and `revision` name the
   // graph published before it, still intact in its slot.

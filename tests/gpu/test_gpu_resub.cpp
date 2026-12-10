@@ -166,6 +166,34 @@ void resident_snapshot() {
   check_snapshot(engine, input, bound, 2);
 }
 
+void followup_round() {
+  // A chain whose stages share their carry: replacing one stage exposes the next
+  // one only to a search that sees the committed graph.
+  Aig input = Aig::with_inputs(3);
+  const Lit d = input.pi_lit(1), e = input.pi_lit(2);
+  Lit carry = input.pi_lit(0);
+  for (unsigned stage = 0; stage < 300; ++stage) {
+    const Lit in = stage % 2 ? e : d;
+    const Lit x = add_or(input, input.add_and(carry, lit_not(in)),
+                         input.add_and(lit_not(carry), in));
+    carry = lit_not(input.add_and(x, lit_not(input.add_and(carry, input.add_and(in, carry)))));
+  }
+  input.add_po(carry);
+  auto graph = canonicalize(input);
+  CHECK_OK(graph);
+  if (!graph) return;
+
+  gpu::RewriteEngine engine;
+  const auto bound = depth(*graph);
+  gpu::RoundStats stats;
+  const auto result = engine.resub(&*graph, bound, {}, &stats);
+  CHECK_OK(result);
+  if (!result) return;
+  // Resub searches the batch's neighbourhood once.
+  CHECK(stats.followup_rounds == 1 && stats.followup_committed > 0);
+  check_snapshot(engine, input, bound, result->ands);
+}
+
 void two_new_ands(std::uint32_t leaves) {
   // (a & c) | (!a & b & c) = (a | b) & c. Keep c live as a divisor
   // while its fanins make the cut wide.
@@ -284,6 +312,7 @@ int main() {
   zero_gain();
   many_cones();
   resident_snapshot();
+  followup_round();
   two_new_ands(4);
   for (std::uint32_t leaves = 8; leaves <= 12; ++leaves) {
     leaf_window(leaves);

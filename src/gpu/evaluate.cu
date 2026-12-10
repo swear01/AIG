@@ -1081,7 +1081,8 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
 
 Status CandidateEvaluator::run_followup(const FollowupInput& in, const detail::HashView& hash,
                                         std::uint32_t max_depth, const unsigned* leaves,
-                                        std::uint32_t& candidates, std::uint32_t& winners) {
+                                        std::uint32_t& candidates, std::uint32_t& winners,
+                                        const ResubSearchOptions* resub) {
   selected_view_ = {};
   candidates = winners = 0;
   if (!in.count) return {};
@@ -1090,8 +1091,11 @@ Status CandidateEvaluator::run_followup(const FollowupInput& in, const detail::H
   // The selection tables are indexed by node ID and sized by the capacity.
   if (in.capacity < in.graph.node_count || !in.analysis.fanout || !in.analysis.level)
     return std::unexpected("GPU follow-up requires the analysis and node capacity of its graph");
-  if (auto status = leaves ? refactor_followup(in, hash, max_depth, *leaves, candidates)
-                           : rewrite_followup(in, hash, max_depth, candidates);
+  if (resub && leaves)
+    return std::unexpected("GPU follow-up takes either refactor leaves or resub options");
+  if (auto status = resub    ? resub_followup(in, max_depth, *resub, candidates)
+                    : leaves ? refactor_followup(in, hash, max_depth, *leaves, candidates)
+                             : rewrite_followup(in, hash, max_depth, candidates);
       !status) return status;
   if (!candidates) return {};
   return detail::copy_and_wait(&winners, selected_view_.count, sizeof(winners),

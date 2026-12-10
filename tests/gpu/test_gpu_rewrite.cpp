@@ -1082,10 +1082,11 @@ void followup_rounds(gpu::RewriteEngine& engine) {
   engine.limit_followup_slots(~0u);
   CHECK(tight.followup_restarts == 1 && tight.followup_rounds >= 2);
   CHECK(renumbered && renumbered->num_ands() * 10 <= original->num_ands());
-  // The -z variant keeps one batch per pass.
+  // The -z variant follows its batch with positive-gain rounds as well.
   gpu::RoundStats zero;
-  (void)check_round(engine, *original, depth(*original), &zero, true);
-  CHECK(zero.followup_rounds == 0);
+  auto zeroed = check_round(engine, *original, depth(*original), &zero, true);
+  CHECK(zero.followup_rounds >= 1);
+  CHECK(zeroed && zeroed->num_ands() * 10 <= original->num_ands());
 }
 
 int main() {
