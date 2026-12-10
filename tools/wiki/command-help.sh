@@ -7,6 +7,11 @@
 # The command names come from kCommands in src/cli/command_loop.cpp, so a new
 # command appears here without editing this script. The page is printed only
 # after every command's help succeeded, so a failure never leaves a partial page.
+#
+# The page has two sections. Commands are the real passes and operations.
+# Aliases are names that only stand for another command (a second name for the
+# same handler, such as b -> balance) or for a fixed sequence of other commands
+# (a handler that calls only other commands' engine methods, such as resyn2rs).
 set -euo pipefail
 
 if [[ $# -ne 1 || ! -f $1 || ! -x $1 ]]; then
@@ -35,15 +40,49 @@ parsed=$(grep -c . <<<"$pairs" || true)
 [[ $parsed -gt 0 && $parsed -eq $entries ]] ||
   fail "parsed $parsed of $entries entries in $table; update the parser"
 
-# Names sharing a handler are one command. Its section uses the name equal to
-# the handler's suffix (cmd_balance -> balance), else the first name; the other
-# names are listed as aliases.
+# Names sharing a handler are one command. Its main name equals the handler's
+# suffix (cmd_balance -> balance), else it is the first name; the other names
+# are short aliases of it.
 declare -A names=()
 order=()
 while read -r handler name; do
   [[ -v "names[$handler]" ]] || order+=("$handler")
   names[$handler]+="${names[$handler]:+ }$name"
 done <<<"$pairs"
+
+main_of() {
+  local -a all
+  read -r -a all <<<"${names[$1]}"
+  local main=${all[0]} n
+  for n in "${all[@]}"; do [[ $n != "${1#cmd_}" ]] || main=$n; done
+  echo "$main"
+}
+
+# The engine methods a handler calls (engine.balance(...) -> balance).
+engine_calls() {
+  awk -v h="$1" '
+    $0 ~ "^Result<> " h "\\(" { inside = 1 }
+    inside {
+      line = $0
+      while (match(line, /engine\.[a-z_0-9]*\(/)) {
+        print substr(line, RSTART + 7, RLENGTH - 8)
+        line = substr(line, RSTART + RLENGTH)
+      }
+    }
+    inside && /^}/ { exit }
+  ' "$table" | sort -u
+}
+
+# A handler is a fixed sequence of other commands when it calls no engine
+# method of its own name and only engine methods that are other commands.
+is_sequence() {
+  local handler=$1 own=${1#cmd_} calls c
+  calls=$(engine_calls "$handler")
+  [[ -n $calls ]] || return 1
+  while read -r c; do
+    [[ $c != "$own" && -v "names[cmd_$c]" ]] || return 1
+  done <<<"$calls"
+}
 
 help_of() {
   local out
@@ -55,31 +94,60 @@ help_of() {
 top=$("$binary" --help) || fail "'--help' exited with an error"
 [[ -n $top ]] || fail "'--help' printed nothing"
 
+commands=()
+sequences=()
+short_rows=()
+for handler in "${order[@]}"; do
+  main=$(main_of "$handler")
+  read -r -a all <<<"${names[$handler]}"
+  for n in "${all[@]}"; do
+    [[ $n == "$main" ]] || short_rows+=("| \`$n\` | \`$main\` |")
+  done
+  if is_sequence "$handler"; then
+    sequences+=("$main")
+  else
+    commands+=("$main")
+  fi
+done
+
 page=$(
   echo "# 指令說明（自動產生）"
   echo
   echo "這一頁由 \`tools/wiki/command-help.sh\` 從 \`aig\` 執行檔產生，內容是每個指令 \`-h\` 的原文。不要手動修改；旗標變動時重新產生。"
   echo
-  echo "產生時的原始碼 commit 為 \`$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)\`。各指令的白話說明見 [指令參考](Command-Reference)。"
+  echo "產生時的原始碼 commit 為 \`$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)\`。各指令的白話說明見 [指令總覽](Command-Reference)。"
   echo
   echo "## aig"
   echo
   echo '```text'
   strip_trailing_blanks <<<"$top"
   echo '```'
-  for handler in "${order[@]}"; do
-    read -r -a all <<<"${names[$handler]}"
-    main=${all[0]}
-    for n in "${all[@]}"; do [[ $n != "${handler#cmd_}" ]] || main=$n; done
-    others=()
-    for n in "${all[@]}"; do [[ $n == "$main" ]] || others+=("\`$n\`"); done
+  echo
+  echo "## 指令"
+  for main in "${commands[@]}"; do
     echo
-    echo "## $main"
+    echo "### $main"
     echo
-    if [[ ${#others[@]} -gt 0 ]]; then
-      echo "別名：${others[*]}"
-      echo
-    fi
+    echo '```text'
+    help_of "$main"
+    echo '```'
+  done
+  echo
+  echo "## 別名"
+  echo
+  echo "別名只代表另一個指令，或一串固定的指令。"
+  if [[ ${#short_rows[@]} -gt 0 ]]; then
+    echo
+    echo "| 別名 | 等於 |"
+    echo "| --- | --- |"
+    printf '%s\n' "${short_rows[@]}"
+  fi
+  for main in "${sequences[@]}"; do
+    echo
+    echo "### $main"
+    echo
+    echo "依序執行一串固定的指令，展開後的順序見 [指令總覽](Command-Reference#別名)。"
+    echo
     echo '```text'
     help_of "$main"
     echo '```'
