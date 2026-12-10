@@ -430,7 +430,6 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
   cone.truth(window, truth, ws.value);
   const unsigned affine = window.n_leaves > 3 ? sop::affine_support(truth, window.n_leaves) : 0;
   const auto* reduced = affine_base(truth, window.n_leaves, affine, ws.base);
-  const unsigned truth_words = window.n_leaves <= 6 ? 1 : 1u << (window.n_leaves - 6);
   bool dc = false;
   if constexpr (Dc) {
     static_assert(kMaxLeaves <= dc_detail::kMaxCut);
@@ -446,6 +445,7 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
       // One factoring call site for the exact and the don't-care modes keeps a single copy
       // of the ISOP and factoring frames in the kernel.
       const bool exact = mode < 2;
+      const unsigned truth_words = window.n_leaves <= 6 ? 1 : 1u << (window.n_leaves - 6);
       const auto flip = std::uint64_t{0} - polarity;
       for (unsigned i = 0; i < truth_words; ++i) {
         const auto f = (exact ? reduced[i] : truth[i]) ^ flip;

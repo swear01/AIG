@@ -124,9 +124,9 @@ class CandidateEvaluator {
   detail::WordBuffer resub_fanouts_, resub_scan_;
   // Working arrays of the refactor and resub root kernels.
   detail::WordBuffer kernel_scratch_;
-  std::uint32_t scratch_threads_ = 0;
+  std::uint32_t scratch_threads_ = 0;  // most threads one of them launches; 0 until asked
   // Support leaves of the satisfiability don't-cares of the running refactor; 0 for none.
-  unsigned refactor_dc_support_ = 0;  // most threads one of them launches; 0 until asked
+  unsigned refactor_dc_support_ = 0;
   std::uint32_t library_graphs_ = 0;
   std::uint64_t hash_revision_ = 0;
   SelectedView selected_view_;

@@ -20,7 +20,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `rewrite` | `[--max-depth N] [--rounds N] [-z \| -d [--relax L] [-v]]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。`-d` 改以深度為目標，見下方 `rewrite -d`。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。也接受能縮短根的零增益 MFFC cut，最多 10 葉。 |
-| `dcrefactor` | `[-N N] [-S S] [-l] [-z] [--max-depth N]` | 同 `refactor`，另把 cut 葉子在圖中不會出現的取值組合當 don't-care 再因式分解。這些組合由 cut 下方最多 S 個葉子（6–16，預設 12）的窗口窮舉模擬證明。 |
+| `dcrefactor` | `[-N N] [-S S] [-l] [-z] [--max-depth N]` | 同 `refactor`，另把 cut 葉子在圖中不會出現的取值組合當 don't-care 再因式分解。這些組合由 cut 下方的窗口窮舉模擬證明；窗口連同尚未展開的 cut 葉子最多 S 個葉子（6–16，預設 12），所以 S 須大於 cut 葉數才會展開（`-N` 不小於 `-S` 時等同 `refactor`）。 |
 | `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
 | `fraig` | `[-K K] [-N N] [-W W] [-C N] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。 |
 | `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步；省略時每一步以它開始時的深度為上限，同 ABC 各 pass 的保層，`balance` 降下的層數不會被後面的 pass 用掉。F 用於每個 `resub`（預設 0）。 |
@@ -206,11 +206,11 @@ CUDA 的每個執行緒依序處理分到的根，留在裝置上計算 cut、�
 
 `dcrefactor [-N N] [-S S] [-z] [-l] [--max-depth N]` 和 `refactor` 走同一條路徑：同樣的 cut、gain、深度條件、批次選擇、提交與追加回合，旗標意義相同。差別在因式分解的對象。`refactor` 分解根在 cut 葉子上的完整真值表；`dcrefactor` 先找出葉子在圖中不可能同時取到的值（satisfiability don't-care），再分解任何一個在其餘列上與根相同的函數。
 
-不可能的列用窮舉模擬證明，不用 SAT。從 cut 葉子往 fanin 再長一個窗口，每步展開新增葉子最少的節點（同分取層數較高者），直到窗口有 S 個葉子或 64 個節點。窗口葉子的每一組值都模擬一次，記下 cut 葉子出現過的組合。圖中任何一組 PI 值都會讓窗口葉子取到其中一組，所以沒出現過的組合在圖中不會發生；替換只在這些列上和根不同，根在圖中的函數不變。因此 `dcrefactor` 的勝者和 `refactor` 一樣，不需要另外的衝突規則：其他勝者改寫的節點保持原函數，cut 葉子能取到的組合也不變。這也讓追加回合可以照常使用 don't-care。
+不可能的列用窮舉模擬證明，不用 SAT。從 cut 葉子往 fanin 再長一個窗口，每步展開新增葉子最少的節點（同分取層數較高者），直到窗口有 S 個葉子（尚未展開的 cut 葉子也算在內）或 64 個節點；cut 葉數不小於 S 時窗口無法展開，該 cut 就照精確函數分解。預設 `-N 10 -S 12` 下，最多 6 葉的第一個 cut 可往下多展開 6 個以上的葉子，10 葉的第二個 cut 只多 2 個。窗口葉子的每一組值都模擬一次，記下 cut 葉子出現過的組合。圖中任何一組 PI 值都會讓窗口葉子取到其中一組，所以沒出現過的組合在圖中不會發生；替換只在這些列上和根不同，根在圖中的函數不變。因此 `dcrefactor` 的勝者和 `refactor` 一樣，不需要另外的衝突規則：其他勝者改寫的節點保持原函數，cut 葉子能取到的組合也不變。這也讓追加回合可以照常使用 don't-care。
 
 兩個 cut 葉子若在窗口裡沒有共用的節點，它們的值互不相關。cut 葉子依共用節點分組，每組只對自己的窗口葉子模擬，care 集合是各組的乘積：一組只有一個葉子時不必模擬，整個 cut 都沒有共用節點時直接回到精確分解。某組出現過全部組合時提早結束。
 
-每個 cut 依序試精確函數的兩個相位，再試 don't-care 區間（根在 care 列上的值為下界，加上所有 don't-care 列為上界）的兩個相位，以 Morreale ISOP 求區間內的覆蓋，再沿用 `refactor` 的因式分解與建構。精確結果在同 gain 時優先。只有一個 AND 的 cone 對 `refactor` 沒有更小的寫法，對 `dcrefactor` 可能變成常數或一個葉子，所以也會評估。
+每個 cut 依序試精確函數的兩個相位，再試 don't-care 區間（根在 care 列上的值為下界，加上所有 don't-care 列為上界）的兩個相位，以 Morreale ISOP 求區間內的覆蓋，再沿用 `refactor` 的因式分解與建構。同 gain 時先比新根層數，較淺者勝；同 gain 且同層時，先試的精確結果優先。只有一個 AND 的 cone 對 `refactor` 沒有更小的寫法，對 `dcrefactor` 可能變成常數或一個葉子，所以也會評估。
 
 care 集合、區間與窗口的陣列放在 `refactor` 的裝置工作區，`dcrefactor` 的 kernel frame 和 `refactor` 一樣大，不會讓 CUDA 為每個執行緒保留更多 stack；`refactor` 用另外實例化的 kernel，工作區大小不變。窗口模擬每個 cut 最多 2^(S−6) 個 word，`dcrefactor` 單條指令的時間約為 `refactor -z` 的 1.5–4 倍。
 

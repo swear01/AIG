@@ -59,7 +59,8 @@ AIG_DC_HD inline std::uint64_t variable_word(unsigned var) {
 }
 
 // Satisfiability don't-cares of a cut. Grows a window below the n cut leaves (cut[i] is
-// variable i of the cut's truth table) until it has `support` leaves, always expanding the
+// variable i of the cut's truth table) until it has `support` leaves, the cut leaves it has
+// not expanded included (so support must exceed n for anything to grow), always expanding the
 // leaf that adds the fewest new leaves (the higher one on ties), then simulates it over every
 // assignment of those leaves. Row r of the cut is set in care[] when some assignment
 // produces leaf values r. Every value the graph can give the cut leaves comes from some
@@ -89,7 +90,7 @@ AIG_DC_HD bool satisfiable_rows(const Graph& g, const NodeId* cut, unsigned n, u
   const auto add = [&](NodeId id, std::uint16_t from) {
     if (id == 0) return;
     if (const unsigned at = find(id); at != size) {
-      shared |= (under[at] | from) != under[at] || (under[at] & from) != from;
+      shared |= (from & ~under[at]) != 0;
       under[at] |= from;
       return;
     }
@@ -116,7 +117,8 @@ AIG_DC_HD bool satisfiable_rows(const Graph& g, const NodeId* cut, unsigned n, u
       const unsigned i = low_bit(bits);
       if (ids[i] < g.first_and) continue;
       const unsigned extra = missing[i];
-      if (extra < cost || (extra == cost && g.level[ids[i]] > g.level[ids[best]])) {
+      if (best == size || extra < cost ||
+          (extra == cost && g.level[ids[i]] > g.level[ids[best]])) {
         cost = extra;
         best = i;
       }
