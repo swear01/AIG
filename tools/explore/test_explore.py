@@ -7,6 +7,7 @@ class also drives the real binary on the CPU backend.
 import json
 import math
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,17 @@ sys.path.insert(0, HERE)
 from aigdriver import (AigCrash, AigError, CheckpointUsage, Session, Stats, flow_script,  # noqa: E402
                        replay, validate_command, with_depth_cap)
 from objective import score  # noqa: E402
-import explore  # noqa: E402
+
+
+def request_best_write(sock_path, timeout_s=30):
+    """Client of the MCP server's control socket: write the best state now."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+        c.settimeout(timeout_s)
+        c.connect(sock_path)
+        c.sendall(b"write_best\n")
+        with c.makefile("r", encoding="utf-8") as f:
+            return f.readline().strip()
+
 
 FAKE = os.path.join(HERE, "fake_aig.py")
 FIXTURES = os.path.join(os.path.dirname(os.path.dirname(HERE)), "tests", "fixtures", "aiger")
@@ -243,7 +254,7 @@ class Server(unittest.TestCase):
                     "name": "run", "arguments": {"commands": ["rewrite", "b"]}}}) + "\n")
                 p.stdin.flush()
                 self.assertIn("*best*", p.stdout.readline())
-                reply = explore.request_best_write(sock, timeout_s=30)  # stdin still open: server alive
+                reply = request_best_write(sock)  # stdin still open: server alive
                 self.assertEqual(reply, "ok " + os.path.join(d, "best_state.aig"))
                 # the session is back on the graph the LLM was on, and the scratch checkpoint is gone
                 p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -253,23 +264,9 @@ class Server(unittest.TestCase):
                 self.assertTrue(st.startswith("current: ands=810 depth=19 flow=2 cmds"), st)
                 self.assertNotIn("_current", st)
                 self.assertTrue(os.path.exists(os.path.join(d, "best_state.aig")))
-                self.assertEqual(explore.request_best_write(os.path.join(d, "none.sock")), "no control socket")
             finally:
                 p.stdin.close()
                 p.wait(timeout=30)
-
-    def test_nudge(self):
-        prog = {"exhausted": False, "budget_ms": 15000, "engine_ms": 6000, "commands": 50, "max_commands": 150,
-                "calls": 10, "max_calls": 28, "best_ands": 600, "best_depth": 40, "improvements": 7}
-        seg = [{"improvements": 7}]
-        msg = explore.nudge(prog, seg, 4)
-        self.assertIn("9000 of 15000 ms engine budget (60%), 18 tool calls", msg)
-        self.assertIsNone(explore.nudge({**prog, "exhausted": True}, seg, 4))
-        seg.append({"improvements": 7})  # a whole continuation without a new best: converged
-        self.assertIsNone(explore.nudge(prog, seg, 4))
-        seg[-1] = {"improvements": 9}
-        self.assertIn("(2 new bests since the last continuation)", explore.nudge({**prog, "improvements": 9}, seg, 4))
-        self.assertIsNone(explore.nudge({**prog, "improvements": 9}, seg, 0))  # nudge cap
 
     def test_sigterm_cleans_up(self):
         with tempfile.TemporaryDirectory() as d:

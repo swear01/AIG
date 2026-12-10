@@ -8,7 +8,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 ## 首版指令
 
-對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。`-t N` 或 `--threads N` 設定 CPU 執行緒數上限，N 為正整數，省略時用程序可用的所有 CPU。`--backend gpu` 在 CUDA 建置中選用 GPU 版 `balance`、`rewrite`、`refactor` 與 `resub`，並提供只有 GPU 版的 `fraig` 與 `rewrite -d`，預設使用 CPU。CUDA 後端依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步；`tools/explore/` 提供這個流程的 driver 與 MCP 工具。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
+對外只提供一個 `aig` 執行檔。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。`-t N` 或 `--threads N` 設定 CPU 執行緒數上限，N 為正整數，省略時用程序可用的所有 CPU。`--backend gpu` 在 CUDA 建置中選用 GPU 版 `balance`、`rewrite`、`refactor` 與 `resub`，並提供只有 GPU 版的 `fraig` 與 `rewrite -d`，預設使用 CPU。CUDA 後端依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步；`tools/explore/` 提供這個流程的 driver 與 MCP 工具（不含呼叫 LLM 的 runner）。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
 
 命令迴圈約百行，自行撰寫：讀一行、切 token、查指令表，再交給該指令的 CLI11 `CLI::App` 解析參數。CLI11 固定在 v2.7.2，只用 header。 [CLI11](https://github.com/CLIUtils/CLI11)
 
