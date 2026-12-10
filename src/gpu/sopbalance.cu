@@ -851,7 +851,7 @@ __global__ void recovered_walk(State s) {
 constexpr unsigned kLibraryImpls = 4;
 constexpr unsigned kSopPositive = kLibraryImpls, kSopNegative = kLibraryImpls + 1;
 constexpr unsigned kPlainImpl = 15;
-constexpr unsigned kBestWords = kCutWords + 1;  // the cut, then impl | area << 8
+constexpr unsigned kBestWords = kCutWords + 1;  // the cut, then its structure (impl)
 constexpr std::size_t kLibraryShapes = std::size_t{1} << 16;           // word per (truth, impl)
 constexpr std::size_t kLibraryPrograms = kLibraryShapes * kLibraryImpls;  // subgraph | perm | phase
 constexpr std::size_t kLibraryPerms = 2 * kLibraryPrograms;
@@ -1783,8 +1783,9 @@ Status RewriteEngine::area_cover_round(DeviceAig& graph, std::uint32_t bound,
   stats.cost_required = summary.luts;
   stats.cover = 1;
   const auto count = summary.records;
-  stats.rebuilt = count;
+  // A late node or a cover above the bound leaves the graph unchanged; nothing is rebuilt.
   if (!count || summary.late || summary.depth > bound) return lap(stats.select_ns, "GPU cover");
+  stats.rebuilt = count;
 
   constexpr auto record_size = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
   if (auto status = evaluator_.selected_.reserve_released(std::size_t{count} * record_size + n + 1);
@@ -1881,6 +1882,7 @@ Result<Snapshot> RewriteEngine::sop_balance_impl(const Aig* input, std::uint32_t
     }
     stats.total_ns = ns_since(start);
     if (profile) profile->push_back(stats);
+    // `cover` is always one round.
     if (options.area || stats.depth_after >= stats.depth_before) break;
   }
 

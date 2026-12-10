@@ -107,7 +107,7 @@ struct FraigStats {
 struct SopBalanceOptions {
   std::uint32_t relax = 0;
   std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
-  bool area = false;         // `cover`: least ANDs under the depth bound instead
+  bool area = false;         // `cover`: as few 4-input cuts as possible, one round
 };
 
 // One round of `sopbalance`. The times are filled only when a profile is requested.
