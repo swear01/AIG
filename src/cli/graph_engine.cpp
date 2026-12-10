@@ -117,8 +117,9 @@ Result<> GraphEngine::sop_balance(const SopBalanceOptions& options, std::string*
 
 Result<> GraphEngine::checkpoint(const std::string& name) {
   if (!has_graph()) return no_graph();
-  if (!device_.checkpoint || !device_.adopt) return unavailable("checkpoint");
+  if (!device_.checkpoint) return unavailable("checkpoint");
   if (graph_) {
+    if (!device_.adopt) return unavailable("checkpoint");
     // The device keeps every checkpoint, so a host graph is published there first.
     auto adopted = device_.adopt(*graph_);
     if (!adopted) return std::unexpected(adopted.error());
@@ -145,7 +146,11 @@ Result<> GraphEngine::discard(const std::string& name) {
 
 Result<CheckpointList> GraphEngine::checkpoints() {
   if (!device_.checkpoints) return unavailable("checkpoints");
-  return device_.checkpoints();
+  auto list = device_.checkpoints();
+  // A graph read since the last pass is still on the host; report its size instead.
+  if (graph_)
+    list.graph_bytes = sizeof(Lit) * (2 * std::uint64_t{graph_->num_nodes()} + graph_->num_pos());
+  return list;
 }
 
 Result<> GraphEngine::run() {

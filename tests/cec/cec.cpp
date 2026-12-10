@@ -1,7 +1,9 @@
 #include "cec.hpp"
 
 #include <cstdlib>
+#include <filesystem>
 #include <sstream>
+#include <system_error>
 #include <string_view>
 #include <unistd.h>
 

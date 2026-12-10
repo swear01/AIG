@@ -3,7 +3,7 @@
 #include "cuda_device.hpp"
 
 namespace {
-const bool kChecked = [] {
+[[maybe_unused]] const bool kChecked = [] {
   aig::test::skip_without_cuda_device();
   return true;
 }();

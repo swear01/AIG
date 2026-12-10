@@ -290,7 +290,8 @@ class Server(unittest.TestCase):
 
 def cuda_device_present() -> bool:
     probe = os.environ.get("AIG_CUDA_PROBE")
-    return not probe or subprocess.run([probe], capture_output=True).returncode == 0
+    # 77 means no device; any other failure runs the test so a broken setup fails.
+    return not probe or subprocess.run([probe], capture_output=True).returncode != 77
 
 
 @unittest.skipUnless(os.environ.get("AIG_BINARY"), "set AIG_BINARY to test the real binary")

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <print>
 #include <string>
@@ -61,14 +62,17 @@ int main() {
     EXPECT(e.run().has_value(), "run succeeds");
   }
 
-  // A fake device backend: rewrite records the bound and applies `transform`.
+  // A fake device backend: rewrite records the bound and applies `transform`. With
+  // `with_checkpoints` it also keeps named copies of the device graph.
   struct Fake {
     std::optional<Aig> device;
+    std::map<std::string, Aig> saved;
+    bool with_checkpoints = false;
     std::vector<std::uint32_t> bounds;
     bool zero = false;
     std::function<cli::Result<Aig>(const Aig&)> transform = [](const Aig& g) { return g; };
     GraphEngine engine() {
-      return GraphEngine(GraphEngine::DeviceBackend{
+      GraphEngine::DeviceBackend backend{
           .rewrite = [this](const Aig* in, std::uint32_t bound, std::uint32_t,
                             bool zero_gain) -> cli::Result<GraphEngine::RewriteSummary> {
             bounds.push_back(bound);
@@ -80,7 +84,40 @@ int main() {
           },
           .download = [this]() -> cli::Result<Aig> { return *device; },
           .reset = [this] { device.reset(); },
-      });
+      };
+      if (with_checkpoints) {
+        const auto summary = [](const Aig& g) {
+          return GraphEngine::RewriteSummary{g.num_ands(), depth(g)};
+        };
+        backend.adopt = [this, summary](const Aig& g) -> cli::Result<GraphEngine::RewriteSummary> {
+          device = g;
+          return summary(g);
+        };
+        backend.checkpoint = [this](const std::string& name) -> cli::Result<> {
+          saved.insert_or_assign(name, *device);
+          return {};
+        };
+        backend.restore = [this, summary](const std::string& name)
+            -> cli::Result<GraphEngine::RewriteSummary> {
+          auto it = saved.find(name);
+          if (it == saved.end()) return std::unexpected("no checkpoint named '" + name + "'");
+          device = it->second;
+          return summary(*device);
+        };
+        backend.discard = [this](const std::string& name) -> cli::Result<> {
+          if (saved.erase(name) == 0) return std::unexpected("no checkpoint named '" + name + "'");
+          return {};
+        };
+        backend.checkpoints = [this] {
+          cli::CheckpointList list;
+          for (const auto& [name, g] : saved)
+            list.lines.push_back({.name = name, .ands = g.num_ands(), .depth = depth(g),
+                                  .bytes = 1, .storage = "full"});
+          list.total_bytes = saved.size();
+          return list;
+        };
+      }
+      return GraphEngine(std::move(backend));
     }
   };
 
@@ -146,6 +183,34 @@ int main() {
     auto missing = e.fraig({}, nullptr);
     EXPECT(!missing && missing.error() == "fraig is not available", "missing device pass");
     EXPECT(!e.checkpoint("a"), "checkpoint needs the device");
+  }
+
+  // Checkpoints: a host graph is adopted first; restore and discard reach the device.
+  {
+    Fake fake;
+    fake.with_checkpoints = true;
+    bool shrink = false;
+    fake.transform = [&](const Aig& g) -> cli::Result<Aig> {
+      if (!shrink) return g;
+      Aig h = Aig::with_inputs(g.num_pis);
+      for (std::size_t i = 0; i < g.pos.size(); ++i) h.add_po(h.pi_lit(0));
+      return h;
+    };
+    auto e = fake.engine();
+    EXPECT(e.read(kDir / "redundant.aig").has_value(), "read");
+    const auto ands0 = e.stats()->ands;
+    auto fresh = e.checkpoints();
+    EXPECT(fresh && fresh->lines.empty() && fresh->graph_bytes > 0, "host graph size reported");
+    EXPECT(e.checkpoint("input").has_value() && fake.device && fake.device->num_ands() == ands0,
+           "checkpoint adopts the host graph");
+    shrink = true;
+    EXPECT(e.rewrite({}).has_value() && e.stats()->ands == 0, "graph changed");
+    EXPECT(e.restore("input").has_value() && e.stats()->ands == ands0, "restore updates stats");
+    auto list = e.checkpoints();
+    EXPECT(list && list->lines.size() == 1 && list->lines[0].name == "input", "list");
+    EXPECT(e.discard("input").has_value() && fake.saved.empty(), "discard");
+    EXPECT(!e.discard("input"), "discard of a missing name fails");
+    EXPECT(!e.restore("input"), "restore of a missing name fails");
   }
 
   // read -> write -> CEC against the original, for each fixture with a binary.

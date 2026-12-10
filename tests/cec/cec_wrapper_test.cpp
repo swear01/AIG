@@ -1,6 +1,8 @@
 // Tests the CEC verdict logic against a fake ABC; does not need ABC.
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <print>
 #include <string>
 
@@ -22,6 +24,36 @@ aig::cec::Verdict run_fake(const char* mode, std::chrono::milliseconds timeout =
   auto r = aig::cec::check_equivalence(FAKE_ABC, "a.aig", "b.aig", timeout);
   std::println("{}: {} ({})", mode, aig::cec::to_string(r.verdict), r.detail);
   return r.verdict;
+}
+
+// configured_abc(): AIG_ABC wins, then the first executable regular `abc` on PATH.
+void check_configured_abc() {
+  namespace fs = std::filesystem;
+  const auto root = fs::current_path() / "cec_wrapper_path";
+  fs::remove_all(root);
+  const auto make = [&](const char* dir, fs::perms perms) {
+    fs::create_directories(root / dir);
+    const auto file = root / dir / "abc";
+    std::ofstream(file) << "#!/bin/sh\n";
+    fs::permissions(file, perms);
+    return file.string();
+  };
+  make("plain", fs::perms::owner_read | fs::perms::owner_write);
+  const auto exec = make("exec", fs::perms::owner_all);
+  fs::create_directories(root / "dir" / "abc");  // a directory named abc is skipped
+  const auto path = ":" + (root / "plain").string() + ":" + (root / "dir").string() + "::" +
+                    (root / "exec").string();
+  ::unsetenv("AIG_ABC");
+  ::setenv("PATH", path.c_str(), 1);
+  expect(aig::cec::configured_abc() == exec, "PATH skips empty, non-executable and directory");
+  ::setenv("AIG_ABC", "/explicit/abc", 1);
+  expect(aig::cec::configured_abc() == "/explicit/abc", "AIG_ABC wins over PATH");
+  ::setenv("AIG_ABC", "", 1);
+  expect(aig::cec::configured_abc() == exec, "empty AIG_ABC falls back to PATH");
+  ::setenv("PATH", (root / "plain").string().c_str(), 1);
+  expect(aig::cec::configured_abc().empty(), "no executable abc");
+  ::unsetenv("AIG_ABC");
+  fs::remove_all(root);
 }
 
 }  // namespace
@@ -65,6 +97,8 @@ int main() {
   ::setenv("FAKE_ABC_MODE", "equivalent", 1);
   auto quote = aig::cec::check_equivalence(FAKE_ABC, "a\".aig", "b.aig");
   expect(quote.verdict == Verdict::bad_argument && !quote.passed(), "quote in path rejected");
+
+  check_configured_abc();
 
   if (failures == 0) std::println("cec wrapper ok");
   return failures == 0 ? 0 : 1;

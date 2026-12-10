@@ -322,7 +322,9 @@ int main() {
   }
 
   // Everything above needs no device. Without one the rest is skipped.
-  if (!aig::test::has_cuda_device()) {
+  const auto device = aig::test::cuda_device_state();
+  if (device == aig::test::DeviceState::error) return 1;
+  if (device == aig::test::DeviceState::absent) {
     if (failures != 0) return 1;
     std::println("skipped device checks: no CUDA device");
     return aig::test::kSkipNoDevice;

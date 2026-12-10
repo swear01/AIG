@@ -1,5 +1,5 @@
 // Spec self-tests of the CEC wrapper against the real ABC (AIG_ABC or abc on PATH).
-// A missing ABC makes this test fail, not skip.
+// Without ABC the test exits with kSkipNoAbc and ctest reports it as skipped.
 #include <filesystem>
 #include <print>
 
