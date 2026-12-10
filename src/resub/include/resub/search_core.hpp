@@ -383,13 +383,13 @@ struct Divisors : Store::template MatchArrays<Words> {
     return inv ? ~truth(index) : truth(index);
   }
   // One-word tables compare as fast as their samples.
-  static constexpr bool kSampled = Words * Lanes > 1;
+  static constexpr bool kUseSamples = Words * Lanes > 1;
   AIG_RESUB_HD std::uint32_t sampled(std::uint32_t index, bool inv) const {
     const auto bits = Arrays::sample(index);
     return inv ? ~bits : bits;
   }
   AIG_RESUB_HD void sample_divisors() {
-    if constexpr (kSampled) {
+    if constexpr (kUseSamples) {
       for (std::uint32_t i = 0; i < count; ++i) Arrays::sample(divisor(i)) = truth(divisor(i)).sample();
     }
   }
@@ -398,13 +398,13 @@ struct Divisors : Store::template MatchArrays<Words> {
                                         const Table& required_rows, std::uint32_t max_level,
                                         std::uint32_t exclude, List out) const {
     std::uint32_t n = 0;
-    [[maybe_unused]] const auto rows = kSampled ? required_rows.sample() : 0;
+    [[maybe_unused]] const auto rows = kUseSamples ? required_rows.sample() : 0;
     for_each_passing<Lanes>(
         0, count,
         [&](std::uint32_t i) {
           const std::uint32_t index = divisor(i);
           if (index == exclude || g.level[w.id(index)] > max_level) return false;
-          if constexpr (kSampled) {
+          if constexpr (kUseSamples) {
             const auto bits = Arrays::sample(index);
             return (rows & ~bits) == 0 || (rows & bits) == 0;
           }
@@ -821,10 +821,13 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
                            std::uint32_t count, std::uint32_t exact_index, bool& found,
                            RootCandidate& best, [[maybe_unused]] std::uint32_t& trials) {
   const Truth<Words, Lanes, Sampled> zero{};
+  // Too deep to feed the inner gate.
+  const auto deep = [&](std::uint16_t entry) { return g.level[w.id(entry >> 1)] > required - 2; };
   for (std::uint32_t k = 0; k < count; ++k) {
     const auto ci = outer[k] >> 1;
     const auto c = make_lit(w.id(ci), outer[k] & 1u);
     const auto missing = divs.phased(ci, outer[k] & 1u) & opposite;
+    const bool c_deep = deep(outer[k]);
     // On C's true rows, A & B must match the target for AND-AND or its
     // inverse for AND-OR. Both factors must cover every required true row.
     for (std::uint32_t phase = 0; phase < 2; ++phase) {
@@ -832,22 +835,27 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
       const auto& keep = invert ? missing : target;
       const auto& clear = invert ? target : missing;
       const auto factors = divs.factors();
-      [[maybe_unused]] const auto clear_rows = divs.kSampled ? clear.sample() : 0;
+      [[maybe_unused]] const auto clear_rows = divs.kUseSamples ? clear.sample() : 0;
       std::uint32_t n = 0;
       if (invert) {
         n = divs.find_unates(g, w, keep, required - 2, ci, factors);
       } else {
         // In AND-AND, keep is the target for every outer divisor, and the three unates
         // play symmetric roles: each set is checked once, with C first in the outer list,
-        // and every gate order is tried on a match.
-        for (auto i = k + 1; i < count; ++i) factors[n++] = outer[i];
+        // and every gate order is tried on a match. Only the outer gate's operand may be
+        // deeper than required - 2, so a set holds at most one such unate.
+        for (auto i = k + 1; i < count; ++i) {
+          if (!c_deep || !deep(outer[i])) factors[n++] = outer[i];
+        }
       }
       for (std::uint32_t i = 0; i < n; ++i) {
         const auto ai = factors[i] >> 1;
         const auto al = make_lit(w.id(ai), factors[i] & 1u);
         const auto a = divs.phased(ai, factors[i] & 1u) & clear;
+        // In AND-AND, a deep A leaves room for no other deep unate.
+        const bool a_deep = !invert && deep(factors[i]);
         [[maybe_unused]] const auto a_rows =
-            divs.kSampled ? divs.sampled(ai, factors[i] & 1u) & clear_rows : 0;
+            divs.kUseSamples ? divs.sampled(ai, factors[i] & 1u) & clear_rows : 0;
         if constexpr (Sampled) {
           // A sampled match never publishes `best`: found only sends the root to the
           // exact search, which is also what an exhausted budget asks for.
@@ -860,7 +868,8 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
         const auto stop = for_each_passing<Lanes>(
             i + 1, n,
             [&](std::uint32_t j) {
-              if constexpr (divs.kSampled) {
+              if (a_deep && deep(factors[j])) return false;
+              if constexpr (divs.kUseSamples) {
                 return (a_rows & divs.sampled(factors[j] >> 1, factors[j] & 1u)) == 0;
               }
               return true;
@@ -947,7 +956,6 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
     return found;
   }
   divs.collect_sides(g, w, required);
-  divs.sample_divisors();
   for (std::uint32_t i = 0; i < divs.count; ++i) {
     const std::uint32_t idx = divs.divisor(i);
     const auto table = divs.truth(idx);
@@ -965,11 +973,12 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
   if (found || max_new == 0 || best.n_own < min_gain + 1) return found;
 
   if (required == 0) return false;
+  divs.sample_divisors();
   std::uint32_t counts[2];
   for (std::uint32_t phase = 0; phase < 2; ++phase) {
     const auto& t = phase == 0 ? target : opposite;
     const auto& other = phase == 0 ? opposite : target;
-    [[maybe_unused]] const auto other_rows = divs.kSampled ? other.sample() : 0;
+    [[maybe_unused]] const auto other_rows = divs.kUseSamples ? other.sample() : 0;
     const auto unate = divs.unates(phase);
     const auto count = counts[phase] = divs.find_unates(g, w, t, required - 1, 0, unate);
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -978,11 +987,11 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
       // Both unates cover t, so the AND matches when it clears every row of other.
       const auto blocked = at & other;
       [[maybe_unused]] const auto blocked_rows =
-          divs.kSampled ? divs.sampled(unate[i] >> 1, unate[i] & 1u) & other_rows : 0;
+          divs.kUseSamples ? divs.sampled(unate[i] >> 1, unate[i] & 1u) & other_rows : 0;
       const auto stop = for_each_passing<Lanes>(
           i + 1, count,
           [&](std::uint32_t j) {
-            if constexpr (divs.kSampled) {
+            if constexpr (divs.kUseSamples) {
               return (blocked_rows & divs.sampled(unate[j] >> 1, unate[j] & 1u)) == 0;
             }
             return true;

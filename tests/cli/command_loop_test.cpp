@@ -18,6 +18,10 @@ struct FakeEngine final : aig::cli::Engine {
   std::vector<std::string> calls;
   bool fail_read = false;
   bool fail_finish = false;
+  // Depth reported by stats; each pass lowers it by `shrink` (a pass that removes levels).
+  std::uint64_t depth = 3;
+  std::uint64_t shrink = 0;
+  void pass_done() { depth -= depth > shrink ? shrink : 0; }
 
   Result<> read(const std::filesystem::path& p) override {
     calls.push_back("read " + p.string());
@@ -27,20 +31,24 @@ struct FakeEngine final : aig::cli::Engine {
   Result<> rewrite(const aig::cli::RewriteOptions& o) override {
     calls.push_back("rewrite " + (o.max_depth ? std::to_string(*o.max_depth) : "-") +
                     (o.rounds == 1 ? "" : " r" + std::to_string(o.rounds)) + (o.zero_gain ? " z" : ""));
+    pass_done();
     return {};
   }
   Result<> balance(const aig::cli::BalanceOptions& o) override {
     calls.push_back("balance " + (o.max_depth ? std::to_string(*o.max_depth) : "-"));
+    pass_done();
     return {};
   }
   Result<> refactor(const aig::cli::RefactorOptions& o) override {
     calls.push_back("refactor " + (o.max_depth ? std::to_string(*o.max_depth) : "-") +
                     (o.zero_gain ? " z" : ""));
+    pass_done();
     return {};
   }
   Result<> resub(const aig::cli::ResubOptions& o) override {
     calls.push_back("resub " + (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
                     std::to_string(o.max_leaves) + " " + std::to_string(o.max_new_nodes));
+    pass_done();
     return {};
   }
   Result<> fraig(const aig::cli::FraigOptions& o, std::string* report) override {
@@ -88,7 +96,7 @@ struct FakeEngine final : aig::cli::Engine {
   }
   Result<aig::cli::Stats> stats() override {
     calls.push_back("stats");
-    return aig::cli::Stats{.ands = 7, .depth = 3, .pis = 2, .pos = 1};
+    return aig::cli::Stats{.ands = 7, .depth = depth, .pis = 2, .pos = 1};
   }
   Result<> write(const std::filesystem::path& p) override {
     calls.push_back("write " + p.string());
@@ -153,26 +161,32 @@ int main() {
               "batch calls");
     expect_eq(r.err, std::string(), "no prompt without a terminal");
   }
+  // The resyn2rs steps as the fake engine records them, with D in place of the bound.
+  const std::vector<std::string> resyn2rs_steps = {
+      "balance D", "resub D 6 1", "rewrite D", "resub D 6 2", "refactor D", "resub D 8 1",
+      "balance D", "resub D 8 2", "rewrite D", "resub D 10 1", "rewrite D z", "resub D 10 2",
+      "balance D", "resub D 12 1", "refactor D z", "resub D 12 2", "rewrite D z", "balance D"};
+  const auto bound = [](std::string step, std::uint64_t depth) {
+    return step.replace(step.find('D'), 1, std::to_string(depth));
+  };
   {
     auto r = run("resyn2rs --max-depth 7\n", Mode::batch);
     expect_eq(r.status, 0, "resyn2rs command succeeds");
     expect_eq(r.out, std::string("ok\n"), "resyn2rs sends one marker");
-    expect_eq(join(r.calls),
-              std::string("balance 7;resub 7 6 1;rewrite 7;resub 7 6 2;refactor 7;resub 7 8 1;"
-                          "balance 7;resub 7 8 2;rewrite 7;resub 7 10 1;rewrite 7 z;resub 7 10 2;"
-                          "balance 7;resub 7 12 1;refactor 7 z;resub 7 12 2;rewrite 7 z;"
-                          "balance 7;finish;"),
-              "resyn2rs forwards its depth bound to every step");
+    std::string expected;
+    for (const auto& step : resyn2rs_steps) expected += bound(step, 7) + ";";
+    expect_eq(join(r.calls), expected + "finish;", "resyn2rs forwards its depth bound to every step");
   }
   {
-    auto r = run("resyn2rs\n", Mode::batch);
+    // Every pass removes a level, so each step must read the depth again.
+    FakeEngine engine;
+    engine.depth = 40;
+    engine.shrink = 1;
+    auto r = run("resyn2rs\n", Mode::batch, engine);
     expect_eq(r.status, 0, "resyn2rs without a bound succeeds");
     std::string expected;
-    for (const char* step : {"balance 3", "resub 3 6 1", "rewrite 3", "resub 3 6 2", "refactor 3",
-                             "resub 3 8 1", "balance 3", "resub 3 8 2", "rewrite 3", "resub 3 10 1",
-                             "rewrite 3 z", "resub 3 10 2", "balance 3", "resub 3 12 1",
-                             "refactor 3 z", "resub 3 12 2", "rewrite 3 z", "balance 3"})
-      expected += std::string("stats;") + step + ";";
+    std::uint64_t depth = 40;
+    for (const auto& step : resyn2rs_steps) expected += "stats;" + bound(step, depth--) + ";";
     expect_eq(join(r.calls), expected + "finish;",
               "resyn2rs bounds each step by the depth it starts from");
   }
