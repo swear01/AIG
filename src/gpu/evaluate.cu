@@ -387,8 +387,8 @@ struct WinnerCut {
   std::uint32_t meta;
 };
 
-// With Recycle the roots come from `nodes` and the cuts are packed; a null `place` means
-// the cut table follows the list. Follow marks a follow-up round: the graph has no
+// With Recycle the roots come from `nodes` (or are root_base + i when there is no list) and
+// the cuts are packed; a null `place` means the cut table follows the list. Follow marks a follow-up round: the graph has no
 // reverse levels, and a candidate may not be deeper than its root.
 template <bool Expanded, bool Recycle, bool Follow>
 __device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView hash,
@@ -398,13 +398,13 @@ __device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView 
                               StoredMatch* matches, const std::uint8_t* active,
                               const NodeId* nodes, const NodeId* place, unsigned width,
                               WinnerCut* saved_cuts, std::uint8_t* found, std::uint32_t i,
-                              WarpCut* const wc) {
+                              WarpCut* const wc, NodeId root_base) {
   constexpr unsigned kAll = 0xffffffffu;
   const auto depth = *a.depth;
   if (depth > max_depth) return;
   const auto lane = threadIdx.x & 31u;
   if (i >= (Recycle ? width : g.node_count - g.first_and)) return;
-  const auto root = Recycle ? nodes[i] : g.first_and + i;
+  const auto root = Recycle ? (nodes ? nodes[i] : root_base + i) : g.first_and + i;
   if ((active && !active[root]) || a.fanout[root] == 0) return;
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
   const auto physical = !Recycle ? root : place ? place[root] : i;
@@ -541,21 +541,21 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
                                const NodeId* nodes = nullptr, const NodeId* place = nullptr,
                                unsigned width = 0, WinnerCut* saved_cuts = nullptr,
                                std::uint8_t* found = nullptr,
-                               const std::uint32_t* listed = nullptr) {
+                               const std::uint32_t* listed = nullptr, NodeId root_base = 0) {
   __shared__ WarpCut shared_cuts[kEvalWarps][kMaxCutsPerNode];
   const auto warp = threadIdx.x >> 5;
   const auto first = blockIdx.x * kEvalWarps + warp;
   if (!listed) {
     evaluate_root<Expanded, Recycle, Follow>(g, a, cuts, hash, lib, max_depth, min_gain,
         prefer_later_ties, capacity, count, matches, active, nodes, place, width, saved_cuts,
-        found, first, shared_cuts[warp]);
+        found, first, shared_cuts[warp], root_base);
     return;
   }
   const auto roots = *listed;
   for (auto i = first; i < roots; i += gridDim.x * kEvalWarps) {
     evaluate_root<Expanded, Recycle, Follow>(g, a, cuts, hash, lib, max_depth, min_gain,
         prefer_later_ties, capacity, count, matches, active, nodes, place, roots, saved_cuts,
-        found, i, shared_cuts[warp]);
+        found, i, shared_cuts[warp], root_base);
     // The next root reuses this warp's shared cuts.
     __syncwarp();
   }
@@ -866,10 +866,13 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   const auto initial = allow_zero_gain ? n - n / 3 : n / 4;
   // A resident pass sizes the table by the matches it expects and reads the count back.
   // Recycling would have to repeat cut enumeration on match overflow.
-  auto capacity = resident && !plan
+  // Independent cuts are searched again on overflow like the resident table; dependent cuts
+  // would also have to repeat their schedule.
+  const bool sparse_matches = resident && (!plan || plan->independent);
+  auto capacity = sparse_matches
       ? static_cast<std::uint32_t>(std::clamp<std::size_t>(reserved, initial, n)) : n;
   if (auto status = allocate_matches(capacity); !status) {
-    if (plan || !resident || !allow_zero_gain || capacity <= n / 4 ||
+    if ((plan && !plan->independent) || !resident || !allow_zero_gain || capacity <= n / 4 ||
         status.error() != std::string("cudaMalloc: ") + cudaGetErrorString(cudaErrorMemoryAllocation))
       return status;
     // A smaller first allocation can still fit when the actual batch is sparse.
@@ -908,9 +911,11 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
     return detail::check(cudaGetLastError(), "evaluate_roots");
   };
   WinnerCut* saved_cuts = nullptr;
-  if (plan) {
-    if (auto status = plan->reserve(plan->winners, std::size_t{n} * sizeof(WinnerCut) / sizeof(*count)); !status)
-      return status;
+  const auto run_plan = [&]() -> Status {
+    // A saved cut goes with each stored match, so the table is as long as the matches.
+    if (auto status = plan->reserve(plan->winners,
+                                    std::size_t{capacity} * sizeof(WinnerCut) / sizeof(*count));
+        !status) return status;
     saved_cuts = reinterpret_cast<WinnerCut*>(plan->winners.data());
     for (std::size_t batch = 1; batch < plan->batches.size(); ++batch) {
       const auto first = plan->batches[batch - 1], next = plan->batches[batch];
@@ -921,15 +926,17 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
         evaluate_roots<true, true><<<(width + kEvalWarps - 1) / kEvalWarps, kBlockSize, 0, stream>>>(
             g, analysis.view(), plan->cuts, hash, expanded_lib, max_depth, allow_zero_gain ? 0 : 1,
             prefer_later_ties, capacity, count, matches, nullptr,
-            plan->nodes(first), plan->place, width, saved_cuts, found);
+            plan->nodes(first), plan->place, width, saved_cuts, found, nullptr,
+            plan->independent ? plan->root_base(first) : 0);
         if (auto status = detail::check(cudaGetLastError(), "evaluate ALAP cuts"); !status)
           return status;
       }
       if (auto status = plan->release_slots(first, next, stream); !status) return status;
     }
-    // Give the pool back before claims are built.
-    if (auto status = plan->pool.discard(); !status) return status;
-    if (auto status = plan->schedule.discard(); !status) return status;
+    return {};
+  };
+  if (plan) {
+    if (auto status = run_plan(); !status) return status;
   } else if (auto status = evaluate(); !status) {
     return status;
   }
@@ -940,13 +947,19 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
   };
   if (auto status = read_count(); !status) return status;
   if (size > capacity) {
-    if (plan) return std::unexpected("GPU cut recycling exceeded one match per AND");
+    if (plan && !plan->independent)
+      return std::unexpected("GPU cut recycling exceeded one match per AND");
     // The first pass counted all matches but stored only those that fit.
     capacity = size;
     if (auto status = allocate_matches(capacity); !status) return status;
-    if (auto status = evaluate(); !status) return status;
+    if (auto status = plan ? run_plan() : evaluate(); !status) return status;
     if (auto status = read_count(); !status) return status;
     if (size > capacity) return std::unexpected("GPU rewrite match count changed on retry");
+  }
+  // Give the cut pool back before claims are built; only an overflow needs it again.
+  if (plan) {
+    if (auto status = plan->pool.discard(); !status) return status;
+    if (auto status = plan->schedule.discard(); !status) return status;
   }
   if (size == 0) {
     if (resident) selected_view_ = {count, selected, nullptr, nullptr};

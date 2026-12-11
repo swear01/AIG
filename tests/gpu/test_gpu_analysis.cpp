@@ -306,14 +306,12 @@ int main() {
     check(very_wide_level());
     if (check_gpu(gpu::upload(tree, graph, stream), "replace GPU graph")) {
       CHECK(!gpu::enumerate_cuts(graph, analysis, cuts, stream));
-      CHECK(!graph.prefer_host_cuts());
     }
     check(Aig::with_inputs(0));  // shrink all reused buffers
 
     CutSet host_input;
-    auto check_host_upload = [&](const Aig& g, bool prefer_host) {
+    auto check_host_upload = [&](const Aig& g) {
       if (!check_gpu(gpu::upload(g, graph, stream), "upload graph for host cuts")) return;
-      CHECK(graph.prefer_host_cuts() == prefer_host);
       Analysis reference;
       analyze(g, reference);
       enumerate_cuts(g, reference, host_input);
@@ -322,7 +320,7 @@ int main() {
       validate_cuts(g, reference, host_cuts, false);
     };
     const Aig deep = chain_layers(1200);
-    check_host_upload(deep, true);
+    check_host_upload(deep);
     if (test::g_failures == 0) {
       const auto first_and = deep.first_and();
       CHECK(host_input.of(first_and).size() == 2);
@@ -339,7 +337,7 @@ int main() {
         CHECK(!gpu::upload_cuts(graph, host_input, cuts, stream));
       }
     }
-    check_host_upload(Aig::with_inputs(0), false);  // shrink reused upload staging
+    check_host_upload(Aig::with_inputs(0));  // shrink reused upload staging
     host_input.begin.back() = 0;
     CHECK(!gpu::upload_cuts(graph, host_input, cuts, stream));
 

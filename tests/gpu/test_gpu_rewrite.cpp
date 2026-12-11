@@ -1001,15 +1001,34 @@ void deep_xor_reuses_existing_product(gpu::RewriteEngine& engine) {
 
 void rewrite_cut_schedule() {
   using gpu::detail::use_layered_cuts;
-  constexpr auto narrow = gpu::detail::kMaxNarrowLevels;
-  std::array<std::uint32_t, narrow + 3> offsets{};
-  offsets[1] = 1024;
-  for (unsigned i = 2; i <= narrow + 1; ++i) offsets[i] = offsets[i - 1] + 1;
-  offsets.back() = offsets[narrow + 1] + 1024;
-  CHECK(!use_layered_cuts(offsets, false));
-  CHECK(use_layered_cuts(offsets, true));
-  for (unsigned i = 1; i < offsets.size(); ++i) offsets[i] = i;
-  CHECK(!use_layered_cuts(offsets, true));
+  constexpr std::uint32_t fill = 512;
+  const auto repeat = [](std::uint32_t width, unsigned count) {
+    return std::vector<std::uint32_t>(count, width);
+  };
+  const auto from_widths = [](const std::vector<std::uint32_t>& widths) {
+    std::vector<std::uint32_t> offsets{0};
+    for (const auto width : widths) offsets.push_back(offsets.back() + width);
+    return offsets;
+  };
+  // Levels that fill the device keep the dependent cuts, however many there are.
+  CHECK(use_layered_cuts(from_widths(repeat(fill, 5000)), false, fill));
+  CHECK(use_layered_cuts(from_widths(repeat(fill, 5000)), true, fill));
+  // Less work per launch than the device holds spends the launch on dispatch.
+  CHECK(!use_layered_cuts(from_widths(repeat(fill / 2, 40)), false, fill));
+  CHECK(!use_layered_cuts(from_widths(repeat(fill / 2, 40)), true, fill));
+  // A long run of one-node levels pads the work by far more than a quarter without zero gain.
+  auto widths = repeat(1, 1000);
+  widths.push_back(100 * fill);
+  CHECK(!use_layered_cuts(from_widths(widths), false, fill));
+  CHECK(use_layered_cuts(from_widths(widths), true, fill));
+  // A few narrow levels among wide ones add little padding.
+  widths = repeat(8 * fill, 100);
+  widths.insert(widths.begin() + 50, 3, 1);
+  CHECK(use_layered_cuts(from_widths(widths), false, fill));
+  // The same profile fills a smaller device but not a larger one.
+  CHECK(use_layered_cuts(from_widths(repeat(100, 50)), false, 64));
+  CHECK(!use_layered_cuts(from_widths(repeat(100, 50)), false, 256));
+  CHECK(use_layered_cuts(from_widths({}), false, fill));
 }
 
 void zero_gain_ties_share_a_product(gpu::RewriteEngine& engine) {

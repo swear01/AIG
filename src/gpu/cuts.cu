@@ -771,12 +771,16 @@ std::expected<bool, std::string> detail::AlapCuts::prepare(AigView g, AnalysisVi
     return false;
   }
   // Accumulate enough small levels for a single evaluator launch. Holding
-  // their slots until the end of the batch is reflected in its live count.
-  constexpr unsigned kEvalBatchWidth = 16384;
+  // their slots until the end of the batch is reflected in its live count. A batch ends
+  // at the device's evaluator width, so the slots it holds stay bounded by it, and it
+  // spans at most `depth` levels.
+  DeviceFill fill;
+  if (auto status = device_fill(fill); !status) return std::unexpected(status.error());
+  const unsigned kEvalBatchWidth = fill.evaluator_roots();
   batches.push_back(0);
   for (unsigned first = 0; first < depth;) {
     unsigned next = first + 1;
-    while (next < depth && next - first < kMaxNarrowLevels &&
+    while (next < depth &&
            begin[next] - begin[first] < kEvalBatchWidth && width(next) < kEvalBatchWidth)
       ++next;
     if (end[first] > begin[first])
@@ -799,8 +803,42 @@ std::expected<bool, std::string> detail::AlapCuts::prepare(AigView g, AnalysisVi
   return true;
 }
 
+Status detail::AlapCuts::prepare_independent(AigView g, cudaStream_t stream) {
+  (void)stream;
+  reset_views();
+  const auto ands = g.node_count - g.first_and;
+  if (!ands) return {};
+  DeviceFill fill;
+  if (auto status = device_fill(fill); !status) return status;
+  constexpr auto cut_words = kStoredCutsPerNode * sizeof(LocalCut) / sizeof(std::uint32_t);
+  const auto chunk = std::min(ands, fill.resident_threads);
+  if (auto status = reserve(pool, std::size_t{chunk} * (cut_words + 1)); !status) return status;
+  // One batch per chunk, at most one per AND, so the passes over them end.
+  const auto chunks = (ands + chunk - 1) / chunk;
+  begin.resize(chunks + 1);
+  batches.resize(chunks + 1);
+  for (unsigned i = 0; i <= chunks; ++i) {
+    begin[i] = i == chunks ? ands : i * chunk;
+    batches[i] = i;
+  }
+  capacity = chunk;
+  independent = true;
+  first_root = g.first_and;
+  cuts = {pool.data(), nullptr, pool.data() + std::size_t{chunk} * cut_words, chunk};
+  return {};
+}
+
 Status detail::AlapCuts::enumerate(AigView g, AnalysisView a, unsigned first, unsigned next,
                                    cudaStream_t stream) {
+  if (independent) {
+    const auto roots = begin[next] - begin[first];
+    if (!roots) return {};
+    // More roots than blocks times warps, so each thread searches its own root.
+    const CutArrays arrays{pool.data(), nullptr, const_cast<std::uint32_t*>(cuts.count), roots};
+    enumerate_top_down_listed<<<blocks(roots), kBlockSize, 0, stream>>>(
+        g, a.fanout, arrays, nullptr, nullptr, root_base(first));
+    return check(cudaGetLastError(), "enumerate independent cuts");
+  }
   const auto stride = cuts.node_count;
   const CutArrays arrays{pool.data(), nullptr, pool.data() + (kCutPlanes - 1) * stride, stride};
   for (auto layer = first; layer < next;) {
@@ -832,6 +870,7 @@ Status detail::AlapCuts::enumerate(AigView g, AnalysisView a, unsigned first, un
 }
 
 Status detail::AlapCuts::release_slots(unsigned first, unsigned next, cudaStream_t stream) {
+  if (independent) return {};
   const auto count = end[next] - end[first];
   if (!count || next + 1 == end.size()) return {};
   // The FIFO starts with capacity unused slots. Releases append in expiration
@@ -847,15 +886,6 @@ Status detail::AlapCuts::discard() {
   if (auto status = scratch.discard(); !status) return status;
   if (auto status = winners.discard(); !status) return status;
   return schedule.discard();
-}
-
-bool DeviceAig::prefer_host_cuts() const {
-  // Long runs of narrow layers leave most GPU lanes idle through dependent merges.
-  constexpr std::size_t kMinDeepLevels = 1024;
-  constexpr std::size_t kMaxAverageWidth = 32;
-  if (!view_.node_count || level_begin_.size() <= kMinDeepLevels) return false;
-  const auto levels = level_begin_.size() - 1;
-  return view_.node_count - view_.first_and <= levels * kMaxAverageWidth;
 }
 
 Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet& out,
@@ -883,7 +913,7 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
     const auto count = begin[first + 1] - begin[first];
     auto end = first + 1;
     if (count < detail::kCutWarpWidth) {
-      while (end + 1 < begin.size() && end - first < detail::kMaxNarrowLevels &&
+      while (end + 1 < begin.size() &&
              begin[end + 1] - begin[end] < detail::kCutWarpWidth) ++end;
     }
     if (count >= detail::kCutWarpWidth) {
@@ -935,7 +965,7 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
                                                                         next_tile, required);
   if (auto status = detail::check(cudaGetLastError(), "init_resident_cuts"); !status) return status;
   if (const auto ands = graph.node_count - graph.first_and; ands) {
-    if (seeds == CutSeedPeriod::one || (seeds == CutSeedPeriod::none && g.depth() >= 1024)) {
+    if (seeds == CutSeedPeriod::one) {
       enumerate_top_down<1><<<blocks(ands), kBlockSize, 0, stream>>>(
           graph, a.view().fanout, cuts, a.view().level, required);
     } else if (seeds != CutSeedPeriod::none) {

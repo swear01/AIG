@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <span>
 
 #include <cuda_runtime.h>
@@ -34,31 +35,62 @@ inline constexpr std::uint32_t kSparseCandidateAnds = 1u << 23;
 // millions of ANDs and six are slower everywhere.
 inline constexpr std::uint32_t kScratchBlocksPerProcessor = 3;
 inline constexpr std::uint32_t kCutWarpWidth = 16;
-inline constexpr std::uint32_t kMaxNarrowLevels = 256;
 
-inline bool use_layered_cuts(std::span<const std::uint32_t> offsets, bool allow_zero_gain) {
-  constexpr std::uint32_t kMaxCutBatches = 1024;
-  std::uint32_t batches = 0;
-  std::uint32_t narrow_run = 0;
+// What the device can run at once. Rules that depend on how much independent work fills the
+// device take these instead of fixed node counts.
+struct DeviceFill {
+  std::uint32_t processors = 0;
+  // Threads resident across all multiprocessors.
+  std::uint32_t resident_threads = 0;
+  // Nodes that give every multiprocessor one block of the warp-per-node kernels.
+  std::uint32_t block_nodes() const { return processors * (kBlockSize / 32); }
+  // Roots that give every multiprocessor a block-size share of the warp-per-root evaluator
+  // (several blocks per resident slot), so a launch is never a partial wave.
+  std::uint32_t evaluator_roots() const { return processors * kBlockSize; }
+};
+
+inline Status device_fill(DeviceFill& fill) {
+  int device = 0, processors = 0, threads = 0;
+  if (auto status = check(cudaGetDevice(&device), "cudaGetDevice"); !status) return status;
+  if (auto status = check(
+          cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device),
+          "cudaDeviceGetAttribute");
+      !status) return status;
+  if (auto status = check(
+          cudaDeviceGetAttribute(&threads, cudaDevAttrMaxThreadsPerMultiProcessor, device),
+          "cudaDeviceGetAttribute");
+      !status) return status;
+  fill.processors = static_cast<std::uint32_t>(std::max(1, processors));
+  fill.resident_threads = fill.processors * static_cast<std::uint32_t>(std::max(1, threads));
+  return {};
+}
+
+// Whether rewrite enumerates cuts layer by layer (dependent cuts, each merged from the cuts of
+// its fanins) or searches every root independently. Dependent cuts are the richer set but run
+// one serial step per level, and each step can only use the nodes of its own level. Levels
+// narrower than a warp (kCutWarpWidth) are fused into one single-block launch per run, still
+// one serial step per level. Two measures of that serial cost, both against `fill` = the nodes
+// that put a block on every multiprocessor:
+//  - Launches: a wide level or a run of narrow levels is one launch. A launch that holds less
+//    than `fill` nodes on average spends most of its time dispatching.
+//  - Padding: a narrow level still occupies the device for a step, so it counts as `fill`
+//    nodes of time. Without zero gain, the padded work may exceed the real work by at most a
+//    quarter. Zero-gain rounds keep the dependent cuts whatever the padding.
+// Both measures are ratios of work to device fill, so the choice scales with the device.
+inline bool use_layered_cuts(std::span<const std::uint32_t> offsets, bool allow_zero_gain,
+                             std::uint32_t fill) {
+  if (offsets.size() < 2) return true;
+  std::uint64_t launches = 0, padded = 0;
+  bool in_narrow_run = false;
   for (std::size_t i = 1; i < offsets.size(); ++i) {
-    const auto width = offsets[i] - offsets[i - 1];
-    if (width >= kCutWarpWidth) {
-      ++batches;
-      narrow_run = 0;
-    } else {
-      batches += narrow_run == 0;
-      ++narrow_run;
-      // In zero-gain mode, keep the dependent cuts and charge each fused launch.
-      if (narrow_run == kMaxNarrowLevels) {
-        if (!allow_zero_gain) return false;
-        narrow_run = 0;
-      }
-    }
-    if (batches >= kMaxCutBatches) return false;
+    const std::uint64_t width = offsets[i] - offsets[i - 1];
+    const bool narrow = width < kCutWarpWidth;
+    launches += !(narrow && in_narrow_run);
+    in_narrow_run = narrow;
+    padded += narrow ? fill : width;
   }
-  // Batches with little independent work spend most of their time dispatching.
-  constexpr auto kMinCutsPerBatch = 4 * kBlockSize;
-  return offsets.empty() || offsets.back() >= std::uint64_t{batches} * kMinCutsPerBatch;
+  const std::uint64_t ands = offsets.back() - offsets.front();
+  return ands >= launches * fill && (allow_zero_gain || 5 * ands >= 4 * padded);
 }
 
 // The most threads a root kernel with per-thread scratch launches. Zero in cap asks the device.
