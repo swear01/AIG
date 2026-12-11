@@ -357,11 +357,13 @@ __device__ void each(std::uint32_t count, F&& f) {
   for (auto i = thread_index(); i < count; i += gridDim.x * blockDim.x) f(i);
 }
 
-// A warp per item, so a node with many users spreads them over the lanes.
+// A warp per item, so a node with many users spreads them over the lanes. The kernels
+// that use it launch whole warps.
+static_assert(kBlockSize % 32 == 0);
 template <class F>
 __device__ void each_warp(std::uint32_t count, F&& f) {
   const unsigned lane = threadIdx.x & 31u;
-  const auto warps = gridDim.x * blockDim.x / 32;
+  const auto warps = max(1u, gridDim.x * blockDim.x / 32);
   for (auto i = thread_index() / 32; i < count; i += warps) f(i, lane);
 }
 
@@ -941,7 +943,8 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
                               nullptr, scan_bytes_, static_cast<std::uint32_t*>(nullptr),
                               static_cast<std::uint32_t*>(nullptr), n + 1),
                           "size follow-up user scan"); !status) return status;
-  scan_offset_ = index_offset_ + index_words_;
+  // CUB wants its workspace on a 256-byte boundary.
+  scan_offset_ = (index_offset_ + index_words_ + 63) / 64 * 64;
   if (auto status = words_.reserve_released(scan_offset_ + (scan_bytes_ + 3) / 4); !status)
     return status;
   // The index is placed by view(), which needs its sizes before the first build.
