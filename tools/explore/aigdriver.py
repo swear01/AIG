@@ -29,8 +29,8 @@ import time
 from dataclasses import dataclass, field
 
 # Commands that change the graph and may appear in an exploration flow.
-OPT_COMMANDS = {"balance", "b", "rewrite", "refactor", "dcrefactor", "resub", "fraig", "resyn2rs",
-                "kick3", "qualrs", "depthrs", "cleanrs", "polish"}
+OPT_COMMANDS = {"balance", "b", "rewrite", "cover", "refactor", "dcrefactor", "resub", "fraig",
+                "resyn2rs", "kick3", "qualrs", "depthrs", "cleanrs", "polish"}
 _TOKEN = re.compile(r"^[A-Za-z0-9_.\-]+$")
 # One grammar for checkpoint names, the same as the CLI's.
 _NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.\-]*")  # no leading "-": it would parse as an option

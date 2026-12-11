@@ -13,11 +13,14 @@ struct SopBalance {
   // two covers, arrival and area flow of the recovered cover, the uses still to visit in a
   // reverse walk, and the choices. Then the counters of the walks.
   WordBuffer nodes;
+  // The 4-input library structures of `cover`, built once and kept.
+  WordBuffer library;
 
-  std::size_t bytes() const { return table.bytes() + nodes.bytes(); }
+  std::size_t bytes() const { return table.bytes() + nodes.bytes() + library.bytes(); }
   Status discard() { return nodes.discard(); }
   Status discard_all() {
     if (auto status = table.discard(); !status) return status;
+    if (auto status = library.discard(); !status) return status;
     return nodes.discard();
   }
 };

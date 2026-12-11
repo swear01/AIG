@@ -107,6 +107,7 @@ struct FraigStats {
 struct SopBalanceOptions {
   std::uint32_t relax = 0;
   std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
+  bool area = false;         // `cover`: as few 4-input cuts as possible, one round
 };
 
 // One round of `sopbalance`. The times are filled only when a profile is requested.
@@ -115,7 +116,8 @@ struct SopBalanceStats {
   std::uint32_t depth_before = 0, best_depth = 0, target = 0, depth_after = 0;
   // ANDs of the two covers before structural hashing; the cheaper one is committed.
   // cover: 0 = none (the target is the input depth), 1 = keep-or-restructure from the
-  // outputs, 2 = area recovery under the required times of the fastest cover.
+  // outputs, 2 = area recovery under the required times of the fastest cover, 3 = the cut
+  // cover of `cover` (cost_required then counts its cuts).
   std::uint64_t cost_required = 0, cost_recovered = 0;
   std::uint32_t cover = 0;
   std::uint32_t rebuilt = 0;  // nodes replaced by a balanced sum of products
@@ -229,6 +231,10 @@ class RewriteEngine {
   Result<Aig> download() const;
   // Forgets the published graph and every checkpoint.
   void reset();
+  // Before a graph of `nodes` nodes replaces one without checkpoints: frees the pass
+  // workspaces and graph slots when they were sized for a larger graph. A graph of the same
+  // size or larger reuses them.
+  void fit_workspaces(std::uint32_t nodes);
   // Publishes a canonical host graph without running a pass.
   Result<Snapshot> adopt(const Aig& input);
 
@@ -288,6 +294,7 @@ class RewriteEngine {
   // evaluator. Leaves no selection when the round cannot lower the depth.
   Status sop_balance_round(DeviceAig& graph, const SopBalanceOptions& options,
                            SopBalanceStats& stats, bool timed);
+  Status area_cover_round(DeviceAig& graph, std::uint32_t bound, SopBalanceStats& stats, bool timed);
 
   // A host graph is checked and measured on the device after its upload. upload_input
   // leaves the depth unknown; the caller measures it and passes it to admit_input, which
@@ -304,6 +311,9 @@ class RewriteEngine {
                    const unsigned* refactor_leaves, bool release_records, RoundStats& stats,
                    const ResubSearchOptions* resub_options = nullptr);
   bool recover_device_memory(const Error& error, int keep_slot = -1);
+  // Frees every pass workspace and the storage of the graph slots other than the published
+  // one and `keep_slot`. Waits for the device.
+  bool discard_workspaces(int keep_slot);
   // Called after a pass that may have published a new graph. `slot` and `revision` name the
   // graph published before it, still intact in its slot.
   Result<void> track_commit(int slot, std::uint64_t revision);
@@ -334,6 +344,10 @@ class RewriteEngine {
 
   std::array<DeviceAig, 3> graphs_;
   int published_ = -1;
+  // Balance candidates per 2^20 ANDs in the last pass; it sizes the next first guess.
+  std::uint64_t balance_density_ = 0;
+  // The most nodes of a graph uploaded since the workspaces were last freed.
+  std::uint32_t sized_nodes_ = 0;
   DeviceAnalysis analysis_;
   DeviceCutSet cuts_;
   struct AlapDeleter { void operator()(detail::AlapCuts*) const; };

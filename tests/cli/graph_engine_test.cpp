@@ -85,7 +85,7 @@ int main() {
             return GraphEngine::RewriteSummary{device->num_ands(), depth(*device)};
           },
           .download = [this]() -> cli::Result<Aig> { return *device; },
-          .reset = [this] { device.reset(); },
+          .reset = [this](std::uint32_t) { device.reset(); },
       };
       if (with_checkpoints) {
         const auto summary = [](const Aig& g) {
@@ -294,7 +294,7 @@ int main() {
           if (!device) return std::unexpected(std::string("no device graph"));
           return *device;
         },
-        .reset = [&] {
+        .reset = [&](std::uint32_t) {
           ++resets;
           device.reset();
         },
@@ -313,10 +313,10 @@ int main() {
     const auto saved = read_aiger_file(resident_output);
     EXPECT(saved && device && *saved == *device, "write used the committed graph");
     EXPECT(resident.rewrite({}).has_value(), "rewrite after stats and write resumes on device");
-    EXPECT(uploads == 1 && continues == 1 && downloads == 1 && resets == 0,
+    EXPECT(uploads == 1 && continues == 1 && downloads == 1 && resets == 1,
            "failed read and write leave residency intact");
     EXPECT(resident.read(kDir / "and2.aig").has_value(), "read second resident input");
-    EXPECT(resets == 1 && !device, "new read invalidates device snapshot");
+    EXPECT(resets == 2 && !device, "new read invalidates device snapshot");
     EXPECT(resident.stats() && resident.stats()->ands == 1, "stats sees second input");
     EXPECT(resident.write(resident_output).has_value() && downloads == 1,
            "write sees second host input");
