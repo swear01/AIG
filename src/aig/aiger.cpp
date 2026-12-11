@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <charconv>
 #include <cstring>
+#include <system_error>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -594,7 +595,7 @@ Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
   if (!bytes) return std::unexpected(bytes.error());
   const auto io_error = [&](const char* what, int error) {
     return std::unexpected(Error{ErrorCode::kIo, std::format("cannot {} '{}': {}", what,
-                                                             path.string(), std::strerror(error))});
+                                                             path.string(), std::generic_category().message(error))});
   };
   // Writes everything and closes `fd`; returns 0 or the first errno.
   const auto put = [&](int fd, mode_t mode, bool set_mode) -> int {
