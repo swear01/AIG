@@ -19,8 +19,9 @@ constexpr std::uint32_t kFanoutCompared = 2;
 constexpr std::uint32_t kPoUser = 0x80000000u;
 
 struct Counters {
+  unsigned long long need;  // total AND slots requested by the selected records
   std::uint32_t count;     // node slots handed out
-  std::uint32_t created, killed, dropped, moved, dead, active, keys, overflow, need, bad;
+  std::uint32_t created, killed, dropped, moved, dead, active, keys, overflow, bad;
   std::uint32_t broken;    // a redirection chain or a hash probe outran its bound
   std::uint32_t stop;      // kStop* bits
   std::uint32_t changed;   // nodes in the change list
@@ -457,7 +458,8 @@ __global__ void fu_list(View p, std::uint32_t count) {
 __global__ void fu_round_begin(View p) {
   auto& c = *p.c;
   if (c.stop) return;
-  c.active = c.closure = c.need = c.replaced = c.users = c.dead = 0;
+  c.active = c.closure = c.replaced = c.users = c.dead = 0;
+  c.need = 0;
   c.replaced_done[0] = c.users_done[0] = 0;
   c.base = c.count;
   c.round_created = c.created;
@@ -558,9 +560,9 @@ __global__ void fu_check(View p, std::uint32_t count) {
 
 __global__ void fu_need(View p, const ReplacementRecord* records, const std::uint32_t* winners) {
   if (p.halted()) return;
-  each(*winners, [&](std::uint32_t w) {
-    if (records[w].and_count) atomicAdd(&p.c->need, records[w].and_count);
-  });
+  unsigned long long need = 0;
+  each(*winners, [&](std::uint32_t w) { need += records[w].and_count; });
+  if (need) atomicAdd(&p.c->need, need);
 }
 
 // Records name old nodes below `local_base` and their own ANDs from it on.
@@ -918,6 +920,7 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   count_ = graph.node_count;
   live_ands_ = count_ - first_and_;
   active_ = stop_ = 0;
+  need_ = 0;
   edited_ = sweeping_ = hash_full_ = false;
   first_ = true;
   counts_ = {};
@@ -1029,6 +1032,7 @@ Status Followup::sync(cudaStream_t stream) {
   live_ands_ = c.live;
   active_ = c.active;
   stop_ = c.stop;
+  need_ = c.need;
   sweeping_ = c.sweeping;
   hash_full_ = c.room;
   host_evaluate_ = c.evaluate;
@@ -1089,9 +1093,12 @@ Status Followup::finish(WordBuffer& scratch, WordBuffer& output, AigView& view_o
   const auto p = view();
   const auto ands = count_ - first_and_;
   const NodeId nodes = first_and_ + live_ands_;
-  // More rounds on the result fit when it has a slot for every AND they could add,
-  // which is fewer than they remove.
-  const std::size_t capacity = std::size_t{nodes} + (info ? live_ands_ : 0);
+  // Keep the graph's allocated slots and grow only if the selected records
+  // still need more after the dead nodes are removed.
+  const auto slots = static_cast<std::uint64_t>(fanin1_ - fanin0_);
+  const auto capacity = info ? std::max(slots, nodes + need_) : nodes;
+  if (capacity > kLitInvalid / 2)
+    return std::unexpected("GPU follow-up graph exceeds the AIG literal range");
   if (auto status = output.reserve_released(2 * capacity + po_count_); !status) return status;
   auto* first = output.data();
   auto* second = first + capacity;
