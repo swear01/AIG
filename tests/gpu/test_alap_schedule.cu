@@ -124,14 +124,78 @@ void rewrite_with_recycled_cuts() {
   }
 }
 
+// Independently searched cuts are stored one chunk of roots at a time. The chunk is what
+// the device keeps resident, so the table holds neither the inputs nor the whole graph, and
+// the cuts of each batch are those of the full-table search.
+void independent_cuts_in_chunks() {
+  gpu::detail::DeviceFill fill;
+  CHECK(gpu::detail::device_fill(fill));
+  constexpr unsigned kWidth = 1024;
+  // More than two chunks of roots, so the pass takes at least three batches.
+  const unsigned layers = 5 * fill.resident_threads / (2 * kWidth) + 2;
+  const auto graph = ladder(kWidth, layers);
+  gpu::DeviceAig device;
+  gpu::DeviceAnalysis analysis;
+  gpu::DeviceCutSet full;
+  CutSet reference;
+  CHECK(gpu::upload_resident(graph, device));
+  CHECK(gpu::analyze_resident(device, analysis));
+  CHECK(gpu::prepare_schedule(device, analysis, nullptr, false));
+  CHECK(gpu::enumerate_resident(device, analysis, full, nullptr, gpu::CutSeedPeriod::one));
+  const auto status = gpu::download(full, reference);
+  CHECK(status);
+  if (!status) return;
+
+  gpu::detail::AlapCuts plan;
+  CHECK(plan.prepare_independent(device.view(), nullptr));
+  const auto ands = graph.num_ands();
+  CHECK(plan.independent && plan.batches.size() > 3);
+  CHECK(plan.begin.front() == 0 && plan.begin.back() == ands);
+  // Each root holds kMaxCutsPerNode - 1 packed cuts and a count.
+  const std::size_t root_bytes = ((kMaxCutsPerNode - 1) * sizeof(gpu::detail::PackedCut) +
+                                  sizeof(std::uint32_t));
+  CHECK(plan.pool.bytes() == root_bytes * plan.capacity);
+  CHECK(plan.capacity <= fill.resident_threads);
+  CHECK(plan.pool.bytes() * 2 < full.bytes());
+  const auto stride = plan.capacity;
+  std::vector<unsigned> counts(stride);
+  std::vector<gpu::detail::PackedCut> cuts(std::size_t{stride} * (kMaxCutsPerNode - 1));
+  const auto copy = [](auto& dst, const auto* src) {
+    return cudaMemcpy(dst.data(), src, dst.size() * sizeof(dst[0]), cudaMemcpyDeviceToHost) ==
+           cudaSuccess;
+  };
+  for (std::size_t batch = 1; batch < plan.batches.size(); ++batch) {
+    const auto first = plan.batches[batch - 1], next = plan.batches[batch];
+    CHECK(plan.enumerate(device.view(), analysis.view(), first, next, nullptr));
+    CHECK(copy(counts, plan.cuts.count));
+    CHECK(copy(cuts, reinterpret_cast<const gpu::detail::PackedCut*>(plan.cuts.leaves)));
+    for (auto i = 0u; i < plan.begin[next] - plan.begin[first]; ++i) {
+      const auto expected = reference.of(plan.root_base(first) + i);
+      CHECK(counts[i] == expected.size());
+      for (std::size_t slot = 1; slot < expected.size() && counts[i] == expected.size(); ++slot) {
+        const auto& cut = cuts[std::size_t{i} * (kMaxCutsPerNode - 1) + slot - 1];
+        CHECK(((cut.meta >> 26) & 7u) == expected[slot].size);
+        CHECK((cut.meta & 0xffffu) == expected[slot].truth);
+        for (unsigned l = 0; l < kMaxCutLeaves; ++l)
+          CHECK(cut.leaves[l] == expected[slot].leaves[l]);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
-  same_cut_order_after_reuse(8, 300);
-  // One warp per node, then the paired-lane kernel, each across several batches.
-  same_cut_order_after_reuse(1024, 48);
-  same_cut_order_after_reuse(8192, 8);
+  // Each batch spans up to the device's evaluator width, so size the graphs to take several.
+  gpu::detail::DeviceFill fill;
+  CHECK(gpu::detail::device_fill(fill));
+  const auto layers = [&](unsigned width) { return 3 * fill.evaluator_roots() / width + 2; };
+  // Narrow levels fused into one batch, then one warp per node, then the paired-lane kernel.
+  same_cut_order_after_reuse(8, layers(8));
+  same_cut_order_after_reuse(1024, layers(1024));
+  same_cut_order_after_reuse(8192, layers(8192));
   uncovered_schedule_is_rejected();
   rewrite_with_recycled_cuts();
+  independent_cuts_in_chunks();
   return test::finish("test_alap_schedule");
 }

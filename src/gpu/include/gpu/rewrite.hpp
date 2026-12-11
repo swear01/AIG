@@ -348,8 +348,6 @@ class RewriteEngine {
   DeviceCutSet cuts_;
   struct AlapDeleter { void operator()(detail::AlapCuts*) const; };
   std::unique_ptr<detail::AlapCuts, AlapDeleter> alap_;
-  std::uint64_t cut_revision_ = 0;
-  bool cut_zero_gain_ = false;
   CandidateEvaluator evaluator_;
   // One word per node from the commit and one byte per root from the evaluation, for
   // the first follow-up round.

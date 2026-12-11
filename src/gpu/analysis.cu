@@ -443,7 +443,7 @@ Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
     const auto width = std::max(forward_count, reverse_count);
     std::uint32_t steps = 1;
     if (width <= kBlockSize) {
-      while (steps < hi && steps < detail::kMaxNarrowLevels &&
+      while (steps < hi &&
              begin[lo + steps + 1] - begin[lo + steps] <= kBlockSize &&
              begin[hi - steps] - begin[hi - steps - 1] <= kBlockSize) ++steps;
     }

@@ -14,6 +14,10 @@ struct AlapCuts {
   // False means the output-depth schedule cannot cover this snapshot.
   std::expected<bool, std::string> prepare(AigView g, AnalysisView a, unsigned depth,
                                            cudaStream_t stream);
+  // Cuts searched independently for each AND, one chunk of roots per batch. A chunk holds
+  // as many roots as the device keeps resident, so a launch is about one wave of searches
+  // and the table never exceeds that, however large the graph.
+  Status prepare_independent(AigView g, cudaStream_t stream);
   Status enumerate(AigView g, AnalysisView a, unsigned first, unsigned next, cudaStream_t stream);
   Status release_slots(unsigned first, unsigned next, cudaStream_t stream);
   Status discard();
@@ -36,6 +40,8 @@ struct AlapCuts {
     end.clear();
     batches.clear();
     capacity = 0;
+    independent = false;
+    first_root = 0;
     cuts = {};
   }
 
@@ -51,6 +57,11 @@ struct AlapCuts {
   // a physical slot, with the metadata word immediately after each cut's leaves.
   CutView cuts;
   unsigned capacity = 0;
+  // Independent mode: batch b holds the ANDs first_root + begin[b] up to first_root + begin[b+1]
+  // and the cut table follows that list. There is no schedule and no slot recycling.
+  bool independent = false;
+  NodeId first_root = 0;
+  NodeId root_base(unsigned batch) const { return first_root + begin[batch]; }
 };
 
 }  // namespace aig::gpu::detail

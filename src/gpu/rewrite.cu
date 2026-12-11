@@ -162,7 +162,6 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       // from it stays valid.
       analysis_.revision_ = 0;
       evaluator_.hash_revision_ = 0;
-      cut_revision_ = 0;
       const auto in = rounds.input();
       if (device_rounds && !stop && device.roots && device.candidates) {
         if (auto status = evaluator_.prepare_followup_device(in, device); !status) return status;
@@ -258,7 +257,6 @@ bool RewriteEngine::recover_device_memory(const Error& error, int keep_slot) {
   const auto synchronized = cudaStreamSynchronize(nullptr);
   cudaGetLastError();
   analysis_.revision_ = 0;
-  cut_revision_ = 0;
   evaluator_.hash_revision_ = 0;
   evaluator_.selected_view_ = {};
   const auto separator = error.message.rfind(": ");
@@ -275,7 +273,6 @@ bool RewriteEngine::recover_device_memory(const Error& error, int keep_slot) {
 
 bool RewriteEngine::discard_workspaces(int keep_slot) {
   analysis_.revision_ = 0;
-  cut_revision_ = 0;
   evaluator_.hash_revision_ = 0;
   evaluator_.selected_view_ = {};
   analysis_.view_ = {};
@@ -423,7 +420,6 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
   // A single-round pass follows each accepted batch with rounds on the region it changed.
   const bool with_followups = rounds == 1;
   std::uint32_t round_start_ands = 0;
-  bool recycled = false;
   RoundStats total;
   for (std::uint32_t round = 0; rounds == 0 || round < rounds;) {
     const auto start = Clock::now();
@@ -473,35 +469,24 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     } else {
       if (!alap_) alap_.reset(new detail::AlapCuts);
       auto& plan = *alap_;
-      bool recycle = false;
-      if (cut_revision_ != graph.revision_ || cut_zero_gain_ != allow_zero_gain) {
-        cut_revision_ = 0;
+      {
         if (auto status = prepare_schedule(graph, analysis_, nullptr, false); !status)
           return backend_error(status);
-        const bool layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain);
+        detail::DeviceFill fill;
+        if (auto status = detail::device_fill(fill); !status) return backend_error(status);
+        bool layered = detail::use_layered_cuts(graph.level_begin_, allow_zero_gain,
+                                                      fill.block_nodes());
         if (layered) {
           auto prepared = plan.prepare(graph.view(), analysis_.view(), graph.depth(), nullptr);
           if (!prepared) return std::unexpected(Error{ErrorCode::kUnsupported, prepared.error()});
-          recycle = *prepared;
-          recycled |= recycle;
-          if (recycle) {
-            cuts_.view_ = {};
-            cuts_.revision_ = 0;
-            if (auto status = cuts_.storage_.discard(); !status) return backend_error(status);
-          } else {
-            if (auto status = plan.discard(); !status) return backend_error(status);
-            if (auto status = prepare_schedule(graph, analysis_); !status) return backend_error(status);
-            if (auto status = enumerate_cuts(graph, analysis_, cuts_); !status) return backend_error(status);
-          }
-        } else {
-          // A pass on the full table does not also hold the recycling buffers.
+          layered = *prepared;
+        }
+        // Every ranking pass recycles its cuts: a chunk at a time, never a table per node.
+        if (!layered) {
           if (auto status = plan.discard(); !status) return backend_error(status);
-          if (auto status = enumerate_resident(graph, analysis_, cuts_, nullptr,
-                                              CutSeedPeriod::one); !status)
+          if (auto status = plan.prepare_independent(graph.view(), nullptr); !status)
             return backend_error(status);
         }
-        cut_revision_ = recycle ? 0 : graph.revision_;
-        cut_zero_gain_ = allow_zero_gain;
       }
       if (profile) {
         if (auto status = detail::check(cudaStreamSynchronize(nullptr), "GPU cuts"); !status)
@@ -511,7 +496,7 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       }
       if (auto status = evaluator_.run_impl(graph, analysis_, cuts_, max_depth, nullptr, nullptr,
                                             allow_zero_gain, nullptr, nullptr,
-                                            recycle ? &plan : nullptr, found);
+                                            &plan, found);
           !status) return backend_error(status);
     }
     if (profile) {
@@ -557,7 +542,6 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
           !status) return backend_error(status);
       cuts_.view_ = {};
       cuts_.revision_ = 0;
-      cut_revision_ = 0;
       if (auto status = cuts_.storage_.discard(); !status) return backend_error(status);
     }
     for (const auto retry : retries) {
@@ -621,12 +605,6 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     ++round;
   }
 
-  if (recycled) {
-    cuts_.view_ = {};
-    cuts_.revision_ = 0;
-    cut_revision_ = 0;
-    if (auto status = cuts_.storage_.discard(); !status) return backend_error(status);
-  }
   published_ = current;
   return snapshot(graphs_[current]);
 }

@@ -105,7 +105,6 @@ class DeviceAig {
   AigView view() const { return view_; }
   std::uint32_t depth() const { return depth_; }
   std::size_t bytes() const { return storage_.bytes() + schedule_.bytes() + schedule_scan_.bytes(); }
-  bool prefer_host_cuts() const;
 
  private:
   friend Status upload(const Aig&, DeviceAig&, cudaStream_t);
