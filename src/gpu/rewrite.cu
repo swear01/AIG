@@ -164,7 +164,7 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       evaluator_.hash_revision_ = 0;
       cut_revision_ = 0;
       const auto in = rounds.input();
-      if (device_rounds && !stop && device.roots) {
+      if (device_rounds && !stop && device.roots && device.candidates) {
         if (auto status = evaluator_.prepare_followup_device(in, device); !status) return status;
         // Each round that goes on commits a winner and removes more ANDs than it adds, so
         // the live ANDs bound the rounds. The host enqueues until it sees a stop; the

@@ -215,16 +215,24 @@ __device__ void search_listed_root(AigView g, const std::uint32_t* fanout, CutAr
   cuts.count[i] = kept + 1;
 }
 
-// With `listed`, the warps stride over a root count the device holds, at most cuts.n.
+// A warp searches each root while the launch has a warp for every root; with more roots
+// each thread searches its own, so a long list keeps every lane busy. Both give the same
+// cuts. With `listed` the root count is the one the device holds, at most cuts.n.
 __global__ void enumerate_top_down_listed(AigView g, const std::uint32_t* fanout, CutArrays cuts,
                                           const NodeId* roots,
                                           const std::uint32_t* listed = nullptr) {
   constexpr unsigned kWarps = detail::kBlockSize / 32;
-  const auto first = blockIdx.x * kWarps + (threadIdx.x >> 5);
   const auto count = listed ? min(*listed, cuts.n) : cuts.n;
-  const auto stride = listed ? gridDim.x * kWarps : count;
-  for (auto i = first; i < count; i += stride) {
-    search_listed_root(g, fanout, cuts, roots[i], i);
+  if (count <= gridDim.x * kWarps) {
+    const auto i = blockIdx.x * kWarps + (threadIdx.x >> 5);
+    if (i < count) search_listed_root(g, fanout, cuts, roots[i], i);
+    return;
+  }
+  for (auto i = detail::thread_index(); i < count; i += gridDim.x * blockDim.x) {
+    LocalCut result[kMaxCutsPerNode - 1];
+    const auto kept = search_top_down(g, fanout, roots[i], result);
+    for (unsigned k = 0; k < kept; ++k) cuts.store<true>(i, k + 1, result[k]);
+    cuts.count[i] = kept + 1;
   }
 }
 

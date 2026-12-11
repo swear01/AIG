@@ -1200,8 +1200,12 @@ CandidateEvaluator::FollowupCapacity CandidateEvaluator::followup_capacity() con
   const auto roots = std::min((words(matches_) - kFollowupHeader) / (match_words + cut_words),
                               words(kernel_scratch_) / listed_cut_words(1));
   out.roots = static_cast<std::uint32_t>(std::min<std::size_t>(roots, ~0u));
+  // The device layout keeps a winner slot and a record per candidate in the winner buffer
+  // the host round left, so device rounds allocate nothing the host round did not.
+  constexpr auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
   out.candidates = static_cast<std::uint32_t>(std::min<std::size_t>(
-      words(results_) * sizeof(std::uint32_t) / sizeof(PackedCandidate), out.roots));
+      {words(results_) * sizeof(std::uint32_t) / sizeof(PackedCandidate), out.roots,
+       words(selected_) / (record_words + 1)}));
   return out;
 }
 

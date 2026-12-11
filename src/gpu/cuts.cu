@@ -982,9 +982,23 @@ Status enumerate_listed(AigView graph, const std::uint32_t* fanout, const NodeId
   auto* data = storage.data();
   auto* counts = data + std::size_t{count} * cut_words;
   const CutArrays cuts{data, nullptr, counts, count};
+  // A warp per root while every root's warp is resident at once, else a thread per root.
+  static std::uint32_t resident_warps = 0;
+  if (!resident_warps) {
+    int device = 0, processors = 0, threads = 0;
+    if (auto status = detail::check(cudaGetDevice(&device), "cudaGetDevice"); !status)
+      return status;
+    if (auto status = detail::check(
+            cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device),
+            "cudaDeviceGetAttribute"); !status) return status;
+    if (auto status = detail::check(
+            cudaDeviceGetAttribute(&threads, cudaDevAttrMaxThreadsPerMultiProcessor, device),
+            "cudaDeviceGetAttribute"); !status) return status;
+    resident_warps = static_cast<std::uint32_t>(std::max(1, processors * threads / 32));
+  }
   constexpr auto warps = detail::kBlockSize / 32;
-  enumerate_top_down_listed<<<(count + warps - 1) / warps, detail::kBlockSize, 0, stream>>>(
-      graph, fanout, cuts, roots);
+  const auto grid = count <= resident_warps ? (count + warps - 1) / warps : detail::blocks(count);
+  enumerate_top_down_listed<<<grid, detail::kBlockSize, 0, stream>>>(graph, fanout, cuts, roots);
   if (auto status = detail::check(cudaGetLastError(), "enumerate listed cuts"); !status)
     return status;
   out = {data, nullptr, counts, count};
