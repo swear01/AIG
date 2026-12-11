@@ -503,9 +503,12 @@ Result<Aig> read_aiger(std::string_view data, const ReadOptions& options) {
 
 namespace {
 
+enum class Canonicalize { kNo, kYes };
+
 // Reads a file into a graph: raw (parse_aiger) or canonical (read_aiger).
 Result<Aig> read_file(const std::filesystem::path& path, const ReadOptions& options,
-                      bool canonical) {
+                      Canonicalize mode) {
+  const bool canonical = mode == Canonicalize::kYes;
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     return std::unexpected(
@@ -549,12 +552,12 @@ Result<Aig> read_file(const std::filesystem::path& path, const ReadOptions& opti
 
 Result<Aig> read_aiger_file(const std::filesystem::path& path,
                             const ReadOptions& options) {
-  return read_file(path, options, true);
+  return read_file(path, options, Canonicalize::kYes);
 }
 
 Result<Aig> parse_aiger_file(const std::filesystem::path& path,
                              const ReadOptions& options) {
-  return read_file(path, options, false);
+  return read_file(path, options, Canonicalize::kNo);
 }
 
 Result<std::string> write_aiger(const Aig& g) {

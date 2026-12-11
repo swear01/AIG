@@ -1366,6 +1366,9 @@ void pack_patterns(std::span<const std::uint32_t> offsets, std::span<const Lit> 
 
 constexpr std::uint32_t kNoSlot = ~0u;
 
+// A word offset rounded up so that cub's scratch starts on a 256-byte boundary.
+constexpr std::size_t aligned_words(std::size_t words) { return (words + 63) / 64 * 64; }
+
 // Per input of the stored counterexamples a dense row of the sweep state: kSweepWords words
 // of the positions that set the input, then as many of its values there.
 __global__ void mark_pattern_inputs(const std::uint32_t* records, std::uint32_t count,
@@ -1391,10 +1394,9 @@ struct PackClaims {
   }
 };
 
-// Counters of a wave: waiting for the next wave, waiting for the next sweep, the positions
-// of the sweep in use.
+// Counters of a wave: waiting for the next wave, waiting for the next sweep.
 struct PackCounts {
-  std::uint32_t waiting, deferred, used;
+  std::uint32_t waiting, deferred;
 };
 
 __global__ void propose_positions(const std::uint32_t* records, const std::uint32_t* waiting,
@@ -1474,7 +1476,6 @@ __global__ void place_patterns(const std::uint32_t* records, const std::uint32_t
     }
   }
   position[p] = base + slot;
-  atomicMax(&counts->used, slot + 1);
   const Word bit = Word{1} << (slot % 64);
   atomicOr(used + slot / 64, bit);
   for (std::uint32_t k = 1; k <= record[0]; ++k) {
@@ -1483,6 +1484,14 @@ __global__ void place_patterns(const std::uint32_t* records, const std::uint32_t
     atomicOr(st + slot / 64, bit);
     if (lit & 1u) atomicOr(st + kSweepWords + slot / 64, bit);
   }
+}
+
+// A sweep can leave positions between the used ones empty; `dense` numbers the used ones of
+// all sweeps in order, so the positions are at most the records.
+__global__ void densify_positions(std::uint32_t count, const std::uint32_t* dense,
+                                  std::uint32_t* position) {
+  const auto p = thread_index();
+  if (p < count) position[p] = dense[position[p]];
 }
 
 __global__ void count_position_literals(const std::uint32_t* records, std::uint32_t count,
@@ -1517,12 +1526,13 @@ Status pack_on_device(const std::uint32_t* records, std::uint32_t count, NodeId 
                                                                 scanned),
                                   "size pattern scan");
       !status) return status;
-  // The row of each input, two counters (literals, rows), then cub's scratch.
-  if (auto status = rows.reserve(std::size_t{inputs} + 1 + 2 + (scan_bytes + 3) / 4); !status)
-    return status;
+  // The row of each input, two counters (literals, rows), then cub's scratch on a 256-byte
+  // boundary.
+  const std::size_t temp_at = aligned_words(std::size_t{inputs} + 1 + 2);
+  if (auto status = rows.reserve(temp_at + (scan_bytes + 3) / 4); !status) return status;
   auto* row = rows.data();
   auto* totals = row + inputs + 1;
-  auto* temp = totals + 2;
+  auto* temp = rows.data() + temp_at;
   if (auto status = detail::check(cudaMemsetAsync(row, 0, (std::size_t{inputs} + 3) * 4),
                                   "clear pattern rows"); !status) return status;
   mark_pattern_inputs<<<blocks(count), kBlockSize>>>(records, count, row, totals);
@@ -1568,8 +1578,13 @@ Status pack_on_device(const std::uint32_t* records, std::uint32_t count, NodeId 
                                             cudaMemcpyHostToDevice, nullptr); !status)
       return status;
   }
+  // Per sweep the positions in use; a record's position is its sweep times kSweepPatterns
+  // plus its slot until the sweeps are done.
+  std::vector<Word> sweep_used;
   std::uint32_t pending = count, base = 0, wave_number = 0;
   while (pending) {
+    const auto sweep_base = static_cast<std::uint32_t>(sweep_used.size() / kSweepWords) *
+                            kSweepPatterns;
     if (auto status = detail::check(cudaMemsetAsync(used, 0, (2 * kSweepWords + state_words) * 4),
                                     "clear sweep state");
         !status) return status;
@@ -1584,22 +1599,37 @@ Status pack_on_device(const std::uint32_t* records, std::uint32_t count, NodeId 
                                                       wave_number++);
       if (auto status = launched("propose_positions"); !status) return status;
       place_patterns<<<blocks(wave), kBlockSize>>>(records, waiting, wave, row, bits, used, claims,
-                                                   slot_of, position, base, next, counts);
+                                                   slot_of, position, sweep_base, next, counts);
       if (auto status = launched("place_patterns"); !status) return status;
       PackCounts got{};
       if (auto status = detail::copy_and_wait(&got, counts, sizeof(got), cudaMemcpyDeviceToHost,
                                               nullptr); !status) return status;
       now.deferred += got.deferred;
-      now.used = got.used;
       wave = got.waiting;
       std::swap(waiting, next);
     }
-    base += now.used;
+    sweep_used.resize(sweep_used.size() + kSweepWords);
+    if (auto status = detail::copy_and_wait(sweep_used.data() + sweep_used.size() - kSweepWords,
+                                            used, kSweepWords * sizeof(Word),
+                                            cudaMemcpyDeviceToHost, nullptr); !status)
+      return status;
     // The deferred ones start the next sweep. The waiting lists swap roles with it.
     std::swap(waiting, deferred);
     pending = now.deferred;
-    if (auto status = detail::check(cudaMemsetAsync(&counts->used, 0, 4), "clear pattern use");
-        !status) return status;
+  }
+  {
+    // Every used position holds a record, so `base` ends at most `count`.
+    std::vector<std::uint32_t> dense(sweep_used.size() * 64, kNoSlot);
+    for (std::size_t slot = 0; slot < dense.size(); ++slot)
+      if ((sweep_used[slot / 64] >> (slot % 64)) & 1u) dense[slot] = base++;
+    detail::WordBuffer table;
+    if (auto status = table.reserve(dense.size()); !status) return status;
+    if (auto status = detail::copy_and_wait(table.data(), dense.data(), dense.size() * 4,
+                                            cudaMemcpyHostToDevice, nullptr); !status)
+      return status;
+    densify_positions<<<blocks(count), kBlockSize>>>(count, table.data(), position);
+    if (auto status = launched("densify_positions"); !status) return status;
+    if (auto status = table.discard(); !status) return status;
   }
   positions = base;
   // The literals of each position, gathered; `slot_of` takes the sizes, `next` the fill.
@@ -2282,7 +2312,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       if (after - before < cpu_threads) break;
     }
 
-    // ---- the candidates still open, sorted by (level, ID) on the host.
+    // ---- the candidates still open, sorted by (level, ID) on the device.
     if (auto status = clear_counts(); !status) return status;
     // The proved candidates and their representatives, then those of the open ones.
     if (auto status = work.pairs.reserve_released(2 * std::size_t{stats.proved} + listed); !status)
@@ -2312,12 +2342,14 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
                              "sort open candidates");
       };
       if (auto status = sort(nullptr, nullptr, nullptr); !status) return status;
-      // Sorted keys, sorted list, then cub's scratch.
-      if (auto status = scan_scratch_.reserve(3 * std::size_t{open} + (sort_bytes + 3) / 4 + 1);
-          !status) return status;
+      // Sorted keys, sorted list, then cub's scratch on a 256-byte boundary.
+      const std::size_t temp_at = aligned_words(3 * std::size_t{open});
+      if (auto status = scan_scratch_.reserve(temp_at + (sort_bytes + 3) / 4); !status)
+        return status;
       auto* sorted_keys = reinterpret_cast<unsigned long long*>(scan_scratch_.data());
       auto* sorted_index = scan_scratch_.data() + 2 * std::size_t{open};
-      if (auto status = sort(sorted_index + open, sorted_keys, sorted_index); !status) return status;
+      if (auto status = sort(scan_scratch_.data() + temp_at, sorted_keys, sorted_index); !status)
+        return status;
       sorted_open<<<blocks(open), kBlockSize>>>(sorted_keys, sorted_index, representative, open,
                                                 keys, index, open_target);
       if (auto status = launched("sorted_open"); !status) return status;

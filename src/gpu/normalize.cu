@@ -223,9 +223,10 @@ Status normalize(AigView raw, WordBuffer& out, AigView& view, WordBuffer& scratc
                           "size normalize scan");
       !status) return status;
   // keys (two words a slot), rep, users; then per node its class; the kept scan; two tickets
-  // and the count of unread representatives; cub.
-  const std::size_t words = 4 * capacity + raw.node_count + (std::size_t{ands} + 1) + 3 +
-                            (scan_bytes + 3) / 4;
+  // and the count of unread representatives; cub on a 256-byte boundary.
+  const std::size_t temp_at =
+      (4 * capacity + raw.node_count + (std::size_t{ands} + 1) + 3 + 63) / 64 * 64;
+  const std::size_t words = temp_at + (scan_bytes + 3) / 4;
   if (auto status = scratch.reserve_released(words); !status) return status;
   auto* data = scratch.data();
   Classes c{reinterpret_cast<unsigned long long*>(data), data + 2 * capacity,
@@ -234,7 +235,7 @@ Status normalize(AigView raw, WordBuffer& out, AigView& view, WordBuffer& scratc
   auto* scan = cls + raw.node_count;
   auto* tickets = scan + ands + 1;
   auto* unread = tickets + 2;
-  auto* temp = tickets + 3;
+  auto* temp = data + temp_at;
   const auto memset = [](void* p, int value, std::size_t bytes) {
     return check(cudaMemsetAsync(p, value, bytes), "clear normalize scratch");
   };

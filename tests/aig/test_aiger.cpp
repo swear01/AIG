@@ -142,9 +142,35 @@ int main() {
     CHECK_OK(from_file);
     CHECK_OK(from_bytes);
     CHECK(from_file && from_bytes && *from_file == *from_bytes);
+    // The raw reader keeps the duplicate and unreachable ANDs the random graph has.
+    auto raw_file = parse_aiger_file(full);
+    auto raw_bytes = parse_aiger(*bytes);
+    CHECK_OK(raw_file);
+    CHECK(raw_file && raw_bytes && *raw_file == *raw_bytes);
+    CHECK(raw_file && from_file && raw_file->num_nodes() > from_file->num_nodes());
     CHECK_ERR(read_aiger_file(cut), ErrorCode::kFormat);
+    CHECK_ERR(parse_aiger_file(cut), ErrorCode::kFormat);
     std::filesystem::remove(full);
     std::filesystem::remove(cut);
+  }
+
+  {
+    // An ASCII file: a duplicate AND (8 = 6) and an unreachable one (10) stay in the raw
+    // graph and go in the canonical one.
+    const std::string text = "aag 5 2 0 1 3\n2\n4\n8\n6 2 4\n8 4 2\n10 3 5\n";
+    const auto path = std::filesystem::temp_directory_path() / "aig_test_reader_raw.aag";
+    std::ofstream(path, std::ios::binary) << text;
+    auto raw_file = parse_aiger_file(path);
+    auto raw_bytes = parse_aiger(text);
+    auto canonical_file = read_aiger_file(path);
+    auto canonical_bytes = read_aiger(text);
+    CHECK_OK(raw_file);
+    CHECK_OK(canonical_file);
+    CHECK(raw_file && raw_bytes && *raw_file == *raw_bytes);
+    CHECK(canonical_file && canonical_bytes && *canonical_file == *canonical_bytes);
+    CHECK(raw_file && raw_file->num_ands() == 3);
+    CHECK(canonical_file && canonical_file->num_ands() == 1);
+    std::filesystem::remove(path);
   }
 
   // --- malformed inputs ---------------------------------------------------
