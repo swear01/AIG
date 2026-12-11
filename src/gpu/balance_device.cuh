@@ -149,13 +149,16 @@ __device__ bool same_tree(BalanceGraph input, NodeId root, BalancePlan plan,
   return resolve(plan.result.lit) == (root << 1);
 }
 
+// Records past `capacity` are not stored: their roots go to `overflow` instead, for a second
+// launch over the listed roots once the records have room for them.
 __global__ void find_balance_candidates(BalanceGraph input, bool prefer_sharing, bool require_improvement,
                                          std::uint32_t* counts, std::uint32_t* winner_by_root,
-                                         ReplacementRecord* records) {
+                                         ReplacementRecord* records, std::uint32_t capacity,
+                                         NodeId* overflow, const NodeId* list, std::uint32_t listed) {
   const auto i = thread_index();
   const auto g = input.graph;
-  if (i >= g.node_count - g.first_and) return;
-  const auto root = g.first_and + i;
+  if (i >= (list ? listed : g.node_count - g.first_and)) return;
+  const auto root = list ? list[i] : g.first_and + i;
   if (input.inlined(root) ||
       (!input.inlined(g.fanin0[root] >> 1) && !input.inlined(g.fanin1[root] >> 1))) return;
 
@@ -205,6 +208,10 @@ __global__ void find_balance_candidates(BalanceGraph input, bool prefer_sharing,
 
   // Every recorded tree owns at least two ANDs and the trees partition the graph.
   const auto index = atomicAdd(counts, 1u);
+  if (index >= capacity) {
+    overflow[index - capacity] = root;
+    return;
+  }
   auto& record = records[index];
   record.match = {root, static_cast<std::int32_t>(owned - plan.and_count), plan.result.level, 0, 0};
   record.output = plan.result.lit;
@@ -221,7 +228,8 @@ __global__ void find_balance_candidates(BalanceGraph input, bool prefer_sharing,
 inline Status prepare_balance_candidates(AigView graph, AnalysisView analysis, bool prefer_sharing,
                                          WordBuffer& scratch, SelectedView& selected,
                                          BalanceSelectionStats& stats,
-                                         bool require_improvement = false) {
+                                         bool require_improvement = false,
+                                         std::uint64_t* density = nullptr) {
   selected = {};
   stats = {};
   if (!graph.first_and || graph.first_and > graph.node_count ||
@@ -232,13 +240,22 @@ inline Status prepare_balance_candidates(AigView graph, AnalysisView analysis, b
     return std::unexpected("GPU balance old node IDs exceed the replacement reference limit");
   const auto slots = std::bit_ceil(2 * std::size_t{ands} + 1);
   const auto fixed_words = 2 + 2 * std::size_t{graph.node_count} + slots;
-  const auto record_words = (sizeof(ReplacementRecord) / sizeof(std::uint32_t)) * (ands / 2);
-  if (auto status = scratch.reserve(fixed_words + record_words); !status) return status;
+  constexpr auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
+  // Every recorded tree owns at least two ANDs, so at most ands / 2 roots record one. The
+  // records start at a guess, from the density of the last pass when there was one, and the
+  // roots past it are listed after them.
+  const std::uint32_t most = ands / 2;
+  const auto guess = density && *density ? ((std::uint64_t{ands} * *density) >> 20) * 5 / 4 + 1024
+                                         : std::uint64_t{most} / 16;
+  const auto capacity = static_cast<std::uint32_t>(std::min<std::uint64_t>(guess, most));
+  if (auto status = scratch.reserve(fixed_words + record_words * capacity + (most - capacity));
+      !status) return status;
   auto* counts = scratch.data();
   auto* blocked = counts + 2;
   auto* winners = blocked + graph.node_count;
   auto* hash = winners + graph.node_count;
   auto* records = reinterpret_cast<ReplacementRecord*>(hash + slots);
+  auto* overflow = hash + slots + record_words * capacity;
   selected = {counts, counts, records, winners};
   if (auto status = check(cudaMemsetAsync(counts, 0, fixed_words * sizeof(*counts)),
                           "initialize GPU balance selection"); !status) return status;
@@ -248,10 +265,48 @@ inline Status prepare_balance_candidates(AigView graph, AnalysisView analysis, b
   prepare_balance_graph<<<blocks(std::max(ands, graph.po_count)), kBlockSize>>>(input);
   if (auto status = check(cudaGetLastError(), "prepare GPU balance graph"); !status) return status;
   find_balance_candidates<<<blocks(ands), kBlockSize>>>(input, prefer_sharing, require_improvement,
-                                                             counts, winners, records);
+                                                             counts, winners, records, capacity,
+                                                             overflow, nullptr, 0);
   if (auto status = check(cudaGetLastError(), "find GPU balance candidates"); !status) return status;
   static_assert(sizeof(BalanceSelectionStats) == 2 * sizeof(*counts));
-  return copy_and_wait(&stats, counts, sizeof(stats), cudaMemcpyDeviceToHost, nullptr);
+  if (auto status = copy_and_wait(&stats, counts, sizeof(stats), cudaMemcpyDeviceToHost, nullptr);
+      !status) return status;
+  if (density) *density = (std::uint64_t{stats.winners} << 20) / ands + 1;
+  if (stats.winners <= capacity) return {};
+  // Grow the records to the exact count, keeping everything before them, and find the
+  // listed trees again. The search is deterministic, so they are the trees it listed.
+  WordBuffer grown;
+  const auto kept = fixed_words + record_words * capacity;
+  if (auto status = grown.reserve(fixed_words + record_words * stats.winners); !status)
+    return status;
+  if (auto status = check(cudaMemcpyAsync(grown.data(), scratch.data(), kept * sizeof(std::uint32_t),
+                                          cudaMemcpyDeviceToDevice),
+                          "copy GPU balance selection");
+      !status) return status;
+  counts = grown.data();
+  blocked = counts + 2;
+  winners = blocked + graph.node_count;
+  hash = winners + graph.node_count;
+  records = reinterpret_cast<ReplacementRecord*>(hash + slots);
+  const std::uint32_t listed = stats.winners - capacity;
+  if (auto status = check(cudaMemcpyAsync(counts, &capacity, sizeof(capacity), cudaMemcpyHostToDevice),
+                          "reset GPU balance count");
+      !status) return status;
+  const BalanceGraph again{graph, analysis, blocked, hash, slots - 1};
+  find_balance_candidates<<<blocks(listed), kBlockSize>>>(again, prefer_sharing, require_improvement,
+                                                          counts, winners, records, stats.winners,
+                                                          nullptr, overflow, listed);
+  if (auto status = check(cudaGetLastError(), "find listed GPU balance candidates"); !status)
+    return status;
+  BalanceSelectionStats found{};
+  if (auto status = copy_and_wait(&found, counts, sizeof(found), cudaMemcpyDeviceToHost, nullptr);
+      !status) return status;
+  if (found.winners != stats.winners)
+    return std::unexpected("GPU balance found different trees again");
+  // The old buffer is freed once the device is done with the list in it.
+  scratch.swap(grown);
+  selected = {counts, counts, records, winners};
+  return {};
 }
 
 }  // namespace aig::gpu::detail

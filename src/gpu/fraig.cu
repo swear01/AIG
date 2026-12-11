@@ -815,12 +815,6 @@ __device__ std::uint8_t prove_by_window(ProofInput in, Layout layout, std::uint8
   return kProved;
 }
 
-__device__ Rows thread_rows(std::uint8_t* scratch, Layout layout) {
-  const auto thread = thread_index();
-  return {scratch + std::size_t{thread / Rows::kLanes} * layout.bytes * Rows::kLanes,
-          thread % Rows::kLanes};
-}
-
 // The rows of a warp's 32 threads hold its truth tables, and its window arrays when they
 // do not fit in shared memory.
 struct WarpArrays {
@@ -1132,34 +1126,53 @@ __global__ void justify_first(AigView g, const std::uint32_t* level, const Word*
   }
 }
 
-// Repeats the refutation of the candidates that own a pattern slot and stores their patterns.
-// The order of the stored patterns does not affect the classes.
-__global__ void record_patterns(ProofInput in, Layout layout, std::uint8_t* scratch,
-                                bool shared_windows, const std::uint32_t* owners, std::uint32_t first,
-                                std::uint32_t owner_count, const std::uint8_t* status, const Word* values,
-                                JustifyLayout justify_layout, std::uint32_t* records,
-                                std::uint32_t* stored) {
+// The candidates that own a pattern slot, listed for the kernels that store their patterns.
+__global__ void list_owned(const std::uint32_t* owners, std::uint32_t owner_count,
+                           std::uint32_t* owned, std::uint32_t* count) {
+  const auto slot = thread_index();
+  if (slot >= owner_count || owners[slot] == ~0u) return;
+  owned[atomicAdd(count, 1u)] = owners[slot];
+}
+
+// Repeats the refutation of the listed owners that justification refuted and stores their
+// patterns. The order of the stored patterns does not affect the classes.
+__global__ void record_justified(ProofInput in, const std::uint32_t* owned, std::uint32_t count,
+                                 const std::uint8_t* status, const Word* values,
+                                 JustifyLayout layout, std::uint8_t* scratch,
+                                 std::uint32_t* records, std::uint32_t* stored) {
+  const auto thread = thread_index();
+  const Rows rows{scratch + std::size_t{thread / Rows::kLanes} * layout.bytes * Rows::kLanes,
+                  thread % Rows::kLanes};
+  bool cleared = false;
+  std::uint32_t record[kRecordWords] = {};
+  for (std::uint32_t k = thread; k < count; k += gridDim.x * blockDim.x) {
+    const auto i = owned[k];
+    if (status[i] != kJustified) continue;
+    if (!cleared) {
+      for (std::uint32_t s = 0; s < layout.capacity; ++s) rows.at<NodeId>(layout.keys, s) = ~NodeId{0};
+      cleared = true;
+    }
+    const NodeId node = in.candidates[i];
+    if (justify(in.graph, in.level, values, layout, rows, node, in.representative[node], 0,
+                record) == kRefuted && record[0] <= kRecordLiterals) {
+      auto* out = records + std::size_t{atomicAdd(stored, 1u)} * kRecordWords;
+      for (std::uint32_t w = 0; w <= record[0]; ++w) out[w] = record[w];
+    }
+  }
+}
+
+// The same for the listed owners the window proof refuted, `first` onwards: the windows go one
+// at a time through the whole warp.
+__global__ void record_windows(ProofInput in, Layout layout, std::uint8_t* scratch,
+                               bool shared_windows, const std::uint32_t* owned, std::uint32_t first,
+                               std::uint32_t count, const std::uint8_t* status,
+                               std::uint32_t* records, std::uint32_t* stored) {
   extern __shared__ __align__(16) std::uint8_t window_memory[];
   const auto slot = first + thread_index();
   const auto lane = threadIdx.x % Rows::kLanes;
-  const auto i = slot < owner_count ? owners[slot] : ~0u;
+  const auto i = slot < count ? owned[slot] : ~0u;
   const NodeId node = i != ~0u ? in.candidates[i] : 0;
   std::uint32_t record[kRecordWords] = {};
-  const auto store = [&] {
-    auto* out = records + std::size_t{atomicAdd(stored, 1u)} * kRecordWords;
-    for (std::uint32_t k = 0; k <= record[0]; ++k) out[k] = record[k];
-  };
-  if (i != ~0u && status[i] == kJustified) {
-    // The rows of the window proof: threads of either kind must not overlap.
-    const auto rows = thread_rows(scratch, layout);
-    for (std::uint32_t s = 0; s < justify_layout.capacity; ++s)
-      rows.at<NodeId>(justify_layout.keys, s) = ~NodeId{0};
-    if (justify(in.graph, in.level, values, justify_layout, rows, node, in.representative[node], 0,
-                record) == kRefuted && record[0] <= kRecordLiterals)
-      store();
-  }
-  // The windows go one at a time through the whole warp, in the rows the justification
-  // above has finished with.
   auto pending = __ballot_sync(kFullMask, i != ~0u && status[i] != kJustified);
   const auto arrays = warp_arrays(scratch, layout, shared_windows, window_memory);
   while (pending) {
@@ -1167,8 +1180,10 @@ __global__ void record_patterns(ProofInput in, Layout layout, std::uint8_t* scra
     pending &= pending - 1;
     const NodeId mine = __shfl_sync(kFullMask, node, leader);
     if (prove_by_window(in, layout, arrays.base, arrays.values, mine, record) == kRefuted &&
-        lane == 0)
-      store();
+        lane == 0) {
+      auto* out = records + std::size_t{atomicAdd(stored, 1u)} * kRecordWords;
+      for (std::uint32_t w = 0; w <= record[0]; ++w) out[w] = record[w];
+    }
   }
 }
 
@@ -1723,7 +1738,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     window_shared = shared_windows ? std::size_t{window_warps} * layout.window_bytes : 0;
     int proving = 0, recording = 0;
     for (const void* kernel : {reinterpret_cast<const void*>(prove_candidates),
-                               reinterpret_cast<const void*>(record_patterns)})
+                               reinterpret_cast<const void*>(record_windows)})
       if (auto status = detail::check(
               cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                    static_cast<int>(window_shared)),
@@ -1734,7 +1749,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
                                     "cudaOccupancyMaxActiveBlocksPerMultiprocessor");
         !status) return status;
     if (auto status = detail::check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                                        &recording, record_patterns, window_warps * Rows::kLanes,
+                                        &recording, record_windows, window_warps * Rows::kLanes,
                                         window_shared),
                                     "cudaOccupancyMaxActiveBlocksPerMultiprocessor");
         !status) return status;
@@ -1746,35 +1761,47 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   const std::uint32_t window_block_threads = window_warps * Rows::kLanes;
   const std::uint32_t window_threads =
       static_cast<std::uint32_t>(processors * window_blocks) * window_block_threads;
-  if (auto status = evaluator_.kernel_scratch_.reserve_released(
-          std::size_t{std::max(threads, window_threads)} * layout.bytes / sizeof(std::uint32_t));
-      !status) return status;
-  auto* scratch = reinterpret_cast<std::uint8_t*>(evaluator_.kernel_scratch_.data());
+  const auto justify_layout = JustifyLayout::make(layout.justify_capacity);
+  // Each kernel's threads take rows of their own layout from one arena, sized by the threads
+  // the work at hand launches. The window kernels keep only their truth tables there when the
+  // windows fit in shared memory.
+  auto proof_layout = layout;
+  proof_layout.bytes = (shared_windows ? 0 : layout.window_bytes) + layout.cone * sizeof(Word);
+  std::uint8_t* scratch = nullptr;
+  const auto reserve_scratch = [&](std::size_t bytes) -> Status {
+    if (auto status = evaluator_.kernel_scratch_.reserve_released(
+            (bytes + sizeof(std::uint32_t) - 1) / sizeof(std::uint32_t));
+        !status) return status;
+    scratch = reinterpret_cast<std::uint8_t*>(evaluator_.kernel_scratch_.data());
+    return {};
+  };
+  if (auto status = reserve_scratch(std::size_t{threads} * justify_layout.bytes); !status)
+    return status;
   if (auto status = work.status.reserve_released((std::size_t{candidates} + 3) / 4); !status)
     return status;
   auto* proof_status = reinterpret_cast<std::uint8_t*>(work.status.data());
-  // record_patterns gives every pattern slot the working arrays of one proof thread.
-  const auto owner_count = kRoundPatterns;
-  // The counters, then the pattern owners, then the stored patterns.
+  // Candidate i competes for pattern slot i % owner_count, so slots past the candidates stay
+  // empty and are not kept.
+  const auto owner_count = std::min(candidates, kRoundPatterns);
+  // The counters, then the pattern owners, then the open counts and the owner count.
   constexpr std::size_t count_words = sizeof(ProofCounts) / sizeof(std::uint32_t) + 3;
-  if (auto status = work.owners.reserve(count_words + kRoundPatterns + 4); !status) return status;
-  if (auto status = work.patterns.reserve(std::size_t{kRoundPatterns} * kRecordWords);
-      !status) return status;
+  static_assert(sizeof(OpenCounts) <= 3 * sizeof(std::uint32_t));
+  if (auto status = work.owners.reserve(count_words + owner_count + 4); !status) return status;
   auto* counts = reinterpret_cast<ProofCounts*>(work.owners.data());
   auto* stored = work.owners.data() + count_words - 3;
   auto* merged = stored + 1;
   auto* split = stored + 2;
   auto* owners = work.owners.data() + count_words;
+  auto* owned_count = owners + owner_count + 3;
   if (auto status = detail::check(cudaMemsetAsync(counts, 0, count_words * sizeof(std::uint32_t)),
                                   "clear proof counters"); !status) return status;
   if (auto status = detail::check(
-          cudaMemsetAsync(owners, 0xff, kRoundPatterns * sizeof(std::uint32_t)),
+          cudaMemsetAsync(owners, 0xff, owner_count * sizeof(std::uint32_t)),
           "clear pattern owners"); !status) return status;
   const ProofInput proof{g, a.level, representative, work.candidates.data(), candidates};
   // ---- refutation first: one sweep of new random patterns, then one justification attempt
   // per candidate. Only the candidates both leave open go to the window proof.
-  auto* pre_counts = reinterpret_cast<OpenCounts*>(work.owners.data() + count_words + kRoundPatterns);
-  const auto justify_layout = JustifyLayout::make(layout.justify_capacity);
+  auto* pre_counts = reinterpret_cast<OpenCounts*>(owners + owner_count);
   if (auto status = detail::check(cudaMemsetAsync(proof_status, 0, candidates), "clear status");
       !status) return status;
   {
@@ -1803,22 +1830,50 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       !status) return status;
   const std::uint32_t pre_refuted = candidates - pre.open;
   if (auto status = lap(stats.pre_ns, "GPU refutation"); !status) return status;
-  prove_candidates<<<std::max(1u, std::min(window_threads / window_block_threads,
-                                            (pre.open + window_warps - 1) / window_warps)),
-                     window_block_threads, window_shared>>>(
-      proof, layout, scratch, shared_windows, proof_status, counts, owners, owner_count,
+  const auto proof_blocks = std::max(1u, std::min(window_threads / window_block_threads,
+                                                   (pre.open + window_warps - 1) / window_warps));
+  if (auto status = reserve_scratch(std::max(std::size_t{threads} * justify_layout.bytes,
+                                             std::size_t{proof_blocks} * window_block_threads *
+                                                 proof_layout.bytes));
+      !status) return status;
+  prove_candidates<<<proof_blocks, window_block_threads, window_shared>>>(
+      proof, proof_layout, scratch, shared_windows, proof_status, counts, owners, owner_count,
       work.scan.data(), pre.open);
   if (auto status = launched("prove_candidates"); !status) return status;
-  // Each slot borrows the working arrays of one thread of the window kernels, so the slots
-  // go in runs of `window_threads`.
-  for (std::uint32_t first = 0; first < owner_count; first += window_threads) {
-    const auto run = std::min(window_threads, owner_count - first);
-    record_patterns<<<(run + window_block_threads - 1) / window_block_threads, window_block_threads,
-                      window_shared>>>(
-        proof, layout, scratch, shared_windows, owners, first, owner_count, proof_status,
-        reinterpret_cast<const Word*>(shared.data()), justify_layout,
-        work.patterns.data(), stored);
-    if (auto status = launched("record_patterns"); !status) return status;
+  // The owners of pattern slots, listed where the open candidates were; the patterns take one
+  // record per owner.
+  if (auto status = detail::check(cudaMemsetAsync(owned_count, 0, sizeof(*owned_count)),
+                                  "clear owner count"); !status) return status;
+  list_owned<<<blocks(owner_count), kBlockSize>>>(owners, owner_count, work.scan.data(), owned_count);
+  if (auto status = launched("list_owned"); !status) return status;
+  std::uint32_t owned = 0;
+  if (auto status = detail::copy_and_wait(&owned, owned_count, sizeof(owned), cudaMemcpyDeviceToHost,
+                                          nullptr); !status) return status;
+  if (owned) {
+    if (auto status = work.patterns.reserve(std::size_t{owned} * kRecordWords); !status)
+      return status;
+    // Each listed owner borrows the rows of one thread of the window kernels, so the owners go
+    // in runs of at most `window_threads`.
+    const auto run_threads = std::min(
+        window_threads, (owned + window_block_threads - 1) / window_block_threads * window_block_threads);
+    if (auto status = reserve_scratch(std::max({std::size_t{threads} * justify_layout.bytes,
+                                                std::size_t{proof_blocks} * window_block_threads *
+                                                    proof_layout.bytes,
+                                                std::size_t{run_threads} * proof_layout.bytes}));
+        !status) return status;
+    const auto justify_threads = std::min(threads, blocks(owned) * kBlockSize);
+    record_justified<<<blocks(justify_threads), kBlockSize>>>(
+        proof, work.scan.data(), owned, proof_status, reinterpret_cast<const Word*>(shared.data()),
+        justify_layout, scratch, work.patterns.data(), stored);
+    if (auto status = launched("record_justified"); !status) return status;
+    for (std::uint32_t first = 0; first < owned; first += run_threads) {
+      const auto run = std::min(run_threads, owned - first);
+      record_windows<<<(run + window_block_threads - 1) / window_block_threads,
+                       window_block_threads, window_shared>>>(
+          proof, proof_layout, scratch, shared_windows, work.scan.data(), first, owned,
+          proof_status, work.patterns.data(), stored);
+      if (auto status = launched("record_windows"); !status) return status;
+    }
   }
   std::uint32_t summary[count_words];
   if (auto status = detail::copy_and_wait(summary, counts, sizeof(summary),
@@ -1866,7 +1921,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     };
     const auto stage_start = Clock::now();
     auto* values = reinterpret_cast<Word*>(shared.data());
-    auto* open_counts = reinterpret_cast<OpenCounts*>(work.owners.data() + count_words + kRoundPatterns);
+    auto* open_counts = reinterpret_cast<OpenCounts*>(owners + owner_count);
     const auto read_counts = [&](OpenCounts& out) {
       return detail::copy_and_wait(&out, open_counts, sizeof(out), cudaMemcpyDeviceToHost, nullptr);
     };
