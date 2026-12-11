@@ -266,6 +266,14 @@ bool RewriteEngine::recover_device_memory(const Error& error, int keep_slot) {
 
   // All in-flight users have finished. The last published graph can still
   // be downloaded or used to replay the pass after discarding scratch.
+  return discard_workspaces(keep_slot);
+}
+
+bool RewriteEngine::discard_workspaces(int keep_slot) {
+  analysis_.revision_ = 0;
+  cut_revision_ = 0;
+  evaluator_.hash_revision_ = 0;
+  evaluator_.selected_view_ = {};
   analysis_.view_ = {};
   ranked_commit_.seed_revision = 0;
   ranked_commit_.has_pruned = false;

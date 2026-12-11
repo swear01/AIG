@@ -1043,6 +1043,15 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
 
 #include "deep_commit.cuh"
 
+// The ANDs the selected winners add together.
+__global__ void count_new_ands(SelectedView selected, std::uint64_t* total) {
+  std::uint64_t sum = 0;
+  const auto winners = *selected.count;
+  for (std::uint32_t i = thread_index(); i < winners; i += gridDim.x * blockDim.x)
+    sum += selected.records[i].and_count;
+  if (sum) atomicAdd(reinterpret_cast<unsigned long long*>(total), static_cast<unsigned long long>(sum));
+}
+
 }  // namespace
 
 Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint32_t old_depth,
@@ -1071,9 +1080,30 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
       std::uint64_t{g.node_count} + ands + selected.added_ands >= kLitInvalid / 2) {
     return std::unexpected("GPU commit exceeds node capacity");
   }
+  // Every old AND is rebuilt at most once and every winner adds its own ANDs, so the
+  // winners' total bounds what a rebuild inserts on top of the old ANDs.
+  auto max_new_ands = selected.max_new_ands;
+  if (!balance && selected.added_ands == ~0u && max_new_ands == ~0u) {
+    if (!selected.records) {
+      max_new_ands = 0;
+    } else {
+      if (auto status = scan.reserve(sizeof(std::uint64_t) / sizeof(std::uint32_t)); !status)
+        return status;
+      auto* total = reinterpret_cast<std::uint64_t*>(scan.data());
+      if (auto status = check(cudaMemsetAsync(total, 0, sizeof(*total)), "clear GPU commit insertions");
+          !status) return status;
+      count_new_ands<<<std::min(blocks(ands), 1024u), kBlockSize>>>(selected, total);
+      if (auto status = check(cudaGetLastError(), "count GPU commit insertions"); !status)
+        return status;
+      std::uint64_t inserted = 0;
+      if (auto status = copy_and_wait(&inserted, total, sizeof(inserted), cudaMemcpyDeviceToHost, nullptr);
+          !status) return status;
+      max_new_ands = static_cast<std::uint32_t>(std::min<std::uint64_t>(inserted, ands));
+    }
+  }
   const NodeId capacity = balance ? g.node_count
       : selected.added_ands != ~0u ? g.node_count + ands + selected.added_ands
-                                   : g.node_count + std::min(ands, selected.max_new_ands);
+                                   : g.node_count + std::min(ands, max_new_ands);
   const auto hash_size = std::bit_ceil(2 * std::size_t{capacity - g.first_and} + 1);
   constexpr std::size_t state_words = sizeof(State) / sizeof(std::uint32_t);
   static_assert(sizeof(State) % sizeof(std::uint32_t) == 0);
@@ -1082,49 +1112,57 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
                            (followup.storage ? 7 : 6) * std::size_t{capacity} + hash_size + 1;
   const auto ready_words = !balance
       ? 2 * std::size_t{g.node_count} + 9 * std::size_t{ands} : 0;
+  // A graph whose levels had to be ranked would stall the tile rebuild too.
+  const bool use_parallel = !balance && ranked && ranked->enabled && a.level && a.rev_level;
+  // The parallel commit does not use the ready queue. It is added to the scratch only when
+  // the commit falls back to the ordered rebuild.
+  bool with_ready = ready_words && !use_parallel;
   // The compaction scan still uses its own small workspace.
   // Nothing in the scratch outlives a commit, so growing may free it first.
-  if (auto status = scratch.reserve_released(build_words + ready_words); !status) return status;
+  if (auto status = scratch.reserve_released(build_words + (with_ready ? ready_words : 0)); !status)
+    return status;
   // The output slot holds no live graph, so a smaller buffer is freed before it grows.
   if (auto status = output.reserve_released(2 * std::size_t{capacity} + g.po_count); !status)
     return status;
   if (followup.storage) {
     if (auto status = followup.storage->reserve_released(capacity); !status) return status;
   }
-  auto* state = reinterpret_cast<State*>(scratch.data());
-  auto* mapping = scratch.data() + state_words;
-  auto* required = mapping + g.node_count;
-  auto* parked_at = required + g.node_count;
-  auto* parent = parked_at + g.node_count;
-  auto* component_head = parent + g.node_count;
-  auto* next_member = component_head + g.node_count;
-  auto* next_edge = next_member + g.node_count;
-  auto* first = next_edge + g.node_count;
-  auto* second = first + capacity;
-  auto* level = second + capacity;
-  auto* pending = level + capacity;
-  auto* live = pending + capacity;
-  auto* dense = live + capacity;
-  auto* hash = dense + capacity;
-  Build b{g, a, selected, state, mapping, required, parked_at, parent,
-          component_head, next_member, next_edge,
-          first, second, level, pending, live, dense,
-          hash, hash_size - 1, capacity, max_depth,
-          followup.storage ? hash + hash_size + 1 : nullptr, followup.found};
+  Build b{};
+  const auto bind = [&] {
+    auto* state = reinterpret_cast<State*>(scratch.data());
+    auto* mapping = scratch.data() + state_words;
+    auto* required = mapping + g.node_count;
+    auto* parked_at = required + g.node_count;
+    auto* parent = parked_at + g.node_count;
+    auto* component_head = parent + g.node_count;
+    auto* next_member = component_head + g.node_count;
+    auto* next_edge = next_member + g.node_count;
+    auto* first = next_edge + g.node_count;
+    auto* second = first + capacity;
+    auto* level = second + capacity;
+    auto* pending = level + capacity;
+    auto* live = pending + capacity;
+    auto* dense = live + capacity;
+    auto* hash = dense + capacity;
+    b = Build{g, a, selected, state, mapping, required, parked_at, parent,
+              component_head, next_member, next_edge,
+              first, second, level, pending, live, dense,
+              hash, hash_size - 1, capacity, max_depth,
+              followup.storage ? hash + hash_size + 1 : nullptr, followup.found};
+  };
+  bind();
   const auto tiles = tile_blocks(g.node_count - g.first_and);
-  // A graph whose levels had to be ranked would stall the tile rebuild too.
-  const bool use_parallel = !balance && ranked && ranked->enabled && a.level && a.rev_level;
   if (retry == DepthRetry::prune && (!ranked || !ranked->has_pruned))
     return std::unexpected("GPU pruning requires a mask for the current graph");
   const auto prepare = [&](bool parallel) -> Status {
-    if (auto status = check(cudaMemsetAsync(hash, 0, hash_size * sizeof(*hash)),
+    if (auto status = check(cudaMemsetAsync(b.hash, 0, hash_size * sizeof(*b.hash)),
                             "clear commit hash"); !status) return status;
     // The legacy scan is unconditional, even when no winners were selected.
-    if (auto status = check(cudaMemsetAsync(live, 0, capacity * sizeof(*live)),
+    if (auto status = check(cudaMemsetAsync(b.live, 0, capacity * sizeof(*b.live)),
                             "clear live flags"); !status) return status;
     // The host reads the record after this kernel. Zero it here so a field
     // with no device reader is still defined when it is copied back.
-    if (auto status = check(cudaMemsetAsync(state, 0, sizeof(State)),
+    if (auto status = check(cudaMemsetAsync(b.state, 0, sizeof(State)),
                             "clear commit state"); !status) return status;
     // A node without a word is new.
     if (b.info) {
@@ -1163,6 +1201,12 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     }
     if (!done) return std::unexpected(done.error());
     if (*done) return {};
+    if (ready_words) {
+      // The ordered rebuild starts over below, so only the buffer has to grow.
+      if (auto status = scratch.reserve_released(build_words + ready_words); !status) return status;
+      with_ready = true;
+      bind();
+    }
     if (auto status = prepare(false); !status) return status;
   }
   const auto finalize = [&] {
@@ -1198,7 +1242,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
       finish_ready<<<tiles, 32>>>(b, ready, retry);
     }
   };
-  if (ready_words && ands) {
+  if (with_ready && ands) {
     auto* heads = scratch.data() + build_words;
     auto* tasks = heads + g.node_count;
     auto* dependencies = tasks + ands;
@@ -1208,7 +1252,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
                                                     sizeof(*heads)), "clear GPU ready queue");
         !status) return status;
     // Depth assignment has already finished using required.
-    ready = {heads, dependencies, tasks, users, links, ands, required};
+    ready = {heads, dependencies, tasks, users, links, ands, b.required};
     drain_ready();
   }
   if (ands) {
