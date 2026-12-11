@@ -4,6 +4,7 @@
 #include <bit>
 
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_scan.cuh>
 
 namespace aig::gpu::detail {
 namespace {
@@ -14,13 +15,43 @@ constexpr unsigned kMaxLocal = std::extent_v<decltype(ReplacementRecord::ands)> 
 // The evaluations compare a fanout count with 1 and with 2, so a count that stays above
 // them reads the same to every root.
 constexpr std::uint32_t kFanoutCompared = 2;
+// A user in the index is an AND, or a PO with this bit set.
+constexpr std::uint32_t kPoUser = 0x80000000u;
 
 struct Counters {
   std::uint32_t count;     // node slots handed out
   std::uint32_t created, killed, dropped, moved, dead, active, keys, overflow, need, bad;
-  std::uint32_t pad[5];
+  std::uint32_t broken;    // a redirection chain or a hash probe outran its bound
+  std::uint32_t stop;      // kStop* bits
+  std::uint32_t changed;   // nodes in the change list
+  std::uint32_t closure;   // nodes in the frontier walk
+  std::uint32_t replaced;  // nodes redirected in this commit, in the order of their waves
+  std::uint32_t users;     // users gathered by the sweep waves
+  std::uint32_t replaced_done[2], users_done[2];  // where each wave starts, by parity
+  std::uint32_t linked;    // users added to the index pool
+  std::uint32_t relink;    // the pool ran out: the index misses users until it is rebuilt
+  std::uint32_t sweeping;  // the sweep waves left work for the host
+  std::uint32_t room;      // the hash could fill up during the next round
+  std::uint32_t base;      // node slots at the start of the round
+  std::uint32_t live;      // live ANDs
+  std::uint32_t rounds, committed;
+  std::uint32_t round_created, round_killed, round_dropped;  // totals at the round start
+  std::uint32_t evaluate;  // the listed roots wait for an evaluation by the host
+  // The winners of the commit. Rounds enqueued after a stop leave it alone, so a commit
+  // the host finishes keeps its count.
+  std::uint32_t winners;
+  std::uint32_t listings;  // frontiers listed since the start of the pass
 };
 constexpr std::size_t kCounterWords = sizeof(Counters) / sizeof(std::uint32_t);
+
+__device__ inline bool test_and_set(std::uint32_t* bits, NodeId id) {
+  const auto bit = 1u << (id & 31u);
+  return (atomicOr(bits + (id >> 5), bit) & bit) != 0;
+}
+
+__device__ inline void clear_bit(std::uint32_t* bits, NodeId id) {
+  atomicAnd(bits + (id >> 5), ~(1u << (id & 31u)));
+}
 
 }  // namespace
 
@@ -36,30 +67,118 @@ struct Followup::View {
   std::uint32_t* old;    // fanout when the roots were last listed
   Lit* redir;            // where the users of a removed node go; a stack link once it is dead
   std::uint32_t* gone;   // one bit per node with a redirection
-  NodeId* list;          // active roots, then the outputs of the winners
+  NodeId* list;          // active roots, then the nodes the commit redirects
   NodeId* dead;          // nodes that merged into another during a commit
+  NodeId* changed;       // nodes whose marks the commit set
+  NodeId* walk;          // the frontier walk, then the winner outputs and the gathered users
+  std::uint32_t* noted;  // one bit per node in `changed`
+  std::uint32_t* seen;   // one bit per node in `walk`
   std::uint8_t* fresh;   // node is new or has new fanins
   std::uint8_t* touched; // fanout set changed
   std::uint8_t* root;    // selected for replacement in this round
   std::uint8_t* found;   // the last evaluation found a candidate here
   std::uint8_t* dist;    // hops left from a changed node
+  // The users index: a fixed part for the nodes below `indexed`, built from the graph,
+  // and a pool of users added since, linked per node. Entries go stale when a user
+  // changes its fanins or dies, so every reader checks the user against the graph.
+  const std::uint32_t* index_begin;
+  const std::uint32_t* index_users;
+  std::uint32_t* pool_head;
+  std::uint32_t* pool_user;
+  std::uint32_t* pool_next;
   Counters* c;
   HashView hash;
   NodeId first_and;
-  std::uint32_t po_count, capacity;
+  std::uint32_t po_count, capacity, indexed, pool;
   unsigned hops;  // how far above a change a root is listed
 
+  __device__ bool halted() const { return c->stop != 0; }
   __device__ bool live(NodeId id) const { return fanin0[id] != kLitInvalid; }
   __device__ bool is_gone(NodeId id) const { return (gone[id >> 5] >> (id & 31u)) & 1u; }
+
+  __device__ void note(NodeId id) const {
+    if (!test_and_set(noted, id)) changed[atomicAdd(&c->changed, 1u)] = id;
+  }
+  __device__ void mark_fresh(NodeId id) const {
+    fresh[id] = 1;
+    note(id);
+  }
+  __device__ void mark_touched(NodeId id) const {
+    touched[id] = 1;
+    note(id);
+  }
+
+  // Records that `user` now reads `node`. Without room the index misses the user until
+  // it is rebuilt, and the sweeps scan the whole graph meanwhile.
+  __device__ void link(std::uint32_t user, NodeId node) const {
+    const auto at = atomicAdd(&c->linked, 1u);
+    if (at >= pool) {
+      atomicExch(&c->relink, 1u);
+      return;
+    }
+    pool_user[at] = user;
+    pool_next[at] = atomicExch(pool_head + node, at);
+  }
+
+  // Calls f(user) for every entry of node in the index. A pool chain holds distinct
+  // entries, so it ends within the pool size.
+  template <class F>
+  __device__ void for_users(NodeId node, F&& f) const {
+    if (node < indexed) {
+      for (auto k = index_begin[node], end = index_begin[node + 1]; k < end; ++k)
+        f(index_users[k]);
+    }
+    std::uint32_t steps = 0;
+    for (auto at = pool_head[node]; at != kNoNode; at = pool_next[at]) {
+      if (at >= pool || ++steps > pool) {
+        atomicExch(&c->broken, 1u);
+        return;
+      }
+      f(pool_user[at]);
+    }
+  }
+
+  // The same visit split over the lanes of a warp: the lanes stride over the fixed part,
+  // lane 0 walks the pool.
+  template <class F>
+  __device__ void for_users_lanes(NodeId node, unsigned lane, F&& f) const {
+    if (node < indexed) {
+      for (auto k = index_begin[node] + lane, end = index_begin[node + 1]; k < end; k += 32)
+        f(index_users[k]);
+    }
+    if (lane != 0) return;
+    std::uint32_t steps = 0;
+    for (auto at = pool_head[node]; at != kNoNode; at = pool_next[at]) {
+      if (at >= pool || ++steps > pool) {
+        atomicExch(&c->broken, 1u);
+        return;
+      }
+      f(pool_user[at]);
+    }
+  }
+
+  // Whether `user` from the index of `node` still reads it.
+  __device__ bool reads(NodeId user, NodeId node) const {
+    return live(user) && ((fanin0[user] >> 1) == node || (fanin1[user] >> 1) == node);
+  }
+
   __device__ void redirect(NodeId id, Lit to) const {
     redir[id] = to;
     // A reader that sees the bit must also see the target.
     __threadfence();
     atomicOr(gone + (id >> 5), 1u << (id & 31u));
     atomicAdd(&c->moved, 1u);
+    list[atomicAdd(&c->replaced, 1u)] = id;
   }
+  // Redirections lead to distinct nodes, so a chain visits each slot at most once.
   __device__ Lit resolve(Lit lit) const {
-    while (is_gone(lit >> 1)) lit = redir[lit >> 1] ^ (lit & 1u);
+    for (std::uint32_t steps = 0; is_gone(lit >> 1); ++steps) {
+      if (steps == capacity) {
+        atomicExch(&c->broken, 1u);
+        return 0;
+      }
+      lit = redir[lit >> 1] ^ (lit & 1u);
+    }
     return lit;
   }
 
@@ -67,7 +186,9 @@ struct Followup::View {
   // later node with the same fanins takes the slot again.
   __device__ void forget(Lit a, Lit b, NodeId node) const {
     const auto key = HashView::key(min(a, b), max(a, b));
-    for (auto s = hash.slot(key);; s = (s + 1) & hash.mask) {
+    auto s = hash.slot(key);
+    // A probe visits every slot at most once.
+    for (std::size_t probes = 0; probes <= hash.mask; ++probes, s = (s + 1) & hash.mask) {
       const auto at = hash.keys[s];
       if (at == kEmpty) return;
       if (at == key) {
@@ -75,12 +196,14 @@ struct Followup::View {
         return;
       }
     }
+    atomicExch(&c->broken, 1u);
   }
 
   // The slot of (a, b), claimed if the key is new. kNoNode when the table is full.
   __device__ std::size_t slot_of(Lit x, Lit y) const {
     const auto key = HashView::key(min(x, y), max(x, y));
-    for (auto s = hash.slot(key);; s = (s + 1) & hash.mask) {
+    auto s = hash.slot(key);
+    for (std::size_t probes = 0; probes <= hash.mask; ++probes, s = (s + 1) & hash.mask) {
       auto at = hash.keys[s];
       if (at == kEmpty) {
         // Always leave an empty slot so every probe ends.
@@ -95,13 +218,17 @@ struct Followup::View {
       }
       if (at == key) return s;
     }
+    atomicExch(&c->broken, 1u);
+    return kNoNode;
   }
 
   // The node that holds (a, b) once this returns: `mine` if no live node had them.
   __device__ NodeId claim(Lit a, Lit b, NodeId mine) const {
     const auto s = slot_of(a, b);
     if (s == kNoNode) return kNoNode;
-    for (;;) {
+    // Each failed exchange saw another node take the slot, and a node takes it at most
+    // once per claim of its own, so the attempts are bounded by the node slots.
+    for (std::uint32_t attempt = 0; attempt <= capacity; ++attempt) {
       const auto prior = atomicCAS(hash.ids + s, kNoNode, mine);
       if (prior == kNoNode) return mine;
       // A replaced root still holds its key, and its replacement may be built on `mine`,
@@ -109,6 +236,8 @@ struct Followup::View {
       if (!is_gone(prior)) return prior;
       if (atomicCAS(hash.ids + s, prior, mine) == prior) return mine;
     }
+    atomicExch(&c->broken, 1u);
+    return kNoNode;
   }
 
   // AND of two literals of the current graph. `spare` is a node slot this thread took
@@ -135,6 +264,7 @@ struct Followup::View {
       lvl[spare] = level;
       fan[spare] = 0;
       old[spare] = 0;
+      pool_head[spare] = kNoNode;
       fresh[spare] = 1;
       // Whoever finds the node in the table must also find its fields.
       __threadfence();
@@ -142,10 +272,13 @@ struct Followup::View {
       if (owner == kNoNode) {
         owner = spare;
         spare = 0;
+        note(owner);
         atomicAdd(fan + (a >> 1), 1u);
         atomicAdd(fan + (b >> 1), 1u);
-        touched[a >> 1] = 1;
-        touched[b >> 1] = 1;
+        mark_touched(a >> 1);
+        mark_touched(b >> 1);
+        link(owner, a >> 1);
+        link(owner, b >> 1);
         atomicAdd(&c->created, 1u);
         return owner << 1;
       }
@@ -154,11 +287,85 @@ struct Followup::View {
     atomicMin(lvl + owner, level);
     return owner << 1;
   }
+
+  // Moves one use of a redirected node in the fanin slots of `node`, as every sweep wave
+  // does. A user whose new fanins already exist merges into that node and is redirected in
+  // turn, which the next wave picks up.
+  __device__ void move_uses(NodeId node) const {
+    const Lit a = fanin0[node], b = fanin1[node];
+    const bool move_a = is_gone(a >> 1), move_b = is_gone(b >> 1);
+    if (!move_a && !move_b) return;
+    const Lit to_a = move_a ? resolve(a) : a, to_b = move_b ? resolve(b) : b;
+    forget(a, b, node);
+    const auto move = [&](Lit from, Lit to) {
+      atomicSub(fan + (from >> 1), 1u);
+      atomicAdd(fan + (to >> 1), 1u);
+      note(from >> 1);
+      mark_touched(to >> 1);
+      link(node, to >> 1);
+    };
+    if (move_a) move(a, to_a);
+    if (move_b) move(b, to_b);
+    const Lit lo = min(to_a, to_b), hi = max(to_a, to_b);
+    // The node keeps one reference per fanin slot until it is removed.
+    fanin0[node] = lo;
+    fanin1[node] = hi;
+    Lit to = kLitInvalid;
+    // The new fanins bound the level of the node and of any node with the same fanins.
+    const auto level = 1 + max(lvl[lo >> 1], lvl[hi >> 1]);
+    if (lo == 0 || (lo ^ 1u) == hi) {
+      to = 0;
+    } else if (lo == 1 || lo == hi) {
+      to = hi;
+    } else {
+      const auto owner = claim(lo, hi, node);
+      if (owner == kNoNode) return;
+      if (owner != node) {
+        to = owner << 1;
+        atomicMin(lvl + owner, min(level, lvl[node]));
+      }
+    }
+    if (to == kLitInvalid) {
+      mark_fresh(node);
+      if (level < lvl[node]) lvl[node] = level;
+      return;
+    }
+    redirect(node, to);
+    dead[atomicAdd(&c->dead, 1u)] = node;
+  }
+
+  __device__ void move_po(std::uint32_t i) const {
+    const Lit lit = pos[i];
+    if (!is_gone(lit >> 1)) return;
+    const Lit to = resolve(lit);
+    if (atomicCAS(pos + i, lit, to) != lit) return;
+    atomicSub(fan + (lit >> 1), 1u);
+    atomicAdd(fan + (to >> 1), 1u);
+    note(lit >> 1);
+    mark_touched(to >> 1);
+    link(kPoUser | i, to >> 1);
+  }
 };
 
 namespace {
 
 using View = Followup::View;
+
+// Grid-stride loop over a count the device holds.
+template <class F>
+__device__ void each(std::uint32_t count, F&& f) {
+  for (auto i = thread_index(); i < count; i += gridDim.x * blockDim.x) f(i);
+}
+
+// A warp per item, so a node with many users spreads them over the lanes. The kernels
+// that use it launch whole warps.
+static_assert(kBlockSize % 32 == 0);
+template <class F>
+__device__ void each_warp(std::uint32_t count, F&& f) {
+  const unsigned lane = threadIdx.x & 31u;
+  const auto warps = max(1u, gridDim.x * blockDim.x / 32);
+  for (auto i = thread_index() / 32; i < count; i += warps) f(i, lane);
+}
 
 __global__ void fu_begin(View p, AnalysisView a, const std::uint32_t* info, std::uint32_t count) {
   const auto node = thread_index();
@@ -167,6 +374,7 @@ __global__ void fu_begin(View p, AnalysisView a, const std::uint32_t* info, std:
     for (unsigned w = 0; w < kCounterWords; ++w) words[w] = 0;
     p.c->count = count;
     p.c->keys = count - p.first_and;
+    p.c->live = count - p.first_and;
   }
   if (node >= count) return;
   const auto fanout = a.fanout[node];
@@ -188,9 +396,32 @@ __global__ void fu_begin(View p, AnalysisView a, const std::uint32_t* info, std:
   }
 }
 
+// The users index: count, scan, then fill.
+__global__ void fu_count_users(View p, std::uint32_t count, std::uint32_t* counts) {
+  const auto i = thread_index();
+  if (i < p.po_count) atomicAdd(counts + (p.pos[i] >> 1), 1u);
+  const NodeId node = p.first_and + i;
+  if (node >= count || !p.live(node)) return;
+  atomicAdd(counts + (p.fanin0[node] >> 1), 1u);
+  atomicAdd(counts + (p.fanin1[node] >> 1), 1u);
+}
+
+__global__ void fu_fill_users(View p, std::uint32_t count, std::uint32_t* cursor,
+                              std::uint32_t* users) {
+  const auto i = thread_index();
+  const auto put = [&](NodeId node, std::uint32_t user) {
+    users[p.index_begin[node] + atomicAdd(cursor + node, 1u)] = user;
+  };
+  if (i < p.po_count) put(p.pos[i] >> 1, kPoUser | i);
+  const NodeId node = p.first_and + i;
+  if (node >= count || !p.live(node)) return;
+  put(p.fanin0[node] >> 1, node);
+  put(p.fanin1[node] >> 1, node);
+}
+
 __global__ void fu_seed(View p, std::uint32_t count) {
   const NodeId node = thread_index();
-  if (node >= count) return;
+  if (node >= count || p.halted()) return;
   // An input is never removed with a root, so its count only matters as a new fanin.
   const bool seed = p.live(node) &&
       (p.fresh[node] || (node >= p.first_and && p.touched[node] &&
@@ -198,10 +429,10 @@ __global__ void fu_seed(View p, std::uint32_t count) {
   p.dist[node] = seed ? p.hops + 1 : 0;
 }
 
-// One fanout hop. Levels are tightened where the graph changed.
+// One fanout hop over the whole graph. Levels are tightened where the graph changed.
 __global__ void fu_spread(View p, std::uint32_t count) {
   const NodeId node = p.first_and + thread_index();
-  if (node >= count || !p.live(node)) return;
+  if (node >= count || p.halted() || !p.live(node)) return;
   const NodeId a = p.fanin0[node] >> 1, b = p.fanin1[node] >> 1;
   const unsigned below = max(p.dist[a], p.dist[b]);
   if (below < 2) return;
@@ -210,16 +441,109 @@ __global__ void fu_spread(View p, std::uint32_t count) {
   if (level < p.lvl[node]) p.lvl[node] = level;
 }
 
-// Lists the roots and clears the marks, which the next evaluation and commit set again.
+// Lists the roots and clears the marks of the whole graph, for the first round.
 __global__ void fu_list(View p, std::uint32_t count) {
   const NodeId node = thread_index();
-  if (node >= count) return;
+  if (node >= count || p.halted()) return;
   if (node >= p.first_and && p.live(node) && p.fan[node] != 0 && (p.dist[node] || p.found[node]))
     p.list[atomicAdd(&p.c->active, 1u)] = node;
   for (auto* marks : {p.fresh, p.touched, p.root, p.found, p.dist}) {
     if (marks[node]) marks[node] = 0;
   }
   if (p.old[node] != p.fan[node]) p.old[node] = p.fan[node];
+}
+
+// The start of a round. One thread.
+__global__ void fu_round_begin(View p) {
+  auto& c = *p.c;
+  if (c.stop) return;
+  c.active = c.closure = c.need = c.replaced = c.users = c.dead = 0;
+  c.replaced_done[0] = c.users_done[0] = 0;
+  c.base = c.count;
+  c.round_created = c.created;
+  c.round_killed = c.killed;
+  c.round_dropped = c.dropped;
+  // A round adds fewer keys than there are ANDs: one per new AND, of which there are
+  // fewer than removed ones, and one per rewired node that stays. Rebuilding only helps
+  // while removed nodes still hold keys, so a table rebuilt at the start of the round does
+  // not stop it again.
+  c.room = std::uint64_t{c.keys} + c.live + 2 > p.hash.mask && c.keys > c.live;
+  if (c.relink || c.room) c.stop |= kStopHost;
+}
+
+// The changed nodes that seed the walk, and the roots the last evaluation found a
+// candidate at. Clears their marks.
+__global__ void fu_seed_listed(View p) {
+  if (p.halted()) return;
+  each(p.c->changed, [&](std::uint32_t i) {
+    const NodeId node = p.changed[i];
+    clear_bit(p.noted, node);
+    const bool seed = p.live(node) &&
+        (p.fresh[node] || (node >= p.first_and && p.touched[node] &&
+                           min(p.fan[node], p.old[node]) <= kFanoutCompared));
+    const bool carried = p.found[node];
+    p.fresh[node] = p.touched[node] = p.root[node] = p.found[node] = 0;
+    p.old[node] = p.fan[node];
+    if (!seed && !carried) return;
+    p.dist[node] = seed ? p.hops + 1 : 0;
+    if (!test_and_set(p.seen, node)) p.walk[atomicAdd(&p.c->closure, 1u)] = node;
+  });
+}
+
+// One fanout hop from the walked nodes `from` hops left. Every node reached first at
+// this hop has the same distance, so plain stores suffice.
+__global__ void fu_hop(View p, unsigned from) {
+  if (p.halted()) return;
+  const auto to = static_cast<std::uint8_t>(from - 1);
+  each_warp(p.c->closure, [&](std::uint32_t i, unsigned lane) {
+    const NodeId node = p.walk[i];
+    if (p.dist[node] != from) return;
+    p.for_users_lanes(node, lane, [&](std::uint32_t user) {
+      if ((user & kPoUser) || !p.reads(user, node) || p.dist[user] >= to) return;
+      p.dist[user] = to;
+      const NodeId a = p.fanin0[user] >> 1, b = p.fanin1[user] >> 1;
+      atomicMin(p.lvl + user, 1 + max(p.lvl[a], p.lvl[b]));
+      if (!test_and_set(p.seen, user)) p.walk[atomicAdd(&p.c->closure, 1u)] = user;
+    });
+  });
+}
+
+__global__ void fu_list_walk(View p) {
+  if (p.halted()) return;
+  each(p.c->closure, [&](std::uint32_t i) {
+    const NodeId node = p.walk[i];
+    clear_bit(p.seen, node);
+    p.dist[node] = 0;
+    if (node >= p.first_and && p.live(node) && p.fan[node] != 0)
+      p.list[atomicAdd(&p.c->active, 1u)] = node;
+  });
+}
+
+// The end of a frontier. One thread.
+__global__ void fu_listed(View p, std::uint32_t device_roots, std::uint32_t* posted) {
+  auto& c = *p.c;
+  if (!c.stop) {
+    c.changed = 0;
+    if (!c.active) {
+      c.stop |= kStopDone;
+    } else if (c.active > device_roots) {
+      c.evaluate = 1;
+      c.stop |= kStopHost;
+    }
+  }
+  auto* host = static_cast<volatile std::uint32_t*>(posted);
+  host[0] = c.stop;
+  __threadfence_system();
+  host[1] = ++c.listings;
+  __threadfence_system();
+}
+
+__global__ void fu_carry_found(View p) {
+  if (p.halted()) return;
+  each(p.c->active, [&](std::uint32_t i) {
+    const NodeId node = p.list[i];
+    if (p.found[node]) p.note(node);
+  });
 }
 
 __global__ void fu_check(View p, std::uint32_t count) {
@@ -232,149 +556,189 @@ __global__ void fu_check(View p, std::uint32_t count) {
   }
 }
 
-__global__ void fu_need(View p, const ReplacementRecord* records, std::uint32_t winners) {
-  const auto w = thread_index();
-  if (w < winners && records[w].and_count) atomicAdd(&p.c->need, records[w].and_count);
+__global__ void fu_need(View p, const ReplacementRecord* records, const std::uint32_t* winners) {
+  if (p.halted()) return;
+  each(*winners, [&](std::uint32_t w) {
+    if (records[w].and_count) atomicAdd(&p.c->need, records[w].and_count);
+  });
 }
 
-__global__ void fu_create(View p, const ReplacementRecord* records, std::uint32_t winners,
-                          NodeId base, Lit* outs) {
-  const auto w = thread_index();
-  if (w >= winners) return;
-  const auto& rec = records[w];
-  const auto root = rec.match.root;
-  outs[w] = kLitInvalid;
-  if (rec.match.gain <= 0 || rec.and_count > kMaxLocal || root < p.first_and || root >= base ||
-      !p.live(root)) return;
-  Lit local[kMaxLocal]{};
-  NodeId spare = 0;
-  const auto operand = [&](Lit lit) {
-    const auto id = lit >> 1;
-    return id < base ? lit : local[id - base] ^ (lit & 1u);
-  };
-  for (std::uint32_t i = 0; i < rec.and_count; ++i)
-    local[i] = p.intern(operand(rec.ands[2 * i]), operand(rec.ands[2 * i + 1]), spare);
-  const Lit out = operand(rec.output);
-  if (spare) p.fanin0[spare] = kLitInvalid;
-  if ((out >> 1) == root) return;
-  outs[w] = out;
-  p.root[root] = 1;
+// Records name old nodes below `local_base` and their own ANDs from it on.
+__global__ void fu_create(View p, const ReplacementRecord* records, const std::uint32_t* winners,
+                          NodeId local_base, Lit* outs) {
+  if (p.halted()) return;
+  const auto count = *winners;
+  const auto base = p.c->base;
+  // Every thread reaches the same decision from values no thread changes here.
+  const bool fits = p.c->need <= p.capacity - base;
+  if (!count || !fits) {
+    if (thread_index() == 0) p.c->stop |= count ? kStopRestart : kStopDone;
+    return;
+  }
+  each(count, [&](std::uint32_t w) {
+    const auto& rec = records[w];
+    const auto root = rec.match.root;
+    outs[w] = kLitInvalid;
+    if (rec.match.gain <= 0 || rec.and_count > kMaxLocal || root < p.first_and || root >= base ||
+        !p.live(root)) return;
+    Lit local[kMaxLocal]{};
+    NodeId spare = 0;
+    const auto operand = [&](Lit lit) {
+      const auto id = lit >> 1;
+      return id < local_base ? lit : local[id - local_base] ^ (lit & 1u);
+    };
+    for (std::uint32_t i = 0; i < rec.and_count; ++i)
+      local[i] = p.intern(operand(rec.ands[2 * i]), operand(rec.ands[2 * i + 1]), spare);
+    const Lit out = operand(rec.output);
+    if (spare) p.fanin0[spare] = kLitInvalid;
+    if ((out >> 1) == root) return;
+    outs[w] = out;
+    p.root[root] = 1;
+    p.note(root);
+  });
 }
 
 // Two selected roots can name each other as their replacement. The one that is lower in
 // (level, ID) keeps its place, so every chain of redirections ends.
-__global__ void fu_redirect(View p, const ReplacementRecord* records, std::uint32_t winners,
-                            NodeId base, const Lit* outs) {
-  const auto w = thread_index();
-  if (w >= winners) return;
-  const auto out = outs[w];
-  if (out == kLitInvalid) {
-    atomicAdd(&p.c->dropped, 1u);
-    return;
-  }
-  const auto root = records[w].match.root;
-  const NodeId to = out >> 1;
-  if (to >= p.first_and && to < base && p.root[to]) {
-    const auto there = p.lvl[to], here = p.lvl[root];
-    if (there > here || (there == here && to > root)) {
+__global__ void fu_redirect(View p, const ReplacementRecord* records,
+                            const std::uint32_t* winners, const Lit* outs) {
+  if (p.halted()) return;
+  const auto base = p.c->base;
+  each(*winners, [&](std::uint32_t w) {
+    const auto out = outs[w];
+    if (out == kLitInvalid) {
       atomicAdd(&p.c->dropped, 1u);
       return;
     }
-  }
-  p.redirect(root, out);
+    const auto root = records[w].match.root;
+    const NodeId to = out >> 1;
+    if (to >= p.first_and && to < base && p.root[to]) {
+      const auto there = p.lvl[to], here = p.lvl[root];
+      if (there > here || (there == here && to > root)) {
+        atomicAdd(&p.c->dropped, 1u);
+        return;
+      }
+    }
+    p.redirect(root, out);
+  });
 }
 
-// Moves every use of a redirected node. A user whose new fanins already exist merges into
-// that node and is redirected in turn, which the next sweep picks up.
-__global__ void fu_sweep(View p, std::uint32_t count) {
-  const auto i = thread_index();
-  if (i < p.po_count) {
-    const Lit lit = p.pos[i];
-    if (p.is_gone(lit >> 1)) {
-      const Lit to = p.resolve(lit);
-      p.pos[i] = to;
-      atomicSub(p.fan + (lit >> 1), 1u);
-      atomicAdd(p.fan + (to >> 1), 1u);
-      p.touched[to >> 1] = 1;
-    }
-  }
-  const NodeId node = i;
-  if (node < p.first_and || node >= count || !p.live(node) || p.is_gone(node)) return;
-  const Lit a = p.fanin0[node], b = p.fanin1[node];
-  const bool move_a = p.is_gone(a >> 1), move_b = p.is_gone(b >> 1);
-  if (!move_a && !move_b) return;
-  const Lit to_a = move_a ? p.resolve(a) : a, to_b = move_b ? p.resolve(b) : b;
-  p.forget(a, b, node);
-  const auto move = [&](Lit from, Lit to) {
-    atomicSub(p.fan + (from >> 1), 1u);
-    atomicAdd(p.fan + (to >> 1), 1u);
-    p.touched[to >> 1] = 1;
+// One sweep wave gathers the users of the nodes the last wave redirected, then moves
+// their uses. A node redirected while it moves is gathered by the next wave. Without a
+// complete index a wave visits the whole graph instead.
+__global__ void fu_gather(View p, unsigned parity) {
+  if (p.halted()) return;
+  const auto first = p.c->replaced_done[parity], end = p.c->replaced;
+  if (thread_index() == 0) p.c->replaced_done[parity ^ 1u] = end;
+  const auto add = [&](NodeId user) {
+    // The waves of a round can gather a node again once its other fanin moves, so the
+    // gathered users run past the node slots. A wave gathers each node once and its moves
+    // clear the marks, so a ring of one slot per node holds every wave.
+    if (!test_and_set(p.seen, user)) p.walk[atomicAdd(&p.c->users, 1u) % p.capacity] = user;
   };
-  if (move_a) move(a, to_a);
-  if (move_b) move(b, to_b);
-  const Lit lo = min(to_a, to_b), hi = max(to_a, to_b);
-  // The node keeps one reference per fanin slot until it is removed.
-  p.fanin0[node] = lo;
-  p.fanin1[node] = hi;
-  Lit to = kLitInvalid;
-  if (lo == 0 || (lo ^ 1u) == hi) {
-    to = 0;
-  } else if (lo == 1 || lo == hi) {
-    to = hi;
-  } else {
-    const auto owner = p.claim(lo, hi, node);
-    if (owner == kNoNode) return;
-    if (owner != node) {
-      to = owner << 1;
-      atomicMin(p.lvl + owner, p.lvl[node]);
-    }
-  }
-  if (to == kLitInvalid) {
-    p.fresh[node] = 1;
-    const auto level = 1 + max(p.lvl[lo >> 1], p.lvl[hi >> 1]);
-    if (level < p.lvl[node]) p.lvl[node] = level;
+  if (p.c->relink) {
+    if (first == end) return;
+    each(max(p.c->count, p.po_count), [&](std::uint32_t i) {
+      if (i < p.po_count) p.move_po(i);
+      const NodeId node = i;
+      if (node < p.first_and || node >= p.c->count || !p.live(node) || p.is_gone(node)) return;
+      if (p.is_gone(p.fanin0[node] >> 1) || p.is_gone(p.fanin1[node] >> 1)) add(node);
+    });
     return;
   }
-  p.redirect(node, to);
-  p.dead[atomicAdd(&p.c->dead, 1u)] = node;
+  each_warp(end - first, [&](std::uint32_t i, unsigned lane) {
+    const NodeId node = p.list[first + i];
+    p.for_users_lanes(node, lane, [&](std::uint32_t user) {
+      if (user & kPoUser) {
+        const auto po = user & ~kPoUser;
+        if ((p.pos[po] >> 1) == node) p.move_po(po);
+      } else if (p.reads(user, node) && !p.is_gone(user)) {
+        add(user);
+      }
+    });
+  });
+}
+
+__global__ void fu_move(View p, unsigned parity) {
+  if (p.halted()) return;
+  const auto first = p.c->users_done[parity], end = p.c->users;
+  if (thread_index() == 0) p.c->users_done[parity ^ 1u] = end;
+  each(end - first, [&](std::uint32_t i) {
+    const NodeId node = p.walk[(first + i) % p.capacity];
+    clear_bit(p.seen, node);
+    if (p.live(node) && !p.is_gone(node)) p.move_uses(node);
+  });
+}
+
+// After the enqueued waves. Keeps the winner count of the commit, which a round enqueued
+// behind a stop leaves alone. One thread.
+__global__ void fu_sweep_check(View p, unsigned parity, const std::uint32_t* selected) {
+  auto& c = *p.c;
+  if (c.stop) return;
+  if (selected) c.winners = *selected;
+  if (c.broken || c.overflow) {
+    c.stop |= kStopBroken;
+  } else if (c.replaced_done[parity] != c.replaced) {
+    c.sweeping = 1;
+    c.stop |= kStopHost;
+  }
 }
 
 // Removes the nodes left without a use, and below them every node that loses its last one.
-__global__ void fu_remove(View p, const ReplacementRecord* records, std::uint32_t winners,
-                          std::uint32_t dead, NodeId base, std::uint32_t count) {
-  const auto i = thread_index();
-  NodeId seed;
-  if (i < winners) {
-    seed = records[i].match.root;
-    if (seed < p.first_and || seed >= base || !p.is_gone(seed)) return;
-  } else if (i < winners + dead) {
-    seed = p.dead[i - winners];
-  } else {
-    seed = base + (i - winners - dead);
-    if (seed >= count) return;
-  }
-  if (!p.live(seed) || atomicCAS(p.fan + seed, 0u, kDead) != 0u) return;
-  NodeId stack = 0;
-  std::uint32_t killed = 0;
-  for (NodeId node = seed;;) {
-    const Lit a = p.fanin0[node], b = p.fanin1[node];
-    p.forget(a, b, node);
-    p.fanin0[node] = kLitInvalid;
-    ++killed;
-    const NodeId fanins[] = {a >> 1, b >> 1};
-    for (const NodeId f : fanins) {
-      p.touched[f] = 1;
-      if (atomicSub(p.fan + f, 1u) == 1u && f >= p.first_and &&
-          atomicCAS(p.fan + f, 0u, kDead) == 0u) {
-        p.redir[f] = stack;
-        stack = f;
-      }
+// A node is claimed for removal once, so the walk from each seed ends.
+__global__ void fu_remove(View p, const ReplacementRecord* records,
+                          const std::uint32_t* winners) {
+  if (p.halted()) return;
+  const auto count = *winners, dead = p.c->dead, base = p.c->base, end = p.c->count;
+  each(count + dead + (end - base), [&](std::uint32_t i) {
+    NodeId seed;
+    if (i < count) {
+      seed = records[i].match.root;
+      if (seed < p.first_and || seed >= base || !p.is_gone(seed)) return;
+    } else if (i < count + dead) {
+      seed = p.dead[i - count];
+    } else {
+      seed = base + (i - count - dead);
     }
-    if (!stack) break;
-    node = stack;
-    stack = p.redir[node];
+    if (!p.live(seed) || atomicCAS(p.fan + seed, 0u, kDead) != 0u) return;
+    NodeId stack = 0;
+    std::uint32_t killed = 0;
+    for (NodeId node = seed;;) {
+      const Lit a = p.fanin0[node], b = p.fanin1[node];
+      p.forget(a, b, node);
+      p.fanin0[node] = kLitInvalid;
+      ++killed;
+      const NodeId fanins[] = {a >> 1, b >> 1};
+      for (const NodeId f : fanins) {
+        p.mark_touched(f);
+        if (atomicSub(p.fan + f, 1u) == 1u && f >= p.first_and &&
+            atomicCAS(p.fan + f, 0u, kDead) == 0u) {
+          p.redir[f] = stack;
+          stack = f;
+        }
+      }
+      if (!stack) break;
+      node = stack;
+      stack = p.redir[node];
+    }
+    atomicAdd(&p.c->killed, killed);
+  });
+}
+
+// The end of a round. One thread.
+__global__ void fu_round_end(View p, const std::uint32_t* winners) {
+  auto& c = *p.c;
+  if (c.stop) return;
+  if (c.broken || c.overflow) {
+    c.stop |= kStopBroken;
+    return;
   }
-  atomicAdd(&p.c->killed, killed);
+  const auto created = c.created - c.round_created, killed = c.killed - c.round_killed;
+  ++c.rounds;
+  c.committed += *winners - (c.dropped - c.round_dropped);
+  c.live = c.live + created - killed;
+  if (killed <= created) c.stop |= kStopDone;
+  else if (c.relink) c.stop |= kStopHost;
 }
 
 __global__ void fu_rehash(View p, std::uint32_t count) {
@@ -429,33 +793,35 @@ __global__ void fu_carry(View p, const NodeId* order, std::uint32_t active, std:
 Followup::View Followup::view() const {
   auto* words = words_.data();
   const std::size_t n = capacity_;
+  const auto mask_words = n / 32 + 1;
   auto* arrays = words + kCounterWords;
-  // The mark bytes follow the redirection bits in the same allocation.
-  auto* flags = reinterpret_cast<std::uint8_t*>(arrays + 6 * n + n / 32 + 1);
+  auto* bits = arrays + 8 * n;
+  // The mark bytes follow the bit masks in the same allocation.
+  auto* flags = reinterpret_cast<std::uint8_t*>(bits + 3 * mask_words);
+  auto* index = words + index_offset_;
+  const std::size_t edges = index_edges();
   return {fanin0_, fanin1_, pos_, arrays, arrays + n, arrays + 2 * n, arrays + 3 * n,
-          arrays + 6 * n, arrays + 4 * n, arrays + 5 * n,
+          bits, arrays + 4 * n, arrays + 5 * n, arrays + 6 * n, arrays + 7 * n,
+          bits + mask_words, bits + 2 * mask_words,
           flags, flags + n, flags + 2 * n, flags + 3 * n, flags + 4 * n,
-          reinterpret_cast<Counters*>(words), hash_, first_and_, po_count_, capacity_, hops_};
+          index, index + indexed_ + 1, index + indexed_ + 1 + edges,
+          index + indexed_ + 1 + edges + n, index + indexed_ + 1 + edges + n + pool_,
+          reinterpret_cast<Counters*>(words), hash_, first_and_, po_count_, capacity_, indexed_,
+          pool_, hops_};
 }
 
 FollowupInput Followup::input() const {
   const auto p = view();
-  return {{fanin0_, fanin1_, pos_, count_, first_and_, po_count_},
-          {p.fan, p.lvl, nullptr, depth_, count_}, p.list, active_, p.found, capacity_};
+  FollowupInput in{{fanin0_, fanin1_, pos_, count_, first_and_, po_count_},
+                   {p.fan, p.lvl, nullptr, depth_, count_}, p.list, active_, p.found, capacity_};
+  in.listed = &p.c->active;
+  in.halt = in.stop = &p.c->stop;
+  in.host_evaluate = &p.c->evaluate;
+  return in;
 }
 
-Status Followup::fits(const ReplacementRecord* records, std::uint32_t winners, bool& fits) {
-  const auto p = view();
-  if (auto status = check(cudaMemsetAsync(&p.c->need, 0, sizeof(p.c->need)),
-                          "clear follow-up node demand"); !status) return status;
-  fu_need<<<blocks(winners), kBlockSize>>>(p, records, winners);
-  if (auto status = check(cudaGetLastError(), "count follow-up nodes"); !status) return status;
-  std::uint32_t need = 0;
-  if (auto status = copy_and_wait(&need, &p.c->need, sizeof(need), cudaMemcpyDeviceToHost,
-                                  nullptr); !status) return status;
-  fits = need <= capacity_ - count_;
-  return {};
-}
+const std::uint32_t* Followup::active_count() const { return &view().c->active; }
+const std::uint32_t* Followup::stop_flag() const { return &view().c->stop; }
 
 Status Followup::broken_edges(std::uint32_t& edges) const {
   const auto p = view();
@@ -466,30 +832,81 @@ Status Followup::broken_edges(std::uint32_t& edges) const {
   return copy_and_wait(&edges, &p.c->bad, sizeof(edges), cudaMemcpyDeviceToHost, nullptr);
 }
 
-Status Followup::make_room() {
-  // A round adds fewer keys than there are ANDs: one per new AND, of which there are
-  // fewer than removed ones, and one per rewired node that stays.
-  if (std::uint64_t{hash_keys_} + live_ands_ + 2 <= hash_.mask) return {};
+Status Followup::make_room(cudaStream_t stream) {
   const auto p = view();
   const auto slots = hash_.mask + 1;
-  if (auto status = check(cudaMemsetAsync(hash_.keys, 0xff, slots * sizeof(HashKey)),
+  if (auto status = check(cudaMemsetAsync(hash_.keys, 0xff, slots * sizeof(HashKey), stream),
                           "clear follow-up hash"); !status) return status;
-  if (auto status = check(cudaMemsetAsync(hash_.ids, 0xff, slots * sizeof(NodeId)),
+  if (auto status = check(cudaMemsetAsync(hash_.ids, 0xff, slots * sizeof(NodeId), stream),
                           "clear follow-up hash"); !status) return status;
-  if (auto status = check(cudaMemsetAsync(&p.c->keys, 0, sizeof(p.c->keys)),
+  if (auto status = check(cudaMemsetAsync(&p.c->keys, 0, sizeof(p.c->keys), stream),
                           "clear follow-up hash"); !status) return status;
-  fu_rehash<<<blocks(count_ - first_and_), kBlockSize>>>(p, count_);
-  if (auto status = check(cudaGetLastError(), "rebuild follow-up hash"); !status) return status;
-  hash_keys_ = live_ands_;
-  return {};
+  if (count_ > first_and_)
+    fu_rehash<<<blocks(count_ - first_and_), kBlockSize, 0, stream>>>(p, count_);
+  hash_full_ = false;
+  return check(cudaGetLastError(), "rebuild follow-up hash");
 }
 
 Status Followup::discard() {
   return words_.discard();
 }
 
+Status Followup::build_users(cudaStream_t stream) {
+  // Users of the live ANDs and the POs; the pool takes a quarter more before the index is
+  // built again, which keeps the rebuilds a fixed share of the edits.
+  const std::size_t edges = 2 * std::size_t{live_ands_} + po_count_;
+  indexed_ = count_;
+  index_edges_ = edges;
+  pool_ = static_cast<std::uint32_t>(edges / 4 + 1);
+  const std::size_t n = capacity_;
+  // begin() sized the index for every node slot and every edge they can have.
+  if (indexed_ + 1 + edges + n + 2 * std::size_t{pool_} > index_words_)
+    return std::unexpected("GPU follow-up users index exceeds its reservation");
+  const auto p = view();
+  // The pool heads count, then place, the users of each node before they become heads.
+  auto* counts = p.pool_head;
+  auto* begin = words_.data() + index_offset_;
+  if (auto status = check(cudaMemsetAsync(counts, 0, (indexed_ + 1) * sizeof(*counts), stream),
+                          "count follow-up users"); !status) return status;
+  const auto threads = std::max(count_ - first_and_, po_count_);
+  if (threads) fu_count_users<<<blocks(threads), kBlockSize, 0, stream>>>(p, count_, counts);
+  if (auto status = check(cudaGetLastError(), "count follow-up users"); !status) return status;
+  std::size_t bytes = 0;
+  if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, counts, begin,
+                                                        indexed_ + 1, stream),
+                          "size follow-up user scan"); !status) return status;
+  if (bytes > scan_bytes_) return std::unexpected("GPU follow-up user scan exceeds its reservation");
+  if (auto status = check(cub::DeviceScan::ExclusiveSum(words_.data() + scan_offset_, bytes, counts, begin,
+                                                        indexed_ + 1, stream),
+                          "scan follow-up users"); !status) return status;
+  if (auto status = check(cudaMemsetAsync(counts, 0, (indexed_ + 1) * sizeof(*counts), stream),
+                          "place follow-up users"); !status) return status;
+  if (threads)
+    fu_fill_users<<<blocks(threads), kBlockSize, 0, stream>>>(p, count_, counts,
+                                                              begin + indexed_ + 1);
+  if (auto status = check(cudaGetLastError(), "place follow-up users"); !status) return status;
+  if (auto status = check(cudaMemsetAsync(p.pool_head, 0xff, n * sizeof(*p.pool_head), stream),
+                          "clear follow-up user pool"); !status) return status;
+  if (auto status = check(cudaMemsetAsync(&p.c->linked, 0, sizeof(p.c->linked), stream),
+                          "clear follow-up user pool"); !status) return status;
+  return check(cudaMemsetAsync(&p.c->relink, 0, sizeof(p.c->relink), stream),
+               "clear follow-up user pool");
+}
+
+Followup::~Followup() {
+  if (posted_) cudaFreeHost(posted_);
+}
+
 Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::uint32_t capacity,
                        AnalysisView analysis, const std::uint32_t* info, HashView hash) {
+  if (!posted_) {
+    void* word = nullptr;
+    if (auto status = check(cudaHostAlloc(&word, 2 * sizeof(std::uint32_t), cudaHostAllocMapped),
+                            "allocate follow-up stop word"); !status) return status;
+    posted_ = static_cast<std::uint32_t*>(word);
+  }
+  posted_[0] = posted_[1] = 0;
+  listings_ = 0;
   fanin0_ = fanin0;
   fanin1_ = fanin1;
   pos_ = pos;
@@ -500,85 +917,171 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   capacity_ = capacity;
   count_ = graph.node_count;
   live_ands_ = count_ - first_and_;
-  hash_keys_ = live_ands_;
-  active_ = 0;
-  edited_ = false;
+  active_ = stop_ = 0;
+  edited_ = sweeping_ = hash_full_ = false;
+  first_ = true;
   counts_ = {};
+  if (!grid_) {
+    int device = 0, processors = 0;
+    if (auto status = check(cudaGetDevice(&device), "cudaGetDevice"); !status) return status;
+    if (auto status = check(cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount,
+                                                   device), "cudaDeviceGetAttribute");
+        !status) return status;
+    // The list kernels stride over their counts; two blocks per multiprocessor cover a
+    // long list and leave a short one with little to launch.
+    grid_ = 2 * static_cast<std::uint32_t>(processors);
+  }
   const std::size_t n = capacity;
   const auto mask_words = n / 32 + 1;
-  if (auto status = words_.reserve_released(kCounterWords + 6 * n + mask_words + (5 * n + 3) / 4);
-      !status) return status;
+  // One allocation holds the per-node arrays, the users index sized for every node slot
+  // and the edges they can have, and the scan scratch that builds the index.
+  index_offset_ = kCounterWords + 8 * n + 3 * mask_words + (5 * n + 3) / 4;
+  const std::size_t max_edges = 2 * (n - first_and_) + po_count_;
+  index_words_ = (n + 1) + max_edges + n + 2 * (max_edges / 4 + 1);
+  scan_bytes_ = 0;
+  if (auto status = check(cub::DeviceScan::ExclusiveSum(
+                              nullptr, scan_bytes_, static_cast<std::uint32_t*>(nullptr),
+                              static_cast<std::uint32_t*>(nullptr), n + 1),
+                          "size follow-up user scan"); !status) return status;
+  // CUB wants its workspace on a 256-byte boundary.
+  scan_offset_ = (index_offset_ + index_words_ + 63) / 64 * 64;
+  if (auto status = words_.reserve_released(scan_offset_ + (scan_bytes_ + 3) / 4); !status)
+    return status;
+  // The index is placed by view(), which needs its sizes before the first build.
+  indexed_ = 0;
+  index_edges_ = 0;
+  pool_ = 0;
   const auto p = view();
-  if (auto status = check(cudaMemsetAsync(p.gone, 0, mask_words * sizeof(*p.gone)),
-                          "clear follow-up redirections"); !status) return status;
+  if (auto status = check(cudaMemsetAsync(p.gone, 0, 3 * mask_words * sizeof(*p.gone)),
+                          "clear follow-up masks"); !status) return status;
   if (auto status = check(cudaMemsetAsync(p.fresh, 0, 5 * n), "clear follow-up marks"); !status)
     return status;
   fu_begin<<<blocks(count_), kBlockSize>>>(p, analysis, info, count_);
-  return check(cudaGetLastError(), "start follow-up rounds");
+  if (auto status = check(cudaGetLastError(), "start follow-up rounds"); !status) return status;
+  return build_users(nullptr);
 }
 
-Status Followup::frontier(std::uint32_t& active) {
+Status Followup::enqueue_frontier(std::uint32_t device_roots, cudaStream_t stream) {
   const auto p = view();
-  const auto ands = count_ - first_and_;
-  if (auto status = check(cudaMemsetAsync(&p.c->active, 0, sizeof(p.c->active)),
-                          "clear follow-up root count"); !status) return status;
-  if (ands) {
-    fu_seed<<<blocks(count_), kBlockSize>>>(p, count_);
-    for (unsigned hop = 0; hop < p.hops; ++hop) fu_spread<<<blocks(ands), kBlockSize>>>(p, count_);
-    fu_list<<<blocks(count_), kBlockSize>>>(p, count_);
+  fu_round_begin<<<1, 1, 0, stream>>>(p);
+  if (first_) {
+    // The first round starts from marks on the whole graph.
+    first_ = false;
+    fu_seed<<<blocks(count_), kBlockSize, 0, stream>>>(p, count_);
+    if (const auto ands = count_ - first_and_; ands) {
+      for (unsigned hop = 0; hop < hops_; ++hop)
+        fu_spread<<<blocks(ands), kBlockSize, 0, stream>>>(p, count_);
+    }
+    fu_list<<<blocks(count_), kBlockSize, 0, stream>>>(p, count_);
+  } else {
+    fu_seed_listed<<<grid_, kBlockSize, 0, stream>>>(p);
+    for (unsigned from = hops_ + 1; from >= 2; --from)
+      fu_hop<<<grid_, kBlockSize, 0, stream>>>(p, from);
+    fu_list_walk<<<grid_, kBlockSize, 0, stream>>>(p);
   }
-  if (auto status = check(cudaGetLastError(), "list follow-up roots"); !status) return status;
-  if (auto status = copy_and_wait(&active_, &p.c->active, sizeof(active_),
-                                  cudaMemcpyDeviceToHost, nullptr); !status) return status;
-  active = active_;
-  return {};
+  fu_listed<<<1, 1, 0, stream>>>(p, device_roots, posted_);
+  ++listings_;
+  return check(cudaGetLastError(), "list follow-up roots");
 }
 
-Status Followup::commit(const ReplacementRecord* records, std::uint32_t winners, bool& shrank) {
-  shrank = false;
-  if (!winners) return {};
+Status Followup::enqueue_carry_found(cudaStream_t stream) {
+  fu_carry_found<<<grid_, kBlockSize, 0, stream>>>(view());
+  return check(cudaGetLastError(), "carry follow-up candidates");
+}
+
+Status Followup::enqueue_sweep(unsigned wave, cudaStream_t stream) {
   const auto p = view();
-  const NodeId base = count_;
-  edited_ = true;
-  Counters before;
-  if (auto status = copy_and_wait(&before, p.c, sizeof(before), cudaMemcpyDeviceToHost, nullptr);
-      !status) return status;
-  // The active roots were consumed by the evaluation; the list now holds the outputs.
-  auto* outs = p.list;
-  fu_create<<<blocks(winners), kBlockSize>>>(p, records, winners, base, outs);
-  fu_redirect<<<blocks(winners), kBlockSize>>>(p, records, winners, base, outs);
+  fu_gather<<<grid_, kBlockSize, 0, stream>>>(p, wave & 1u);
+  fu_move<<<grid_, kBlockSize, 0, stream>>>(p, wave & 1u);
+  return check(cudaGetLastError(), "move follow-up uses");
+}
+
+Status Followup::enqueue_remove(const ReplacementRecord* records, const std::uint32_t* winners,
+                                cudaStream_t stream) {
+  const auto p = view();
+  fu_remove<<<grid_, kBlockSize, 0, stream>>>(p, records, winners);
+  fu_round_end<<<1, 1, 0, stream>>>(p, winners);
+  return check(cudaGetLastError(), "remove follow-up nodes");
+}
+
+Status Followup::enqueue_commit(const ReplacementRecord* records, const std::uint32_t* selected,
+                                NodeId local_base, unsigned sweeps, cudaStream_t stream) {
+  const auto p = view();
+  fu_need<<<grid_, kBlockSize, 0, stream>>>(p, records, selected);
+  fu_create<<<grid_, kBlockSize, 0, stream>>>(p, records, selected, local_base, p.walk);
+  fu_redirect<<<grid_, kBlockSize, 0, stream>>>(p, records, selected, p.walk);
   if (auto status = check(cudaGetLastError(), "create follow-up replacements"); !status)
     return status;
-  Counters now;
-  const auto read = [&] {
-    return copy_and_wait(&now, p.c, sizeof(now), cudaMemcpyDeviceToHost, nullptr);
-  };
-  if (auto status = read(); !status) return status;
-  for (auto moved = before.moved; now.moved != moved && !now.overflow;) {
-    moved = now.moved;
-    fu_sweep<<<blocks(std::max(now.count, po_count_)), kBlockSize>>>(p, now.count);
-    if (auto status = check(cudaGetLastError(), "move follow-up uses"); !status) return status;
-    if (auto status = read(); !status) return status;
+  for (wave_ = 0; wave_ < sweeps; ++wave_) {
+    if (auto status = enqueue_sweep(wave_, stream); !status) return status;
   }
-  if (now.overflow) return std::unexpected("GPU follow-up exceeded its node or hash capacity");
-  const auto dead = now.dead - before.dead;
-  const auto seeds = winners + dead + (now.count - base);
-  fu_remove<<<blocks(seeds), kBlockSize>>>(p, records, winners, dead, base, now.count);
-  if (auto status = check(cudaGetLastError(), "remove follow-up nodes"); !status) return status;
-  if (auto status = check(cudaMemsetAsync(&p.c->dead, 0, sizeof(p.c->dead)),
-                          "clear follow-up merge list"); !status) return status;
-  if (auto status = read(); !status) return status;
-  const auto created = now.created - before.created, killed = now.killed - before.killed;
-  count_ = now.count;
-  hash_keys_ = now.keys;
-  shrank = killed > created;
-  live_ands_ = live_ands_ + created - killed;
-  ++counts_.rounds;
-  counts_.dropped += now.dropped - before.dropped;
-  counts_.committed += winners - (now.dropped - before.dropped);
-  counts_.created += created;
-  counts_.removed += killed;
+  fu_sweep_check<<<1, 1, 0, stream>>>(p, wave_ & 1u, selected);
+  return enqueue_remove(records, &p.c->winners, stream);
+}
+
+Status Followup::sync(cudaStream_t stream) {
+  Counters c;
+  if (auto status = copy_and_wait(&c, view().c, sizeof(c), cudaMemcpyDeviceToHost, stream);
+      !status) return status;
+  if (c.broken) return std::unexpected("GPU follow-up found a broken redirection or hash chain");
+  if (c.overflow) return std::unexpected("GPU follow-up exceeded its node or hash capacity");
+  count_ = c.count;
+  live_ands_ = c.live;
+  active_ = c.active;
+  stop_ = c.stop;
+  sweeping_ = c.sweeping;
+  hash_full_ = c.room;
+  host_evaluate_ = c.evaluate;
+  edited_ = c.rounds != 0;
+  counts_ = {c.rounds, c.committed, c.dropped, c.created, c.killed};
+  if (c.relink && (stop_ & kStopHost) && !sweeping_) {
+    // The pool ran out. Index the graph as it is now and go on.
+    if (auto status = build_users(stream); !status) return status;
+  }
   return {};
+}
+
+Status Followup::resume(cudaStream_t stream) {
+  const auto p = view();
+  for (auto* word : {&p.c->stop, &p.c->sweeping, &p.c->room, &p.c->evaluate}) {
+    if (auto status = check(cudaMemsetAsync(word, 0, sizeof(*word), stream),
+                            "resume follow-up rounds"); !status) return status;
+  }
+  stop_ = 0;
+  // Nothing is in flight after a sync, so the host clears its copy directly.
+  *posted_ = 0;
+  sweeping_ = hash_full_ = host_evaluate_ = false;
+  return {};
+}
+
+Status Followup::wait_listed(std::uint32_t behind, cudaStream_t stream) const {
+  const auto* posted = static_cast<volatile const std::uint32_t*>(posted_);
+  // The listing kernels post in order, so the wait ends once the stream has run them all;
+  // an idle or failed stream ends it as well.
+  while (posted[0] == 0 && posted[1] + behind < listings_) {
+    const auto state = cudaStreamQuery(stream);
+    if (state == cudaSuccess) break;
+    if (state != cudaErrorNotReady) return check(state, "wait for follow-up rounds");
+  }
+  return {};
+}
+
+Status Followup::finish_commit(const ReplacementRecord* records, cudaStream_t stream) {
+  const auto p = view();
+  const auto* winners = &p.c->winners;
+  // A wave with work left redirects a node no earlier wave did, so the waves end within
+  // the node slots.
+  for (std::uint32_t waves = 0; sweeping_; ++waves) {
+    if (waves > capacity_) return std::unexpected("GPU follow-up sweeps did not settle");
+    if (auto status = resume(stream); !status) return status;
+    if (auto status = enqueue_sweep(wave_++, stream); !status) return status;
+    fu_sweep_check<<<1, 1, 0, stream>>>(p, wave_ & 1u, nullptr);
+    if (auto status = sync(stream); !status) return status;
+    if (stop_ & ~kStopHost) return std::unexpected("GPU follow-up sweep stopped unexpectedly");
+  }
+  if (auto status = resume(stream); !status) return status;
+  if (auto status = enqueue_remove(records, winners, stream); !status) return status;
+  return sync(stream);
 }
 
 Status Followup::finish(WordBuffer& scratch, WordBuffer& output, AigView& view_out,

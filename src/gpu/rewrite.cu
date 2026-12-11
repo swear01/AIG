@@ -111,20 +111,22 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     if (auto status = rounds.begin(const_cast<Lit*>(g.fanin0), const_cast<Lit*>(g.fanin1),
                                    const_cast<Lit*>(g.pos), g, capacity, analysis_.view(),
                                    followup_info_.data(), hash); !status) return status;
+    // Rewrite rounds whose roots and candidates fit the buffers of earlier rounds are
+    // enqueued in batches that read nothing back; each round stops the batch where the
+    // host has to act. Refactor and resub rounds are evaluated by the host.
+    const bool device_rounds = !refactor_leaves && !resub_options;
+    CandidateEvaluator::FollowupCapacity device{};
+    const auto frontier = [&] {
+      return rounds.enqueue_frontier(device_rounds ? device.roots : ~0u, nullptr);
+    };
+    if (auto status = frontier(); !status) return status;
+    if (auto status = rounds.sync(nullptr); !status) return status;
+    // Each step reads the counters once. A step either ends the loop, commits a round, or
+    // clears a stop by rebuilding the hash or the users index, after which the next round
+    // goes on; no stop repeats without a commit in between.
     for (;;) {
-      std::uint32_t active = 0;
-      if (auto status = rounds.frontier(active); !status) return status;
-      if (!active) break;
-      if (auto status = rounds.make_room(); !status) return status;
-      std::uint32_t candidates = 0, winners = 0;
-      if (auto status = evaluator_.run_followup(rounds.input(), hash, max_depth, refactor_leaves,
-                                                candidates, winners, resub_options);
-          !status) return status;
-      if (!winners) break;
-      bool fits = false;
-      if (auto status = rounds.fits(evaluator_.selected_view().records, winners, fits); !status)
-        return status;
-      if (!fits) {
+      const auto stop = rounds.stopped();
+      if (stop & detail::kStopRestart) {
         // A renumbered graph has a slot for every AND its winners can add.
         if (restarted && !rounds.edited())
           return std::unexpected("GPU follow-up exceeded its node capacity");
@@ -132,17 +134,83 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
         again = restarted = true;
         break;
       }
-      // The commit edits the graph in place, so nothing derived from it stays valid.
+      if (rounds.sweeping()) {
+        const auto selected = evaluator_.selected_view();
+        if (auto status = rounds.finish_commit(selected.records, nullptr);
+            !status) return status;
+        // Resub searches the batch's neighbourhood once, as ABC visits each node once.
+        if (resub_options) break;
+        // The round is complete; the frontier enqueued after it was skipped.
+        if (!rounds.stopped()) {
+          if (auto status = frontier(); !status) return status;
+          if (auto status = rounds.sync(nullptr); !status) return status;
+        }
+        continue;
+      }
+      if (stop & detail::kStopDone) break;
+      if ((stop & detail::kStopHost) && !rounds.host_evaluate()) {
+        // The hash could fill up, or the users index was rebuilt: go on with the round.
+        if (rounds.hash_full()) {
+          if (auto status = rounds.make_room(nullptr); !status) return status;
+        }
+        if (auto status = rounds.resume(nullptr); !status) return status;
+        if (auto status = frontier(); !status) return status;
+        if (auto status = rounds.sync(nullptr); !status) return status;
+        continue;
+      }
+      // A frontier is listed. The commit edits the graph in place, so nothing derived
+      // from it stays valid.
       analysis_.revision_ = 0;
       evaluator_.hash_revision_ = 0;
       cut_revision_ = 0;
-      bool shrank = false;
-      if (auto status = rounds.commit(evaluator_.selected_view().records, winners, shrank); !status)
-        return status;
-      // Resub searches the batch's neighbourhood once, as ABC visits each node once.
-      // Further rounds walk long chains one step at a time, and the chains they leave
-      // keep later passes from cutting depth.
-      if (!shrank || resub_options) break;
+      const auto in = rounds.input();
+      if (device_rounds && !stop && device.roots && device.candidates) {
+        if (auto status = evaluator_.prepare_followup_device(in, device); !status) return status;
+        // Each round that goes on commits a winner and removes more ANDs than it adds, so
+        // the live ANDs bound the rounds. The host enqueues until it sees a stop; the
+        // rounds it enqueued behind that stop do nothing.
+        // The host stays one round ahead of the listing, which keeps the device busy
+        // without enqueuing many rounds behind a stop.
+        for (std::uint32_t k = 0; k < in.capacity; ++k) {
+          if (auto status = rounds.wait_listed(1, nullptr); !status) return status;
+          if (rounds.posted_stop()) break;
+          if (auto status = evaluator_.rewrite_followup_device(in, hash, max_depth, device,
+                                                               rounds.grid(), nullptr);
+              !status) return status;
+          const auto selected = evaluator_.selected_view();
+          if (auto status = rounds.enqueue_carry_found(nullptr); !status) return status;
+          if (auto status = rounds.enqueue_commit(selected.records, selected.count, in.capacity,
+                                                  2, nullptr);
+              !status) return status;
+          if (auto status = frontier(); !status) return status;
+        }
+        if (auto status = rounds.sync(nullptr); !status) return status;
+        continue;
+      }
+      if (auto status = rounds.resume(nullptr); !status) return status;
+      std::uint32_t candidates = 0, winners = 0;
+      if (auto status = evaluator_.run_followup(rounds.input(), hash, max_depth, refactor_leaves,
+                                                candidates, winners, resub_options);
+          !status) return status;
+      if (!winners) break;
+      if (device_rounds) device = evaluator_.followup_capacity();
+      const auto selected = evaluator_.selected_view();
+      if (auto status = rounds.enqueue_carry_found(nullptr); !status) return status;
+      if (auto status = rounds.enqueue_commit(selected.records, selected.count,
+                                              in.graph.node_count, 2, nullptr);
+          !status) return status;
+      if (auto status = rounds.sync(nullptr); !status) return status;
+      if (rounds.stopped() & detail::kStopRestart) continue;
+      if (rounds.sweeping()) {
+        if (auto status = rounds.finish_commit(selected.records, nullptr);
+            !status) return status;
+      }
+      // Further resub rounds walk long chains one step at a time, and the chains they
+      // leave keep later passes from cutting depth.
+      if (resub_options) break;
+      if (rounds.stopped()) continue;
+      if (auto status = frontier(); !status) return status;
+      if (auto status = rounds.sync(nullptr); !status) return status;
     }
     stats.followup_rounds += rounds.counts().rounds;
     stats.followup_committed += rounds.counts().committed;

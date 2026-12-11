@@ -61,6 +61,11 @@ enum class SatOutcome : std::uint8_t { kWaiting, kRunning, kProved, kRefuted, kO
 // functions alone.
 inline constexpr std::uint8_t kKnownOpen = 1, kKnownOverBudget = 2;
 
+// The CPUs the process may run on: the count of its affinity mask.
+unsigned available_cpus();
+// The SAT threads for a request of `requested` (0: no request): at most available_cpus().
+unsigned sat_threads(unsigned requested);
+
 class SatStage {
  public:
   // `known_open` marks, per job, a pair the round before left open: kKnownOpen runs at the

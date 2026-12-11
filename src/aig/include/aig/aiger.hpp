@@ -27,7 +27,13 @@ struct ReadOptions {
 // variable index. Cycles, undefined or doubly defined variables are errors.
 Result<Aig> parse_aiger(std::string_view data, const ReadOptions& options = {});
 
-// parse_aiger() followed by canonicalize(): the form every module sees.
+// parse_aiger() on the contents of a file. The CLI reads this way and normalizes on the
+// device (RewriteEngine::load).
+Result<Aig> parse_aiger_file(const std::filesystem::path& path,
+                             const ReadOptions& options = {});
+
+// parse_aiger() followed by canonicalize(): the form every module sees. The host
+// canonicalizer is the reference the tests hold the device normalization to.
 Result<Aig> read_aiger(std::string_view data, const ReadOptions& options = {});
 Result<Aig> read_aiger_file(const std::filesystem::path& path,
                             const ReadOptions& options = {});

@@ -50,9 +50,15 @@ struct Rounds {
   }
 
   std::vector<NodeId> listed() {
-    std::uint32_t active = ~0u;
-    CHECK(rounds.frontier(active).has_value());
-    std::vector<NodeId> roots(active == ~0u ? 0 : active);
+    // A round may first stop for a rebuilt hash, as in the pass.
+    do {
+      if (rounds.hash_full()) CHECK(rounds.make_room(nullptr).has_value());
+      CHECK(rounds.resume(nullptr).has_value());
+      CHECK(rounds.enqueue_frontier(~0u, nullptr).has_value());
+      CHECK(rounds.sync(nullptr).has_value());
+    } while (rounds.stopped() & kStopHost);
+    const auto active = rounds.active();
+    std::vector<NodeId> roots(active);
     if (!roots.empty()) {
       CHECK(cudaMemcpy(roots.data(), rounds.input().roots, roots.size() * sizeof(NodeId),
                        cudaMemcpyDeviceToHost) == cudaSuccess);
@@ -61,16 +67,25 @@ struct Rounds {
     return roots;
   }
 
-  bool commit(std::span<const gpu::ReplacementRecord> records, bool& shrank) {
-    if (!record_words.reserve(records.size_bytes() / sizeof(std::uint32_t))) return false;
-    auto* device = reinterpret_cast<gpu::ReplacementRecord*>(record_words.data());
+  // Commits the records as one round's winners. Their own ANDs start at `local_base`.
+  bool commit(std::span<const gpu::ReplacementRecord> records, NodeId local_base, bool& shrank) {
+    if (!record_words.reserve(records.size_bytes() / sizeof(std::uint32_t) + 1)) return false;
+    auto* winners = record_words.data();
+    auto* device = reinterpret_cast<gpu::ReplacementRecord*>(winners + 1);
+    const auto count = static_cast<std::uint32_t>(records.size());
     if (cudaMemcpy(device, records.data(), records.size_bytes(), cudaMemcpyHostToDevice) !=
-        cudaSuccess)
+            cudaSuccess ||
+        cudaMemcpy(winners, &count, sizeof(count), cudaMemcpyHostToDevice) != cudaSuccess)
       return false;
-    const auto winners = static_cast<std::uint32_t>(records.size());
-    bool fits = false;
-    if (!rounds.fits(device, winners, fits) || !fits) return false;
-    return rounds.commit(device, winners, shrank).has_value();
+    // An empty frontier ends the rounds; these winners come from the test instead.
+    // One sweep wave, so the host finishes the merges the commit leaves.
+    if (!rounds.resume(nullptr) || !rounds.enqueue_carry_found(nullptr) ||
+        !rounds.enqueue_commit(device, winners, local_base, 1, nullptr) || !rounds.sync(nullptr))
+      return false;
+    if (rounds.sweeping() && !rounds.finish_commit(device, nullptr)) return false;
+    if (rounds.stopped() & (kStopRestart | kStopBroken)) return false;
+    shrank = !(rounds.stopped() & kStopDone);
+    return true;
   }
 };
 
@@ -158,7 +173,7 @@ void commit_in_place() {
       {{lit_id(x), 1, 2, 0, 0}, local + 2, 2, {b, lit_not(c), d, local}},
   };
   bool shrank = false;
-  CHECK(rounds.commit(records, shrank));
+  CHECK(rounds.commit(records, graph.num_nodes(), shrank));
   CHECK(shrank && rounds.rounds.edited() && rounds.rounds.ands() == 6);
   CHECK(rounds.rounds.counts().committed == 2);
   std::uint32_t broken = ~0u;

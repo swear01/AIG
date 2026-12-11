@@ -57,10 +57,6 @@ int main(int argc, char** argv) {
       if (!r) return std::unexpected(r.error().message);
       return std::move(*r);
     },
-    .reset = [&](std::uint32_t nodes) {
-      gpu.reset();
-      gpu.fit_workspaces(nodes);
-    },
     .balance = [&](const aig::Aig* g, std::uint32_t max_depth,
                    bool prefer_sharing) -> aig::cli::Result<GraphEngine::RewriteSummary> {
       auto r = gpu.balance(g, max_depth, prefer_sharing);
@@ -141,6 +137,11 @@ int main(int argc, char** argv) {
     },
     .adopt = [&](const aig::Aig& g) -> aig::cli::Result<GraphEngine::RewriteSummary> {
       auto r = gpu.adopt(g);
+      if (!r) return std::unexpected(r.error().message);
+      return GraphEngine::RewriteSummary{r->ands, r->depth};
+    },
+    .load = [&](const aig::Aig& raw) -> aig::cli::Result<GraphEngine::RewriteSummary> {
+      auto r = gpu.load(raw);
       if (!r) return std::unexpected(r.error().message);
       return GraphEngine::RewriteSummary{r->ands, r->depth};
     },
