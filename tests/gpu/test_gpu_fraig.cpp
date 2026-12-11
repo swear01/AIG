@@ -646,6 +646,42 @@ void class_head() {
 
 }  // namespace
 
+// The workspace follows the work: one candidate in a four-AND graph needs a few KiB, not the
+// launch width of the whole device. A smaller graph read next frees what a larger one grew.
+void small_workspace() {
+  Aig g = Aig::with_inputs(3);
+  const auto a = g.pi_lit(0), b = g.pi_lit(1), c = g.pi_lit(2);
+  const auto bc = g.add_and(b, c);
+  const auto ab = g.add_and(a, b);
+  g.add_po(g.add_and(a, bc));
+  g.add_po(g.add_and(c, ab));
+  const auto graph = canonicalize(g);
+  CHECK_OK(graph);
+  if (!graph) return;
+  // Before, the proof workspace alone took about 500 MiB on any graph.
+  constexpr std::size_t kLimit = 4u << 20;
+  gpu::RewriteEngine engine;
+  const auto merged = engine.fraig(&*graph, depth(*graph), {.conflicts = 0});
+  CHECK(merged && merged->ands == 2);
+  CHECK(engine.device_bytes() < kLimit);
+
+  std::mt19937_64 rng(31);
+  const auto large = canonicalize(test::random_aig(rng, 16, 4000, 24));
+  CHECK_OK(large);
+  if (!large) return;
+  CHECK_OK(engine.fraig(&*large, depth(*large), {}));
+  const auto held = engine.device_bytes();
+  // A graph as large keeps the buffers for the next run.
+  engine.reset();
+  engine.fit_workspaces(large->num_nodes());
+  CHECK(engine.device_bytes() == held);
+  engine.reset();
+  engine.fit_workspaces(graph->num_nodes());
+  CHECK(engine.device_bytes() < held && engine.device_bytes() < kLimit);
+  const auto again = engine.fraig(&*graph, depth(*graph), {.conflicts = 0});
+  CHECK(again && again->ands == 2);
+}
+
 int main() {
   complemented_class();
   class_of_several();
@@ -663,5 +699,6 @@ int main() {
   no_open_candidates();
   few_patterns();
   class_head();
+  small_workspace();
   return aig::test::finish("test_gpu_fraig");
 }

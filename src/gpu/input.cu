@@ -19,7 +19,19 @@ std::size_t RewriteEngine::device_bytes() const {
   return bytes;
 }
 
+void RewriteEngine::fit_workspaces(std::uint32_t nodes) {
+  // Only a graph without checkpoints is replaced; a graph as large as the last ones reuses
+  // the buffers they grew, so repeated runs of one graph keep their speed.
+  if (published_ >= 0 || versions_ || nodes >= sized_nodes_) return;
+  // A failure leaves buffers for the OOM recovery of the next pass.
+  if (!discard_workspaces(-1)) return;
+  evaluator_.refactor_density_[0] = evaluator_.refactor_density_[1] = {};
+  balance_density_ = 0;
+  sized_nodes_ = 0;
+}
+
 Result<void> RewriteEngine::upload_input(const Aig& input, int slot) {
+  sized_nodes_ = std::max(sized_nodes_, input.num_nodes());
   auto uploaded = detail::upload_checked(input, graphs_[slot], nullptr);
   if (!uploaded) drop_input(slot);
   return uploaded;

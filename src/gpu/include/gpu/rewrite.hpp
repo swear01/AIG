@@ -231,6 +231,10 @@ class RewriteEngine {
   Result<Aig> download() const;
   // Forgets the published graph and every checkpoint.
   void reset();
+  // Before a graph of `nodes` nodes replaces one without checkpoints: frees the pass
+  // workspaces and graph slots when they were sized for a larger graph. A graph of the same
+  // size or larger reuses them.
+  void fit_workspaces(std::uint32_t nodes);
   // Publishes a canonical host graph without running a pass.
   Result<Snapshot> adopt(const Aig& input);
 
@@ -299,6 +303,9 @@ class RewriteEngine {
                    const unsigned* refactor_leaves, bool release_records, RoundStats& stats,
                    const ResubSearchOptions* resub_options = nullptr);
   bool recover_device_memory(const Error& error, int keep_slot = -1);
+  // Frees every pass workspace and the storage of the graph slots other than the published
+  // one and `keep_slot`. Waits for the device.
+  bool discard_workspaces(int keep_slot);
   // Called after a pass that may have published a new graph. `slot` and `revision` name the
   // graph published before it, still intact in its slot.
   Result<void> track_commit(int slot, std::uint64_t revision);
@@ -329,6 +336,10 @@ class RewriteEngine {
 
   std::array<DeviceAig, 3> graphs_;
   int published_ = -1;
+  // Balance candidates per 2^20 ANDs in the last pass; it sizes the next first guess.
+  std::uint64_t balance_density_ = 0;
+  // The most nodes of a graph uploaded since the workspaces were last freed.
+  std::uint32_t sized_nodes_ = 0;
   DeviceAnalysis analysis_;
   DeviceCutSet cuts_;
   struct AlapDeleter { void operator()(detail::AlapCuts*) const; };
