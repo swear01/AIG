@@ -635,7 +635,11 @@ Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
     target = fs::canonical(path, ec);
     if (ec) return io_error("resolve", ec.value());
   } else {
-    for (int hops = 0; fs::is_symlink(target, ec); ++hops) {
+    for (int hops = 0;; ++hops) {
+      // A missing name ends the chain (a new file); any other error is reported.
+      const auto link_status = fs::symlink_status(target, ec);
+      if (ec && ec != std::errc::no_such_file_or_directory) return io_error("resolve", ec.value());
+      if (!fs::is_symlink(link_status)) break;
       if (hops == 40) return io_error("resolve", ELOOP);
       auto link = fs::read_symlink(target, ec);
       if (ec) return io_error("resolve", ec.value());
