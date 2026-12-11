@@ -249,7 +249,8 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       timing = analysis_.view();
       detail::BalanceSelectionStats selected;
       if (auto status = detail::prepare_balance_candidates(g, timing, prefer_sharing,
-            evaluator_.selected_, selection, selected); !status) return backend_error(status);
+            evaluator_.selected_, selection, selected, false, &balance_density_); !status)
+        return backend_error(status);
       should_rebuild = selected.winners != 0;
       ranked_commit_.enabled = analysis_.ranked_revision_ == graph.revision_;
       ranked_commit_.has_pruned = false;
