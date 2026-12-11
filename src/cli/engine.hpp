@@ -158,7 +158,9 @@ class GraphEngine final : public Engine {
                                          unsigned max_leaves, bool zero_gain,
                                          unsigned dc_support)> refactor{};
     std::function<Result<Aig>()> download{};
-    // Forgets the device snapshot and its checkpoints before a graph of `nodes` nodes.
+    // Forgets the device snapshot and its checkpoints before a graph of `nodes` nodes. Only a
+    // backend without `load` uses it; `load` replaces the snapshot itself and fits the pass
+    // workspaces to the new graph.
     std::function<void(std::uint32_t nodes)> reset{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                         bool prefer_sharing)> balance{};
