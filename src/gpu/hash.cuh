@@ -25,7 +25,9 @@ struct HashView {
 
   __device__ NodeId find(Lit a, Lit b) const {
     const auto k = key(a, b);
-    for (auto s = slot(k); keys[s] != kEmpty; s = (s + 1) & mask) {
+    auto s = slot(k);
+    // A probe visits every slot at most once, even if no slot is empty.
+    for (std::size_t probes = 0; probes <= mask && keys[s] != kEmpty; ++probes, s = (s + 1) & mask) {
       if (keys[s] == k) return ids[s];
     }
     return ~NodeId{0};

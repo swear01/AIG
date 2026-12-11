@@ -20,6 +20,14 @@ struct FollowupInput {
   std::uint32_t count = 0;
   std::uint8_t* found = nullptr;  // one byte per node, set where a candidate was found
   std::uint32_t capacity = 0;     // node slots; the rounds append new ANDs to the graph
+  // The device copies of `count` and of the stop word of the rounds. An evaluation enqueued
+  // ahead of its frontier reads the root count from `listed` and does nothing while `halt`
+  // is set.
+  const std::uint32_t* listed = nullptr;
+  const std::uint32_t* halt = nullptr;
+  // Where such an evaluation stops the rounds, and asks the host to evaluate this list.
+  std::uint32_t* stop = nullptr;
+  std::uint32_t* host_evaluate = nullptr;
 };
 
 struct SelectionStats {
@@ -80,6 +88,20 @@ class CandidateEvaluator {
                       std::uint32_t& winners, const ResubSearchOptions* resub = nullptr);
   SelectedView selected_view() const { return selected_view_; }
 
+  // How many roots and candidates the follow-up buffers of earlier rewrite rounds hold.
+  struct FollowupCapacity {
+    std::uint32_t roots = 0, candidates = 0;
+  };
+  FollowupCapacity followup_capacity() const;
+  // Reserves the selection buffers of rewrite_followup_device at this capacity.
+  Status prepare_followup_device(const FollowupInput& in, FollowupCapacity capacity);
+  // Enqueues a rewrite follow-up evaluation and selection that reads nothing back: the root
+  // count comes from in.listed, and a round with more roots or candidates than `capacity`
+  // stops for the host. The winners stay on the device in selected_view().
+  Status rewrite_followup_device(const FollowupInput& in, const detail::HashView& hash,
+                                 std::uint32_t max_depth, FollowupCapacity capacity,
+                                 std::uint32_t grid, cudaStream_t stream = nullptr);
+
   // Commit has finished reading this pass. Drop the claim tables so the next operator does
   // not keep their high-water allocation; with_records also drops the candidate and winner
   // buffers and the refactor kernel scratch, which cost more to allocate again.
@@ -120,6 +142,8 @@ class CandidateEvaluator {
                     std::uint32_t root_count, std::uint8_t* found, std::uint32_t select_nodes,
                     bool follow_up, cudaStream_t stream, std::uint32_t& candidates);
 
+  // Candidate and winner counts, then a root count, ahead of the follow-up matches.
+  static constexpr std::size_t kFollowupHeader = 3;
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
   detail::WordBuffer resub_fanouts_, resub_scan_;
   // Working arrays of the refactor and resub root kernels.

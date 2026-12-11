@@ -123,17 +123,21 @@ void blocking_chain() {
   }
 }
 
-// A chain longer than the wave bound stops early with the first links of the greedy result.
-void bounded_chain() {
-  const std::uint32_t n = 2 * gpu::detail::kMaxSelectionWaves + 64;
+// A long chain reaches the greedy result however many waves it takes: one winner per wave,
+// then the wave that adds none.
+void long_chain() {
+  const std::uint32_t n = 8256;
   std::vector<Full> chain;
   for (std::uint32_t i = 0; i < n; ++i)
     chain.push_back(candidate(1 + i, 0, {n + 1 + i, n + 2 + i}, {}));
-  const auto result = select<Deferred>(2 * n + 2, chain, 4 * n);
-  CHECK(result.waves >= gpu::detail::kMaxSelectionWaves && result.waves < n / 2);
-  CHECK(result.winners == result.waves);
-  for (std::uint32_t i = 0; i < n; ++i)
-    CHECK(result.kept[1 + i] == (i % 2 == 0 && i / 2 < result.winners));
+  const auto expected = greedy(2 * n + 2, chain);
+  for (const auto size : {n, 4 * n}) {
+    const auto result = select<Deferred>(2 * n + 2, chain, size);
+    CHECK(result.kept == expected);
+    CHECK(result.winners == n / 2 && result.waves == n / 2 + 1);
+    const auto full = select<Full>(2 * n + 2, chain, size);
+    CHECK(full.kept == expected && full.winners == n / 2);
+  }
 }
 
 void settles_early() {
@@ -177,7 +181,7 @@ void random_conflicts() {
 int main() {
   blocking_chain();
   settles_early();
-  bounded_chain();
+  long_chain();
   random_conflicts();
   return aig::test::finish("test_gpu_selection");
 }

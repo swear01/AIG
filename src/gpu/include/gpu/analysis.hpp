@@ -219,6 +219,13 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
 Status enumerate_listed(AigView graph, const std::uint32_t* fanout, const NodeId* roots,
                         std::uint32_t count, detail::WordBuffer& storage, CutView& out,
                         cudaStream_t stream = nullptr);
+// The same with the root count on the device, into storage that holds `capacity` roots
+// (listed_cut_words of it). Nothing is read back or allocated.
+Status enumerate_listed_device(AigView graph, const std::uint32_t* fanout, const NodeId* roots,
+                               const std::uint32_t* listed, std::uint32_t capacity,
+                               std::uint32_t* storage, CutView& out, std::uint32_t grid,
+                               cudaStream_t stream = nullptr);
+std::size_t listed_cut_words(std::uint32_t roots);
 
 // Build a level schedule for a canonical resident graph. Only the per-level
 // offsets are read back, so scheduled cut kernels can launch from the host.
