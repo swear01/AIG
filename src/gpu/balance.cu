@@ -170,6 +170,8 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       graph.set_resident({data, data + nodes, data + 2 * std::size_t{nodes}, nodes,
                           input->first_and(), input->num_pos()}, 0);
       prefetch = input;
+      // The prefetch bypasses upload_input, so it records the size the same way.
+      sized_nodes_ = std::max(sized_nodes_, nodes);
     }
     if (!prefetch) {
       if (auto uploaded = upload_input(*input, current); !uploaded)

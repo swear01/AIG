@@ -7,6 +7,7 @@
 #include "eval/factor.hpp"
 #include "alap.cuh"
 #include "choose.cuh"
+#include "followup.cuh"
 #include "hash.cuh"
 #include "internal.cuh"
 #include "selection.cuh"
@@ -389,27 +390,23 @@ struct WinnerCut {
 // With Recycle the roots come from `nodes` and the cuts are packed; a null `place` means
 // the cut table follows the list. Follow marks a follow-up round: the graph has no
 // reverse levels, and a candidate may not be deeper than its root.
-template <bool Expanded, bool Recycle = false, bool Follow = false>
-__global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
-                               LibraryView<Expanded> lib, std::uint32_t max_depth, std::int32_t min_gain,
-                               bool prefer_later_ties,
-                               std::uint32_t capacity, std::uint32_t* count,
-                               StoredMatch* matches, const std::uint8_t* active,
-                               const NodeId* nodes = nullptr, const NodeId* place = nullptr,
-                               unsigned width = 0, WinnerCut* saved_cuts = nullptr,
-                               std::uint8_t* found = nullptr) {
-  __shared__ WarpCut shared_cuts[kEvalWarps][kMaxCutsPerNode];
+template <bool Expanded, bool Recycle, bool Follow>
+__device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView hash,
+                              LibraryView<Expanded> lib, std::uint32_t max_depth,
+                              std::int32_t min_gain, bool prefer_later_ties,
+                              std::uint32_t capacity, std::uint32_t* count,
+                              StoredMatch* matches, const std::uint8_t* active,
+                              const NodeId* nodes, const NodeId* place, unsigned width,
+                              WinnerCut* saved_cuts, std::uint8_t* found, std::uint32_t i,
+                              WarpCut* const wc) {
   constexpr unsigned kAll = 0xffffffffu;
   const auto depth = *a.depth;
   if (depth > max_depth) return;
   const auto lane = threadIdx.x & 31u;
-  const auto warp = threadIdx.x >> 5;
-  const auto i = blockIdx.x * kEvalWarps + warp;
   if (i >= (Recycle ? width : g.node_count - g.first_and)) return;
   const auto root = Recycle ? nodes[i] : g.first_and + i;
   if ((active && !active[root]) || a.fanout[root] == 0) return;
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
-  WarpCut* const wc = shared_cuts[warp];
   const auto physical = !Recycle ? root : place ? place[root] : i;
   const std::uint32_t ncuts = cuts.count[physical];
   // Whether a replacement of this level fits the depth rule of the round.
@@ -534,6 +531,36 @@ __global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView
   }
 }
 
+// One warp per root. With `listed`, the warps stride over a root count the device holds.
+template <bool Expanded, bool Recycle = false, bool Follow = false>
+__global__ void evaluate_roots(AigView g, AnalysisView a, CutView cuts, HashView hash,
+                               LibraryView<Expanded> lib, std::uint32_t max_depth, std::int32_t min_gain,
+                               bool prefer_later_ties,
+                               std::uint32_t capacity, std::uint32_t* count,
+                               StoredMatch* matches, const std::uint8_t* active,
+                               const NodeId* nodes = nullptr, const NodeId* place = nullptr,
+                               unsigned width = 0, WinnerCut* saved_cuts = nullptr,
+                               std::uint8_t* found = nullptr,
+                               const std::uint32_t* listed = nullptr) {
+  __shared__ WarpCut shared_cuts[kEvalWarps][kMaxCutsPerNode];
+  const auto warp = threadIdx.x >> 5;
+  const auto first = blockIdx.x * kEvalWarps + warp;
+  if (!listed) {
+    evaluate_root<Expanded, Recycle, Follow>(g, a, cuts, hash, lib, max_depth, min_gain,
+        prefer_later_ties, capacity, count, matches, active, nodes, place, width, saved_cuts,
+        found, first, shared_cuts[warp]);
+    return;
+  }
+  const auto roots = *listed;
+  for (auto i = first; i < roots; i += gridDim.x * kEvalWarps) {
+    evaluate_root<Expanded, Recycle, Follow>(g, a, cuts, hash, lib, max_depth, min_gain,
+        prefer_later_ties, capacity, count, matches, active, nodes, place, roots, saved_cuts,
+        found, i, shared_cuts[warp]);
+    // The next root reuses this warp's shared cuts.
+    __syncwarp();
+  }
+}
+
 template <class Stored, bool Expanded>
 __device__ void materialize_one(AigView g, AnalysisView a, CutView cuts, HashView hash,
                                 LibraryView<Expanded> lib, Match best, Stored& out,
@@ -643,9 +670,26 @@ template <class Stored, bool Expanded>
 __global__ void materialize(AigView g, AnalysisView a, CutView cuts, HashView hash, LibraryView<Expanded> lib,
                             const StoredMatch* matches, const std::uint32_t* count, Stored* result,
                             const WinnerCut* saved_cuts) {
-  const auto i = detail::thread_index();
-  if (i >= *count) return;
-  materialize_match(g, a, cuts, hash, lib, matches[i].unpack(), result[i], saved_cuts, i);
+  const auto end = *count;
+  for (auto i = detail::thread_index(); i < end; i += gridDim.x * blockDim.x)
+    materialize_match(g, a, cuts, hash, lib, matches[i].unpack(), result[i], saved_cuts, i);
+}
+
+// The first step of an evaluation enqueued ahead of its frontier: nothing to evaluate once
+// the rounds have stopped. One thread.
+__global__ void begin_followup_device(const std::uint32_t* halt, const std::uint32_t* listed,
+                                      std::uint32_t* words) {
+  words[0] = words[1] = 0;
+  words[2] = *halt ? 0 : *listed;
+}
+
+// More candidates than the buffers hold leave the round to the host. One thread.
+__global__ void check_followup_device(std::uint32_t* count, std::uint32_t capacity,
+                                      std::uint32_t* halt, std::uint32_t* host_evaluate) {
+  if (*count <= capacity) return;
+  *count = 0;
+  *host_evaluate = 1;
+  *halt |= detail::kStopHost;
 }
 
 __global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, HashView hash,
@@ -1109,12 +1153,13 @@ Status CandidateEvaluator::rewrite_followup(const FollowupInput& in, const detai
   constexpr auto match_words = sizeof(StoredMatch) / sizeof(std::uint32_t);
   constexpr auto cut_words = sizeof(WinnerCut) / sizeof(std::uint32_t);
   // Counts, one match per root, and the cut each match used.
-  if (auto status = matches_.reserve(2 + std::size_t{n} * (match_words + cut_words)); !status)
-    return status;
+  if (auto status = matches_.reserve(kFollowupHeader + std::size_t{n} * (match_words + cut_words));
+      !status) return status;
   auto* count = matches_.data();
   auto* selected = count + 1;
-  auto* matches = reinterpret_cast<StoredMatch*>(count + 2);
-  auto* saved_cuts = reinterpret_cast<WinnerCut*>(count + 2 + std::size_t{n} * match_words);
+  auto* matches = reinterpret_cast<StoredMatch*>(count + kFollowupHeader);
+  auto* saved_cuts = reinterpret_cast<WinnerCut*>(count + kFollowupHeader +
+                                                  std::size_t{n} * match_words);
   if (auto status = detail::check(cudaMemsetAsync(count, 0, 2 * sizeof(*count)),
                                   "initialize GPU candidate and winner counts"); !status)
     return status;
@@ -1144,6 +1189,79 @@ Status CandidateEvaluator::rewrite_followup(const FollowupInput& in, const detai
     return status;
   return detail::choose_candidates(in.capacity, candidates, result, count, selected, claims_,
                                    selected_, false, selected_view_, nullptr, false, true);
+}
+
+CandidateEvaluator::FollowupCapacity CandidateEvaluator::followup_capacity() const {
+  constexpr auto match_words = sizeof(StoredMatch) / sizeof(std::uint32_t);
+  constexpr auto cut_words = sizeof(WinnerCut) / sizeof(std::uint32_t);
+  const auto words = [](const detail::WordBuffer& b) { return b.bytes() / sizeof(std::uint32_t); };
+  FollowupCapacity out;
+  if (!library_graphs_ || words(matches_) < kFollowupHeader) return out;
+  const auto roots = std::min((words(matches_) - kFollowupHeader) / (match_words + cut_words),
+                              words(kernel_scratch_) / listed_cut_words(1));
+  out.roots = static_cast<std::uint32_t>(std::min<std::size_t>(roots, ~0u));
+  // The device layout keeps a winner slot and a record per candidate in the winner buffer
+  // the host round left, so device rounds allocate nothing the host round did not.
+  constexpr auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
+  out.candidates = static_cast<std::uint32_t>(std::min<std::size_t>(
+      {words(results_) * sizeof(std::uint32_t) / sizeof(PackedCandidate), out.roots,
+       words(selected_) / (record_words + 1)}));
+  return out;
+}
+
+Status CandidateEvaluator::prepare_followup_device(const FollowupInput& in,
+                                                   FollowupCapacity capacity) {
+  // The selection keeps the device-only layout of choose_candidates for this many
+  // candidates, so the enqueued rounds allocate nothing.
+  const auto nodes = in.capacity;
+  const auto size = capacity.candidates;
+  const auto rank_words = 3 * std::size_t{nodes} * sizeof(detail::Rank) / sizeof(std::uint32_t);
+  if (auto status = claims_.reserve(rank_words + nodes + size + 2); !status) return status;
+  const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
+  return selected_.reserve(size + std::size_t{size} * record_words);
+}
+
+Status CandidateEvaluator::rewrite_followup_device(const FollowupInput& in,
+                                                   const detail::HashView& hash,
+                                                   std::uint32_t max_depth,
+                                                   FollowupCapacity capacity, std::uint32_t grid,
+                                                   cudaStream_t stream) {
+  // The graph may grow by the time this runs: node IDs below the slot count are old nodes
+  // and the replacements number their own ANDs from it.
+  auto g = in.graph;
+  g.node_count = in.capacity;
+  auto a = in.analysis;
+  a.node_count = in.capacity;
+  const auto roots = capacity.roots;
+  constexpr auto match_words = sizeof(StoredMatch) / sizeof(std::uint32_t);
+  auto* count = matches_.data();
+  auto* selected = count + 1;
+  auto* listed = count + 2;
+  auto* matches = reinterpret_cast<StoredMatch*>(count + kFollowupHeader);
+  auto* saved_cuts = reinterpret_cast<WinnerCut*>(count + kFollowupHeader +
+                                                  std::size_t{roots} * match_words);
+  begin_followup_device<<<1, 1, 0, stream>>>(in.halt, in.listed, count);
+  const LibraryView<true> lib{library_.data(), library_.data() + kGraphOffset + library_graphs_};
+  CutView cuts;
+  if (auto status = enumerate_listed_device(g, a.fanout, in.roots, listed, roots,
+                                            kernel_scratch_.data(), cuts, grid, stream);
+      !status) return status;
+  using detail::kBlockSize;
+  evaluate_roots<true, true, true><<<grid, kBlockSize, 0, stream>>>(
+      g, a, cuts, hash, lib, max_depth, 1, false, capacity.candidates, count, matches, nullptr,
+      in.roots, nullptr, roots, saved_cuts, in.found, listed);
+  check_followup_device<<<1, 1, 0, stream>>>(count, capacity.candidates, in.stop,
+                                             in.host_evaluate);
+  if (auto status = detail::check(cudaGetLastError(), "evaluate follow-up roots"); !status)
+    return status;
+  auto* result = reinterpret_cast<PackedCandidate*>(results_.data());
+  materialize<PackedCandidate><<<grid, kBlockSize, 0, stream>>>(
+      g, a, CutView{}, hash, lib, matches, count, result, saved_cuts);
+  if (auto status = detail::check(cudaGetLastError(), "materialize follow-up candidates"); !status)
+    return status;
+  return detail::choose_candidates(in.capacity, capacity.candidates, result, count, selected,
+                                   claims_, selected_, false, selected_view_, stream, false, true,
+                                   true);
 }
 
 }  // namespace aig::gpu

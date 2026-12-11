@@ -13,6 +13,9 @@
 #include <deque>
 #include <thread>
 
+#include <cerrno>
+#include <sched.h>
+
 #include "cadical.hpp"
 #include "citten.h"
 
@@ -826,5 +829,27 @@ SatOutcome SatStage::outcome(std::size_t job) const {
 bool SatStage::over_budget(std::size_t job) const { return state_->over_budget[job]; }
 
 std::span<const Lit> SatStage::counterexample(std::size_t job) const { return state_->cex[job]; }
+
+unsigned available_cpus() {
+  // The CPUs of the process's affinity mask, which taskset and cgroup cpusets narrow;
+  // hardware_concurrency counts every online CPU.
+  for (std::size_t cpus = CPU_SETSIZE; cpus <= (std::size_t{1} << 20); cpus *= 2) {
+    cpu_set_t* mask = CPU_ALLOC(cpus);
+    if (!mask) break;
+    const std::size_t bytes = CPU_ALLOC_SIZE(cpus);
+    CPU_ZERO_S(bytes, mask);
+    const bool ok = sched_getaffinity(0, bytes, mask) == 0;
+    const int count = ok ? CPU_COUNT_S(bytes, mask) : 0;
+    CPU_FREE(mask);
+    if (ok) return static_cast<unsigned>(std::max(1, count));
+    if (errno != EINVAL) break;  // EINVAL: the mask is larger than `cpus`
+  }
+  return std::max(1u, std::thread::hardware_concurrency());
+}
+
+unsigned sat_threads(unsigned requested) {
+  const unsigned allowed = available_cpus();
+  return requested ? std::min(requested, allowed) : allowed;
+}
 
 }  // namespace aig::gpu::detail

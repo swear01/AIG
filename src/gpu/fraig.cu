@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_scan.cuh>
 #include <memory>
 #include <unordered_map>
@@ -1246,6 +1247,18 @@ __global__ void collect_open(const std::uint32_t* level, const NodeId* candidate
   target[at] = representative[node];
 }
 
+// After the sort by (level, ID): the open list in that order, each with its representative.
+__global__ void sorted_open(const unsigned long long* sorted_keys, const std::uint32_t* sorted_index,
+                            const Lit* representative, std::uint32_t count,
+                            unsigned long long* keys, std::uint32_t* index, Lit* target) {
+  const auto k = thread_index();
+  if (k >= count) return;
+  const auto key = sorted_keys[k];
+  keys[k] = key;
+  index[k] = sorted_index[k];
+  target[k] = representative[static_cast<NodeId>(key)];
+}
+
 // The proved candidates with their representatives, for the encoding on the host.
 __global__ void list_proved(const NodeId* candidates, const Lit* representative,
                             const std::uint8_t* status, std::uint32_t count, std::uint32_t* pairs,
@@ -1353,6 +1366,308 @@ void pack_patterns(std::span<const std::uint32_t> offsets, std::span<const Lit> 
     pending.swap(later);
     later.clear();
   }
+}
+
+// ---- packing on the device ------------------------------------------------------------
+//
+// The counterexamples the window proof stores are packed where they are, a sweep after the
+// other as pack_patterns does, with the choice of positions made in parallel: in a wave every
+// waiting counterexample picks a position of the sweep where it agrees with every one placed
+// so far (see propose_positions) and claims each of its inputs there with its value. A counterexample is placed unless a lower one claims one of its
+// inputs at that position with the other value; those wait for the next wave. Two placed in
+// one wave therefore agree, and the lowest waiting one is always placed, so a sweep takes at
+// most as many waves as it has counterexamples. One that fits no position waits for the next
+// sweep.
+
+constexpr std::uint32_t kNoSlot = ~0u;
+
+// A word offset rounded up so that cub's scratch starts on a 256-byte boundary.
+constexpr std::size_t aligned_words(std::size_t words) { return (words + 63) / 64 * 64; }
+
+// Per input of the stored counterexamples a dense row of the sweep state: kSweepWords words
+// of the positions that set the input, then as many of its values there.
+__global__ void mark_pattern_inputs(const std::uint32_t* records, std::uint32_t count,
+                                    std::uint32_t* row, std::uint32_t* literals) {
+  const auto p = thread_index();
+  if (p >= count) return;
+  const auto* record = records + std::size_t{p} * kRecordWords;
+  atomicAdd(literals, record[0]);
+  for (std::uint32_t k = 1; k <= record[0]; ++k) row[record[k] >> 1] = 1;
+}
+
+struct PackClaims {
+  unsigned long long* keys;  // (row, position) of the claim
+  std::uint32_t* lowest;     // per value, the lowest claimant
+  std::uint32_t mask;
+
+  __device__ std::uint32_t* claim(std::uint32_t row, std::uint32_t slot) const {
+    const unsigned long long key = (static_cast<unsigned long long>(row) << 32) | slot;
+    for (auto s = static_cast<std::uint32_t>(mix(key)) & mask;; s = (s + 1) & mask) {
+      const auto prior = atomicCAS(keys + s, ~0ull, key);
+      if (prior == ~0ull || prior == key) return lowest + 2 * s;
+    }
+  }
+};
+
+// Counters of a wave: waiting for the next wave, waiting for the next sweep.
+struct PackCounts {
+  std::uint32_t waiting, deferred;
+};
+
+__global__ void propose_positions(const std::uint32_t* records, const std::uint32_t* waiting,
+                                  std::uint32_t count, const std::uint32_t* row,
+                                  const Word* state, const Word* used, PackClaims claims,
+                                  std::uint32_t* slot_of, std::uint32_t* deferred,
+                                  PackCounts* counts, std::uint32_t wave) {
+  const auto i = thread_index();
+  if (i >= count) return;
+  const auto p = waiting[i];
+  const auto* record = records + std::size_t{p} * kRecordWords;
+  Word fits[kSweepWords];
+  for (auto& w : fits) w = ~Word{0};
+  for (std::uint32_t k = 1; k <= record[0]; ++k) {
+    const Lit lit = record[k];
+    const Word* st = state + std::size_t{row[lit >> 1]} * 2 * kSweepWords;
+    for (std::uint32_t w = 0; w < kSweepWords; ++w)
+      fits[w] &= ~st[w] | ((lit & 1u) ? st[kSweepWords + w] : ~st[kSweepWords + w]);
+  }
+  // A fitting position in use, the first from a start that depends on the record and the
+  // wave, so that the waiting records spread over the sweep. Else an empty one, which fits
+  // everything: one of the first as many empty positions as are in use (at least one), so
+  // that the positions open about as fast as they fill and the sweep stays dense.
+  const auto hash = mix((Word{p} << 32) | wave);
+  const auto start = static_cast<std::uint32_t>(hash) % kSweepPatterns;
+  std::uint32_t slot = kNoSlot, in_use = 0;
+  for (std::uint32_t step = 0; step <= kSweepWords && slot == kNoSlot; ++step) {
+    const auto w = (start / 64 + step) % kSweepWords;
+    Word free = fits[w] & used[w];
+    if (step == 0) free &= ~Word{0} << (start % 64);
+    else if (step == kSweepWords) free &= ~(~Word{0} << (start % 64));
+    if (free) slot = w * 64 + static_cast<std::uint32_t>(__ffsll(static_cast<long long>(free)) - 1);
+  }
+  for (std::uint32_t w = 0; w < kSweepWords; ++w) in_use += __popcll(used[w]);
+  if (slot == kNoSlot && in_use < kSweepPatterns) {
+    // The r-th empty position.
+    auto r = static_cast<std::uint32_t>(hash >> 32) % max(in_use, 1u);
+    for (std::uint32_t w = 0; w < kSweepWords && slot == kNoSlot; ++w) {
+      Word empty = ~used[w];
+      const auto n = static_cast<std::uint32_t>(__popcll(empty));
+      if (r >= n) {
+        r -= n;
+        continue;
+      }
+      for (; r; --r) empty &= empty - 1;
+      slot = w * 64 + static_cast<std::uint32_t>(__ffsll(static_cast<long long>(empty)) - 1);
+    }
+  }
+  slot_of[p] = slot;
+  if (slot == kNoSlot) {
+    deferred[atomicAdd(&counts->deferred, 1u)] = p;
+    return;
+  }
+  for (std::uint32_t k = 1; k <= record[0]; ++k) {
+    const Lit lit = record[k];
+    atomicMin(claims.claim(row[lit >> 1], slot) + (lit & 1u), p);
+  }
+}
+
+__global__ void place_patterns(const std::uint32_t* records, const std::uint32_t* waiting,
+                               std::uint32_t count, const std::uint32_t* row, Word* state,
+                               Word* used,
+                               PackClaims claims, const std::uint32_t* slot_of,
+                               std::uint32_t* position, std::uint32_t base,
+                               std::uint32_t* next, PackCounts* counts) {
+  const auto i = thread_index();
+  if (i >= count) return;
+  const auto p = waiting[i];
+  const auto slot = slot_of[p];
+  if (slot == kNoSlot) return;
+  const auto* record = records + std::size_t{p} * kRecordWords;
+  for (std::uint32_t k = 1; k <= record[0]; ++k) {
+    const Lit lit = record[k];
+    if (claims.claim(row[lit >> 1], slot)[(lit & 1u) ^ 1u] < p) {
+      next[atomicAdd(&counts->waiting, 1u)] = p;
+      return;
+    }
+  }
+  position[p] = base + slot;
+  const Word bit = Word{1} << (slot % 64);
+  atomicOr(used + slot / 64, bit);
+  for (std::uint32_t k = 1; k <= record[0]; ++k) {
+    const Lit lit = record[k];
+    Word* st = state + std::size_t{row[lit >> 1]} * 2 * kSweepWords;
+    atomicOr(st + slot / 64, bit);
+    if (lit & 1u) atomicOr(st + kSweepWords + slot / 64, bit);
+  }
+}
+
+// A sweep can leave positions between the used ones empty; `dense` numbers the used ones of
+// all sweeps in order, so the positions are at most the records.
+__global__ void densify_positions(std::uint32_t count, const std::uint32_t* dense,
+                                  std::uint32_t* position) {
+  const auto p = thread_index();
+  if (p < count) position[p] = dense[position[p]];
+}
+
+__global__ void count_position_literals(const std::uint32_t* records, std::uint32_t count,
+                                        const std::uint32_t* position, std::uint32_t* sizes) {
+  const auto p = thread_index();
+  if (p < count) atomicAdd(sizes + position[p], records[std::size_t{p} * kRecordWords]);
+}
+
+// `offsets` holds the exclusive scan of the sizes; `fill` starts at zero.
+__global__ void write_position_literals(const std::uint32_t* records, std::uint32_t count,
+                                        const std::uint32_t* position,
+                                        const std::uint32_t* offsets, std::uint32_t* fill,
+                                        std::uint32_t* literals) {
+  const auto p = thread_index();
+  if (p >= count) return;
+  const auto* record = records + std::size_t{p} * kRecordWords;
+  const auto at = offsets[position[p]] + atomicAdd(fill + position[p], record[0]);
+  for (std::uint32_t k = 0; k < record[0]; ++k) literals[at + k] = record[1 + k];
+}
+
+// Packs the `count` stored records into `out` in the layout upload_sat gives: the offsets of
+// `positions` patterns, then their literals. `rows` and `state` are scratch.
+Status pack_on_device(const std::uint32_t* records, std::uint32_t count, NodeId inputs,
+                      detail::WordBuffer& rows, detail::WordBuffer& state, detail::WordBuffer& out,
+                      std::uint32_t& positions) {
+  positions = 0;
+  if (!count) return {};
+  std::size_t scan_bytes = 0;
+  auto* none = static_cast<std::uint32_t*>(nullptr);
+  const std::size_t scanned = std::max<std::size_t>(std::size_t{inputs}, count) + 1;
+  if (auto status = detail::check(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, none, none,
+                                                                scanned),
+                                  "size pattern scan");
+      !status) return status;
+  // The row of each input, two counters (literals, rows), then cub's scratch on a 256-byte
+  // boundary.
+  const std::size_t temp_at = aligned_words(std::size_t{inputs} + 1 + 2);
+  if (auto status = rows.reserve(temp_at + (scan_bytes + 3) / 4); !status) return status;
+  auto* row = rows.data();
+  auto* totals = row + inputs + 1;
+  auto* temp = rows.data() + temp_at;
+  if (auto status = detail::check(cudaMemsetAsync(row, 0, (std::size_t{inputs} + 3) * 4),
+                                  "clear pattern rows"); !status) return status;
+  mark_pattern_inputs<<<blocks(count), kBlockSize>>>(records, count, row, totals);
+  if (auto status = launched("mark_pattern_inputs"); !status) return status;
+  if (auto status = detail::check(cub::DeviceScan::ExclusiveSum(temp, scan_bytes, row, row,
+                                                                std::size_t{inputs} + 1),
+                                  "scan pattern rows");
+      !status) return status;
+  if (auto status = detail::check(cudaMemcpyAsync(totals + 1, row + inputs, 4,
+                                                  cudaMemcpyDeviceToDevice), "count pattern rows");
+      !status) return status;
+  std::uint32_t literal_rows[2] = {};
+  if (auto status = detail::copy_and_wait(literal_rows, totals, sizeof(literal_rows),
+                                          cudaMemcpyDeviceToHost, nullptr); !status) return status;
+  const auto [literals, used_rows] = literal_rows;
+  const std::size_t capacity = std::bit_ceil(std::max<std::size_t>(2 * std::size_t{literals}, 2));
+  const std::size_t state_words = std::size_t{used_rows} * 2 * kSweepWords * 2;
+  // State, claim keys, lowest claimants, two waiting lists, the deferred list, the position
+  // per record (a sweep's slot while it waits), the position per record, the counters.
+  if (auto status = state.reserve(2 * kSweepWords + state_words + 4 * capacity +
+                                  5 * std::size_t{count} + 2 + 4);
+      !status) return status;
+  // The positions in use, then the state.
+  auto* used = reinterpret_cast<Word*>(state.data());
+  auto* words = state.data() + 2 * kSweepWords;
+  auto* bits = reinterpret_cast<Word*>(words);
+  const PackClaims claims{reinterpret_cast<unsigned long long*>(words + state_words),
+                          words + state_words + 2 * capacity,
+                          static_cast<std::uint32_t>(capacity - 1)};
+  std::uint32_t* waiting = claims.lowest + 2 * capacity;
+  std::uint32_t* next = waiting + count;
+  std::uint32_t* deferred = next + count;
+  std::uint32_t* slot_of = deferred + count;      // count + 1
+  std::uint32_t* position = slot_of + count + 1;  // count + 1
+  auto* counts = reinterpret_cast<PackCounts*>(position + count + 1);
+  if (auto status = detail::check(cudaMemsetAsync(counts, 0, sizeof(PackCounts)),
+                                  "clear pattern counts"); !status) return status;
+  // Every record waits at first, in index order.
+  {
+    std::vector<std::uint32_t> all(count);
+    for (std::uint32_t p = 0; p < count; ++p) all[p] = p;
+    if (auto status = detail::copy_and_wait(waiting, all.data(), count * 4,
+                                            cudaMemcpyHostToDevice, nullptr); !status)
+      return status;
+  }
+  // Per sweep the positions in use; a record's position is its sweep times kSweepPatterns
+  // plus its slot until the sweeps are done.
+  std::vector<Word> sweep_used;
+  std::uint32_t pending = count, base = 0, wave_number = 0;
+  while (pending) {
+    const auto sweep_base = static_cast<std::uint32_t>(sweep_used.size() / kSweepWords) *
+                            kSweepPatterns;
+    if (auto status = detail::check(cudaMemsetAsync(used, 0, (2 * kSweepWords + state_words) * 4),
+                                    "clear sweep state");
+        !status) return status;
+    PackCounts now{};
+    for (std::uint32_t wave = pending; wave;) {
+      if (auto status = detail::check(cudaMemsetAsync(claims.keys, 0xff, 4 * capacity * 4),
+                                      "clear pattern claims"); !status) return status;
+      if (auto status = detail::check(cudaMemsetAsync(counts, 0, 2 * sizeof(std::uint32_t)),
+                                      "clear pattern counts"); !status) return status;
+      propose_positions<<<blocks(wave), kBlockSize>>>(records, waiting, wave, row, bits, used, claims,
+                                                      slot_of, deferred + now.deferred, counts,
+                                                      wave_number++);
+      if (auto status = launched("propose_positions"); !status) return status;
+      place_patterns<<<blocks(wave), kBlockSize>>>(records, waiting, wave, row, bits, used, claims,
+                                                   slot_of, position, sweep_base, next, counts);
+      if (auto status = launched("place_patterns"); !status) return status;
+      PackCounts got{};
+      if (auto status = detail::copy_and_wait(&got, counts, sizeof(got), cudaMemcpyDeviceToHost,
+                                              nullptr); !status) return status;
+      now.deferred += got.deferred;
+      wave = got.waiting;
+      std::swap(waiting, next);
+    }
+    sweep_used.resize(sweep_used.size() + kSweepWords);
+    if (auto status = detail::copy_and_wait(sweep_used.data() + sweep_used.size() - kSweepWords,
+                                            used, kSweepWords * sizeof(Word),
+                                            cudaMemcpyDeviceToHost, nullptr); !status)
+      return status;
+    // The deferred ones start the next sweep. The waiting lists swap roles with it.
+    std::swap(waiting, deferred);
+    pending = now.deferred;
+  }
+  {
+    // Every used position holds a record, so `base` ends at most `count`.
+    std::vector<std::uint32_t> dense(sweep_used.size() * 64, kNoSlot);
+    for (std::size_t slot = 0; slot < dense.size(); ++slot)
+      if ((sweep_used[slot / 64] >> (slot % 64)) & 1u) dense[slot] = base++;
+    detail::WordBuffer table;
+    if (auto status = table.reserve(dense.size()); !status) return status;
+    if (auto status = detail::copy_and_wait(table.data(), dense.data(), dense.size() * 4,
+                                            cudaMemcpyHostToDevice, nullptr); !status)
+      return status;
+    densify_positions<<<blocks(count), kBlockSize>>>(count, table.data(), position);
+    if (auto status = launched("densify_positions"); !status) return status;
+    if (auto status = table.discard(); !status) return status;
+  }
+  positions = base;
+  // The literals of each position, gathered; `slot_of` takes the sizes, `next` the fill.
+  auto* sizes = slot_of;
+  auto* fill = next;
+  if (auto status = detail::check(cudaMemsetAsync(sizes, 0, (std::size_t{positions} + 1) * 4),
+                                  "clear position sizes"); !status) return status;
+  if (auto status = detail::check(cudaMemsetAsync(fill, 0, std::size_t{positions} * 4),
+                                  "clear position fill"); !status) return status;
+  count_position_literals<<<blocks(count), kBlockSize>>>(records, count, position, sizes);
+  if (auto status = launched("count_position_literals"); !status) return status;
+  if (auto status = out.reserve(std::size_t{positions} + 1 + literals); !status) return status;
+  if (auto status = detail::check(cub::DeviceScan::ExclusiveSum(temp, scan_bytes, sizes,
+                                                                out.data(),
+                                                                std::size_t{positions} + 1),
+                                  "scan position sizes");
+      !status) return status;
+  write_position_literals<<<blocks(count), kBlockSize>>>(records, count, position, out.data(),
+                                                         fill, out.data() + positions + 1);
+  if (auto status = launched("write_position_literals"); !status) return status;
+  // The scratch goes at once: the proof's working arrays are still held.
+  if (auto status = rows.discard(); !status) return status;
+  return state.discard();
 }
 
 // ---- signatures across a commit -------------------------------------------------------
@@ -1602,7 +1917,6 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
                  reinterpret_cast<Word*>(work.signatures.data()), 0};
   const auto random_sweeps = (options.words + kSweepWords - 1) / kSweepWords;
   const auto random_words = random_sweeps * kSweepWords;
-  constexpr std::uint32_t record_words = kRecordWords;
   const auto& level_end = graph.level_begin_;
   const auto simulate_ands = [&](Simulation s) {
     for (std::uint32_t level = 1; level < level_end.size();) {
@@ -1883,25 +2197,12 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   stats.pre_refuted = pre_refuted;
   stats.unknown = summary[3];
   stats.patterns = summary[count_words - 3];
-  // The stored counterexamples, packed (pack_patterns) on the host.
-  std::vector<std::uint32_t> window_offsets{0};
-  std::vector<Lit> window_literals;
-  if (stats.patterns) {
-    std::vector<std::uint32_t> records(std::size_t{stats.patterns} * record_words);
-    if (auto status = detail::copy_and_wait(records.data(), work.patterns.data(),
-                                            records.size() * sizeof(records[0]),
-                                            cudaMemcpyDeviceToHost, nullptr); !status)
-      return status;
-    std::vector<std::uint32_t> offsets{0};
-    std::vector<Lit> literals;
-    for (std::uint32_t i = 0; i < stats.patterns; ++i) {
-      const auto* record = records.data() + std::size_t{i} * record_words;
-      literals.insert(literals.end(), record + 1, record + 1 + record[0]);
-      offsets.push_back(static_cast<std::uint32_t>(literals.size()));
-    }
-    pack_patterns(offsets, literals, g.first_and, window_offsets, window_literals);
-  }
-  const auto window_slots = static_cast<std::uint32_t>(window_offsets.size() - 1);
+  // The stored counterexamples, packed on the device into the uploaded patterns.
+  std::uint32_t window_slots = 0;
+  if (auto status = pack_on_device(work.patterns.data(), stats.patterns, g.first_and,
+                                   work.pack_rows, work.pack_state, work.sat_patterns,
+                                   window_slots);
+      !status) return status;
   if (auto status = lap(stats.prove_ns, "GPU proof"); !status) return status;
 
   // ---- refinement and SAT, for the candidates the window proof leaves open.
@@ -1950,10 +2251,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     };
 
     // The positions of the packed counterexamples the window proof just stored, [from, to).
-    // They are uploaded once; the SAT waves reuse the buffer only after the last of them.
-    if (window_slots) {
-      if (auto status = upload_sat(window_offsets, window_literals); !status) return status;
-    }
+    // The packing left them uploaded; the SAT waves reuse the buffer only after the last.
     const auto window_patterns = [&](std::uint32_t from, std::uint32_t to) -> Status {
       if (from >= to) return {};
       return simulate_patterns(to - from, [&](Simulation s, std::uint32_t begin, std::uint32_t n) {
@@ -1996,8 +2294,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     auto* index = work.open.data() + 2 * std::size_t{listed};
     std::uint32_t* lists[2] = {index + listed, index + 2 * std::size_t{listed}};
     auto* open_state = reinterpret_cast<std::uint8_t*>(index + 3 * std::size_t{listed});
-    const unsigned cpu_threads =
-        options.threads ? options.threads : std::max(1u, std::thread::hardware_concurrency());
+    const unsigned cpu_threads = detail::sat_threads(options.threads);
     // Attempt k follows pattern k of the last sweep where it has the choice.
     constexpr std::uint32_t attempts = kJustifyAttempts;
     const std::uint32_t* current = list;
@@ -2058,9 +2355,11 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     // few sweeps, while random patterns go on refuting: on leon3_opt about 200 sweeps refute
     // a few hundred to a few thousand each and halve the SAT calls.
     if (auto status = window_patterns(first_sweep, window_slots); !status) return status;
-    for (std::uint32_t before = 0, after = 0;; before = after) {
-      if (auto status = detail::copy_and_wait(&before, split, sizeof(before), cudaMemcpyDeviceToHost, nullptr);
-          !status) return status;
+    // The count after one sweep is the count before the next: one read per sweep.
+    std::uint32_t before = 0;
+    if (auto status = detail::copy_and_wait(&before, split, sizeof(before), cudaMemcpyDeviceToHost, nullptr);
+        !status) return status;
+    for (std::uint32_t after = 0;; before = after) {
       if (auto status = simulate_patterns(1, [](Simulation, std::uint32_t, std::uint32_t) {},
                                           split_all); !status) return status;
       if (auto status = detail::copy_and_wait(&after, split, sizeof(after), cudaMemcpyDeviceToHost, nullptr);
@@ -2068,7 +2367,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       if (after - before < cpu_threads) break;
     }
 
-    // ---- the candidates still open, sorted by (level, ID) on the host.
+    // ---- the candidates still open, sorted by (level, ID) on the device.
     if (auto status = clear_counts(); !status) return status;
     // The proved candidates and their representatives, then those of the open ones.
     if (auto status = work.pairs.reserve_released(2 * std::size_t{stats.proved} + listed); !status)
@@ -2086,28 +2385,37 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       phase = Clock::now();
       return {};
     }
-    std::vector<unsigned long long> key_host(open);
-    std::vector<std::uint32_t> index_host(open);
-    if (auto status = detail::check(cudaMemcpyAsync(key_host.data(), keys, open * sizeof(*keys),
-                                                    cudaMemcpyDeviceToHost), "copy open keys");
-        !status) return drain(std::move(status));
-    if (auto status = detail::copy_and_wait(index_host.data(), index, open * sizeof(*index),
-                                            cudaMemcpyDeviceToHost, nullptr); !status) return drain(std::move(status));
-    std::vector<std::uint32_t> order(open);
-    for (std::uint32_t k = 0; k < open; ++k) order[k] = k;
-    std::ranges::sort(order, [&](std::uint32_t x, std::uint32_t y) { return key_host[x] < key_host[y]; });
-    // From here on the open candidates are numbered in (level, ID) order.
-    std::vector<NodeId> nodes_of(open);
-    std::vector<std::uint32_t> level_of(open), candidate_of(open);
-    for (std::uint32_t k = 0; k < open; ++k) {
-      nodes_of[k] = static_cast<NodeId>(key_host[order[k]]);
-      level_of[k] = static_cast<std::uint32_t>(key_host[order[k]] >> 32);
-      candidate_of[k] = index_host[order[k]];
+    // From here on the open candidates are numbered in (level, ID) order, sorted on the
+    // device: keys, list and representatives.
+    auto* open_target = work.pairs.data() + 2 * std::size_t{stats.proved};
+    {
+      std::size_t sort_bytes = 0;
+      const auto sort = [&](void* temp, unsigned long long* sorted_keys,
+                            std::uint32_t* sorted_index) {
+        return detail::check(cub::DeviceRadixSort::SortPairs(temp, sort_bytes, keys, sorted_keys,
+                                                             index, sorted_index, open),
+                             "sort open candidates");
+      };
+      if (auto status = sort(nullptr, nullptr, nullptr); !status) return status;
+      // Sorted keys, sorted list, then cub's scratch on a 256-byte boundary.
+      const std::size_t temp_at = aligned_words(3 * std::size_t{open});
+      if (auto status = scan_scratch_.reserve(temp_at + (sort_bytes + 3) / 4); !status)
+        return status;
+      auto* sorted_keys = reinterpret_cast<unsigned long long*>(scan_scratch_.data());
+      auto* sorted_index = scan_scratch_.data() + 2 * std::size_t{open};
+      if (auto status = sort(scan_scratch_.data() + temp_at, sorted_keys, sorted_index); !status)
+        return status;
+      sorted_open<<<blocks(open), kBlockSize>>>(sorted_keys, sorted_index, representative, open,
+                                                keys, index, open_target);
+      if (auto status = launched("sorted_open"); !status) return status;
     }
+    std::vector<unsigned long long> key_host(open);
+    if (auto status = detail::copy_and_wait(key_host.data(), keys, open * sizeof(*keys),
+                                            cudaMemcpyDeviceToHost, nullptr); !status)
+      return drain(std::move(status));
+    std::vector<NodeId> nodes_of(open);
+    for (std::uint32_t k = 0; k < open; ++k) nodes_of[k] = static_cast<NodeId>(key_host[k]);
     std::vector<std::uint8_t> state(open, kUnknown);
-    if (auto status = detail::check(cudaMemcpyAsync(index, candidate_of.data(), open * sizeof(candidate_of[0]),
-                                                    cudaMemcpyHostToDevice), "copy open list");
-        !status) return drain(std::move(status));
 
     // Host copies for the encoding: the fanins, and the representatives of the proved and
     // the open candidates. The other entries of `target` are never read.
@@ -2127,8 +2435,8 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       if (auto status = detail::check(cudaMemcpyAsync(to, from, bytes, cudaMemcpyDeviceToHost),
                                       "copy fraig graph to host"); !status) return drain(std::move(status));
     }
-    std::vector<Lit> open_target(open);
-    if (auto status = detail::copy_and_wait(open_target.data(), work.pairs.data() + 2 * std::size_t{stats.proved}, open * sizeof(open_target[0]),
+    std::vector<Lit> open_target_host(open);
+    if (auto status = detail::copy_and_wait(open_target_host.data(), open_target, open * sizeof(Lit),
                                             cudaMemcpyDeviceToHost, nullptr); !status) return drain(std::move(status));
     std::vector<std::atomic<detail::SatNode>> node_state(nodes);
     for (std::size_t k = 0; k < pairs.size(); k += 2) {
@@ -2137,7 +2445,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     }
     for (std::uint32_t k = 0; k < open; ++k) {
       node_state[nodes_of[k]] = detail::SatNode::kJob;
-      target[nodes_of[k]] = open_target[order[k]];
+      target[nodes_of[k]] = open_target_host[k];
     }
 
     // Simulates the counterexamples of `offsets` and `literals` and refutes the open
@@ -2310,8 +2618,15 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     if (auto status = fraig_sat_stage(); !status) return status;
   } else if (window_slots) {
     // Not simulated in this round: kept, packed, for the next.
-    work.sat_offsets.swap(window_offsets);
-    work.sat_literals.swap(window_literals);
+    work.sat_offsets.resize(std::size_t{window_slots} + 1);
+    if (auto status = detail::copy_and_wait(work.sat_offsets.data(), work.sat_patterns.data(),
+                                            work.sat_offsets.size() * 4, cudaMemcpyDeviceToHost,
+                                            nullptr); !status) return status;
+    work.sat_literals.resize(work.sat_offsets.back());
+    if (auto status = detail::copy_and_wait(work.sat_literals.data(),
+                                            work.sat_patterns.data() + window_slots + 1,
+                                            work.sat_literals.size() * 4, cudaMemcpyDeviceToHost,
+                                            nullptr); !status) return status;
   }
 
   // ---- the proved candidates, as a selection for the commit.

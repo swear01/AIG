@@ -501,8 +501,14 @@ Result<Aig> read_aiger(std::string_view data, const ReadOptions& options) {
   return canonicalize(std::move(*raw));
 }
 
-Result<Aig> read_aiger_file(const std::filesystem::path& path,
-                            const ReadOptions& options) {
+namespace {
+
+enum class Canonicalize { kNo, kYes };
+
+// Reads a file into a graph: raw (parse_aiger) or canonical (read_aiger).
+Result<Aig> read_file(const std::filesystem::path& path, const ReadOptions& options,
+                      Canonicalize mode) {
+  const bool canonical = mode == Canonicalize::kYes;
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     return std::unexpected(
@@ -528,7 +534,7 @@ Result<Aig> read_aiger_file(const std::filesystem::path& path,
     return std::unexpected(ok.error());
   }
   if (header->binary) {
-    auto g = read_binary_canonical(cur, *header);
+    auto g = canonical ? read_binary_canonical(cur, *header) : parse_binary(cur, *header);
     if (!g && in.bad()) return io_error();
     return g;
   }
@@ -538,8 +544,20 @@ Result<Aig> read_aiger_file(const std::filesystem::path& path,
   if (!in.read(data.data(), size)) return io_error();
   auto raw = parse_aiger(data, options);
   std::string().swap(data);
-  if (!raw) return raw;
+  if (!raw || !canonical) return raw;
   return canonicalize(std::move(*raw));
+}
+
+}  // namespace
+
+Result<Aig> read_aiger_file(const std::filesystem::path& path,
+                            const ReadOptions& options) {
+  return read_file(path, options, Canonicalize::kYes);
+}
+
+Result<Aig> parse_aiger_file(const std::filesystem::path& path,
+                             const ReadOptions& options) {
+  return read_file(path, options, Canonicalize::kNo);
 }
 
 Result<std::string> write_aiger(const Aig& g) {

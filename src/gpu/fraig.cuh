@@ -20,6 +20,8 @@ struct Fraig {
   WordBuffer patterns, owners;
   // Counterexamples uploaded for simulation: record offsets, then the input literals.
   WordBuffer sat_patterns;
+  // Scratch of the packing of the stored counterexamples: the input rows, the sweep state.
+  WordBuffer pack_rows, pack_state;
   // The candidates the SAT stage works on: their keys, indices, nodes and states.
   WordBuffer open;
   // The proved and the open candidates with their representatives, for the host.
@@ -47,7 +49,8 @@ struct Fraig {
 
   std::size_t bytes() const {
     return signatures.bytes() + carried.bytes() + representative.bytes() + candidates.bytes() + status.bytes() +
-           scan.bytes() + patterns.bytes() + owners.bytes() + sat_patterns.bytes() + open.bytes() + pairs.bytes();
+           scan.bytes() + patterns.bytes() + owners.bytes() + sat_patterns.bytes() +
+           pack_rows.bytes() + pack_state.bytes() + open.bytes() + pairs.bytes();
   }
   Status discard() {
     next_sweep = 0;
@@ -57,7 +60,7 @@ struct Fraig {
     open_pairs = {};
     near_limit = {};
     for (auto* buffer : {&signatures, &carried, &representative, &candidates, &status, &scan, &patterns,
-                         &owners, &sat_patterns, &open, &pairs}) {
+                         &owners, &sat_patterns, &pack_rows, &pack_state, &open, &pairs}) {
       if (auto status = buffer->discard(); !status) return status;
     }
     return {};
