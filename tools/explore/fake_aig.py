@@ -3,8 +3,9 @@
 
 Each successful optimization command removes 10% of the ANDs (rounded down)
 and `balance` lowers depth by one.  Special commands: `rewrite --hang` never
-answers, `rewrite --crash` exits, `--partial` changes the graph and then
-reports an error (a named flow failing part-way).  `--max-depth N` below the current depth is
+answers, `rewrite --crash` exits, `--partial` changes the graph, prints
+`committed rewrite ...` and then an error (a named flow failing part-way);
+`--silent-partial` changes it without the `committed` line, which breaks the protocol.  `--max-depth N` below the current depth is
 an error, as in the engine.  `stats` reports `last_ms` (the previous command
 takes 1.5 ms).  Checkpoints are full copies here; `checkpoints` prints the
 engine's format and charges each one 8 bytes per AND, plus `live` for the
@@ -109,6 +110,11 @@ for line in sys.stdin:
             out("error: resub failed")
             continue
         if "--partial" in t:  # a named flow whose later step fails keeps the finished steps
+            step(c)
+            out(f"committed rewrite --max-depth {t[t.index('--max-depth') + 1]}")
+            out("error: a later step failed")
+            continue
+        if "--silent-partial" in t:  # breaks the protocol: changes the graph but names no step
             step(c)
             out("error: a later step failed")
             continue

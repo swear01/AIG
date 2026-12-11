@@ -421,14 +421,14 @@ int main() {
   // '-' (which would parse as an option).
   {
     auto r = run("checkpoint \"trial one\"\ncheckpoint a=b\nrestore \"x y\"\ndiscard \"\"\n"
-                 "checkpoint run-2.best_A\n",
+                 "checkpoint -\ncheckpoint run-2.best_A\n",
                  Mode::interactive);
     std::istringstream lines(r.out);
     std::string line;
     int errors = 0;
     while (std::getline(lines, line)) errors += line.starts_with("error: ") &&
                                                 line.find("invalid checkpoint name") != std::string::npos;
-    expect_eq(errors, 4, "invalid names rejected");
+    expect_eq(errors, 5, "invalid names rejected");
     expect_eq(r.out.ends_with("\nok\n"), true, "a valid name is accepted");
     expect_eq(join(r.calls), std::string("checkpoint run-2.best_A;finish;"),
               "invalid names reach no engine");

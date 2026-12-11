@@ -70,6 +70,7 @@ int main() {
     bool with_checkpoints = false;
     bool with_adopt = true;
     bool fail_restore = false;
+    bool restore_loses_graph = false;  // with fail_restore: nothing is left published
     std::vector<std::uint32_t> bounds;
     bool zero = false;
     std::function<cli::Result<Aig>(const Aig&)> transform = [](const Aig& g) { return g; };
@@ -105,6 +106,7 @@ int main() {
           auto it = saved.find(name);
           if (it == saved.end()) return std::unexpected("no checkpoint named '" + name + "'");
           device = it->second;
+          if (restore_loses_graph) device.reset();
           // A failure that could not be undone: the device keeps the graph it reached.
           if (fail_restore) return std::unexpected(std::string("restore failed"));
           return summary(*device);
@@ -229,6 +231,11 @@ int main() {
     EXPECT(!e.restore("big"), "restore fails");
     EXPECT(e.stats()->ands == ands0 && e.stats()->ands == fake.device->num_ands(),
            "stats follow the published graph after a failed restore");
+    // A failed restore that left nothing published: no graph, not the old shape.
+    EXPECT(e.checkpoint("again").has_value(), "checkpoint again");
+    fake.restore_loses_graph = true;
+    EXPECT(!e.restore("again"), "restore fails again");
+    EXPECT(!e.stats() && !e.rewrite({}), "no graph after a failed restore that published none");
   }
 
   // Without adopt, a host graph cannot be checkpointed, but a device snapshot can.

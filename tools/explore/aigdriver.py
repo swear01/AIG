@@ -354,10 +354,11 @@ class Session:
             self.flow += r.committed
             self.stats = st
         elif changed:
-            # Changed without naming its steps: record the command so stats match the engine.
-            self.flow.append(line)
-            self.stats = st
-        if (r.ok or r.committed or changed) and self.checkpoints:  # a pass turns the previous graph into a delta record
+            # The engine names every step it keeps before an error. A change it does not name
+            # cannot be replayed, so the flow would no longer lead to the graph.
+            self.proc.kill()
+            raise AigCrash(f"{line!r} failed but changed the graph without listing committed steps")
+        if (r.ok or r.committed) and self.checkpoints:  # a pass turns the previous graph into a delta record
             self.checkpoint_usage()
         self.log("opt", line, r, st, engine_cmd_ms=round(st.last_ms, 3), committed=len(r.committed))
         return r, st

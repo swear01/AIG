@@ -132,8 +132,13 @@ class FakeSession(unittest.TestCase):
         r, st = s.run("kick3 --partial")
         self.assertFalse(r.ok)
         self.assertEqual((st.ands, s.stats.ands), (900, 900))
-        self.assertEqual(s.flow, ["kick3 --partial --max-depth 20"])
+        self.assertEqual(s.flow, ["rewrite --max-depth 20"])  # replayable: the named step only
         s.close()
+
+    def test_unnamed_partial_change_is_a_crash(self):
+        s = self.session()
+        with self.assertRaisesRegex(AigCrash, "without listing committed steps"):
+            s.run("kick3 --silent-partial")
 
     def test_checkpoints(self):
         s = self.session()

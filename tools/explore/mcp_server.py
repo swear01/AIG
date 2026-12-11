@@ -249,9 +249,6 @@ class Explorer:
                     out.append(f"{c} -> error: {r.error}; {len(r.committed)} step(s) committed before it "
                                f"({'; '.join(r.committed)}), graph CHANGED: ands={st.ands} ({st.ands - prev.ands:+d}) "
                                f"depth={st.depth} ({st.depth - prev.depth:+d}){mark}")
-                elif self.sess.stats is not prev:  # changed without naming its steps
-                    mark = self._note_best(st)
-                    out.append(f"{c} -> error: {r.error} (finished steps kept: {st.short()}){mark}")
                 else:
                     out.append(f"{c} -> error: {r.error} (graph unchanged: {st.short()})")
                 break
