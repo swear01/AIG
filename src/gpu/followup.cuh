@@ -30,8 +30,9 @@ class Followup {
   Followup(const Followup&) = delete;
   Followup& operator=(const Followup&) = delete;
   ~Followup();
-  // The graph arrays hold `capacity` nodes each and are edited in place. `hash` holds
-  // exactly the ANDs of the graph, and `analysis` its fanout counts and exact levels.
+  // The fanin arrays are consecutive in the graph's node allocation. They are edited
+  // in place up to `capacity`. `hash` holds exactly the graph's ANDs, and `analysis`
+  // holds its fanout counts and exact levels.
   Status begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::uint32_t capacity,
                AnalysisView analysis, const std::uint32_t* info, HashView hash);
 
@@ -64,7 +65,8 @@ class Followup {
   Status resume(cudaStream_t stream);
 
   // Writes the graph in topological ID order without holes. With `info`, the roots listed
-  // by the last frontier are carried over as kInfoCarry.
+  // by the last frontier are carried over as kInfoCarry, with room for their
+  // pending replacements.
   Status finish(WordBuffer& scratch, WordBuffer& output, AigView& view, WordBuffer* info);
   Status discard();
 
@@ -115,6 +117,7 @@ class Followup {
   NodeId first_and_ = 0;
   std::uint32_t po_count_ = 0, capacity_ = 0, count_ = 0, live_ands_ = 0;
   std::uint32_t active_ = 0, stop_ = 0;
+  std::uint64_t need_ = 0;  // AND slots requested by the selected records
   std::uint32_t indexed_ = 0;  // nodes the base of the users index covers
   std::uint32_t pool_ = 0;     // users that can be added after the index is built
   std::size_t index_edges_ = 0;  // users in the base of the index

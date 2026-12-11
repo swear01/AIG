@@ -104,10 +104,11 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     // The graph is not published yet and its arrays belong to this slot. The first
     // attempt uses the slots the batch freed, so every buffer of the pass still fits.
     const auto slots = static_cast<std::uint32_t>(g.fanin1 - g.fanin0);
-    auto capacity = std::min(slots, std::max(base_nodes, g.node_count));
-    if (!restarted && followup_spare_ < capacity - g.node_count)
-      capacity = g.node_count + followup_spare_;
-    base_nodes = slots;
+    auto capacity = slots;
+    if (!restarted) {
+      capacity = std::min(slots, std::max(base_nodes, g.node_count));
+      capacity = g.node_count + std::min(followup_spare_, capacity - g.node_count);
+    }
     if (auto status = rounds.begin(const_cast<Lit*>(g.fanin0), const_cast<Lit*>(g.fanin1),
                                    const_cast<Lit*>(g.pos), g, capacity, analysis_.view(),
                                    followup_info_.data(), hash); !status) return status;
@@ -127,10 +128,8 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     for (;;) {
       const auto stop = rounds.stopped();
       if (stop & detail::kStopRestart) {
-        // A renumbered graph has a slot for every AND its winners can add.
-        if (restarted && !rounds.edited())
-          return std::unexpected("GPU follow-up exceeded its node capacity");
-        // The roots of this round are carried into a graph without holes.
+        // Renumbering carries these roots forward and reserves the slots requested
+        // by the selected records. If the graph stayed the same, the slots grow.
         again = restarted = true;
         break;
       }

@@ -32,6 +32,12 @@ aig_add_gpu_test(test_gpu_followup test_gpu_followup.cu)
 target_include_directories(test_gpu_followup PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_gpu_followup PRIVATE aig_gpu aig_rwr)
 
+aig_add_gpu_test(test_gpu_followup_capacity test_gpu_followup_capacity.cpp)
+target_include_directories(test_gpu_followup_capacity PRIVATE ../aig)
+target_link_libraries(test_gpu_followup_capacity PRIVATE aig_gpu)
+target_compile_definitions(test_gpu_followup_capacity PRIVATE
+  AIG_GPU_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+
 aig_add_gpu_test(test_alap_schedule test_alap_schedule.cu)
 target_include_directories(test_alap_schedule PRIVATE ../aig ../../src/gpu)
 target_link_libraries(test_alap_schedule PRIVATE aig_gpu)
