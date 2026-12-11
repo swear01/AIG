@@ -1,10 +1,9 @@
 // Included beside the bottom-up cut helpers. A top-down search starts with
 // the root literal and substitutes the fanins of one boundary node at a time.
 
-__device__ bool expand_leaf(AigView g, const LocalCut& parent, unsigned slot, LocalCut& cut) {
+// Replaces leaf `slot` of parent by its fanins a and b.
+__device__ bool expand_leaf(const LocalCut& parent, unsigned slot, Lit a, Lit b, LocalCut& cut) {
   const auto size = size_of(parent.meta);
-  const NodeId node = parent.leaves[slot];
-  const Lit a = g.fanin0[node], b = g.fanin1[node];
   const NodeId left = a >> 1, right = b >> 1;
   NodeId merged[kMaxCutLeaves + 1];
   unsigned n = 0;
@@ -49,6 +48,11 @@ __device__ bool expand_leaf(AigView g, const LocalCut& parent, unsigned slot, Lo
   cut.meta = pack(n, 0, (stretch(lo, positions) & ~pick) |
                          (stretch(hi, positions) & pick));
   return true;
+}
+
+__device__ bool expand_leaf(AigView g, const LocalCut& parent, unsigned slot, LocalCut& cut) {
+  const NodeId node = parent.leaves[slot];
+  return expand_leaf(parent, slot, g.fanin0[node], g.fanin1[node], cut);
 }
 
 __device__ LocalCut minimize(LocalCut cut, const std::uint32_t* fanout) {
@@ -123,13 +127,104 @@ __global__ void enumerate_top_down(AigView g, const std::uint32_t* fanout, CutAr
   cuts.count[node] = kept + 1;
 }
 
-// The same search for a list of roots. Cuts are stored by list position, packed.
-__global__ void enumerate_top_down_listed(AigView g, const std::uint32_t* fanout, CutArrays cuts,
-                                          const NodeId* roots) {
-  const auto i = detail::thread_index();
-  if (i >= cuts.n) return;
+__device__ LocalCut shfl_cut(const LocalCut& cut, unsigned from) {
+  constexpr unsigned kAll = 0xffffffffu;
+  LocalCut out;
+#pragma unroll
+  for (unsigned k = 0; k < kMaxCutLeaves; ++k) out.leaves[k] = __shfl_sync(kAll, cut.leaves[k], from);
+  out.meta = __shfl_sync(kAll, cut.meta, from);
+  return out;
+}
+
+// The same search with one warp per root, for a list of roots that is too short to fill the
+// GPU with one thread each. Lane k holds queue entry k, so the duplicate test of a new cut
+// is one compare per lane, and the leaves of a parent expand on separate lanes. The queue
+// grows in the order of search_top_down, so the kept cuts are the same.
+__device__ void search_listed_root(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                                   NodeId node, std::uint32_t i) {
+  constexpr unsigned kAll = 0xffffffffu;
+  constexpr unsigned kSearchBudget = 32;
+  const unsigned lane = threadIdx.x & 31u;
+  LocalCut mine = lane == 0 ? trivial(node) : LocalCut{};
+  // The owner of an entry loads the fanins of its leaves as soon as it is queued, so the
+  // loads overlap the work on earlier parents.
+  Lit fanins[2 * kMaxCutLeaves];
+  const auto load_fanins = [&] {
+#pragma unroll
+    for (unsigned k = 0; k < kMaxCutLeaves; ++k) {
+      const NodeId leaf = mine.leaves[k];
+      const bool and_leaf = k < size_of(mine.meta) && leaf >= g.first_and;
+      fanins[2 * k] = and_leaf ? g.fanin0[leaf] : 0;
+      fanins[2 * k + 1] = and_leaf ? g.fanin1[leaf] : 0;
+    }
+  };
+  load_fanins();
+  unsigned queued = 1;
+  for (unsigned parent_index = 0; parent_index < queued && queued < kSearchBudget;
+       ++parent_index) {
+    const auto parent = shfl_cut(mine, parent_index);
+    const unsigned size = size_of(parent.meta);
+    // Lane l expands the leaf the serial search visits l-th, from the last one down.
+    const unsigned slot = lane < size ? size - 1 - lane : 0;
+    Lit a = 0, b = 0;
+#pragma unroll
+    for (unsigned k = 0; k < kMaxCutLeaves; ++k) {
+      const Lit x = __shfl_sync(kAll, fanins[2 * k], parent_index);
+      const Lit y = __shfl_sync(kAll, fanins[2 * k + 1], parent_index);
+      if (k == slot) {
+        a = x;
+        b = y;
+      }
+    }
+    LocalCut child{};
+    const bool ok = lane < size && parent.leaves[slot] >= g.first_and &&
+                    expand_leaf(parent, slot, a, b, child);
+    const unsigned expanded = __ballot_sync(kAll, ok);
+    for (unsigned c = 0; c < size && queued < kSearchBudget; ++c) {
+      if (!((expanded >> c) & 1u)) continue;
+      const auto next = shfl_cut(child, c);
+      const bool dup = lane >= 1 && lane < queued && same_cut(next, mine);
+      if (__ballot_sync(kAll, dup)) continue;
+      if (lane == queued) {
+        mine = next;
+        load_fanins();
+      }
+      ++queued;
+    }
+  }
+  LocalCut minimized{};
+  const bool listed = lane >= 1 && lane < queued;
+  if (listed) minimized = minimize(mine, fanout);
+  const unsigned constant = __ballot_sync(kAll, listed && size_of(minimized.meta) == 0);
+  if (constant) {
+    const unsigned first = __ffs(static_cast<int>(constant)) - 1;
+    if (lane == first) {
+      cuts.store<true>(i, 1, minimized);
+      cuts.count[i] = 2;
+    }
+    return;
+  }
   LocalCut result[kMaxCutsPerNode - 1];
-  const auto kept = search_top_down(g, fanout, roots[i], result);
+  unsigned kept = 0;
+  for (unsigned k = 1; k < queued; ++k) {
+    const auto cut = shfl_cut(minimized, k);
+    if (lane == 0) save_cut(result, kept, cut);
+  }
+  if (lane != 0) return;
   for (unsigned k = 0; k < kept; ++k) cuts.store<true>(i, k + 1, result[k]);
   cuts.count[i] = kept + 1;
 }
+
+// With `listed`, the warps stride over a root count the device holds, at most cuts.n.
+__global__ void enumerate_top_down_listed(AigView g, const std::uint32_t* fanout, CutArrays cuts,
+                                          const NodeId* roots,
+                                          const std::uint32_t* listed = nullptr) {
+  constexpr unsigned kWarps = detail::kBlockSize / 32;
+  const auto first = blockIdx.x * kWarps + (threadIdx.x >> 5);
+  const auto count = listed ? min(*listed, cuts.n) : cuts.n;
+  const auto stride = listed ? gridDim.x * kWarps : count;
+  for (auto i = first; i < count; i += stride) {
+    search_listed_root(g, fanout, cuts, roots[i], i);
+  }
+}
+

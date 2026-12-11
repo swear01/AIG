@@ -982,12 +982,31 @@ Status enumerate_listed(AigView graph, const std::uint32_t* fanout, const NodeId
   auto* data = storage.data();
   auto* counts = data + std::size_t{count} * cut_words;
   const CutArrays cuts{data, nullptr, counts, count};
-  enumerate_top_down_listed<<<detail::blocks(count), detail::kBlockSize, 0, stream>>>(
+  constexpr auto warps = detail::kBlockSize / 32;
+  enumerate_top_down_listed<<<(count + warps - 1) / warps, detail::kBlockSize, 0, stream>>>(
       graph, fanout, cuts, roots);
   if (auto status = detail::check(cudaGetLastError(), "enumerate listed cuts"); !status)
     return status;
   out = {data, nullptr, counts, count};
   return {};
+}
+
+Status enumerate_listed_device(AigView graph, const std::uint32_t* fanout, const NodeId* roots,
+                               const std::uint32_t* listed, std::uint32_t capacity,
+                               std::uint32_t* storage, CutView& out, std::uint32_t grid,
+                               cudaStream_t stream) {
+  constexpr auto cut_words = kStoredCutsPerNode * sizeof(LocalCut) / sizeof(std::uint32_t);
+  auto* counts = storage + std::size_t{capacity} * cut_words;
+  const CutArrays cuts{storage, nullptr, counts, capacity};
+  enumerate_top_down_listed<<<grid, detail::kBlockSize, 0, stream>>>(graph, fanout, cuts, roots,
+                                                                     listed);
+  out = {storage, nullptr, counts, capacity};
+  return detail::check(cudaGetLastError(), "enumerate listed cuts");
+}
+
+std::size_t listed_cut_words(std::uint32_t roots) {
+  constexpr auto cut_words = kStoredCutsPerNode * sizeof(LocalCut) / sizeof(std::uint32_t);
+  return std::size_t{roots} * (cut_words + 1);
 }
 
 Status upload_cuts(const DeviceAig& g, const CutSet& cuts, DeviceCutSet& out,

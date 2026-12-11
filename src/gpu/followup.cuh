@@ -2,6 +2,12 @@
 // node IDs stay fixed, new ANDs are appended, dead nodes stay behind as holes, and the
 // structural hash, the fanout counts and the levels are updated only where a round touched
 // them. One renumbering at the end of the pass restores the compact topological form.
+//
+// After the first frontier every step works from lists: the commit records the nodes whose
+// marks it sets, the next frontier walks up from them through a users index, and the commit
+// moves the users of a replaced node through the same index. Every kernel reads its counts
+// from the device and does nothing once the rounds have stopped, so rounds can be enqueued
+// without reading anything back in between.
 #pragma once
 
 #include "commit.cuh"
@@ -12,30 +18,70 @@
 
 namespace aig::gpu::detail {
 
+// Why the enqueued rounds stopped. Zero while they run.
+inline constexpr std::uint32_t kStopDone = 1;     // the loop of rounds is finished
+inline constexpr std::uint32_t kStopHost = 2;     // the host must act before the round goes on
+inline constexpr std::uint32_t kStopRestart = 4;  // the winners do not fit the node slots
+inline constexpr std::uint32_t kStopBroken = 8;   // a capacity or a chain bound was exceeded
+
 class Followup {
  public:
+  Followup() = default;
+  Followup(const Followup&) = delete;
+  Followup& operator=(const Followup&) = delete;
+  ~Followup();
   // The graph arrays hold `capacity` nodes each and are edited in place. `hash` holds
   // exactly the ANDs of the graph, and `analysis` its fanout counts and exact levels.
   Status begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::uint32_t capacity,
                AnalysisView analysis, const std::uint32_t* info, HashView hash);
-  // Lists the roots whose best candidate can differ from the last evaluation.
-  Status frontier(std::uint32_t& active);
-  // Applies the winners. `shrank` reports whether the AND count fell.
-  Status commit(const ReplacementRecord* records, std::uint32_t winners, bool& shrank);
+
+  // Enqueues the start of a round and its frontier: the roots whose best candidate can
+  // differ from the last evaluation go to the list and their count to active_count().
+  // An empty list ends the rounds. A list longer than `device_roots` stops for the host.
+  Status enqueue_frontier(std::uint32_t device_roots, cudaStream_t stream);
+  // Marks the listed roots where the evaluation found a candidate, so the next frontier
+  // lists them again.
+  Status enqueue_carry_found(cudaStream_t stream);
+  // Enqueues the rest of the round once the evaluation has selected the winners counted at
+  // `winners`: the node demand check, the commit and the round summary, which ends the
+  // rounds unless the AND count fell. `sweeps` bounds the waves that move users; work left
+  // after them stops the round for finish_commit().
+  // Records name old nodes below `local_base` and their own ANDs from it on.
+  Status enqueue_commit(const ReplacementRecord* records, const std::uint32_t* winners,
+                        NodeId local_base, unsigned sweeps, cudaStream_t stream);
+  // Reads the counters back.
+  Status sync(cudaStream_t stream);
+  // The stop word as the last listed round left it, read without a sync. Rounds enqueued
+  // behind a stop do nothing, so the host stops enqueuing once it sees one.
+  bool posted_stop() const { return *static_cast<volatile const std::uint32_t*>(posted_) != 0; }
+  // Finishes the moves, removals and summary of a round stopped for its sweeps. The
+  // winner count is the one the commit kept on the device.
+  Status finish_commit(const ReplacementRecord* records, cudaStream_t stream);
+  // Clears a stop the host has handled, so enqueued kernels run again.
+  Status resume(cudaStream_t stream);
+
   // Writes the graph in topological ID order without holes. With `info`, the roots listed
-  // by the last frontier() are carried over as kInfoCarry.
+  // by the last frontier are carried over as kInfoCarry.
   Status finish(WordBuffer& scratch, WordBuffer& output, AigView& view, WordBuffer* info);
   Status discard();
 
+  // The graph and the roots of the current round. With a device count the evaluation reads
+  // the number of roots from the device.
   FollowupInput input() const;
-  std::uint32_t ands() const { return live_ands_; }
+  const std::uint32_t* active_count() const;
+  const std::uint32_t* stop_flag() const;
+  std::uint32_t active() const { return active_; }
+  std::uint32_t stopped() const { return stop_; }
+  bool sweeping() const { return sweeping_; }
+  bool hash_full() const { return hash_full_; }
+  // The rounds stopped after a frontier for an evaluation by the host.
+  bool host_evaluate() const { return host_evaluate_; }
   bool edited() const { return edited_; }
-  // Whether the node slots hold every AND the winners may add. A graph from finish()
-  // always does: the winners remove more ANDs than they add.
-  Status fits(const ReplacementRecord* records, std::uint32_t winners, bool& fits);
-  // Rebuilds the hash without the keys of removed nodes when it could fill up.
-  Status make_room();
-  std::size_t bytes() const { return words_.bytes(); }
+  std::uint32_t grid() const { return grid_; }
+  std::uint32_t ands() const { return live_ands_; }
+  // Rebuilds the hash without the keys of removed nodes.
+  Status make_room(cudaStream_t stream);
+  std::size_t bytes() const { return words_.bytes() + index_.bytes() + scan_.bytes(); }
 
   // Edges that end at a removed node or do not fall in level. A test reads this.
   Status broken_edges(std::uint32_t& edges) const;
@@ -49,8 +95,14 @@ class Followup {
 
  private:
   View view() const;
+  std::size_t index_edges() const { return index_edges_; }
+  Status build_users(cudaStream_t stream);
+  Status enqueue_sweep(unsigned wave, cudaStream_t stream);
+  Status enqueue_remove(const ReplacementRecord* records, const std::uint32_t* winners,
+                        cudaStream_t stream);
 
   mutable WordBuffer words_;
+  WordBuffer index_, scan_;  // the users index and its scan scratch
   Lit* fanin0_ = nullptr;
   Lit* fanin1_ = nullptr;
   Lit* pos_ = nullptr;
@@ -58,11 +110,18 @@ class Followup {
   const std::uint32_t* depth_ = nullptr;
   NodeId first_and_ = 0;
   std::uint32_t po_count_ = 0, capacity_ = 0, count_ = 0, live_ands_ = 0;
-  std::uint32_t active_ = 0, hash_keys_ = 0;
+  std::uint32_t active_ = 0, stop_ = 0;
+  std::uint32_t indexed_ = 0;  // nodes the base of the users index covers
+  std::uint32_t pool_ = 0;     // users that can be added after the index is built
+  std::size_t index_edges_ = 0;  // users in the base of the index
+  std::uint32_t grid_ = 0;     // blocks of the list kernels
+  unsigned wave_ = 0;          // sweep waves enqueued in the current round
   // A changed node reaches the roots this many fanout hops above it, the depth a 4-leaf
   // cut looks down.
   unsigned hops_ = 4;
-  bool edited_ = false;
+  bool edited_ = false, first_ = true, sweeping_ = false, hash_full_ = false;
+  bool host_evaluate_ = false;
+  std::uint32_t* posted_ = nullptr;  // mapped host word the listing kernel copies the stop to
   Counts counts_;
 };
 
