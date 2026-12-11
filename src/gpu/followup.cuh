@@ -54,6 +54,9 @@ class Followup {
   // The stop word as the last listed round left it, read without a sync. Rounds enqueued
   // behind a stop do nothing, so the host stops enqueuing once it sees one.
   bool posted_stop() const { return *static_cast<volatile const std::uint32_t*>(posted_) != 0; }
+  // Waits until at most `behind` enqueued frontiers are still to be listed, or a stop is
+  // posted, so the host does not enqueue far past a stop it cannot see yet.
+  Status wait_listed(std::uint32_t behind, cudaStream_t stream) const;
   // Finishes the moves, removals and summary of a round stopped for its sweeps. The
   // winner count is the one the commit kept on the device.
   Status finish_commit(const ReplacementRecord* records, cudaStream_t stream);
@@ -121,7 +124,9 @@ class Followup {
   unsigned hops_ = 4;
   bool edited_ = false, first_ = true, sweeping_ = false, hash_full_ = false;
   bool host_evaluate_ = false;
-  std::uint32_t* posted_ = nullptr;  // mapped host word the listing kernel copies the stop to
+  // Mapped host words the listing kernel writes: the stop word, then the listings so far.
+  std::uint32_t* posted_ = nullptr;
+  std::uint32_t listings_ = 0;  // frontiers enqueued since begin()
   Counts counts_;
 };
 

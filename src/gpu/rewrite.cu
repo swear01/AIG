@@ -169,7 +169,11 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
         // Each round that goes on commits a winner and removes more ANDs than it adds, so
         // the live ANDs bound the rounds. The host enqueues until it sees a stop; the
         // rounds it enqueued behind that stop do nothing.
-        for (std::uint32_t k = 0; k < in.capacity && !rounds.posted_stop(); ++k) {
+        // The host stays one round ahead of the listing, which keeps the device busy
+        // without enqueuing many rounds behind a stop.
+        for (std::uint32_t k = 0; k < in.capacity; ++k) {
+          if (auto status = rounds.wait_listed(1, nullptr); !status) return status;
+          if (rounds.posted_stop()) break;
           if (auto status = evaluator_.rewrite_followup_device(in, hash, max_depth, device,
                                                                rounds.grid(), nullptr);
               !status) return status;

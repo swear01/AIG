@@ -40,7 +40,7 @@ struct Counters {
   // The winners of the commit. Rounds enqueued after a stop leave it alone, so a commit
   // the host finishes keeps its count.
   std::uint32_t winners;
-  std::uint32_t pad;
+  std::uint32_t listings;  // frontiers listed since the start of the pass
 };
 constexpr std::size_t kCounterWords = sizeof(Counters) / sizeof(std::uint32_t);
 
@@ -128,6 +128,25 @@ struct Followup::View {
       for (auto k = index_begin[node], end = index_begin[node + 1]; k < end; ++k)
         f(index_users[k]);
     }
+    std::uint32_t steps = 0;
+    for (auto at = pool_head[node]; at != kNoNode; at = pool_next[at]) {
+      if (at >= pool || ++steps > pool) {
+        atomicExch(&c->broken, 1u);
+        return;
+      }
+      f(pool_user[at]);
+    }
+  }
+
+  // The same visit split over the lanes of a warp: the lanes stride over the fixed part,
+  // lane 0 walks the pool.
+  template <class F>
+  __device__ void for_users_lanes(NodeId node, unsigned lane, F&& f) const {
+    if (node < indexed) {
+      for (auto k = index_begin[node] + lane, end = index_begin[node + 1]; k < end; k += 32)
+        f(index_users[k]);
+    }
+    if (lane != 0) return;
     std::uint32_t steps = 0;
     for (auto at = pool_head[node]; at != kNoNode; at = pool_next[at]) {
       if (at >= pool || ++steps > pool) {
@@ -292,6 +311,8 @@ struct Followup::View {
     fanin0[node] = lo;
     fanin1[node] = hi;
     Lit to = kLitInvalid;
+    // The new fanins bound the level of the node and of any node with the same fanins.
+    const auto level = 1 + max(lvl[lo >> 1], lvl[hi >> 1]);
     if (lo == 0 || (lo ^ 1u) == hi) {
       to = 0;
     } else if (lo == 1 || lo == hi) {
@@ -301,12 +322,11 @@ struct Followup::View {
       if (owner == kNoNode) return;
       if (owner != node) {
         to = owner << 1;
-        atomicMin(lvl + owner, lvl[node]);
+        atomicMin(lvl + owner, min(level, lvl[node]));
       }
     }
     if (to == kLitInvalid) {
       mark_fresh(node);
-      const auto level = 1 + max(lvl[lo >> 1], lvl[hi >> 1]);
       if (level < lvl[node]) lvl[node] = level;
       return;
     }
@@ -335,6 +355,14 @@ using View = Followup::View;
 template <class F>
 __device__ void each(std::uint32_t count, F&& f) {
   for (auto i = thread_index(); i < count; i += gridDim.x * blockDim.x) f(i);
+}
+
+// A warp per item, so a node with many users spreads them over the lanes.
+template <class F>
+__device__ void each_warp(std::uint32_t count, F&& f) {
+  const unsigned lane = threadIdx.x & 31u;
+  const auto warps = gridDim.x * blockDim.x / 32;
+  for (auto i = thread_index() / 32; i < count; i += warps) f(i, lane);
 }
 
 __global__ void fu_begin(View p, AnalysisView a, const std::uint32_t* info, std::uint32_t count) {
@@ -465,10 +493,10 @@ __global__ void fu_seed_listed(View p) {
 __global__ void fu_hop(View p, unsigned from) {
   if (p.halted()) return;
   const auto to = static_cast<std::uint8_t>(from - 1);
-  each(p.c->closure, [&](std::uint32_t i) {
+  each_warp(p.c->closure, [&](std::uint32_t i, unsigned lane) {
     const NodeId node = p.walk[i];
     if (p.dist[node] != from) return;
-    p.for_users(node, [&](std::uint32_t user) {
+    p.for_users_lanes(node, lane, [&](std::uint32_t user) {
       if ((user & kPoUser) || !p.reads(user, node) || p.dist[user] >= to) return;
       p.dist[user] = to;
       const NodeId a = p.fanin0[user] >> 1, b = p.fanin1[user] >> 1;
@@ -501,7 +529,10 @@ __global__ void fu_listed(View p, std::uint32_t device_roots, std::uint32_t* pos
       c.stop |= kStopHost;
     }
   }
-  *static_cast<volatile std::uint32_t*>(posted) = c.stop;
+  auto* host = static_cast<volatile std::uint32_t*>(posted);
+  host[0] = c.stop;
+  __threadfence_system();
+  host[1] = ++c.listings;
   __threadfence_system();
 }
 
@@ -613,9 +644,9 @@ __global__ void fu_gather(View p, unsigned parity) {
     });
     return;
   }
-  each(end - first, [&](std::uint32_t i) {
+  each_warp(end - first, [&](std::uint32_t i, unsigned lane) {
     const NodeId node = p.list[first + i];
-    p.for_users(node, [&](std::uint32_t user) {
+    p.for_users_lanes(node, lane, [&](std::uint32_t user) {
       if (user & kPoUser) {
         const auto po = user & ~kPoUser;
         if ((p.pos[po] >> 1) == node) p.move_po(po);
@@ -869,11 +900,12 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
                        AnalysisView analysis, const std::uint32_t* info, HashView hash) {
   if (!posted_) {
     void* word = nullptr;
-    if (auto status = check(cudaHostAlloc(&word, sizeof(std::uint32_t), cudaHostAllocMapped),
+    if (auto status = check(cudaHostAlloc(&word, 2 * sizeof(std::uint32_t), cudaHostAllocMapped),
                             "allocate follow-up stop word"); !status) return status;
     posted_ = static_cast<std::uint32_t*>(word);
   }
-  *posted_ = 0;
+  posted_[0] = posted_[1] = 0;
+  listings_ = 0;
   fanin0_ = fanin0;
   fanin1_ = fanin1;
   pos_ = pos;
@@ -936,6 +968,7 @@ Status Followup::enqueue_frontier(std::uint32_t device_roots, cudaStream_t strea
     fu_list_walk<<<grid_, kBlockSize, 0, stream>>>(p);
   }
   fu_listed<<<1, 1, 0, stream>>>(p, device_roots, posted_);
+  ++listings_;
   return check(cudaGetLastError(), "list follow-up roots");
 }
 
@@ -1006,6 +1039,18 @@ Status Followup::resume(cudaStream_t stream) {
   // Nothing is in flight after a sync, so the host clears its copy directly.
   *posted_ = 0;
   sweeping_ = hash_full_ = host_evaluate_ = false;
+  return {};
+}
+
+Status Followup::wait_listed(std::uint32_t behind, cudaStream_t stream) const {
+  const auto* posted = static_cast<volatile const std::uint32_t*>(posted_);
+  // The listing kernels post in order, so the wait ends once the stream has run them all;
+  // an idle or failed stream ends it as well.
+  while (posted[0] == 0 && posted[1] + behind < listings_) {
+    const auto state = cudaStreamQuery(stream);
+    if (state == cudaSuccess) break;
+    if (state != cudaErrorNotReady) return check(state, "wait for follow-up rounds");
+  }
   return {};
 }
 

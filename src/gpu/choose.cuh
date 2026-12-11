@@ -215,27 +215,31 @@ __global__ void select_fixpoint(const Candidate* candidates, const std::uint32_t
                                 std::uint32_t* selected, std::uint32_t* winner_by_root,
                                 std::uint32_t first_number, std::uint32_t* last_winning,
                                 bool after_full) {
-  // One block needs no grid barrier and runs without a cooperative launch.
-  const auto barrier = [] {
-    if (gridDim.x == 1) __syncthreads();
-    else cooperative_groups::this_grid().sync();
-  };
   // After the full waves only the open candidates are left; without them, all are.
+  // Every block reads the same counts here, so all of them take the same path.
   const auto open = after_full ? *open_count : *count;
   if (!open) return;
   const bool listed = after_full && std::uint64_t{*selected} + 2 * std::uint64_t{open} <= size;
   const Wave wave = listed ? Wave{open_count, winner_slot + size} : Wave{count, nullptr};
   const auto items = listed ? open : *count;
-  const auto stride = gridDim.x * blockDim.x;
+  // Items that fit one block are left to the first block, which needs no grid barrier.
+  const bool single = gridDim.x == 1 || items <= blockDim.x;
+  if (single && blockIdx.x != 0) return;
+  const auto barrier = [single] {
+    if (single) __syncthreads();
+    else cooperative_groups::this_grid().sync();
+  };
+  const auto first = single ? threadIdx.x : thread_index();
+  const auto stride = single ? blockDim.x : gridDim.x * blockDim.x;
   for (std::uint32_t number = first_number;; ++number) {
     std::uint32_t i;
-    for (auto k = thread_index(); k < items; k += stride)
+    for (auto k = first; k < items; k += stride)
       if (wave_item(wave, k, i)) reset_one(candidates, i, claims);
     barrier();
-    for (auto k = thread_index(); k < items; k += stride)
+    for (auto k = first; k < items; k += stride)
       if (wave_item(wave, k, i)) claim_one(candidates, i, claims);
     barrier();
-    for (auto k = thread_index(); k < items; k += stride)
+    for (auto k = first; k < items; k += stride)
       if (wave_item(wave, k, i))
         select_one(candidates, i, claims, selected, winner_slot, winner_by_root, number,
                    last_winning);
@@ -351,9 +355,13 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
           ((sparse ? 0 : nodes) + size + 2) * sizeof(*taken), stream),
           "initialize GPU selection state");
       !status) return status;
+  std::uint32_t resident_blocks = 0;
+  if (auto status = fixpoint_blocks<Candidate>(resident_blocks); !status) return status;
+  // Kernels that read the count on the device cover the room for every candidate.
+  const auto device_grid = std::max(1u, std::min(blocks(size), resident_blocks));
   if (sparse) {
-    reset_taken<<<on_device ? 1u : blocks(size), kBlockSize, 0, stream>>>(result, count, size,
-                                                                         claims);
+    reset_taken<<<on_device ? device_grid : blocks(size), kBlockSize, 0, stream>>>(
+        result, count, size, claims);
     if (auto status = check(cudaGetLastError(), "reset_taken"); !status) return status;
   }
 
@@ -386,10 +394,8 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
     if (auto status = check(cudaGetLastError(), "list_open"); !status) return status;
   }
   // The rest of the waves run to the fixpoint inside one launch.
-  std::uint32_t resident_blocks = 0;
-  if (auto status = fixpoint_blocks<Candidate>(resident_blocks); !status) return status;
   {
-    const auto grid = on_device ? 1u : std::max(1u, std::min(blocks(size), resident_blocks));
+    const auto grid = device_grid;
     std::uint32_t first = waves + 1;
     if (grid == 1) {
       select_fixpoint<Candidate><<<1, kBlockSize, 0, stream>>>(
@@ -409,7 +415,8 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
   if (on_device) {
     auto* records = reinterpret_cast<ReplacementRecord*>(winner_slot + size);
     if constexpr (!Candidate::kDeferRecords) {
-      gather_winners<<<1, kBlockSize, 0, stream>>>(result, winner_slot, selected, records);
+      gather_winners<<<device_grid, kBlockSize, 0, stream>>>(result, winner_slot, selected,
+                                                             records);
       if (auto status = check(cudaGetLastError(), "gather_winners"); !status) return status;
     }
     view = {count, selected, records, winner_by_root, 0};
