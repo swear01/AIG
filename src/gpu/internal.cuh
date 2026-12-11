@@ -72,7 +72,9 @@ inline Status device_fill(DeviceFill& fill) {
 // one serial step per level. Two measures of that serial cost, both against `fill` = the nodes
 // that put a block on every multiprocessor:
 //  - Launches: a wide level or a run of narrow levels is one launch. A launch that holds less
-//    than `fill` nodes on average spends most of its time dispatching.
+//    than `fill` nodes on average spends most of its time dispatching. A fused run steps through
+//    its levels one by one inside one block, but every level holds at least one AND, so the
+//    serial length of a run is bounded by the AND count and its cost by the work itself.
 //  - Padding: a narrow level still occupies the device for a step, so it counts as `fill`
 //    nodes of time. Without zero gain, the padded work may exceed the real work by at most a
 //    quarter. Zero-gain rounds keep the dependent cuts whatever the padding.

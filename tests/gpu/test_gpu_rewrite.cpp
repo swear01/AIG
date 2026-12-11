@@ -1017,10 +1017,13 @@ void rewrite_cut_schedule() {
   CHECK(!use_layered_cuts(from_widths(repeat(fill / 2, 40)), false, fill));
   CHECK(!use_layered_cuts(from_widths(repeat(fill / 2, 40)), true, fill));
   // A long run of one-node levels pads the work by far more than a quarter without zero gain.
+  // With enough work behind it, zero gain still keeps the dependent cuts.
   auto widths = repeat(1, 1000);
-  widths.push_back(100 * fill);
+  widths.push_back(2000 * fill);
   CHECK(!use_layered_cuts(from_widths(widths), false, fill));
   CHECK(use_layered_cuts(from_widths(widths), true, fill));
+  // One fused run of one-node levels is one launch; padding still rejects it without zero gain.
+  CHECK(!use_layered_cuts(from_widths(repeat(1, 1030)), false, fill));
   // A few narrow levels among wide ones add little padding.
   widths = repeat(8 * fill, 100);
   widths.insert(widths.begin() + 50, 3, 1);
