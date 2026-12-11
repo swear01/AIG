@@ -57,6 +57,9 @@ struct Versions {
   std::map<std::string, int> names;
   int root = -1;
   WordBuffer scratch;
+  // A restore decodes here, so that the match the decode leaves stays for the record of the
+  // edge it turns around.
+  WordBuffer decode_scratch;
 
   int create() {
     for (int i = 0; i < static_cast<int>(all.size()); ++i) {
@@ -173,6 +176,18 @@ __global__ void match_nodes(AigView a, AigView b, const std::uint32_t* table, st
   if (found != kNone && atomicCAS(&inverse[found], kNone, c) != kNone) found = kNone;
   cuda::atomic_ref<std::uint32_t, cuda::thread_scope_device>(match[c]).store(
       found, cuda::memory_order_release);
+}
+
+// Takes the match a decode left behind: `known` maps every node of `a` that a node of `b`
+// was copied from to that node. The copies keep the fanin order when b's record was unsorted
+// or `a` is sorted, so each pair is also a match of `a` against `b`.
+__global__ void take_known(const std::uint32_t* known, std::uint32_t n, std::uint32_t* match,
+                           std::uint32_t* inverse) {
+  const auto c = thread_index();
+  if (c >= n) return;
+  const auto m = known[c];
+  match[c] = m;
+  if (m != kNone) inverse[m] = c;
 }
 
 // `last` is one plus the last copied node up to c, 0 for none (before its max scan).
@@ -528,7 +543,7 @@ Status checksum(AigView g, WordBuffer& scratch, std::uint64_t& out) {
 // Fills `out` with the record that rebuilds `a` from `b`, and the shape of `a`. The sources
 // are stored per node or per run, whichever packs smaller.
 Status build_record_queued(AigView a, std::uint32_t depth, AigView b, Version& out,
-                           WordBuffer& scratch) {
+                           WordBuffer& scratch, const std::uint32_t* known, bool b_sorted) {
   out.nodes = a.node_count;
   out.first_and = a.first_and;
   out.pos = a.po_count;
@@ -536,7 +551,8 @@ Status build_record_queued(AigView a, std::uint32_t depth, AigView b, Version& o
   if (auto status = checksum(a, scratch, out.checksum); !status) return status;
 
   const std::size_t ands = b.node_count - b.first_and;
-  const std::size_t table = std::bit_ceil(std::max<std::size_t>(2 * ands, 2));
+  // With a known match there is nothing to hash.
+  const std::size_t table = known ? 0 : std::bit_ceil(std::max<std::size_t>(2 * ands, 2));
   const std::size_t n = std::max<std::uint32_t>(a.node_count, 1);
   const std::size_t pos = std::max<std::uint32_t>(a.po_count, 1);
   const std::size_t blocks = column_blocks(static_cast<std::uint32_t>(n));
@@ -568,7 +584,25 @@ Status build_record_queued(AigView a, std::uint32_t depth, AigView b, Version& o
   if (auto status = memset(inverse, 0xff, std::size_t{b.node_count} * 4); !status) return status;
   if (auto status = memset(ticket, 0, 4); !status) return status;
   if (auto status = memset(sorted, 0xff, 4); !status) return status;
-  if (a.first_and == b.first_and) {
+  if (known && a.first_and == b.first_and && a.node_count > a.first_and && b_sorted) {
+    // b's copies list the smaller fanin first; they match `a` only if `a` does too.
+    check_sorted<<<grid(a.node_count - a.first_and), kBlockSize>>>(a, sorted);
+    if (auto status = launched("checkpoint order"); !status) return status;
+    std::uint32_t a_sorted = 0;
+    if (auto status = copy_and_wait(&a_sorted, sorted, 4, cudaMemcpyDeviceToHost, nullptr);
+        !status) return status;
+    if (!a_sorted) return build_record_queued(a, depth, b, out, scratch, nullptr, false);
+  }
+  if (known && a.first_and == b.first_and) {
+    if (a.node_count) {
+      take_known<<<grid(a.node_count), kBlockSize>>>(known, a.node_count, match, inverse);
+      if (auto status = launched("checkpoint known match"); !status) return status;
+    }
+    if (a.node_count > a.first_and && !b_sorted) {
+      check_sorted<<<grid(a.node_count - a.first_and), kBlockSize>>>(a, sorted);
+      if (auto status = launched("checkpoint order"); !status) return status;
+    }
+  } else if (a.first_and == b.first_and) {
     if (auto status = memset(hash, 0xff, table * 4); !status) return status;
     if (auto status = memset(match, 0xfe, n * 4); !status) return status;
     if (a.node_count > a.first_and) {
@@ -711,9 +745,12 @@ Status build_record_queued(AigView a, std::uint32_t depth, AigView b, Version& o
 
 // Rebuilds version `v` from its parent `b` into `out`, laid out by graph_in.
 // A failed build drains the stream before its buffers can be freed or reused.
+// `known`, when given, is the match of a decode of `b` from `a` (decode_matched), which
+// replaces hashing `b`; `b_sorted` is whether that record was sorted.
 Status build_record(AigView a, std::uint32_t depth, AigView b, Version& out,
-                    WordBuffer& scratch) {
-  auto status = build_record_queued(a, depth, b, out, scratch);
+                    WordBuffer& scratch, const std::uint32_t* known = nullptr,
+                    bool b_sorted = false) {
+  auto status = build_record_queued(a, depth, b, out, scratch, known, b_sorted);
   if (!status) static_cast<void>(cudaStreamSynchronize(nullptr));
   return status;
 }
@@ -807,15 +844,19 @@ Status decode(const Version& v, AigView b, WordBuffer& out, AigView& view, WordB
   return {};
 }
 
-// Decodes and checks the result against the checksum taken when the record was built.
+// Decodes and checks the result against the checksum taken when the record was built. The
+// check uses `check_scratch`, so `scratch` keeps what the decode left: for a record that is
+// not a keyframe, its first b.node_count words map each node of `b` to the node copied from
+// it, kNone for none.
 Status decode_checked(const Version& v, AigView b, WordBuffer& out, AigView& view,
-                      WordBuffer& scratch) {
+                      WordBuffer& scratch, WordBuffer* check_scratch = nullptr) {
   if (auto status = decode(v, b, out, view, scratch); !status) {
     static_cast<void>(cudaStreamSynchronize(nullptr));
     return status;
   }
   std::uint64_t sum = 0;
-  if (auto status = checksum(view, scratch, sum); !status) return status;
+  if (auto status = checksum(view, check_scratch ? *check_scratch : scratch, sum); !status)
+    return status;
   if (sum != v.checksum) return std::unexpected("checkpoint does not rebuild its graph");
   return {};
 }
@@ -1058,15 +1099,23 @@ Result<void> RewriteEngine::reroot_child(int child) {
   AigView view;
   const auto build = [&]() -> Status {
     graph.set_resident({}, 0);
-    if (auto status = detail::decode_checked(next, old_view, graph.storage_, view, vs.scratch);
+    if (auto status = detail::decode_checked(next, old_view, graph.storage_, view,
+                                             vs.decode_scratch, &vs.scratch);
         !status) return status;
     if (!keep) return {};
-    return detail::build_record(old_view, old_root.depth, view, record, vs.scratch);
+    // The decode matched the old root's nodes to the copies in the new one: the record of
+    // the edge turned around needs no hashing.
+    const std::uint32_t* known = next.keyframe ? nullptr : vs.decode_scratch.data();
+    return detail::build_record(old_view, old_root.depth, view, record, vs.scratch, known,
+                                next.sorted);
   };
   auto built = build();
-  if (!built && recover_device_memory(Error{ErrorCode::kUnsupported, built.error()}))
-    static_cast<void>(built = build());
-  static_cast<void>(vs.scratch.discard());
+  if (!built) {
+    static_cast<void>(vs.scratch.discard());
+    static_cast<void>(vs.decode_scratch.discard());
+    if (recover_device_memory(Error{ErrorCode::kUnsupported, built.error()}))
+      static_cast<void>(built = build());
+  }
   if (!built) {
     graph.set_resident({}, 0);
     return failed(built);
@@ -1097,9 +1146,18 @@ Result<Snapshot> RewriteEngine::restore(const std::string& name) {
   const int target = it->second;
   std::vector<int> path;
   for (int v = target; v != vs.root; v = vs.all[v]->parent) path.push_back(v);
+  // The scratch serves every edge of the path and is freed once at the end.
+  const auto release = [&] {
+    static_cast<void>(vs.scratch.discard());
+    static_cast<void>(vs.decode_scratch.discard());
+  };
   for (std::size_t i = path.size(); i-- > 0;) {
-    if (auto moved = reroot_child(path[i]); !moved) return std::unexpected(moved.error());
+    if (auto moved = reroot_child(path[i]); !moved) {
+      release();
+      return std::unexpected(moved.error());
+    }
   }
+  release();
   const auto view = graphs_[published_].view();
   return Snapshot{view.node_count - view.first_and, graphs_[published_].depth()};
 }

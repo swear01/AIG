@@ -60,3 +60,13 @@ endif()
 aig_add_gpu_test(test_gpu_cover test_gpu_cover.cpp)
 target_include_directories(test_gpu_cover PRIVATE ../aig)
 target_link_libraries(test_gpu_cover PRIVATE aig_gpu)
+
+aig_add_gpu_test(test_gpu_normalize test_gpu_normalize.cpp)
+target_include_directories(test_gpu_normalize PRIVATE ../aig)
+target_compile_definitions(test_gpu_normalize PRIVATE
+  AIG_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../fixtures/aiger")
+target_link_libraries(test_gpu_normalize PRIVATE aig_gpu)
+if(EXISTS "${AIG_BENCH_DIR}/b19.aig")
+  add_test(NAME gpu_normalize_b19 COMMAND test_gpu_normalize "${AIG_BENCH_DIR}/b19.aig")
+  set_tests_properties(gpu_normalize_b19 PROPERTIES SKIP_RETURN_CODE 77)
+endif()
