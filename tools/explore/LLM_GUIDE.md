@@ -8,7 +8,7 @@
 | --- | --- |
 | `run` | 依序對目前的圖執行 `commands`（每條一個 pass），遇錯即停。每條回報 AND／深度相對前一狀態的變化與引擎時間；新的最佳標 `*best*`；最後附最佳狀態、剩餘預算、進度。用完預算回 `STOP`。 |
 | `status` | 目前 AND／深度、最佳、剩餘預算、進度與 checkpoint 樹。 |
-| `checkpoint NAME` | 存目前的圖。GPU 上是裝置端差異紀錄，便宜。同名覆寫。 |
+| `checkpoint NAME` | 存目前的圖。紀錄是裝置端差異或完整副本（`storage=delta\|full\|live`），`status` 會列出各自的記憶體。同名覆寫。 |
 | `restore NAME` | 回到 checkpoint（保留該 checkpoint）。`input` 是原圖，`best` 是目前最佳。 |
 | `discard NAME` | 刪除不需要的 checkpoint 以釋放記憶體。`best` 不能刪或覆寫。 |
 | `show_flow [which=best]` | 產生目前圖（或最佳圖）的指令序列。 |
@@ -37,11 +37,11 @@
 
 具名流程是好的起點：先跑一條，再從它的結果分支探索。每一步都受 `--max-depth` 約束。
 
-在深度上限以下降低深度，可以替之後的面積操作騰出空間，因為每個 pass 都可使用到 `--max-depth` 為止的餘裕。
+在深度上限以下降低深度，可以替之後的面積操作騰出空間，因為各 pass 可使用到 `--max-depth` 為止的餘裕（`refactor`、`dcrefactor` 要加 `-l` 才使用）。`--max-depth` 不得超過上限 D，超過會被拒絕。
 
 ## 成本（引擎時間，單條指令的中位數，ms）
 
-取自 `~/aig-round4/explore-budget/new` 的 Sonnet 探索 trace（GPU，CUDA sm_89）。時間隨圖大小與當下結構變動，最大值常是中位數的數倍。
+取自先前 Sonnet 探索 trace（GPU，CUDA sm_89）。時間隨圖大小與當下結構變動，最大值常是中位數的數倍。
 
 | 指令 | ethernet（約 43k AND） | b19（約 163k） | 6s163-comb（約 690k） | leon3_opt（約 950k） |
 | --- | --- | --- | --- | --- |
@@ -86,7 +86,7 @@ Commands (every command accepts --max-depth N, default = the engine cap; a pass 
   cleanrs (resyn2rs; refactor; rewrite -z; balance: a few ANDs fewer at almost no cost),
   polish (resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z: area polish of an already optimized graph within its depth; repeat while ANDs fall).
 Passes take ~1-500 ms. Lowering depth below the limit early can open room for area moves later,
-because each pass may use slack up to --max-depth.
+because passes may use slack up to --max-depth (refactor and dcrefactor only with -l). --max-depth above the limit is rejected.
 Only states within the objective's depth limit count; `run` marks a new best with *best* and the
 best state is kept automatically as checkpoint `best`. Use checkpoint/restore to branch: try an idea, compare, go back. Batch several commands per `run` call to save turns.
 Each `run` reply shows every command's change in ands/depth and its engine time, the budget left, and

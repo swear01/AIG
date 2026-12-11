@@ -265,6 +265,14 @@ class RewriteEngine {
   void trace_ranked_commits(std::vector<detail::CommitTrace>* out) { ranked_commit_.trace = out; }
   // Tests shrink the spare node slots of the follow-up rounds to reach the renumbering.
   void limit_followup_slots(std::uint32_t spare) { followup_spare_ = spare; }
+  // Tests make the hop of a restore after `hops` successful ones fail, once.
+  void fail_restore_hop(int hops) { restore_fault_ = hops; }
+  // The shape of the published graph, whatever happened to the checkpoints.
+  std::optional<Snapshot> published_snapshot() const {
+    if (published_ < 0) return std::nullopt;
+    const auto view = graphs_[published_].view();
+    return Snapshot{view.node_count - view.first_and, graphs_[published_].depth()};
+  }
 
   Result<Aig> round(const Aig& graph, std::uint32_t max_depth, RoundStats* stats = nullptr,
                     bool allow_zero_gain = false);
@@ -355,6 +363,7 @@ class RewriteEngine {
   struct FollowupDeleter { void operator()(detail::Followup*) const; };
   std::unique_ptr<detail::Followup, FollowupDeleter> followup_;
   std::uint32_t followup_spare_ = ~0u;
+  int restore_fault_ = -1;
   struct FraigDeleter { void operator()(detail::Fraig*) const; };
   std::unique_ptr<detail::Fraig, FraigDeleter> fraig_;
   struct SopBalanceDeleter { void operator()(detail::SopBalance*) const; };

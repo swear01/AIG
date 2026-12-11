@@ -10,7 +10,7 @@ GPU commands run under an flock on a shared lock file, taken per command, so
 a long exploration does not block other users of the GPU between commands.
 
 Checkpoints are the engine's own `checkpoint`/`restore`/`discard` commands:
-they are delta records on the device, not graph copies.
+they are delta or full records on the device (`storage=delta|full|live`).
 `checkpoints` reports what they cost, and the driver passes that on.  Per-step
 time is the engine's `last_ms`, so lock waits and pipe latency are excluded.
 """
@@ -32,7 +32,8 @@ from dataclasses import dataclass, field
 OPT_COMMANDS = {"balance", "b", "rewrite", "cover", "refactor", "dcrefactor", "resub", "fraig",
                 "resyn2rs", "kick3", "qualrs", "depthrs", "cleanrs", "polish"}
 _TOKEN = re.compile(r"^[A-Za-z0-9_.\-]+$")
-_NAME = re.compile(r"^[A-Za-z0-9_\-]{1,32}$")
+# One grammar for checkpoint names, the same as the CLI's.
+_NAME = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.\-]*")  # no leading "-": it would parse as an option
 _STATS = re.compile(r"ands=(\d+) depth=(\d+) pis=(\d+) pos=(\d+) last_ms=([0-9.eE+\-]+)")
 _CP_LINE = re.compile(r"^checkpoint name=(\S+) ands=(\d+) depth=(\d+) bytes=(\d+) storage=(\w+)$")
 _CP_TOTAL = re.compile(r"^checkpoints count=(\d+) bytes=(\d+) graph_bytes=(\d+)$")
@@ -103,6 +104,7 @@ class Reply:
     error: str | None
     wall_ms: float
     lock_wait_ms: float
+    committed: list[str] = field(default_factory=list)  # `committed <cmd>` lines of a failed command
 
 
 def validate_command(cmd: str) -> list[str]:
@@ -121,11 +123,27 @@ def validate_command(cmd: str) -> list[str]:
 
 
 def with_depth_cap(cmd: str, cap: int | None) -> str:
-    """Append `--max-depth cap` unless the command already sets one."""
+    """Append `--max-depth cap` unless the command sets one; an explicit one above `cap` is rejected."""
     toks = validate_command(cmd)
-    if cap is not None and "--max-depth" not in toks:
+    if "--max-depth" in toks:
+        i = toks.index("--max-depth")
+        try:
+            val = int(toks[i + 1])
+        except (IndexError, ValueError):
+            raise ValueError("--max-depth needs an integer") from None
+        if cap is not None and val > cap:
+            raise ValueError(f"--max-depth {val} is above the depth cap {cap}")
+    elif cap is not None:
         toks += ["--max-depth", str(cap)]
     return " ".join(toks)
+
+
+def fmt_path(path: str) -> str:
+    """A path as one CLI token.  The CLI strips double quotes and has no escapes, so quote paths
+    with whitespace and reject what cannot be quoted.  Used for live commands and replay scripts."""
+    if '"' in path or "\n" in path or "\r" in path or not path:
+        raise ValueError(f"unsupported path {path!r}: empty, or contains a double quote or newline")
+    return f'"{path}"' if any(c.isspace() for c in path) else path
 
 
 class GpuLock:
@@ -270,7 +288,7 @@ class Session:
 
     def _start(self):
         self._trace = open(self.trace_path, "a", encoding="utf-8") if self.trace_path else None
-        r = self.proc.send(f"read {self.graph}")
+        r = self.proc.send(f"read {fmt_path(self.graph)}")
         if not r.ok:
             raise AigError(f"read failed: {r.error}")
         try:
@@ -317,16 +335,37 @@ class Session:
         r = self.proc.send(line)
         st = self.read_stats()
         self.engine_ms += st.last_ms
-        # A named flow that fails part-way keeps the steps it finished; record it so the flow
-        # and stats still describe the current graph.
-        changed = r.ok or (st.ands, st.depth) != (self.stats.ands, self.stats.depth)
-        if changed:
+        if not r.ok:
+            # A composite command (resyn2rs, a named flow) that fails after committing steps lists
+            # each as `committed <cmd>` before the error; record them as if run one by one.
+            for l in r.lines:
+                if l.startswith("committed "):
+                    step = l[len("committed "):].strip()
+                    try:
+                        validate_command(step)
+                    except ValueError as e:
+                        self.kill_on_bad_commit(l, e)
+                    r.committed.append(step)
+        changed = (st.ands, st.depth) != (self.stats.ands, self.stats.depth)
+        if r.ok:
             self.flow.append(line)
             self.stats = st
-        if changed and self.checkpoints:  # a pass turns the previous graph into a delta record
+        elif r.committed:
+            self.flow += r.committed
+            self.stats = st
+        elif changed:
+            # The engine names every step it keeps before an error. A change it does not name
+            # cannot be replayed, so the flow would no longer lead to the graph.
+            self.proc.kill()
+            raise AigCrash(f"{line!r} failed but changed the graph without listing committed steps")
+        if (r.ok or r.committed) and self.checkpoints:  # a pass turns the previous graph into a delta record
             self.checkpoint_usage()
-        self.log("opt", line, r, st, engine_cmd_ms=round(st.last_ms, 3))
+        self.log("opt", line, r, st, engine_cmd_ms=round(st.last_ms, 3), committed=len(r.committed))
         return r, st
+
+    def kill_on_bad_commit(self, line: str, err: Exception):
+        self.proc.kill()
+        raise AigCrash(f"unparsable committed line {line!r}: {err}")
 
     def checkpoint_usage(self) -> CheckpointUsage:
         """Ask the engine what the checkpoints cost now; also kept in `self.usage`."""
@@ -338,8 +377,8 @@ class Session:
         return self.usage
 
     def checkpoint(self, name: str) -> Checkpoint:
-        if not _NAME.match(name):
-            raise ValueError("checkpoint names: 1-32 chars of [A-Za-z0-9_-]")
+        if not _NAME.fullmatch(name):
+            raise ValueError("checkpoint names: one or more of [A-Za-z0-9_.-], not starting with -")
         r = self.proc.send(f"checkpoint {name}")
         if not r.ok:
             raise AigError(r.error)
@@ -373,7 +412,7 @@ class Session:
         self.log("discard", name, r, None)
 
     def write(self, path: str):
-        r = self.proc.send(f"write {path}")
+        r = self.proc.send(f"write {fmt_path(path)}")
         if not r.ok:
             raise AigError(r.error)
         self.log("write", path, r, self.stats)
@@ -386,9 +425,9 @@ class Session:
 
 def flow_script(graph: str, flow: list[str], out: str | None = None) -> str:
     """A plain `aig -f` script that replays `flow` on `graph`."""
-    lines = [f"read {graph}"] + flow + ["stats"]
+    lines = [f"read {fmt_path(graph)}"] + flow + ["stats"]
     if out:
-        lines.append(f"write {out}")
+        lines.append(f"write {fmt_path(out)}")
     return "\n".join(lines) + "\n"
 
 

@@ -250,7 +250,12 @@ void device_commands() {
     auto bad = aig_run({}, "read " + fixture +
                            "\nresub -K 13\nresub -N 3\nresub --max-depth 0\nstats\n");
     expect_eq(bad.exit_code.value_or(0), 1, "resub rejects invalid arguments and depth limit");
-    expect_eq(std::count(bad.out.begin(), bad.out.end(), '\n'), 6, "resub sends one marker");
+    expect_eq(std::regex_match(bad.out, std::regex("ok\n"
+                                                   "error: resub: -K: [^\n]*\n"
+                                                   "error: resub: -N: [^\n]*\n"
+                                                   "error: --max-depth 0 is below [^\n]*\n"
+                                                   "ands=1 depth=1 pis=2 pos=1\nok\n")),
+              true, "every invalid resub is rejected with its own error");
     expect_eq(bad.out.ends_with("ands=1 depth=1 pis=2 pos=1\nok\n"), true,
               "rejected resub preserves the snapshot");
   }

@@ -52,9 +52,10 @@ if(TARGET aig)
     SKIP_RETURN_CODE 77)
 
   # The wiki's Command-Help page is generated from every command's -h output.
-  # Checks one command section, the alias note for b, and that b has no own section.
+  # Checks one command section, the alias note for b, that b has no own section, and that
+  # the fraig section holds its option help (the script itself fails on an empty one).
   add_test(NAME wiki_command_help
-    COMMAND bash -c "page=$(bash \"$0\" \"$1\") && grep -qx '## fraig' <<<\"$page\" && grep -qx '別名：`b`' <<<\"$page\" && ! grep -qx '## b' <<<\"$page\" && grep -qx '### cleanrs' <<<\"$page\" && grep -q '^Steps: resyn2rs; refactor; rewrite -z; balance' <<<\"$page\""
+    COMMAND bash -c "page=$(bash \"$0\" \"$1\") && grep -qx '## fraig' <<<\"$page\" && grep -qx '別名：`b`' <<<\"$page\" && ! grep -qx '## b' <<<\"$page\" && grep -qx '### cleanrs' <<<\"$page\" && grep -q '^Steps: resyn2rs; refactor; rewrite -z; balance' <<<\"$page\" && sed -n '/^## fraig$/,/^## /p' <<<\"$page\" | grep -q -- '-C UINT'"
       ${PROJECT_SOURCE_DIR}/tools/wiki/command-help.sh $<TARGET_FILE:aig>)
 endif()
 
@@ -85,4 +86,11 @@ if(Python3_Interpreter_FOUND)
     set_tests_properties(explore_driver_test PROPERTIES ENVIRONMENT
       "AIG_BINARY=$<TARGET_FILE:aig>;AIG_CUDA_PROBE=$<TARGET_FILE:cuda_device_probe>")
   endif()
+endif()
+
+# The self-hosted runner's job-started hook rejects fork pull requests (ci/runner/README.md).
+if(Python3_Interpreter_FOUND)
+  add_test(NAME runner_job_started_hook
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ci/job_started_test.sh
+      ${PROJECT_SOURCE_DIR}/ci/runner/job-started.sh)
 endif()

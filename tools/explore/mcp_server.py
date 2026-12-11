@@ -21,13 +21,17 @@ import threading
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from aigdriver import AigCrash, AigError, Session  # noqa: E402
+from aigdriver import _NAME, AigCrash, AigError, Session  # noqa: E402
 from objective import describe, score  # noqa: E402
 
 PROTOCOL = "2025-06-18"
 BEST = "best"  # checkpoint the explorer keeps on the best state
 _CURRENT = "_current"  # scratch checkpoint while writing the best state mid-session
 RESERVED = (BEST, "input", _CURRENT)
+BEST_FILE = "best_state"  # best export `best_state.aig`; the `write` tool may not use this name
+# JSON Schema patterns search, so they are anchored; re.fullmatch accepts them as they are.
+WRITE_NAME = r"^[A-Za-z0-9_\-]{1,32}$"
+CP_NAME = f"^{_NAME.pattern}$"
 
 TOOLS = [
     {"name": "run",
@@ -45,24 +49,56 @@ TOOLS = [
                      "commands since the parent and memory)."),
      "inputSchema": {"type": "object", "properties": {}}},
     {"name": "checkpoint",
-     "description": ("Save the current graph under NAME (overwrites an existing NAME). Cheap: the engine keeps "
-                     "deltas between versions, not graph copies. Replies with the checkpoint tree and memory. "
+     "description": ("Save the current graph under NAME (overwrites an existing NAME). The engine stores each "
+                     "version as a delta from its neighbour or as a full copy. Replies with the checkpoint tree and memory. "
                      "'best' is kept up to date automatically; 'best', 'input' and '_current' are reserved."),
-     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "pattern": CP_NAME}}, "required": ["name"]}},
     {"name": "restore",
      "description": ("Return to a saved checkpoint; the checkpoint stays. 'input' is the original graph, "
                      "'best' the best state so far. Free (no engine budget)."),
-     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "pattern": CP_NAME}}, "required": ["name"]}},
     {"name": "discard",
      "description": "Delete a checkpoint you no longer need, to free its memory.",
-     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "pattern": CP_NAME}},
+                     "required": ["name"]}},
     {"name": "show_flow",
      "description": "Print the command list that produced the current graph (or the best graph with which='best').",
      "inputSchema": {"type": "object", "properties": {"which": {"type": "string", "enum": ["current", "best"]}}}},
     {"name": "write",
-     "description": "Write the current graph as AIGER to the run directory as NAME.aig.",
-     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+     "description": ("Write the current graph as AIGER to the run directory as NAME.aig "
+                     f"(NAME 1-32 chars of [A-Za-z0-9_-]; '{BEST_FILE}' is reserved)."),
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "pattern": WRITE_NAME}},
+                     "required": ["name"]}},
 ]
+
+
+def check_args(tool: dict, args) -> None:
+    """Validate `args` against the tool's inputSchema (the subset used here); raise ValueError."""
+    schema = tool["inputSchema"]
+    props = schema["properties"]
+    if not isinstance(args, dict):
+        raise ValueError("arguments must be an object")
+    for k in args:
+        if k not in props:
+            raise ValueError(f"unknown argument {k!r}; allowed: {sorted(props)}")
+    for k in schema.get("required", []):
+        if k not in args:
+            raise ValueError(f"missing argument {k!r}")
+    for k, v in args.items():
+        sp = props[k]
+        kind = sp["type"]
+        if kind == "string":
+            if not isinstance(v, str):
+                raise ValueError(f"{k} must be a string")
+            if "enum" in sp and v not in sp["enum"]:
+                raise ValueError(f"{k} must be one of {sp['enum']}")
+            if "pattern" in sp and not re.fullmatch(sp["pattern"], v):
+                raise ValueError(f"{k} {v!r} must match [{sp['pattern']}]")
+        elif kind == "array":
+            if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                raise ValueError(f"{k} must be an array of strings")
+            if len(v) < sp.get("minItems", 0) or len(v) > sp.get("maxItems", len(v)):
+                raise ValueError(f"{k} needs {sp.get('minItems', 0)}-{sp.get('maxItems', 'any')} items, got {len(v)}")
 
 
 class Explorer:
@@ -86,6 +122,9 @@ class Explorer:
         self.sess.checkpoint("input")
         st = self.sess.stats
         self.best = {"ands": st.ands, "depth": st.depth, "flow": [], "score": self._score(st.ands, st.depth)}
+        if not math.isinf(self.best["score"]):  # a feasible input is the first best
+            self.sess.checkpoint(BEST)
+        self.best_sig = None  # (mtime_ns, size) of best_state.aig as this explorer wrote it
         self._save_best()
         self._save_progress()
 
@@ -175,8 +214,20 @@ class Explorer:
         return f"best: ands={b['ands']} depth={b['depth']} ({len(b['flow'])} cmds)"
 
     # -- tools -------------------------------------------------------------
+    def _note_best(self, st) -> str:
+        """Make the current graph the best if it beats it; returns the mark for the reply line."""
+        s = self._score(st.ands, st.depth)
+        if math.isinf(s) or not (s < self.best["score"] or (s == self.best["score"] and st.depth < self.best["depth"])):
+            return ""
+        self.sess.checkpoint(BEST)  # the result is this exact graph, not a replay of its flow
+        self.best = {"ands": st.ands, "depth": st.depth, "flow": list(self.sess.flow), "score": s}
+        self.improvements.append((self.n_commands, self.sess.engine_ms, st.ands, st.depth))
+        self._save_best()
+        return " *best*"
+
     def run(self, commands):
         out = []
+        failed = False
         for c in commands:
             if (self.sess.engine_ms >= self.budget_ms or self.n_commands >= self.max_commands
                     or (self.max_calls is not None and self.n_calls > self.max_calls)):
@@ -188,23 +239,25 @@ class Explorer:
                 r, st = self.sess.run(c)
             except ValueError as e:
                 out.append(f"{c} -> rejected: {e}")
+                failed = True
                 break
             ms = st.last_ms
             if not r.ok:
-                state = "graph unchanged" if self.sess.stats is prev else "finished steps kept"
-                out.append(f"{c} -> error: {r.error} ({state}: {st.short()})")
+                failed = True
+                if r.committed:  # a composite command failed after some steps committed
+                    mark = self._note_best(st)
+                    out.append(f"{c} -> error: {r.error}; {len(r.committed)} step(s) committed before it "
+                               f"({'; '.join(r.committed)}), graph CHANGED: ands={st.ands} ({st.ands - prev.ands:+d}) "
+                               f"depth={st.depth} ({st.depth - prev.depth:+d}){mark}")
+                else:
+                    out.append(f"{c} -> error: {r.error} (graph unchanged: {st.short()})")
                 break
-            mark = ""
-            s = self._score(st.ands, st.depth)
-            if s < self.best["score"] or (s == self.best["score"] and st.depth < self.best["depth"]):
-                self.best = {"ands": st.ands, "depth": st.depth, "flow": list(self.sess.flow), "score": s}
-                self.improvements.append((self.n_commands, self.sess.engine_ms, st.ands, st.depth))
-                self.sess.checkpoint(BEST)  # the result is this exact graph, not a replay of its flow
-                self._save_best()
-                mark = " *best*"
+            mark = self._note_best(st)
             out.append(f"{c} -> ands={st.ands} ({st.ands - prev.ands:+d}) depth={st.depth} "
                        f"({st.depth - prev.depth:+d}) {ms:.1f}ms{mark}")
         out += [self._best_line(), self._budget_line(), self._progress_line()]
+        if failed:
+            return "\n".join(out), True
         return "\n".join(out)
 
     def status(self):
@@ -235,8 +288,10 @@ class Explorer:
         return "\n".join(flow) if flow else "(empty: the input graph)"
 
     def write(self, name):
-        if not re.fullmatch(r"[A-Za-z0-9_\-]{1,32}", name):
-            return "error: name must be 1-32 chars of [A-Za-z0-9_-]"
+        if not re.fullmatch(WRITE_NAME, name):
+            raise ValueError("name must be 1-32 chars of [A-Za-z0-9_-]")
+        if name == BEST_FILE:
+            raise ValueError(f"'{name}' is the best export; pick another name")
         path = os.path.join(self.run_dir, name + ".aig")
         self.sess.write(path)
         return f"wrote {path}"
@@ -248,9 +303,20 @@ class Explorer:
             raise ValueError(f"unknown tool {name}")
         self.n_calls += 1
         try:
-            return fn(**args)
+            check_args(next(t for t in TOOLS if t["name"] == name), args)
+            res = fn(**args)
+            return res if isinstance(res, tuple) else (res, False)
         finally:
             self._save_progress()
+
+    @staticmethod
+    def _sig(path):
+        """File identity for the export cache: a changed or missing file is rewritten."""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
 
     def write_best(self, keep_current: bool = True) -> str | None:
         """Write the best state, exactly as explored, to best_state.aig (once per best).
@@ -259,14 +325,15 @@ class Explorer:
         mid-session does not move the LLM's current graph."""
         if not self.cfg.get("write_best") or BEST not in self.sess.checkpoints:
             return None
-        path = os.path.join(self.run_dir, "best_state.aig")
-        if self.best_written != len(self.improvements):
+        path = os.path.join(self.run_dir, BEST_FILE + ".aig")
+        if self.best_written != len(self.improvements) or self._sig(path) != self.best_sig:
             if keep_current:
                 self.sess.checkpoint(_CURRENT)
             try:
                 self.sess.restore(BEST)
                 self.sess.write(path + ".tmp.aig")
                 os.replace(path + ".tmp.aig", path)
+                self.best_sig = self._sig(path)
                 self.best_written = len(self.improvements)
             finally:
                 if keep_current:
@@ -358,23 +425,37 @@ def main():
             except json.JSONDecodeError:
                 respond(None, error={"code": -32700, "message": "parse error"})
                 continue
+            if not isinstance(msg, dict):
+                respond(None, error={"code": -32600, "message": "invalid request: not an object"})
+                continue
             mid, method = msg.get("id"), msg.get("method")
             if mid is None:  # notification
                 continue
+            if isinstance(mid, bool) or not isinstance(mid, (int, str)) or not isinstance(method, str):
+                respond(mid if isinstance(mid, (int, str)) and not isinstance(mid, bool) else None,
+                        error={"code": -32600, "message": "invalid request: bad id or method"})
+                continue
+            params = msg.get("params", {})
+            if method in ("initialize", "tools/call") and (
+                    not isinstance(params, dict) or (method == "tools/call" and not isinstance(params.get("name"), str))):
+                respond(mid, error={"code": -32602, "message": "invalid params"})
+                continue
             if method == "initialize":
-                respond(mid, {"protocolVersion": msg.get("params", {}).get("protocolVersion", PROTOCOL),
+                version = params.get("protocolVersion", PROTOCOL)
+                respond(mid, {"protocolVersion": version if isinstance(version, str) else PROTOCOL,
                               "capabilities": {"tools": {}},
                               "serverInfo": {"name": "aig-explore", "version": "0.1"},
                               "instructions": instructions})
             elif method == "tools/list":
                 respond(mid, {"tools": TOOLS})
             elif method == "tools/call":
-                p = msg.get("params", {})
+                p = params
                 try:
                     with LOCK:
                         if ex is None:
                             ex = HOLDER["ex"] = Explorer(cfg)
-                        text, is_err = ex.call(p.get("name"), p.get("arguments") or {}), False
+                        args = p.get("arguments")
+                        text, is_err = ex.call(p["name"], {} if args is None else args)
                 except (ValueError, TypeError, AigError) as e:
                     text, is_err = f"error: {e}", True
                 except AigCrash as e:

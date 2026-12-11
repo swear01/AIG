@@ -177,6 +177,41 @@ void names_and_errors() {
   static_cast<void>(first);
 }
 
+// A restore of several hops is all or nothing: when a later hop fails, the graph and every
+// checkpoint are those from before the restore.
+void failed_restore_rolls_back() {
+  const auto input = random_canonical(21, 16, 4000, 20);
+  const auto bound = depth(input) + 2;
+  for (int hop = 0; hop < 2; ++hop) {
+    gpu::RewriteEngine engine;
+    CHECK_OK(engine.adopt(input));
+    CHECK_OK(engine.checkpoint("root"));
+    const auto root = published(engine);
+    CHECK_OK(engine.balance(nullptr, bound, false));
+    CHECK_OK(engine.checkpoint("a"));
+    const auto a = published(engine);
+    CHECK_OK(engine.restore("root"));
+    CHECK_OK(engine.rewrite(nullptr, bound, 1, false));
+    CHECK_OK(engine.checkpoint("b"));
+    const auto b = published(engine);
+    CHECK(a != b && root != b);
+    const auto names = engine.checkpoints().size();
+    // b -> root -> a takes two hops.
+    engine.fail_restore_hop(hop);
+    CHECK(!engine.restore("a"));
+    const auto now = engine.published_snapshot();
+    CHECK(now.has_value());
+    if (now) published(engine, &*now);
+    CHECK(published(engine) == b);
+    CHECK(engine.checkpoints().size() == names);
+    for (const auto& [name, graph] : {std::pair{"a", &a}, {"root", &root}, {"b", &b}}) {
+      auto restored = engine.restore(name);
+      CHECK_OK(restored);
+      if (restored) CHECK(published(engine, &*restored) == *graph);
+    }
+  }
+}
+
 // A checkpoint costs nothing until the graph changes, and a pass that changes little stores
 // little: a resub on a large graph keeps most nodes in long runs.
 void small_records() {
@@ -237,6 +272,7 @@ int main(int argc, char** argv) {
   branches(5);
   branches(6);
   names_and_errors();
+  failed_restore_rolls_back();
   small_records();
   return aig::test::finish("test_gpu_checkpoint");
 }

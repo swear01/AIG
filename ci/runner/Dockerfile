@@ -73,6 +73,9 @@ RUN curl -fsSL -o /tmp/cmake.tgz \
     && cmake --version
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint
+# Runs before every job and rejects pull requests from forks (README.md, Security).
+COPY --chmod=0755 job-started.sh /opt/aig-runner/job-started.sh
+ENV ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/aig-runner/job-started.sh
 
 USER runner
 ENTRYPOINT ["/usr/local/bin/runner-entrypoint"]

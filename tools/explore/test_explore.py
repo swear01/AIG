@@ -8,6 +8,7 @@ executable reports none.
 import json
 import math
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from aigdriver import (AigCrash, AigError, CheckpointUsage, Session, Stats, flow_script,  # noqa: E402
-                       replay, validate_command, with_depth_cap)
+                       fmt_path, replay, validate_command, with_depth_cap)
 from objective import score  # noqa: E402
 
 
@@ -68,6 +69,22 @@ class Parsing(unittest.TestCase):
         self.assertEqual(with_depth_cap("rewrite -z", 30), "rewrite -z --max-depth 30")
         self.assertEqual(with_depth_cap("balance --max-depth 20", 30), "balance --max-depth 20")
         self.assertEqual(with_depth_cap("balance", None), "balance")
+        self.assertEqual(with_depth_cap("balance --max-depth 99", None), "balance --max-depth 99")
+
+    def test_explicit_depth_above_cap_rejected(self):
+        self.assertEqual(with_depth_cap("rewrite --max-depth 20", 20), "rewrite --max-depth 20")
+        for bad in ["rewrite --max-depth 99", "resyn2rs --max-depth 21", "rewrite --max-depth", "rewrite --max-depth x"]:
+            with self.assertRaises(ValueError, msg=bad):
+                with_depth_cap(bad, 20)
+
+    def test_fmt_path(self):
+        self.assertEqual(fmt_path("/a/b.aig"), "/a/b.aig")
+        self.assertEqual(fmt_path("/a b/c.aig"), '"/a b/c.aig"')
+        for bad in ['/a"b', "/a\nb", "/a\rb", ""]:
+            with self.assertRaises(ValueError, msg=bad):
+                fmt_path(bad)
+        self.assertEqual(flow_script("/a b/in.aig", ["b"], "/c d/o.aig"),
+                         'read "/a b/in.aig"\nb\nstats\nwrite "/c d/o.aig"\n')
 
     def test_objective(self):
         self.assertEqual(score("ands", 100, 10, 10), 100)
@@ -115,8 +132,13 @@ class FakeSession(unittest.TestCase):
         r, st = s.run("kick3 --partial")
         self.assertFalse(r.ok)
         self.assertEqual((st.ands, s.stats.ands), (900, 900))
-        self.assertEqual(s.flow, ["kick3 --partial --max-depth 20"])
+        self.assertEqual(s.flow, ["rewrite --max-depth 20"])  # replayable: the named step only
         s.close()
+
+    def test_unnamed_partial_change_is_a_crash(self):
+        s = self.session()
+        with self.assertRaisesRegex(AigCrash, "without listing committed steps"):
+            s.run("kick3 --silent-partial")
 
     def test_checkpoints(self):
         s = self.session()
@@ -145,6 +167,47 @@ class FakeSession(unittest.TestCase):
         s.close()
         kinds = [json.loads(l)["kind"] for l in open(self.trace)]
         self.assertEqual(kinds.count("restore"), 3)
+
+    def test_depth_above_cap_never_reaches_engine(self):
+        s = self.session()
+        with self.assertRaises(ValueError):
+            s.run("rewrite --max-depth 99")
+        self.assertEqual((s.flow, s.stats.ands), ([], 1000))
+        s.close()
+
+    def test_path_with_space_and_checkpoint_names(self):
+        d = os.path.join(self.tmp.name, "a dir")
+        os.mkdir(d)
+        graph = os.path.join(d, "in put.aig")
+        open(graph, "w").write("fake")
+        s = Session(FAKE, graph, lock_path=None)
+        s.run("rewrite")
+        out = os.path.join(d, "out file.aig")
+        s.write(out)
+        self.assertEqual(json.load(open(out))["ands"], 900)
+        s.checkpoint("a.b-c_1")
+        for bad in ["trial one", "a/b", "", 'q"', "x\n", "-z"]:
+            with self.assertRaises(ValueError, msg=bad):
+                s.checkpoint(bad)
+        with self.assertRaises(ValueError):
+            Session(FAKE, os.path.join(d, 'bad"name.aig'), lock_path=None)
+        s.close()
+
+    def test_failed_composite_records_committed_prefix(self):
+        os.environ["FAKE_AIG_RESYN2RS_FAIL_AFTER"] = "3"
+        try:
+            s = self.session()
+            s.checkpoint("input")
+            r, st = s.run("resyn2rs")
+        finally:
+            os.environ.pop("FAKE_AIG_RESYN2RS_FAIL_AFTER")
+        self.assertFalse(r.ok)
+        self.assertEqual(r.committed, ["balance --max-depth 20", "resub -K 6 -N 2 -F 1 --max-depth 20",
+                                       "refactor -z --max-depth 20"])
+        self.assertEqual(s.flow, r.committed)
+        self.assertEqual((st.ands, s.stats.ands, s.stats.depth), (729, 729, 19))  # cache follows the engine
+        self.assertEqual(s.checkpoint("after").flow, r.committed)
+        s.close()
 
     def test_engine_without_checkpoints(self):
         os.environ["FAKE_AIG_NO_CHECKPOINTS"] = "1"
@@ -189,7 +252,154 @@ class FakeSession(unittest.TestCase):
         s.close()
 
 
+class McpProc:
+    """One mcp_server.py process driven over stdio; `call` returns (text, isError)."""
+
+    def __init__(self, d, env=None, **cfg):
+        self.dir = d
+        graph = cfg.pop("graph", None) or os.path.join(d, "in.aig")
+        open(graph, "w").write("fake")
+        self.sock = os.path.join(d, "ctl.sock")
+        cfg = {"binary": FAKE, "graph": graph, "depth_cap": 20, "run_dir": d, "lock_path": os.path.join(d, "lock"),
+               "write_best": True, "control_socket": self.sock, **cfg}
+        cfg = {k: v for k, v in cfg.items() if v is not None}
+        cfgp = os.path.join(d, "cfg.json")
+        json.dump(cfg, open(cfgp, "w"))
+        self.p = subprocess.Popen([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                  env={**os.environ, **(env or {})})
+        self.n = 0
+
+    def raw(self, line):
+        self.p.stdin.write(line + "\n")
+        self.p.stdin.flush()
+        return json.loads(self.p.stdout.readline())
+
+    def call(self, name, args=None):
+        self.n += 1
+        r = self.raw(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": "tools/call",
+                                 "params": {"name": name, "arguments": args or {}}}))
+        return r["result"]["content"][0]["text"], r["result"]["isError"]
+
+    def close(self):
+        self.p.stdin.close()
+        self.p.wait(timeout=30)
+
+
 class Server(unittest.TestCase):
+    def test_failed_resyn2rs_reports_committed_steps(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = McpProc(d, env={"FAKE_AIG_RESYN2RS_FAIL_AFTER": "2"})
+            try:
+                text, err = m.call("run", {"commands": ["resyn2rs", "rewrite"]})
+                self.assertTrue(err)
+                self.assertIn("2 step(s) committed", text)
+                self.assertIn("graph CHANGED: ands=810", text)
+                self.assertNotIn("unchanged", text)
+                self.assertNotIn("rewrite ->", text)  # the batch stops at the failure
+                self.assertEqual(m.call("show_flow")[0], "balance --max-depth 20\nresub -K 6 -N 2 -F 1 --max-depth 20")
+                self.assertTrue(m.call("status")[0].startswith("current: ands=810 depth=19 flow=2 cmds"))
+                self.assertIn("best: ands=810", text)  # the committed state counted as a new best
+            finally:
+                m.close()
+
+    def test_write_cannot_clobber_best_export(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = McpProc(d)
+            best = os.path.join(d, "best_state.aig")
+            try:
+                m.call("run", {"commands": ["rewrite"]})
+                self.assertEqual(request_best_write(m.sock), "ok " + best)
+                m.call("restore", {"name": "input"})
+                text, err = m.call("write", {"name": "best_state"})  # the audit's repro
+                self.assertTrue(err, text)
+                self.assertEqual(json.load(open(best))["ands"], 900)
+                # a file changed behind the explorer's back is rewritten, not trusted
+                json.dump({"ands": 1, "depth": 1}, open(best, "w"))
+                self.assertEqual(request_best_write(m.sock), "ok " + best)
+                self.assertEqual(json.load(open(best))["ands"], 900)
+            finally:
+                m.close()
+
+    def test_input_is_first_best_when_feasible(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = McpProc(d, depth_limit=20)
+            try:
+                self.assertIn("best: ands=1000", m.call("status")[0])
+                m.call("run", {"commands": ["rewrite --max-depth 20"]})  # 900/20 beats the input
+                m.call("restore", {"name": "input"})
+                self.assertFalse(m.call("restore", {"name": "best"})[1])
+            finally:
+                m.close()
+        with tempfile.TemporaryDirectory() as d:
+            m = McpProc(d, depth_limit=20)
+            try:
+                m.call("status")
+                out = request_best_write(m.sock)
+                self.assertEqual(out, "ok " + os.path.join(d, "best_state.aig"))
+                self.assertEqual(json.load(open(os.path.join(d, "best_state.aig")))["ands"], 1000)
+            finally:
+                m.close()
+        with tempfile.TemporaryDirectory() as d:  # infeasible input: no best until a feasible result
+            m = McpProc(d, depth_limit=18)
+            try:
+                self.assertTrue(m.call("restore", {"name": "best"})[1])
+                self.assertEqual(request_best_write(m.sock), "ok")  # no best file path
+                m.call("run", {"commands": ["b", "b"]})  # 810/19 infeasible, 729/18 feasible
+                self.assertEqual(m.call("show_flow", {"which": "best"})[0].count("\n"), 1)
+                self.assertFalse(m.call("restore", {"name": "best"})[1])
+            finally:
+                m.close()
+
+    def test_malformed_jsonrpc_keeps_session(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = McpProc(d)
+            try:
+                for bad in ["[]", "5", '"x"', "null"]:
+                    r = m.raw(bad)
+                    self.assertEqual((r["error"]["code"], r["id"]), (-32600, None), bad)
+                r = m.raw(json.dumps({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": []}))
+                self.assertEqual((r["error"]["code"], r["id"]), (-32602, 7))
+                r = m.raw(json.dumps({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": 3}))
+                self.assertEqual((r["error"]["code"], r["id"]), (-32602, 8))
+                r = m.raw(json.dumps({"jsonrpc": "2.0", "id": 9, "method": 5}))
+                self.assertEqual((r["error"]["code"], r["id"]), (-32600, 9))
+                r = m.raw(json.dumps({"jsonrpc": "2.0", "id": [1], "method": "ping"}))
+                self.assertEqual((r["error"]["code"], r["id"]), (-32600, None))
+                r = m.raw(json.dumps({"jsonrpc": "2.0", "id": 10, "method": "ping"}))
+                self.assertEqual((r["id"], r["result"]), (10, {}))
+                m.p.stdin.close()
+                self.assertEqual(m.p.wait(timeout=30), 0)
+            finally:
+                m.p.stdin.close() if not m.p.stdin.closed else None
+
+    def test_tool_arguments_validated(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = McpProc(d)
+            try:
+                bad = [("run", {"commands": ["b"] * 21}), ("run", {"commands": []}), ("run", {"commands": "b"}),
+                       ("run", {"commands": [1]}), ("run", {}), ("run", {"commands": ["b"], "x": 1}),
+                       ("show_flow", {"which": "nope"}), ("write", {"name": "a/b"}), ("write", {"name": 5}),
+                       ("write", {}), ("checkpoint", {"name": "trial one"}), ("restore", {"name": ["a"]}),
+                       ("status", {"x": 1})]
+                for name, args in bad:
+                    text, err = m.call(name, args)
+                    self.assertTrue(err, (name, args, text))
+                self.assertTrue(m.call("run", {"commands": ["b"], })[0].startswith("b -> ands=900"))  # nothing ran before
+                self.assertEqual(m.call("show_flow")[0].count("\n"), 0)
+                self.assertTrue(m.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/call",
+                                                            "params": {"name": "run", "arguments": []}}) + "\n"))
+                m.p.stdin.flush()
+                self.assertTrue(json.loads(m.p.stdout.readline())["result"]["isError"])
+                text, err = m.call("run", {"commands": ["b", "rewrite --max-depth 99", "b"]})
+                self.assertTrue(err)  # the first one ran, the second was rejected, the third not tried
+                self.assertIn("b -> ands=", text)
+                self.assertIn("rewrite --max-depth 99 -> rejected: --max-depth 99 is above the depth cap 20", text)
+                self.assertEqual(len([l for l in text.splitlines() if l.startswith(("b ->", "rewrite"))]), 2)
+                self.assertFalse(m.call("run", {"commands": ["b"] * 20})[1])  # 20 is allowed
+            finally:
+                m.close()
+
     def test_protocol_best_and_budget(self):
         with tempfile.TemporaryDirectory() as d:
             graph = os.path.join(d, "in.aig")
@@ -225,7 +435,8 @@ class Server(unittest.TestCase):
             self.assertIn("tools", replies[1]["result"]["capabilities"])
             self.assertIn("run", [t["name"] for t in replies[2]["result"]["tools"]])
             text = replies[3]["result"]["content"][0]["text"]
-            # 1000 -> 900 (depth 20, over the limit 18) -> b 810/19 -> b 729/18 *best* -> b 657/17 *best* -> STOP
+            # 1000 -> 900 (depth 20) -> b 810/19 (both over the limit 18, never best) -> b 729/18 *best*
+            # -> b 657/17 *best* -> STOP
             self.assertNotIn("*best*", text.splitlines()[0])
             self.assertIn("b -> ands=729 (-81) depth=18 (-1) ", text)
             self.assertIn("progress: best ands over engine time:", text)
@@ -245,57 +456,41 @@ class Server(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(d, "best_state.aig")))  # written at close
             best = json.load(open(os.path.join(d, "best.json")))
             self.assertEqual((best["ands"], best["depth"], len(best["flow"])), (657, 17, 4))
-            self.assertEqual((best["peak_checkpoint_bytes"], best["graph_bytes"]), (14480, 8000))  # input + best + a
+            self.assertEqual((best["peak_checkpoint_bytes"], best["graph_bytes"]), (13832, 8000))  # input + best(729) while current is 657; a is live
             prog = json.load(open(os.path.join(d, "progress.json")))
-            self.assertEqual((prog["commands"], prog["improvements"], prog["exhausted"]), (4, 3, True))
+            self.assertEqual((prog["commands"], prog["improvements"], prog["exhausted"]), (4, 2, True))
 
     def test_control_socket_writes_best(self):
         with tempfile.TemporaryDirectory() as d:
-            graph = os.path.join(d, "in.aig")
-            open(graph, "w").write("fake")
-            sock = os.path.join(d, "ctl.sock")
-            cfg = {"binary": FAKE, "graph": graph, "depth_cap": 20, "run_dir": d,
-                   "lock_path": None, "write_best": True, "control_socket": sock}
-            cfgp = os.path.join(d, "cfg.json")
-            json.dump(cfg, open(cfgp, "w"))
-            p = subprocess.Popen([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp],
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            m = McpProc(d)
             try:
-                p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                    "name": "run", "arguments": {"commands": ["rewrite", "b"]}}}) + "\n")
-                p.stdin.flush()
-                self.assertIn("*best*", p.stdout.readline())
-                reply = request_best_write(sock)  # stdin still open: server alive
-                self.assertEqual(reply, "ok " + os.path.join(d, "best_state.aig"))
-                # the session is back on the graph the LLM was on, and the scratch checkpoint is gone
-                p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                          "params": {"name": "status"}}) + "\n")
-                p.stdin.flush()
-                st = json.loads(p.stdout.readline())["result"]["content"][0]["text"]
-                self.assertTrue(st.startswith("current: ands=810 depth=19 flow=2 cmds"), st)
+                self.assertIn("*best*", m.call("run", {"commands": ["rewrite", "b"]})[0])  # best 810/19
+                m.call("restore", {"name": "input"})
+                m.call("run", {"commands": ["rewrite"]})  # branch: current 900/20 is not the best
+                path = os.path.join(d, "best_state.aig")
+                self.assertEqual(request_best_write(m.sock), "ok " + path)  # stdin still open: server alive
+                with open(path) as f:
+                    self.assertEqual(json.load(f), {"ands": 810, "depth": 19})  # the best graph, not the current
+                # the session is back on the branch the LLM was on, and the scratch checkpoint is gone
+                st = m.call("status")[0]
+                self.assertTrue(st.startswith("current: ands=900 depth=20 flow=1 cmds"), st)
                 self.assertNotIn("_current", st)
-                self.assertTrue(os.path.exists(os.path.join(d, "best_state.aig")))
             finally:
-                p.stdin.close()
-                p.wait(timeout=30)
+                m.close()
 
     def test_sigterm_cleans_up(self):
         with tempfile.TemporaryDirectory() as d:
-            graph = os.path.join(d, "in.aig")
-            open(graph, "w").write("fake")
-            cfg = {"binary": FAKE, "graph": graph, "depth_cap": 20, "run_dir": d,
-                   "lock_path": None}
-            cfgp = os.path.join(d, "cfg.json")
-            json.dump(cfg, open(cfgp, "w"))
-            p = subprocess.Popen([sys.executable, os.path.join(HERE, "mcp_server.py"), cfgp],
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                      "params": {"name": "run", "arguments": {"commands": ["rewrite"]}}}) + "\n")
-            p.stdin.flush()
-            self.assertIn("ands=900", p.stdout.readline())
-            p.terminate()
-            p.wait(timeout=30)
-            self.assertEqual(json.load(open(os.path.join(d, "best.json")))["ands"], 900)
+            m = McpProc(d, control_socket=None)
+            try:
+                self.assertIn("ands=900", m.call("run", {"commands": ["rewrite"]})[0])
+                self.assertFalse(os.path.exists(os.path.join(d, "best_state.aig")))
+                m.p.terminate()
+                # only the SIGTERM handler runs close(): exit status 128+15 and the fallback best export
+                self.assertEqual(m.p.wait(timeout=30), 128 + signal.SIGTERM)
+                with open(os.path.join(d, "best_state.aig")) as f:
+                    self.assertEqual(json.load(f)["ands"], 900)
+            finally:
+                m.p.stdin.close()
 
 
 def cuda_device_present() -> bool:

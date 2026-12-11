@@ -1,14 +1,25 @@
 #include "aig/aiger.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <charconv>
 #include <cstring>
+#include <system_error>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <functional>
 #include <iterator>
 #include <optional>
 #include <queue>
+#include <random>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -579,18 +590,106 @@ Result<std::string> write_aiger(const Aig& g) {
 }
 
 Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
+  namespace fs = std::filesystem;
   auto bytes = write_aiger(g);
   if (!bytes) return std::unexpected(bytes.error());
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (!out) {
-    return std::unexpected(
-        Error{ErrorCode::kIo, std::format("cannot open '{}'", path.string())});
+  const auto io_error = [&](const char* what, int error) {
+    return std::unexpected(Error{ErrorCode::kIo, std::format("cannot {} '{}': {}", what,
+                                                             path.string(), std::generic_category().message(error))});
+  };
+  // Writes everything and closes `fd`; returns 0 or the first errno.
+  const auto put = [&](int fd, mode_t mode, bool set_mode) -> int {
+    const char* data = bytes->data();
+    std::size_t left = bytes->size();
+    int error = 0;
+    while (left > 0 && error == 0) {
+      const auto n = ::write(fd, data, left);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) {
+        error = n < 0 ? errno : EIO;
+      } else {
+        data += n;
+        left -= static_cast<std::size_t>(n);
+      }
+    }
+    if (error == 0 && set_mode && ::fchmod(fd, mode) != 0) error = errno;
+    if (::close(fd) != 0 && error == 0) error = errno;
+    return error;
+  };
+
+  // What the path names, following symlinks the way open() does (so /dev/stdout is the pipe).
+  std::error_code ec;
+  const auto status = fs::status(path, ec);
+  if (ec && ec != std::errc::no_such_file_or_directory) return io_error("stat", ec.value());
+  // A device or pipe is written in place.
+  if (fs::exists(status) && !fs::is_regular_file(status)) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (fd < 0) return io_error("open", errno);
+    if (const int error = put(fd, 0, false)) return io_error("write", error);
+    return {};
   }
-  out.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
-  out.close();
-  if (!out) {
-    return std::unexpected(
-        Error{ErrorCode::kIo, std::format("cannot write '{}'", path.string())});
+  // A file is written beside its destination and renamed over it, so a failed write leaves the
+  // previous file whole. The destination is the file behind any symlinks, even a dangling one.
+  auto target = path;
+  if (fs::exists(status)) {
+    target = fs::canonical(path, ec);
+    if (ec) return io_error("resolve", ec.value());
+  } else {
+    for (int hops = 0;; ++hops) {
+      // A missing name ends the chain (a new file); any other error is reported.
+      const auto link_status = fs::symlink_status(target, ec);
+      if (ec && ec != std::errc::no_such_file_or_directory) return io_error("resolve", ec.value());
+      if (!fs::is_symlink(link_status)) break;
+      if (hops == 40) return io_error("resolve", ELOOP);
+      auto link = fs::read_symlink(target, ec);
+      if (ec) return io_error("resolve", ec.value());
+      target = link.is_absolute() ? link : target.parent_path() / link;
+    }
+  }
+  // The temporary file is created exclusively and owner-only, and takes its final mode just
+  // before the rename: the replaced file's, or what a new file gets under the umask.
+  const bool replace = fs::exists(status);
+  static std::atomic<unsigned> serial{0};
+  std::random_device random;
+  std::string temp;
+  int fd = -1;
+  for (int attempt = 0; fd < 0 && attempt < 100; ++attempt) {
+    auto name = target;
+    // Short, so any destination name fits: the pid, a serial and a random word keep it unique.
+    name.replace_filename(std::format(".aig-{}-{}-{:08x}.tmp", static_cast<long>(::getpid()),
+                                      serial++, random()));
+    temp = name.string();
+    fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0 && errno != EEXIST) return io_error("open", errno);
+  }
+  if (fd < 0) {
+    return std::unexpected(Error{ErrorCode::kIo,
+                                 std::format("cannot create a temporary file beside '{}'",
+                                             path.string())});
+  }
+  auto mode = static_cast<mode_t>(status.permissions() & fs::perms::mask);
+  if (!replace) {
+    // The umask, read without changing it (umask() would, for every thread); 022 if unknown.
+    mode_t mask = 022;
+    std::ifstream status_file("/proc/self/status");
+    for (std::string line; std::getline(status_file, line);) {
+      if (line.starts_with("Umask:")) {
+        const auto digits = line.find_first_not_of(" \t", 6);
+        unsigned value = 0;
+        if (digits != std::string::npos &&
+            std::from_chars(line.data() + digits, line.data() + line.size(), value, 8).ec ==
+                std::errc{})
+          mask = static_cast<mode_t>(value);
+        break;
+      }
+    }
+    mode = 0666 & ~mask;
+  }
+  int error = put(fd, mode, true);
+  if (error == 0 && ::rename(temp.c_str(), target.c_str()) != 0) error = errno;
+  if (error != 0) {
+    ::unlink(temp.c_str());
+    return io_error("write", error);
   }
   return {};
 }

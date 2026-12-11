@@ -1,10 +1,16 @@
 // AIGER parsing and writing on hand-written inputs, including malformed ones.
+#include <csignal>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <random>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "aig/aiger.hpp"
 #include "aig/canon.hpp"
@@ -237,5 +243,76 @@ int main() {
 
   // read_aiger propagates parse errors.
   CHECK_ERR(read_aiger("aag 1 0 1 0 0\n2 3\n"), ErrorCode::kUnsupported);
+
+  // A failed write leaves the previous file whole and no temporary file behind.
+  {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / std::format("aig_test_write_{}", ::getpid());
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto path = dir / "out.aig";
+    auto small = parse_aiger("aag 3 2 0 1 1\n2\n4\n6\n6 2 4\n");
+    CHECK_OK(small);
+    if (!small) return finish("test_aiger");
+    CHECK_OK(write_aiger_file(*small, path));
+    auto before = read_aiger_file(path);
+    CHECK_OK(before);
+    Aig big = Aig::with_inputs(8);
+    for (std::uint32_t k = 0; k < 1000; ++k)
+      big.add_and(make_lit(1 + k % 8), make_lit(big.num_nodes() - 1, k & 1));
+    big.add_po(make_lit(big.num_nodes() - 1));
+    rlimit saved{};
+    getrlimit(RLIMIT_FSIZE, &saved);
+    auto* old_handler = std::signal(SIGXFSZ, SIG_IGN);
+    rlimit tiny = saved;
+    tiny.rlim_cur = 8;
+    setrlimit(RLIMIT_FSIZE, &tiny);
+    auto failed = write_aiger_file(big, path);
+    setrlimit(RLIMIT_FSIZE, &saved);
+    std::signal(SIGXFSZ, old_handler);
+    CHECK_ERR(failed, ErrorCode::kIo);
+    auto after = read_aiger_file(path);
+    CHECK_OK(after);
+    CHECK(before && after && *before == *after);
+    CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 1);
+    // Without the limit the same write replaces the file.
+    CHECK_OK(write_aiger_file(big, path));
+    auto replaced = read_aiger_file(path);
+    CHECK(replaced && replaced->num_ands() > 0 && replaced->num_ands() != small->num_ands());
+    // The replacement keeps the old file's mode.
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write);
+    CHECK_OK(write_aiger_file(*small, path));
+    CHECK((fs::status(path).permissions() & fs::perms::mask) ==
+          (fs::perms::owner_read | fs::perms::owner_write));
+    // A symlink, dangling or not, is followed: its target is written and the link stays.
+    const auto link = dir / "link.aig", linked = dir / "linked.aig";
+    fs::create_symlink("linked.aig", link);
+    CHECK_OK(write_aiger_file(*small, link));
+    CHECK(fs::is_symlink(link) && fs::is_regular_file(linked));
+    CHECK_OK(write_aiger_file(big, link));
+    auto through = read_aiger_file(linked);
+    CHECK(fs::is_symlink(link) && through && through->num_ands() == replaced->num_ands());
+    CHECK(std::distance(fs::directory_iterator(dir), fs::directory_iterator()) == 3);
+    // A new file gets the umask mode; a long destination name still fits its temp name.
+    const auto fresh = dir / (std::string(200, 'n') + ".aig");
+    CHECK_OK(write_aiger_file(*small, fresh));
+    const auto mask = ::umask(0);
+    ::umask(mask);
+    CHECK((fs::status(fresh).permissions() & fs::perms::mask) ==
+          static_cast<fs::perms>(0666 & ~mask));
+    fs::remove(fresh);
+    // A pipe behind a magic link (/dev/fd/N, like /dev/stdout) is written in place.
+    int fds[2];
+    CHECK(::pipe(fds) == 0);
+    CHECK_OK(write_aiger_file(*small, std::format("/dev/fd/{}", fds[1])));
+    ::close(fds[1]);
+    std::string piped(256, '\0');
+    const auto got = ::read(fds[0], piped.data(), piped.size());
+    ::close(fds[0]);
+    piped.resize(got > 0 ? static_cast<std::size_t>(got) : 0);
+    auto expected = write_aiger(*small);
+    CHECK(expected && piped == *expected);
+    fs::remove_all(dir);
+  }
   return finish("test_aiger");
 }

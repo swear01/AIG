@@ -160,6 +160,11 @@ int main(int argc, char** argv) {
       if (!r) return std::unexpected(r.error().message);
       return {};
     },
+    .current = [&]() -> std::optional<GraphEngine::RewriteSummary> {
+      auto s = gpu.published_snapshot();
+      if (!s) return std::nullopt;
+      return GraphEngine::RewriteSummary{s->ands, s->depth};
+    },
     .checkpoints = [&]() {
       aig::cli::CheckpointList list;
       for (const auto& c : gpu.checkpoints()) {

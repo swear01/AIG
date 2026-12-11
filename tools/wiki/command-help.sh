@@ -104,7 +104,9 @@ help_of() {
   local out
   out=$(printf '%s -h\n' "$1" | "$binary") || fail "'$1 -h' exited with an error"
   [[ $(tail -n 1 <<<"$out") == ok ]] || fail "'$1 -h' did not end with ok"
-  sed '$d' <<<"$out" | strip_trailing_blanks
+  out=$(sed '$d' <<<"$out" | strip_trailing_blanks)
+  grep -q '[^[:space:]]' <<<"$out" || fail "'$1 -h' printed no help"
+  printf '%s\n' "$out"
 }
 
 top=$("$binary" --help) || fail "'--help' exited with an error"

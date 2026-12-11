@@ -12,6 +12,7 @@
 #include <optional>
 #include <ostream>
 #include <ranges>
+#include <sstream>
 
 namespace aig::cli {
 
@@ -122,7 +123,7 @@ Result<> cmd_refactor(Engine& engine, const std::vector<std::string>& args, std:
              [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Factor single-output cuts", "refactor");
   RefactorOptions options;
-  app.add_option("-N", options.max_leaves, "Maximum cut leaves (default 10)")
+  app.add_option("-N", options.max_leaves, "Maximum cut leaves (2 to 12, default 10)")
       ->check(CLI::Range(kRefactorMinLeaves, kRefactorMaxLeaves));
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
   app.add_flag("-z", options.zero_gain, "Also accept replacements that remove no AND");
@@ -226,8 +227,12 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
       {balance}, {resub, 8, 2}, {rewrite}, {resub, 10}, {rewrite_zero}, {resub, 10, 2},
       {balance}, {resub, 12}, {refactor_zero}, {resub, 12, 2}, {rewrite_zero}, {balance},
   };
+  // A failed step leaves the graph as the steps before it made it. Those steps stay committed,
+  // and are listed before the error, each as the command that repeats it.
+  std::vector<std::string> committed;
   for (const auto step : steps) {
     Result<> status;
+    std::string command;
     // Like ABC, each step keeps the depth it starts from unless D is given, so the levels a
     // balance removes stay removed.
     auto bound = max_depth;
@@ -237,21 +242,34 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
       bound = static_cast<std::uint32_t>(now->depth);
     }
     switch (step.pass) {
-      case balance: status = engine.balance({.max_depth = bound}); break;
+      case balance:
+        status = engine.balance({.max_depth = bound});
+        command = std::format("balance --max-depth {}", *bound);
+        break;
       case rewrite:
       case rewrite_zero:
         status = engine.rewrite({.max_depth = bound, .zero_gain = step.pass == rewrite_zero});
+        command = std::format("rewrite{} --max-depth {}", step.pass == rewrite_zero ? " -z" : "",
+                              *bound);
         break;
       case refactor:
       case refactor_zero:
         status = engine.refactor({.max_depth = bound, .zero_gain = step.pass == refactor_zero});
+        command = std::format("refactor{} --max-depth {}",
+                              step.pass == refactor_zero ? " -z" : "", *bound);
         break;
       case resub:
         status = engine.resub({.max_depth = bound, .max_leaves = step.leaves,
                                .max_new_nodes = step.new_nodes, .odc_levels = odc_levels});
+        command = std::format("resub -K {} -N {} -F {} --max-depth {}", step.leaves,
+                              step.new_nodes, odc_levels, *bound);
         break;
     }
-    if (!status) return status;
+    if (!status) {
+      for (const auto& line : committed) out << "committed " << line << '\n';
+      return status;
+    }
+    committed.push_back(std::move(command));
   }
   return {};
 }
@@ -290,15 +308,30 @@ Result<> cmd_stats(Engine& engine, const std::vector<std::string>& args, std::os
   return {};
 }
 
+// One grammar for every client: a name prints as one token of the `checkpoints` listing.
+bool valid_checkpoint_name(std::string_view name) {
+  // A leading '-' would parse as an option.
+  return !name.empty() && name.front() != '-' && std::ranges::all_of(name, [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '-' || c == '.';
+  });
+}
+
 Result<std::string> parse_name(const char* command, const char* description,
                                const std::vector<std::string>& args, std::ostream& out,
                                bool& help) {
   CLI::App app(description, command);
   std::string name;
-  app.add_option("name", name, "Checkpoint name")->required();
+  app.add_option("name", name,
+                 "Checkpoint name: letters, digits, '_', '-' and '.', not starting with '-'")
+      ->required();
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   help = *parsed == ParseOutcome::help;
+  if (!help && !valid_checkpoint_name(name)) {
+    return std::unexpected(std::string(command) + ": invalid checkpoint name '" + name +
+                           "' (use letters, digits, '_', '-' and '.', not starting with '-')");
+  }
   return name;
 }
 
@@ -417,6 +450,7 @@ Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::strin
     if (!now) return std::unexpected(now.error());
     max_depth = static_cast<std::uint32_t>(now->depth);
   }
+  std::vector<std::string> committed;
   for (auto part : std::views::split(flow.steps, std::string_view("; "))) {
     const std::string_view step(part.begin(), part.end());
     auto tokens = tokenize(step);
@@ -439,10 +473,20 @@ Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::strin
       tokens->push_back("--max-depth");
       tokens->push_back(std::to_string(*bound));
     }
-    if (auto status = execute(engine, *tokens, out, context); !status) {
+    // A failed step leaves the steps before it committed: they are listed before the step's own
+    // output (where a resyn2rs step lists its own committed passes), as in resyn2rs.
+    std::ostringstream step_out;
+    auto status = execute(engine, *tokens, step_out, context);
+    if (!status) {
+      for (const auto& line : committed) out << "committed " << line << '\n';
+      out << step_out.str();
       return std::unexpected(std::string(flow.name) + ": " + std::string(step) + ": " +
                              status.error());
     }
+    out << step_out.str();
+    std::string line;
+    for (const auto& token : *tokens) line += (line.empty() ? "" : " ") + token;
+    committed.push_back(std::move(line));
   }
   return {};
 }

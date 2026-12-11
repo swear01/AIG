@@ -3,16 +3,21 @@
 
 Each successful optimization command removes 10% of the ANDs (rounded down)
 and `balance` lowers depth by one.  Special commands: `rewrite --hang` never
-answers, `rewrite --crash` exits, `--partial` changes the graph and then
-reports an error (a named flow failing part-way).  `--max-depth N` below the current depth is
+answers, `rewrite --crash` exits, `--partial` changes the graph, prints
+`committed rewrite ...` and then an error (a named flow failing part-way);
+`--silent-partial` changes it without the `committed` line, which breaks the protocol.  `--max-depth N` below the current depth is
 an error, as in the engine.  `stats` reports `last_ms` (the previous command
 takes 1.5 ms).  Checkpoints are full copies here; `checkpoints` prints the
 engine's format and charges each one 8 bytes per AND, plus `live` for the
 current graph.  FAKE_AIG_NO_CHECKPOINTS=1 mimics an engine without them.
+FAKE_AIG_RESYN2RS_FAIL_AFTER=N makes `resyn2rs` commit its first N steps (each printed as
+`committed <command line>` before the error) and then fail.  Tokens follow the CLI: a
+double-quoted token loses its quotes, with no escapes.  Checkpoint names are [A-Za-z0-9_.-]+, not starting with "-".
 """
 
 import json
 import os
+import re
 import sys
 
 from aigdriver import OPT_COMMANDS
@@ -21,6 +26,8 @@ has_checkpoints = os.environ.get("FAKE_AIG_NO_CHECKPOINTS") != "1"
 g = None
 cps = {}
 LAST_MS = 1.5
+FAIL_AFTER = os.environ.get("FAKE_AIG_RESYN2RS_FAIL_AFTER")
+RESYN2RS_STEPS = ["balance", "resub -K 6 -N 2 -F 1", "refactor -z", "rewrite -z"]
 
 
 def out(s):
@@ -28,8 +35,18 @@ def out(s):
     sys.stdout.flush()
 
 
+def tokens(line):
+    return [x[1:-1] if len(x) >= 2 and x[0] == x[-1] == '"' else x for x in re.findall(r'"[^"]*"|\S+', line)]
+
+
+def step(c):
+    g["ands"] -= g["ands"] // 10
+    if c in ("balance", "b"):
+        g["depth"] = max(1, g["depth"] - 1)
+
+
 for line in sys.stdin:
-    t = line.split()
+    t = tokens(line)
     if not t:
         continue
     c = t[0]
@@ -44,6 +61,8 @@ for line in sys.stdin:
             out("ok")
         except OSError as e:
             out(f"error: {e}")
+    elif c in ("checkpoint", "restore", "discard") and (len(t) < 2 or not re.fullmatch(r"[A-Za-z0-9_.][A-Za-z0-9_.\-]*", t[1])):
+        out("error: invalid checkpoint name")
     elif c == "checkpoints":
         total = 0
         for name, cp in cps.items():
@@ -83,12 +102,23 @@ for line in sys.stdin:
         if "--max-depth" in t and int(t[t.index("--max-depth") + 1]) < g["depth"]:
             out(f"error: --max-depth {t[t.index('--max-depth') + 1]} is below the current depth {g['depth']}")
             continue
-        g["ands"] -= g["ands"] // 10
+        if c == "resyn2rs" and FAIL_AFTER is not None:
+            md = t[t.index("--max-depth") + 1] if "--max-depth" in t else str(g["depth"])
+            for sc in RESYN2RS_STEPS[:int(FAIL_AFTER)]:
+                step(sc.split()[0])
+                out(f"committed {sc} --max-depth {md}")
+            out("error: resub failed")
+            continue
         if "--partial" in t:  # a named flow whose later step fails keeps the finished steps
+            step(c)
+            out(f"committed rewrite --max-depth {t[t.index('--max-depth') + 1]}")
             out("error: a later step failed")
             continue
-        if c in ("balance", "b"):
-            g["depth"] = max(1, g["depth"] - 1)
+        if "--silent-partial" in t:  # breaks the protocol: changes the graph but names no step
+            step(c)
+            out("error: a later step failed")
+            continue
+        step(c)
         out("ok")
     else:
         out(f"error: unknown command '{c}'")

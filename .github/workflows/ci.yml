@@ -48,8 +48,13 @@ jobs:
 
       # Hold the machine-wide GPU lock so tests do not overlap benchmarks.
       # Wait up to an hour for a running benchmark, then fail with a message.
+      # Tests skip without a CUDA device, which is right on a laptop but would let this job
+      # pass without testing anything: here a missing device fails the job.
       - name: Test
         run: |
-          flock -w 3600 -E 75 /tmp/aig-ge-gpu.lock \
-            timeout 30m ctest --test-dir build --output-on-failure --parallel 8 \
+          flock -w 3600 -E 75 /tmp/aig-ge-gpu.lock bash -c \
+            'probe=build/tests/cuda_device_probe
+             [[ -x $probe ]] || { echo "::error::$probe was not built"; exit 1; }
+             "$probe" || { echo "::error::no usable CUDA device (probe exit $?)"; exit 1; }
+             exec timeout 30m ctest --test-dir build --output-on-failure --parallel 8' \
             || { rc=$?; [[ $rc -ne 75 ]] || echo '::error::GPU lock held for over an hour'; exit "$rc"; }
