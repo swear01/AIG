@@ -796,7 +796,7 @@ Followup::View Followup::view() const {
   auto* bits = arrays + 8 * n;
   // The mark bytes follow the bit masks in the same allocation.
   auto* flags = reinterpret_cast<std::uint8_t*>(bits + 3 * mask_words);
-  auto* index = const_cast<WordBuffer&>(index_).data();
+  auto* index = words + index_offset_;
   const std::size_t edges = index_edges();
   return {fanin0_, fanin1_, pos_, arrays, arrays + n, arrays + 2 * n, arrays + 3 * n,
           bits, arrays + 4 * n, arrays + 5 * n, arrays + 6 * n, arrays + 7 * n,
@@ -846,8 +846,6 @@ Status Followup::make_room(cudaStream_t stream) {
 }
 
 Status Followup::discard() {
-  if (auto status = index_.discard(); !status) return status;
-  if (auto status = scan_.discard(); !status) return status;
   return words_.discard();
 }
 
@@ -859,12 +857,13 @@ Status Followup::build_users(cudaStream_t stream) {
   index_edges_ = edges;
   pool_ = static_cast<std::uint32_t>(edges / 4 + 1);
   const std::size_t n = capacity_;
-  if (auto status = index_.reserve_released(indexed_ + 1 + edges + n + 2 * std::size_t{pool_});
-      !status) return status;
+  // begin() sized the index for every node slot and every edge they can have.
+  if (indexed_ + 1 + edges + n + 2 * std::size_t{pool_} > index_words_)
+    return std::unexpected("GPU follow-up users index exceeds its reservation");
   const auto p = view();
   // The pool heads count, then place, the users of each node before they become heads.
   auto* counts = p.pool_head;
-  auto* begin = index_.data();
+  auto* begin = words_.data() + index_offset_;
   if (auto status = check(cudaMemsetAsync(counts, 0, (indexed_ + 1) * sizeof(*counts), stream),
                           "count follow-up users"); !status) return status;
   const auto threads = std::max(count_ - first_and_, po_count_);
@@ -874,15 +873,15 @@ Status Followup::build_users(cudaStream_t stream) {
   if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, counts, begin,
                                                         indexed_ + 1, stream),
                           "size follow-up user scan"); !status) return status;
-  if (auto status = scan_.reserve((bytes + 3) / 4); !status) return status;
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(scan_.data(), bytes, counts, begin,
+  if (bytes > scan_bytes_) return std::unexpected("GPU follow-up user scan exceeds its reservation");
+  if (auto status = check(cub::DeviceScan::ExclusiveSum(words_.data() + scan_offset_, bytes, counts, begin,
                                                         indexed_ + 1, stream),
                           "scan follow-up users"); !status) return status;
   if (auto status = check(cudaMemsetAsync(counts, 0, (indexed_ + 1) * sizeof(*counts), stream),
                           "place follow-up users"); !status) return status;
   if (threads)
     fu_fill_users<<<blocks(threads), kBlockSize, 0, stream>>>(p, count_, counts,
-                                                              index_.data() + indexed_ + 1);
+                                                              begin + indexed_ + 1);
   if (auto status = check(cudaGetLastError(), "place follow-up users"); !status) return status;
   if (auto status = check(cudaMemsetAsync(p.pool_head, 0xff, n * sizeof(*p.pool_head), stream),
                           "clear follow-up user pool"); !status) return status;
@@ -932,9 +931,19 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   }
   const std::size_t n = capacity;
   const auto mask_words = n / 32 + 1;
-  if (auto status = words_.reserve_released(kCounterWords + 8 * n + 3 * mask_words +
-                                            (5 * n + 3) / 4);
-      !status) return status;
+  // One allocation holds the per-node arrays, the users index sized for every node slot
+  // and the edges they can have, and the scan scratch that builds the index.
+  index_offset_ = kCounterWords + 8 * n + 3 * mask_words + (5 * n + 3) / 4;
+  const std::size_t max_edges = 2 * (n - first_and_) + po_count_;
+  index_words_ = (n + 1) + max_edges + n + 2 * (max_edges / 4 + 1);
+  scan_bytes_ = 0;
+  if (auto status = check(cub::DeviceScan::ExclusiveSum(
+                              nullptr, scan_bytes_, static_cast<std::uint32_t*>(nullptr),
+                              static_cast<std::uint32_t*>(nullptr), n + 1),
+                          "size follow-up user scan"); !status) return status;
+  scan_offset_ = index_offset_ + index_words_;
+  if (auto status = words_.reserve_released(scan_offset_ + (scan_bytes_ + 3) / 4); !status)
+    return status;
   // The index is placed by view(), which needs its sizes before the first build.
   indexed_ = 0;
   index_edges_ = 0;

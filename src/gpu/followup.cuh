@@ -84,7 +84,7 @@ class Followup {
   std::uint32_t ands() const { return live_ands_; }
   // Rebuilds the hash without the keys of removed nodes.
   Status make_room(cudaStream_t stream);
-  std::size_t bytes() const { return words_.bytes() + index_.bytes() + scan_.bytes(); }
+  std::size_t bytes() const { return words_.bytes(); }
 
   // Edges that end at a removed node or do not fall in level. A test reads this.
   Status broken_edges(std::uint32_t& edges) const;
@@ -105,7 +105,8 @@ class Followup {
                         cudaStream_t stream);
 
   mutable WordBuffer words_;
-  WordBuffer index_, scan_;  // the users index and its scan scratch
+  // Word offsets of the users index and of its scan scratch in words_, and their room.
+  std::size_t index_offset_ = 0, index_words_ = 0, scan_offset_ = 0, scan_bytes_ = 0;
   Lit* fanin0_ = nullptr;
   Lit* fanin1_ = nullptr;
   Lit* pos_ = nullptr;
