@@ -61,6 +61,9 @@ aig_add_gpu_test(test_gpu_cover test_gpu_cover.cpp)
 target_include_directories(test_gpu_cover PRIVATE ../aig)
 target_link_libraries(test_gpu_cover PRIVATE aig_gpu)
 
+aig_add_test(test_capacity test_capacity.cpp)
+target_include_directories(test_capacity PRIVATE ../../src/gpu/include)
+
 aig_add_gpu_test(test_gpu_normalize test_gpu_normalize.cpp)
 target_include_directories(test_gpu_normalize PRIVATE ../aig)
 target_compile_definitions(test_gpu_normalize PRIVATE

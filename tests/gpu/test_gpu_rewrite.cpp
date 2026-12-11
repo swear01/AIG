@@ -265,6 +265,33 @@ void device_commit_policy() {
   }
 
   {
+    // Root order numbers a level by the lowest old node each new node stands for. Here a
+    // deeper node with a low ID merges into a shallower one with a higher ID, so the
+    // survivor's own ID and the lowest old ID it stands for disagree. The ranked parallel
+    // commit and the tile commit must number the result the same way.
+    Aig merges = Aig::with_inputs(5);
+    const auto d = merges.pi_lit(3), e = merges.pi_lit(4);
+    const auto ab = merges.add_and(a, b);
+    const auto chain = merges.add_and(merges.add_and(ab, c), d);  // level 3, low ID
+    const auto other = merges.add_and(merges.add_and(c, d), merges.add_and(a, e));  // level 2
+    const auto tree = merges.add_and(ab, merges.add_and(c, d));  // level 2, high ID
+    merges.add_po(chain);
+    merges.add_po(other);
+    merges.add_po(merges.add_and(tree, lit_not(e)));
+    const auto bound = depth(merges);
+    const gpu::ReplacementRecord merge{{lit_id(chain), 2, 2, 0, 0}, tree, 0, {}};
+    const auto [tiled, by_tile] = run(merges, std::span{&merge, 1}, bound, DepthRetry::none, {},
+                                      nullptr, nullptr, {}, true);
+    gpu::detail::RankedCommit ranked;
+    ranked.enabled = true;
+    const auto [parallel, by_rank] = run(merges, std::span{&merge, 1}, bound, DepthRetry::none,
+                                         {}, &ranked, nullptr, {}, true);
+    CHECK(tiled.committed == 1 && !tiled.ranked);
+    CHECK(parallel.committed == 1 && parallel.ranked);
+    CHECK(by_rank == by_tile);
+  }
+
+  {
     // The words the first follow-up round starts from: which nodes are new, which stand
     // for a replaced root, the fanout each kept node had, and the roots to evaluate again.
     using namespace gpu::detail;
