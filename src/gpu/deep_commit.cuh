@@ -440,13 +440,16 @@ __global__ void seed_root_keys(const std::uint32_t* level, NodeId first_and, std
   if (i < ands) key[i] = (static_cast<unsigned long long>(level[first_and + i]) << 32) | ~0u;
 }
 
-__global__ void lower_root_keys(Build b, unsigned long long* key) {
+__global__ void lower_root_keys(Build b, const std::uint32_t* level, NodeId first_and,
+                                unsigned long long* key) {
   const NodeId root = b.graph.first_and + thread_index();
   if (root >= b.graph.node_count) return;
   const auto id = b.mapping[root] >> 1;
   if (id < b.graph.first_and || !b.live[id]) return;
-  auto* word = key + b.dense[id];
-  atomicMin(word, (*word & ~0xffffffffull) | root);
+  const auto compact = b.dense[id];
+  // The level half is the seeded one, so no thread reads a slot others are lowering.
+  atomicMin(key + compact,
+            (static_cast<unsigned long long>(level[first_and + compact]) << 32) | root);
 }
 
 __global__ void number_ands(NodeId* ids, NodeId first_and, std::uint32_t ands) {
@@ -709,8 +712,10 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
     auto* wide_out = wide_in + compact_ands;
     seed_root_keys<<<blocks(compact_ands), kBlockSize>>>(level, view.first_and, compact_ands,
                                                          wide_in);
-    lower_root_keys<<<blocks(ands), kBlockSize>>>(b, wide_in);
+    lower_root_keys<<<blocks(ands), kBlockSize>>>(b, level, view.first_and, wide_in);
     number_ands<<<blocks(compact_ands), kBlockSize>>>(ids, view.first_and, compact_ands);
+    if (auto status = check(cudaGetLastError(), "key nodes by level and root"); !status)
+      return fail(status);
     if (auto status = check(cub::DeviceRadixSort::SortPairs(sort_scratch, sort_bytes, wide_in,
                                 wide_out, ids, sorted, compact_ands, 0, 32 + bits),
                             "sort nodes by level and root"); !status) return fail(status);
