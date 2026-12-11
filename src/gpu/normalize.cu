@@ -302,6 +302,14 @@ Status normalize(AigView raw, WordBuffer& out, AigView& view, WordBuffer& scratc
 }  // namespace detail
 
 Result<Snapshot> RewriteEngine::load(const Aig& raw) {
+  // A smaller graph does not inherit the workspaces a larger one grew. They go before the
+  // upload, so they never add to its peak; the published graph and its checkpoints stay
+  // until the new graph stands, and a graph as large as the last ones keeps the buffers.
+  if (raw.num_nodes() < sized_nodes_ && discard_workspaces(published_)) {
+    evaluator_.refactor_density_[0] = evaluator_.refactor_density_[1] = {};
+    balance_density_ = 0;
+    sized_nodes_ = published_ >= 0 ? graphs_[published_].view().node_count : 0;
+  }
   return with_memory_retry([&]() -> Result<Snapshot> {
     int slot = 0;
     while (slot == published_) ++slot;
