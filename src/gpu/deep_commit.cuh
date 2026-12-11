@@ -208,7 +208,7 @@ __global__ void materialize(Build b, DepthRetry retry) {
 
   const NodeId base = rep->and_count ? atomicAdd(&b.state->allocated, rep->and_count)
                                       : b.graph.node_count;
-  if (base + rep->and_count > b.capacity) {
+  if (!fits_capacity(base, rep->and_count, b.capacity)) {
     atomicExch(&b.state->result.overflow, 1u);
     return;
   }
@@ -432,6 +432,23 @@ __global__ void place_ranked_info(Build b, const std::uint32_t* compact, const N
   else if (i < nodes) info[order[i]] = compact[i];
 }
 
+// Root order on the parallel path: each compact AND keyed by (exact level, lowest old node
+// rebuilt as it). Compaction left the retained flags in live and the new positions in dense.
+__global__ void seed_root_keys(const std::uint32_t* level, NodeId first_and, std::uint32_t ands,
+                               unsigned long long* key) {
+  const auto i = thread_index();
+  if (i < ands) key[i] = (static_cast<unsigned long long>(level[first_and + i]) << 32) | ~0u;
+}
+
+__global__ void lower_root_keys(Build b, unsigned long long* key) {
+  const NodeId root = b.graph.first_and + thread_index();
+  if (root >= b.graph.node_count) return;
+  const auto id = b.mapping[root] >> 1;
+  if (id < b.graph.first_and || !b.live[id]) return;
+  auto* word = key + b.dense[id];
+  atomicMin(word, (*word & ~0xffffffffull) | root);
+}
+
 __global__ void number_ands(NodeId* ids, NodeId first_and, std::uint32_t ands) {
   const auto i = thread_index();
   if (i < ands) ids[i] = first_and + i;
@@ -447,7 +464,7 @@ __global__ void place_ranked(const NodeId* sorted, NodeId* order, NodeId first_a
 // Writes the graph under its new IDs, and for the next analysis its exact
 // levels and a guess of each reverse level.
 __global__ void renumber_ranked(AigView from, const NodeId* sorted, const NodeId* order,
-                                const std::uint32_t* sorted_level, const std::uint32_t* above,
+                                const std::uint32_t* level, const std::uint32_t* above,
                                 Lit* first, Lit* second, Lit* pos, std::uint32_t* seed_level,
                                 std::uint32_t* seed_above) {
   const auto i = thread_index();
@@ -462,7 +479,7 @@ __global__ void renumber_ranked(AigView from, const NodeId* sorted, const NodeId
     const Lit a = translate(from.fanin0[old]), c = translate(from.fanin1[old]);
     first[i] = min(a, c);
     second[i] = max(a, c);
-    seed_level[i] = sorted_level[i - from.first_and];
+    seed_level[i] = level[old];
     seed_above[i] = above[old];
   }
   if (i < from.po_count) pos[i] = translate(pos[i]);
@@ -482,7 +499,7 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
                                                 WordBuffer& scan, WordBuffer& output,
                                                 AigView& view, CommitResult& result,
                                                 bool drop_uphill_winners, bool& uphill,
-                                                WordBuffer* info) {
+                                                WordBuffer* info, bool root_order) {
   const auto ands = b.graph.node_count - b.graph.first_and;
   const auto width = blocks(b.capacity - b.graph.first_and);
   auto* first = output.data();
@@ -585,6 +602,14 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
   if (auto status = check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, level, level, none,
                                                          none, compact_ands, 0, 32),
                           "size level sort"); !status) return fail(status);
+  if (root_order) {
+    unsigned long long* wide = nullptr;
+    std::size_t wide_bytes = 0;
+    if (auto status = check(cub::DeviceRadixSort::SortPairs(nullptr, wide_bytes, wide, wide, none,
+                                                           none, compact_ands, 0, 64),
+                            "size root order"); !status) return fail(status);
+    sort_bytes = std::max(sort_bytes, wide_bytes);
+  }
   // Once the graph is compact, the raw fanin slots hold the guesses under
   // compact IDs and the other per-node slots take the sort. Only the links
   // and the staged copy of the graph need the scan buffer.
@@ -674,7 +699,22 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
                           "stage compact graph"); !status) return fail(status);
   if (auto status = check(cudaMemcpyAsync(staged + n, view.fanin1, bytes, cudaMemcpyDeviceToDevice),
                           "stage compact graph"); !status) return fail(status);
-  if (compact_ands) {
+  if (compact_ands && root_order) {
+    // Compact order within a level is the strash race. Merges add no ANDs, so the four
+    // old-node slots from the parent on hold both 64-bit key arrays.
+    if (4 * std::uint64_t{compact_ands} + 1 > 4 * std::uint64_t{b.graph.node_count})
+      return std::unexpected(std::string("GPU commit orders by root only for merges"));
+    auto* wide_in = reinterpret_cast<unsigned long long*>(
+        keys + (reinterpret_cast<std::uintptr_t>(keys) % 8 ? 1 : 0));
+    auto* wide_out = wide_in + compact_ands;
+    seed_root_keys<<<blocks(compact_ands), kBlockSize>>>(level, view.first_and, compact_ands,
+                                                         wide_in);
+    lower_root_keys<<<blocks(ands), kBlockSize>>>(b, wide_in);
+    number_ands<<<blocks(compact_ands), kBlockSize>>>(ids, view.first_and, compact_ands);
+    if (auto status = check(cub::DeviceRadixSort::SortPairs(sort_scratch, sort_bytes, wide_in,
+                                wide_out, ids, sorted, compact_ands, 0, 32 + bits),
+                            "sort nodes by level and root"); !status) return fail(status);
+  } else if (compact_ands) {
     number_ands<<<blocks(compact_ands), kBlockSize>>>(ids, view.first_and, compact_ands);
     // The sort is stable, so equal levels keep their compact order.
     if (auto status = check(cub::DeviceRadixSort::SortPairs(sort_scratch, sort_bytes,
@@ -685,7 +725,7 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
       sorted, order, view.first_and, compact_ands);
   const AigView from{staged, staged + n, view.pos, view.node_count, view.first_and, view.po_count};
   renumber_ranked<<<blocks(std::max(view.node_count, view.po_count)), kBlockSize>>>(
-      from, sorted, order, keys, above_guess, first, second, pos, ranked.seed.data(),
+      from, sorted, order, level, above_guess, first, second, pos, ranked.seed.data(),
       ranked.seed.data() + n);
   if (b.info) {
     place_ranked_info<<<blocks(view.node_count), kBlockSize>>>(b, compact_info, order,

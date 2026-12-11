@@ -9,6 +9,7 @@
 #include <cub/device/device_scan.cuh>
 
 #include "followup.cuh"
+#include "gpu/capacity.hpp"
 #include "internal.cuh"
 #include "rank_levels.cuh"
 #include "tiles.cuh"
@@ -1152,7 +1153,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     bool uphill = false;
     const auto attempt = [&](bool drop_uphill_winners) {
       return parallel_commit(b, retry, *ranked, scan, output, view, result, drop_uphill_winners,
-                             uphill, followup.storage);
+                             uphill, followup.storage, root_order);
     };
     auto done = attempt(false);
     if (done && !*done && uphill) {
