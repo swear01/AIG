@@ -598,7 +598,10 @@ __global__ void fu_gather(View p, unsigned parity) {
   const auto first = p.c->replaced_done[parity], end = p.c->replaced;
   if (thread_index() == 0) p.c->replaced_done[parity ^ 1u] = end;
   const auto add = [&](NodeId user) {
-    if (!test_and_set(p.seen, user)) p.walk[atomicAdd(&p.c->users, 1u)] = user;
+    // The waves of a round can gather a node again once its other fanin moves, so the
+    // gathered users run past the node slots. A wave gathers each node once and its moves
+    // clear the marks, so a ring of one slot per node holds every wave.
+    if (!test_and_set(p.seen, user)) p.walk[atomicAdd(&p.c->users, 1u) % p.capacity] = user;
   };
   if (p.c->relink) {
     if (first == end) return;
@@ -628,7 +631,7 @@ __global__ void fu_move(View p, unsigned parity) {
   const auto first = p.c->users_done[parity], end = p.c->users;
   if (thread_index() == 0) p.c->users_done[parity ^ 1u] = end;
   each(end - first, [&](std::uint32_t i) {
-    const NodeId node = p.walk[first + i];
+    const NodeId node = p.walk[(first + i) % p.capacity];
     clear_bit(p.seen, node);
     if (p.live(node) && !p.is_gone(node)) p.move_uses(node);
   });
