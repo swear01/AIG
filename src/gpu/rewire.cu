@@ -141,7 +141,7 @@ class Selector {
         const NodeId a = lit_id(g.fanin0[x]), b = lit_id(g.fanin1[x]);
         if (a == 0 || b == 0) continue;
         const int cost = (in_il_[a] != epoch_) + (in_il_[b] != epoch_ && b != a) - 1;
-        if (leaves_.size() + cost > expand_limit) continue;
+        if (static_cast<int>(leaves_.size()) + cost > static_cast<int>(expand_limit)) continue;
         if (cost < best_cost || (cost == best_cost && info_.lev[x] > best_lev)) {
           best = static_cast<int>(i);
           best_cost = cost;
@@ -161,6 +161,7 @@ class Selector {
     queue_.assign(ids_.begin(), ids_.end());
     queue_.insert(queue_.end(), leaves_.begin(), leaves_.end());
     for (std::size_t qi = 0; qi < queue_.size(); ++qi) {
+      if (ids_.size() >= cap) break;
       const NodeId x = queue_[qi];
       if (info_.begin[x + 1] - info_.begin[x] > 32) continue;
       for (auto e = info_.begin[x]; e < info_.begin[x + 1]; ++e) {
