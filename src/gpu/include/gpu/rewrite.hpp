@@ -108,6 +108,8 @@ struct SopBalanceOptions {
   std::uint32_t relax = 0;
   std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
   bool area = false;         // `cover`: as few 4-input cuts as possible, one round
+  std::uint32_t leaves = 4;  // leaves of a cut: 4 (table driven) to 6 (sopbalance6.cu)
+  std::uint32_t cuts = 8;    // with leaves > 4: cuts a node keeps, its own AND included (2 to 16)
 };
 
 // One round of `sopbalance`. The times are filled only when a profile is requested.
@@ -133,6 +135,9 @@ struct SopBalance;
 // Test entry of sopbalance: for every 4-input function and `samples` arrival vectors, the
 // number whose built tree differs from the predicted arrival, ANDs or function.
 Result<std::uint64_t> check_sop_trees(std::uint32_t samples, std::uint32_t seed);
+
+// The same for functions of up to six variables (`rewrite -d -K 5|6`).
+Result<std::uint64_t> check_sop_trees6(std::uint32_t samples, std::uint32_t seed);
 
 class BalanceUpload {
  public:
@@ -298,6 +303,8 @@ class RewriteEngine {
   // evaluator. Leaves no selection when the round cannot lower the depth.
   Status sop_balance_round(DeviceAig& graph, const SopBalanceOptions& options,
                            SopBalanceStats& stats, bool timed);
+  Status sop_balance_round_wide(DeviceAig& graph, const SopBalanceOptions& options,
+                                SopBalanceStats& stats, bool timed);
   Status area_cover_round(DeviceAig& graph, std::uint32_t bound, SopBalanceStats& stats, bool timed);
 
   // A host graph is checked and measured on the device after its upload. upload_input

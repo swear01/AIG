@@ -106,7 +106,8 @@ int main(int argc, char** argv) {
                        const aig::cli::SopBalanceOptions& options, std::string* report)
         -> aig::cli::Result<GraphEngine::RewriteSummary> {
       std::vector<aig::gpu::SopBalanceStats> rounds;
-      auto r = gpu.sop_balance(g, max_depth, {.relax = options.relax, .rounds = options.rounds, .area = options.area},
+      auto r = gpu.sop_balance(g, max_depth, {.relax = options.relax, .rounds = options.rounds, .area = options.area,
+                                .leaves = options.leaves, .cuts = options.cuts},
                                 report ? &rounds : nullptr);
       if (report) {
         std::ostringstream text;
