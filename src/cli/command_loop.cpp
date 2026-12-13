@@ -173,6 +173,39 @@ Result<> cmd_resub(Engine& engine, const std::vector<std::string>& args, std::os
   return engine.resub(options);
 }
 
+Result<> cmd_rewire(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+             [[maybe_unused]] const CommandContext& context) {
+  CLI::App app("Windowed redundancy addition and removal: add fanins that the window's care\n"
+               "set allows, then drop every fanin it no longer needs", "rewire");
+  RewireOptions options;
+  app.add_option("-K", options.leaves, "Leaf limit of a window (6 to 16, default 11)")
+      ->check(CLI::Range(6, 16));
+  app.add_option("-N", options.window, "ANDs a window may hold (3 to 2048, default 96)")
+      ->check(CLI::Range(3, 2048));
+  app.add_option("-F", options.fanins, "Fanin limit of a multi-input AND (2 to 12, default 8)")
+      ->check(CLI::Range(2, 12));
+  app.add_option("-G", options.adds, "Fanins added to one node per move (0 to 8, default 4)")
+      ->check(CLI::Range(0, 8));
+  app.add_option("-L", options.locality,
+                 "Only add fanins within this many edges of the node (default 0 = whole window)");
+  app.add_option("-I", options.rounds, "Window rounds (default 10)");
+  app.add_option("-M", options.moves, "Moves per window and round (default 2000)");
+  app.add_option("-C", options.chains, "Independent chains per window, best kept (1 to 64, default 1)")
+      ->check(CLI::Range(1, 64));
+  app.add_option("-S", options.seed, "Random seed (default 1)");
+  app.add_option("-T", options.seconds, "Start no round after this many seconds (default 0 = no limit)");
+  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
+  bool verbose = false;
+  app.add_flag("-v", verbose, "Print the counts and times of every round when the command ends");
+  auto parsed = parse(app, args, out);
+  if (!parsed) return std::unexpected(parsed.error());
+  if (*parsed == ParseOutcome::help) return {};
+  std::string report;
+  auto result = engine.rewire(options, verbose ? &report : nullptr);
+  out << report;
+  return result;
+}
+
 Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
              [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Merge functionally equivalent nodes, each merge proven", "fraig");
@@ -393,7 +426,7 @@ const Command kCommands[] = {
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
     {"dcrefactor", cmd_dcrefactor},
     {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
-    {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs}, {"fraig", cmd_fraig},
+    {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs}, {"fraig", cmd_fraig}, {"rewire", cmd_rewire},
     {"checkpoint", cmd_checkpoint}, {"restore", cmd_restore}, {"discard", cmd_discard},
     {"checkpoints", cmd_checkpoints},
 };

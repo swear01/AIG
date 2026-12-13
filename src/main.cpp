@@ -12,6 +12,7 @@
 
 #include "command_loop.hpp"
 #include "engine.hpp"
+#include "gpu/rewire.hpp"
 #include "gpu/rewrite.hpp"
 
 namespace {
@@ -66,6 +67,43 @@ int main(int argc, char** argv) {
     .resub = [&](const aig::Aig* g, std::uint32_t max_depth, const aig::cli::ResubOptions& options)
         -> aig::cli::Result<GraphEngine::RewriteSummary> {
       auto r = gpu.resub(g, max_depth, resub_search_options(options));
+      if (!r) return std::unexpected(r.error().message);
+      return GraphEngine::RewriteSummary{r->ands, r->depth};
+    },
+    .rewire = [&](const aig::Aig* g, std::uint32_t max_depth,
+                  const aig::cli::RewireOptions& options, std::string* report)
+        -> aig::cli::Result<GraphEngine::RewriteSummary> {
+      aig::Aig held;
+      if (!g) {
+        auto d = gpu.download();
+        if (!d) return std::unexpected(d.error().message);
+        held = std::move(*d);
+        g = &held;
+      }
+      aig::gpu::RewireReport rounds;
+      auto out = aig::gpu::rewire(*g, max_depth,
+                                  {.leaves = options.leaves, .window = options.window,
+                                   .fanins = options.fanins, .adds = options.adds,
+                                   .locality = options.locality, .rounds = options.rounds,
+                                   .moves = options.moves, .chains = options.chains,
+                                   .seed = options.seed, .seconds = options.seconds},
+                                  report ? &rounds : nullptr);
+      if (report) {
+        std::ostringstream text;
+        const auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+        for (std::size_t i = 0; i < rounds.rounds.size(); ++i) {
+          const auto& s = rounds.rounds[i];
+          text << "rewire: round=" << i + 1 << " ands=" << s.ands_before << "->" << s.ands_after
+               << " windows=" << s.windows << " window_ands=" << s.window_ands
+               << " accepted=" << s.accepted << " applied=" << s.applied
+               << " dropped=" << s.dropped << " select_ms=" << ms(s.select_ns)
+               << " kernel_ms=" << ms(s.kernel_ns) << " rebuild_ms=" << ms(s.rebuild_ns)
+               << " total_ms=" << ms(s.total_ns) << '\n';
+        }
+        *report = text.str();
+      }
+      if (!out) return std::unexpected(out.error().message);
+      auto r = gpu.adopt(*out);
       if (!r) return std::unexpected(r.error().message);
       return GraphEngine::RewriteSummary{r->ands, r->depth};
     },

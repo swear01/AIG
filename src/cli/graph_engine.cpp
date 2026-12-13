@@ -114,6 +114,14 @@ Result<> GraphEngine::resub(const ResubOptions& options) {
   return run_pass([&](const Aig* g) { return device_.resub(g, *bound, options); });
 }
 
+Result<> GraphEngine::rewire(const RewireOptions& options, std::string* report) {
+  if (!has_graph()) return no_graph();
+  if (!device_.rewire) return unavailable("rewire");
+  auto bound = depth_bound(options.max_depth);
+  if (!bound) return std::unexpected(bound.error());
+  return run_pass([&](const Aig* g) { return device_.rewire(g, *bound, options, report); });
+}
+
 Result<> GraphEngine::fraig(const FraigOptions& options, std::string* report) {
   if (!has_graph()) return no_graph();
   if (!device_.fraig) return unavailable("fraig");
