@@ -55,6 +55,20 @@ struct ResubOptions {
   std::uint32_t odc_levels = 0;  // -F: fanout levels of observability don't-cares
 };
 
+struct RewireOptions {
+  std::optional<std::uint32_t> max_depth;
+  std::uint32_t leaves = 11;    // -K: leaf limit of a window
+  std::uint32_t window = 96;    // -N: ANDs a window may hold
+  std::uint32_t fanins = 8;     // -F: fanin limit of a multi-input AND
+  std::uint32_t adds = 4;       // -G: fanins added to one node per move
+  std::uint32_t locality = 0;   // -L: only fanins within this many edges (0 = whole window)
+  std::uint32_t rounds = 10;    // -I: window rounds
+  std::uint32_t moves = 2000;   // -M: moves per window and round
+  std::uint32_t chains = 1;     // -C: independent chains per window
+  std::uint32_t seed = 1;       // -S
+  double seconds = 0;           // -T: stop starting rounds after this (0 = no limit)
+};
+
 struct FraigOptions {
   std::optional<std::uint32_t> max_depth;
   std::uint32_t max_leaves = 16;   // -K: leaf limit of a proof window
@@ -114,6 +128,9 @@ class Engine {
     return std::unexpected("resub is not available");
   }
   // `report` receives the lines of `-v`.
+  virtual Result<> rewire(const RewireOptions&, std::string* = nullptr) {
+    return std::unexpected("rewire is not available");
+  }
   virtual Result<> fraig(const FraigOptions&, std::string* = nullptr) {
     return std::unexpected("fraig is not available");
   }
@@ -168,6 +185,9 @@ class GraphEngine final : public Engine {
                                         bool prefer_sharing)> balance{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                          const ResubOptions&)> resub{};
+    // The graph is `nullptr` while it lives on the device; the pass downloads it itself.
+    std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
+                                         const RewireOptions&, std::string* report)> rewire{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
                                          const FraigOptions&, std::string* report)> fraig{};
     std::function<Result<RewriteSummary>(const Aig*, std::uint32_t max_depth,
@@ -196,6 +216,7 @@ class GraphEngine final : public Engine {
   Result<> refactor(const RefactorOptions& options) override;
   Result<> rewrite_pair(const RewritePairOptions& options) override;
   Result<> resub(const ResubOptions& options) override;
+  Result<> rewire(const RewireOptions& options, std::string* report) override;
   Result<> fraig(const FraigOptions& options, std::string* report) override;
   Result<> sop_balance(const SopBalanceOptions& options, std::string* report) override;
   Result<> checkpoint(const std::string& name) override;

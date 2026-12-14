@@ -1,0 +1,1177 @@
+// `rewire`: windowed RAR. The host cuts the graph into disjoint convex windows and merges
+// each into multi-input ANDs (supernodes); a tile of 4 to 32 lanes runs one window's move
+// loop on the device; the host rebuilds the windows as AND trees and strashes the result.
+#include "gpu/rewire.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <numeric>
+#include <optional>
+#include <random>
+#include <utility>
+
+#include <cuda_runtime.h>
+
+#include "aig/canon.hpp"
+
+namespace aig::gpu {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+std::uint64_t ns_since(Clock::time_point t) {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count());
+}
+
+constexpr unsigned kLanes = 32;
+constexpr unsigned kWarpsPerBlock = 4;
+constexpr unsigned kThreads = kLanes * kWarpsPerBlock;
+
+// Tile width for one window. Measured on an RTX 4090 (kernel time, same AIG bytes at every
+// width). Few windows stay wide: K=11 on b17 wants 32 lanes, K=6 on b17 wants 16. Many
+// windows shrink to about a quarter of the truth-table words, and never below 4: K=11 on
+// netcard wants 8, K=8 and K=6 want 4. One lane was slower than 4.
+inline unsigned rewire_tile(unsigned words, std::size_t instances) {
+  if (instances < 32768) return std::min(32u, std::max(words, 16u));
+  return std::max(4u, words / 4);
+}
+constexpr unsigned kMaxSn = kRewireMaxWindow;  // supernodes per window
+constexpr unsigned kMaxList = kRewireMaxFanins + kRewireMaxAdds;
+constexpr unsigned kMinK = 6;
+constexpr unsigned kMaxExpand = 512;  // leaf cap while a cone expands towards the primary inputs
+
+// ------------------------------------------------------------------------------------
+// Host: windows
+// ------------------------------------------------------------------------------------
+
+// One window. Reference u of a fanin is a leaf (u < k) or supernode u - k; a literal is
+// (u << 1) | complement.
+struct Window {
+  std::vector<NodeId> leaves;  // the real leaves; the device pads k up to kMinK
+  std::vector<NodeId> roots;   // supernode roots, ascending
+  std::vector<std::uint8_t> m, out;
+  std::vector<std::uint16_t> fan;  // roots.size() * fanins
+  std::vector<std::uint32_t> req, leaflev;
+  std::uint32_t ands = 0;
+};
+
+struct GraphInfo {
+  const Aig& g;
+  std::vector<std::uint32_t> fc;  // references: AND fanins and POs
+  std::vector<std::uint32_t> begin, fanout;
+  std::vector<std::uint32_t> lev;
+
+  explicit GraphInfo(const Aig& graph) : g(graph) {
+    const auto n = g.num_nodes();
+    fc.assign(n, 0);
+    begin.assign(n + 1, 0);
+    for (NodeId x = g.first_and(); x < n; ++x) {
+      for (const Lit l : {g.fanin0[x], g.fanin1[x]}) {
+        ++fc[lit_id(l)];
+        ++begin[lit_id(l) + 1];
+      }
+    }
+    for (const Lit l : g.pos) ++fc[lit_id(l)];
+    for (NodeId x = 0; x < n; ++x) begin[x + 1] += begin[x];
+    fanout.resize(begin[n]);
+    auto cursor = begin;
+    for (NodeId x = g.first_and(); x < n; ++x) {
+      for (const Lit l : {g.fanin0[x], g.fanin1[x]}) fanout[cursor[lit_id(l)]++] = x;
+    }
+    lev = compute_levels(g);
+  }
+};
+
+class Selector {
+ public:
+  Selector(const GraphInfo& info, const RewireOptions& o)
+      : info_(info), o_(o), n_(info.g.num_nodes()), claimed_(n_, 0), in_i_(n_, 0), in_il_(n_, 0),
+        inref_(n_, 0), absorbed_(n_, 0), sn_(n_, -1) {
+    roots_.reserve(o.window);
+    pool_.reserve(static_cast<std::size_t>(o.window) * o.fanins);
+    span_.reserve(o.window + 1);
+  }
+
+  std::vector<Window> select(std::uint32_t seed) {
+    const auto& g = info_.g;
+    std::vector<NodeId> order(g.num_ands());
+    std::iota(order.begin(), order.end(), g.first_and());
+    std::mt19937 rng(seed);
+    // Highest roots first, so a window takes the cone under its root before the nodes below
+    // are split into fragments; the jitter moves the window borders from round to round.
+    std::vector<std::uint32_t> key(g.num_nodes());
+    for (const NodeId x : order) key[x] = info_.lev[x] * 4 + rng() % 12;
+    std::sort(order.begin(), order.end(), [&](NodeId x, NodeId y) { return key[x] > key[y]; });
+    std::vector<Window> windows;
+    for (const NodeId root : order) {
+      if (claimed_[root]) continue;
+      if (auto w = grow(root)) windows.push_back(std::move(*w));
+    }
+    return windows;
+  }
+
+ private:
+  std::optional<Window> grow(NodeId root) {
+    const auto& g = info_.g;
+    const NodeId fa = g.first_and();
+    const unsigned cap = o_.window, k_max = o_.leaves;
+    ++epoch_;
+    ids_.clear();
+    leaves_.clear();
+    const auto add_i = [&](NodeId x) {
+      ids_.push_back(x);
+      in_i_[x] = epoch_;
+      in_il_[x] = epoch_;
+    };
+    const auto add_l = [&](NodeId x) {
+      if (in_il_[x] != epoch_) {
+        leaves_.push_back(x);
+        in_il_[x] = epoch_;
+      }
+    };
+    const NodeId a0 = lit_id(g.fanin0[root]), a1 = lit_id(g.fanin1[root]);
+    if (a0 == 0 || a1 == 0) return std::nullopt;
+    add_i(root);
+    add_l(a0);
+    add_l(a1);
+    // Expand the cut: take the leaf that adds the fewest new leaves.
+    // When every primary input fits in a window, a cone may pass through wider cuts on its way
+    // down to them: this is the global case, where the leaves are the inputs themselves.
+    const bool global = g.num_pis <= k_max;
+    const unsigned expand_limit = global ? kMaxExpand : k_max;
+    const unsigned grow_cap = global ? cap : std::max(2u, cap * 3 / 4);
+    while (ids_.size() < grow_cap) {
+      int best = -1;
+      int best_cost = 1 << 20;
+      std::uint32_t best_lev = 0;
+      for (std::size_t i = 0; i < leaves_.size(); ++i) {
+        const NodeId x = leaves_[i];
+        if (x < fa || claimed_[x]) continue;
+        const NodeId a = lit_id(g.fanin0[x]), b = lit_id(g.fanin1[x]);
+        if (a == 0 || b == 0) continue;
+        const int cost = (in_il_[a] != epoch_) + (in_il_[b] != epoch_ && b != a) - 1;
+        if (static_cast<int>(leaves_.size()) + cost > static_cast<int>(expand_limit)) continue;
+        if (cost < best_cost || (cost == best_cost && info_.lev[x] > best_lev)) {
+          best = static_cast<int>(i);
+          best_cost = cost;
+          best_lev = info_.lev[x];
+        }
+      }
+      if (best < 0) break;
+      const NodeId x = leaves_[best];
+      leaves_[best] = leaves_.back();
+      leaves_.pop_back();
+      ids_.push_back(x);
+      in_i_[x] = epoch_;
+      add_l(lit_id(g.fanin0[x]));
+      add_l(lit_id(g.fanin1[x]));
+    }
+    // Fanout closure: a node whose fanins are all in the window joins it.
+    queue_.assign(ids_.begin(), ids_.end());
+    queue_.insert(queue_.end(), leaves_.begin(), leaves_.end());
+    for (std::size_t qi = 0; qi < queue_.size(); ++qi) {
+      if (ids_.size() >= cap) break;
+      const NodeId x = queue_[qi];
+      if (info_.begin[x + 1] - info_.begin[x] > 32) continue;
+      for (auto e = info_.begin[x]; e < info_.begin[x + 1]; ++e) {
+        const NodeId f = info_.fanout[e];
+        if (ids_.size() >= cap) break;
+        if (claimed_[f] || in_i_[f] == epoch_) continue;
+        const NodeId a = lit_id(g.fanin0[f]), b = lit_id(g.fanin1[f]);
+        if (a == 0 || b == 0 || in_il_[a] != epoch_ || in_il_[b] != epoch_) continue;
+        add_i(f);
+        queue_.push_back(f);
+      }
+    }
+    if (ids_.size() < 3) return std::nullopt;
+
+    // Leaves: fanins of window nodes outside it.
+    Window w;
+    for (const NodeId x : ids_) {
+      for (const NodeId a : {lit_id(g.fanin0[x]), lit_id(g.fanin1[x])}) {
+        if (in_i_[a] != epoch_) {
+          if (std::find(w.leaves.begin(), w.leaves.end(), a) == w.leaves.end()) w.leaves.push_back(a);
+        } else {
+          ++inref_[a];
+        }
+      }
+    }
+    if (w.leaves.size() > k_max) {
+      for (const NodeId x : ids_) inref_[x] = 0;
+      return std::nullopt;
+    }
+    std::sort(w.leaves.begin(), w.leaves.end());
+    const unsigned k = std::max<unsigned>(kMinK, static_cast<unsigned>(w.leaves.size()));
+    const auto leaf_index = [&](NodeId a) {
+      return static_cast<unsigned>(std::find(w.leaves.begin(), w.leaves.end(), a) - w.leaves.begin());
+    };
+
+    // Supernodes: from the highest node down, absorb a single-fanout child through a
+    // plain edge while the fanin limit allows. ids_ is already descending, and each root
+    // is appended in that order, so the ascending index is the reverse walk. The literal
+    // pool is reused across windows; one stack buffer replaces a vector per supernode.
+    std::sort(ids_.begin(), ids_.end(), std::greater<>());
+    roots_.clear();
+    pool_.clear();
+    span_.clear();
+    span_.push_back(0);
+    for (const NodeId x : ids_) {
+      if (absorbed_[x]) continue;
+      Lit lits[kRewireMaxFanins];
+      unsigned nlit = 2;
+      lits[0] = g.fanin0[x];
+      lits[1] = g.fanin1[x];
+      for (bool again = true; again;) {
+        again = false;
+        for (unsigned i = 0; i < nlit && !again; ++i) {
+          const NodeId c = lit_id(lits[i]);
+          if ((lits[i] & 1u) || in_i_[c] != epoch_ || info_.fc[c] != 1 || nlit + 1 > o_.fanins)
+            continue;
+          lits[i] = g.fanin0[c];
+          lits[nlit++] = g.fanin1[c];
+          absorbed_[c] = 1;
+          again = true;
+        }
+      }
+      std::sort(lits, lits + nlit);
+      nlit = static_cast<unsigned>(std::unique(lits, lits + nlit) - lits);
+      roots_.push_back(x);
+      pool_.insert(pool_.end(), lits, lits + nlit);
+      span_.push_back(static_cast<unsigned>(pool_.size()));
+    }
+    const unsigned ns = static_cast<unsigned>(roots_.size());
+    for (unsigned s = 0; s < ns; ++s) sn_[roots_[ns - 1u - s]] = static_cast<int>(s);
+    const unsigned fanins = o_.fanins;
+    w.m.resize(ns);
+    w.out.resize(ns);
+    w.req.resize(ns);
+    w.fan.assign(static_cast<std::size_t>(ns) * fanins, 0);
+    w.roots.resize(ns);
+    for (unsigned s = 0; s < ns; ++s) {
+      const unsigned src = ns - 1u - s;
+      const NodeId x = roots_[src];
+      const Lit* lits = pool_.data() + span_[src];
+      const unsigned nlit = span_[src + 1] - span_[src];
+      w.roots[s] = x;
+      w.m[s] = static_cast<std::uint8_t>(nlit);
+      w.out[s] = info_.fc[x] != inref_[x];
+      w.req[s] = info_.lev[x];
+      for (unsigned e = 0; e < nlit; ++e) {
+        const NodeId c = lit_id(lits[e]);
+        const unsigned u = in_i_[c] == epoch_ ? k + static_cast<unsigned>(sn_[c]) : leaf_index(c);
+        w.fan[s * fanins + e] = static_cast<std::uint16_t>((u << 1) | (lits[e] & 1u));
+      }
+    }
+    for (const NodeId l : w.leaves) w.leaflev.push_back(info_.lev[l]);
+    w.ands = static_cast<std::uint32_t>(ids_.size());
+    const bool keep = w.roots.size() >= 2;
+    for (const NodeId x : ids_) {
+      claimed_[x] = keep;
+      absorbed_[x] = 0;
+      sn_[x] = -1;
+      inref_[x] = 0;
+    }
+    if (!keep) return std::nullopt;
+    return w;
+  }
+
+  const GraphInfo& info_;
+  const RewireOptions& o_;
+  std::uint32_t n_;
+  std::vector<char> claimed_;
+  std::vector<std::uint32_t> in_i_, in_il_, inref_;
+  std::vector<char> absorbed_;
+  std::vector<int> sn_;
+  std::vector<NodeId> ids_, leaves_, queue_;
+  std::vector<NodeId> roots_;
+  std::vector<Lit> pool_;
+  std::vector<unsigned> span_;
+  std::uint32_t epoch_ = 0;
+};
+
+
+// ------------------------------------------------------------------------------------
+// Device: one warp per window instance
+// ------------------------------------------------------------------------------------
+
+// Per-slot scratch layout, bytes from the slot base.
+struct Layout {
+  std::size_t rows, flip, care, tvec, fan, m, alive, fo, arr, ord, ord2, pos, fo2, alive2, arr2,
+      dist, stk, nxt, vis, stride;
+};
+
+Layout make_layout(unsigned kmax, unsigned smax, unsigned fanins) {
+  const std::size_t words = std::size_t{1} << (std::max(kmax, kMinK) - kMinK);
+  Layout l{};
+  std::size_t at = 0;
+  const auto take = [&](std::size_t& field, std::size_t bytes) {
+    at = (at + 15) / 16 * 16;
+    field = at;
+    at += bytes;
+  };
+  const std::size_t nodes = std::max(kmax, kMinK) + smax;
+  take(l.rows, nodes * words * 8);
+  take(l.flip, std::size_t{smax} * words * 8);
+  take(l.care, words * 8);
+  take(l.tvec, words * 8);
+  take(l.fan, std::size_t{smax} * fanins * 2);
+  take(l.m, smax);
+  take(l.alive, smax);
+  take(l.fo, std::size_t{smax} * 2);
+  take(l.arr, std::size_t{smax} * 4);
+  take(l.ord, std::size_t{smax} * 2);
+  take(l.ord2, std::size_t{smax} * 2);
+  take(l.pos, std::size_t{smax} * 2);
+  take(l.fo2, std::size_t{smax} * 2);
+  take(l.alive2, smax);
+  take(l.arr2, std::size_t{smax} * 4);
+  take(l.dist, nodes * 4);
+  take(l.stk, std::size_t{smax} * 2);
+  take(l.nxt, smax);
+  take(l.vis, smax);
+  l.stride = (at + 255) / 256 * 256;
+  return l;
+}
+
+struct Dev {
+  unsigned instances, chains, smax, fanins, adds, locality, moves, slots, seed;
+  Layout layout;
+  // Window descriptors, by window.
+  const std::uint8_t* dk;
+  const std::uint16_t* dS;
+  const std::uint8_t* dm;
+  const std::uint16_t* dfan;
+  const std::uint8_t* dout;
+  const std::uint32_t* dreq;
+  const std::uint32_t* dlev;  // kRewireMaxLeaves per window
+  // Results, by instance.
+  std::uint8_t* rm;
+  std::uint16_t* rfan;
+  std::uint8_t* ralive;
+  std::uint8_t* rconst;
+  std::uint32_t* racc;
+  std::int32_t* rcost;
+  std::uint8_t* scratch;
+  const std::uint32_t* perm;
+  unsigned long long* prof;
+};
+
+struct Rng {
+  std::uint64_t s;
+  __device__ std::uint32_t next() {
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    return static_cast<std::uint32_t>((s * 0x2545F4914F6CDD1Dull) >> 32);
+  }
+  __device__ std::uint32_t below(std::uint32_t n) {
+    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(next()) * n) >> 32);
+  }
+};
+
+__device__ std::uint64_t var_word(unsigned i, unsigned j) {
+  switch (i) {
+    case 0: return 0xAAAAAAAAAAAAAAAAull;
+    case 1: return 0xCCCCCCCCCCCCCCCCull;
+    case 2: return 0xF0F0F0F0F0F0F0F0ull;
+    case 3: return 0xFF00FF00FF00FF00ull;
+    case 4: return 0xFFFF0000FFFF0000ull;
+    case 5: return 0xFFFFFFFF00000000ull;
+    default: return ((j >> (i - 6)) & 1u) ? ~0ull : 0ull;
+  }
+}
+
+// Level of an AND tree over inputs that arrive at v[0..n): merge the two earliest.
+__device__ std::uint32_t merge_arrival(std::uint32_t* v, unsigned n) {
+  for (unsigned i = 1; i < n; ++i) {
+    const auto x = v[i];
+    unsigned j = i;
+    while (j > 0 && v[j - 1] > x) {
+      v[j] = v[j - 1];
+      --j;
+    }
+    v[j] = x;
+  }
+  while (n > 1) {
+    const std::uint32_t x = v[1] + 1;
+    for (unsigned i = 2; i < n; ++i) v[i - 2] = v[i];
+    n -= 2;
+    unsigned i = n;
+    while (i > 0 && v[i - 1] > x) {
+      v[i] = v[i - 1];
+      --i;
+    }
+    v[i] = x;
+    ++n;
+  }
+  return v[0];
+}
+
+struct Slot {
+  std::uint64_t *rows, *flip, *care, *tvec;
+  std::uint16_t *fan, *fo, *ord, *ord2, *pos, *fo2, *stk;
+  std::uint8_t *m, *alive, *alive2, *nxt, *vis;
+  std::uint32_t *arr, *arr2, *dist;
+};
+
+__device__ Slot carve(const Dev& d, unsigned slot) {
+  std::uint8_t* b = d.scratch + std::size_t{slot} * d.layout.stride;
+  const Layout& l = d.layout;
+  Slot s;
+  s.rows = reinterpret_cast<std::uint64_t*>(b + l.rows);
+  s.flip = reinterpret_cast<std::uint64_t*>(b + l.flip);
+  s.care = reinterpret_cast<std::uint64_t*>(b + l.care);
+  s.tvec = reinterpret_cast<std::uint64_t*>(b + l.tvec);
+  s.fan = reinterpret_cast<std::uint16_t*>(b + l.fan);
+  s.m = b + l.m;
+  s.alive = b + l.alive;
+  s.fo = reinterpret_cast<std::uint16_t*>(b + l.fo);
+  s.arr = reinterpret_cast<std::uint32_t*>(b + l.arr);
+  s.ord = reinterpret_cast<std::uint16_t*>(b + l.ord);
+  s.ord2 = reinterpret_cast<std::uint16_t*>(b + l.ord2);
+  s.pos = reinterpret_cast<std::uint16_t*>(b + l.pos);
+  s.fo2 = reinterpret_cast<std::uint16_t*>(b + l.fo2);
+  s.alive2 = b + l.alive2;
+  s.arr2 = reinterpret_cast<std::uint32_t*>(b + l.arr2);
+  s.dist = reinterpret_cast<std::uint32_t*>(b + l.dist);
+  s.stk = reinterpret_cast<std::uint16_t*>(b + l.stk);
+  s.nxt = b + l.nxt;
+  s.vis = b + l.vis;
+  return s;
+}
+
+// A tile of T lanes owns one instance. All its lanes run the same scalar control flow on the
+// same random numbers; only lane 0 writes the shared state, followed by a tile barrier. Lanes
+// split the truth-table words and the candidate scan.
+template <unsigned T, bool P>
+__device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsigned lane,
+                             unsigned tmask, unsigned tbase, int* ctl) {
+  std::uint64_t pacc[8] = {0, 0, 0, 0, 0, 0, 0, 0}, pst[4] = {0, 0, 0, 0};
+  std::uint64_t plast = 0;
+  if constexpr (P) plast = clock64();
+  const auto mark = [&](unsigned i) {
+    if constexpr (P) {
+      const std::uint64_t t = clock64();
+      pacc[i] += t - plast;
+      plast = t;
+    }
+  };
+  const unsigned w = inst / d.chains;
+  const unsigned kr = d.dk[w];
+  const unsigned k = kr < kMinK ? kMinK : kr;
+  const unsigned S = d.dS[w];
+  const unsigned W = 1u << (k - kMinK);
+  const unsigned F = d.fanins;
+  const unsigned smax = d.smax;
+  const std::uint8_t* dout = d.dout + std::size_t{w} * smax;
+  const std::uint32_t* req = d.dreq + std::size_t{w} * smax;
+  const std::uint32_t* leaflev = d.dlev + std::size_t{w} * kRewireMaxLeaves;
+  std::uint64_t* rows = sl.rows;
+
+  for (unsigned i = lane; i < S * F; i += T) sl.fan[i] = d.dfan[std::size_t{w} * smax * F + i];
+  for (unsigned i = lane; i < S; i += T) {
+    sl.m[i] = d.dm[std::size_t{w} * smax + i];
+    sl.alive[i] = 1;
+  }
+  __syncwarp(tmask);
+  if (lane == 0) {
+    int cost = 0;
+    for (unsigned s = 0; s < S; ++s) sl.fo[s] = dout[s];
+    for (unsigned s = 0; s < S; ++s) {
+      std::uint32_t v[kRewireMaxFanins];
+      const unsigned mm = sl.m[s];
+      for (unsigned e = 0; e < mm; ++e) {
+        const unsigned u = sl.fan[s * F + e] >> 1;
+        if (u >= k) {
+          ++sl.fo[u - k];
+          v[e] = sl.arr[u - k];
+        } else {
+          v[e] = leaflev[u];
+        }
+      }
+      sl.arr[s] = merge_arrival(v, mm);
+      sl.ord[s] = static_cast<std::uint16_t>(s);
+      sl.pos[s] = static_cast<std::uint16_t>(s);
+      cost += static_cast<int>(mm) - 1;
+    }
+    ctl[0] = cost;
+    ctl[3] = 0;
+  }
+  __syncwarp(tmask);
+  // Truth tables: each lane owns whole word columns, so no lane reads another's words
+  // except in the candidate scan, which follows a __syncwarp.
+  for (unsigned j = lane; j < W; j += T) {
+    for (unsigned i = 0; i < k; ++i) rows[std::size_t{i} * W + j] = var_word(i, j);
+    for (unsigned s = 0; s < S; ++s) {
+      std::uint64_t acc = ~0ull;
+      for (unsigned e = 0; e < sl.m[s]; ++e) {
+        const unsigned r = sl.fan[s * F + e];
+        std::uint64_t v = rows[std::size_t{r >> 1} * W + j];
+        acc &= (r & 1u) ? ~v : v;
+      }
+      rows[std::size_t{k + s} * W + j] = acc;
+    }
+  }
+  __syncwarp(tmask);
+
+  mark(0);
+  Rng rng{(std::uint64_t{d.seed} * 0x9E3779B97F4A7C15ull) ^ (std::uint64_t{inst + 1} * 0xBF58476D1CE4E5B9ull) | 1ull};
+  for (int i = 0; i < 4; ++i) rng.next();
+  unsigned na = S;
+
+  for (unsigned move = 0; move < d.moves; ++move) {
+    // 1. A live node.
+    unsigned n = rng.below(S);
+    for (unsigned t = 0; t < 8 && !sl.alive[n]; ++t) n = rng.below(S);
+    if (!sl.alive[n]) {
+      for (unsigned s = 0; s < S; ++s)
+        if (sl.alive[s]) { n = s; break; }
+    }
+    const unsigned mn = sl.m[n];
+    // 2. Its transitive fanout inside the window.
+    std::uint32_t tm[(kMaxSn + 31) / 32];
+    for (auto& x : tm) x = 0;
+    tm[n >> 5] |= 1u << (n & 31);
+    const unsigned pn = sl.pos[n];
+    for (unsigned p = pn + 1; p < na; ++p) {
+      const unsigned s = sl.ord[p];
+      const unsigned ms = sl.m[s];
+      for (unsigned e = 0; e < ms; ++e) {
+        const unsigned u = sl.fan[s * F + e] >> 1;
+        if (u >= k && ((tm[(u - k) >> 5] >> ((u - k) & 31)) & 1u)) {
+          tm[s >> 5] |= 1u << (s & 31);
+          break;
+        }
+      }
+    }
+    mark(1);
+    // 3. Care set: flip n, re-simulate its fanout, collect the window outputs that change.
+    for (unsigned j = lane; j < W; j += T) {
+      std::uint64_t care = 0;
+      for (unsigned p = pn; p < na; ++p) {
+        const unsigned s = sl.ord[p];
+        if (!((tm[s >> 5] >> (s & 31)) & 1u)) continue;
+        std::uint64_t f;
+        if (s == n) {
+          f = ~rows[std::size_t{k + s} * W + j];
+        } else {
+          f = ~0ull;
+          const unsigned ms = sl.m[s];
+          for (unsigned e = 0; e < ms; ++e) {
+            const unsigned r = sl.fan[s * F + e];
+            const unsigned u = r >> 1;
+            const std::uint64_t v = (u >= k && ((tm[(u - k) >> 5] >> ((u - k) & 31)) & 1u))
+                                        ? sl.flip[std::size_t{u - k} * W + j]
+                                        : rows[std::size_t{u} * W + j];
+            f &= (r & 1u) ? ~v : v;
+          }
+        }
+        sl.flip[std::size_t{s} * W + j] = f;
+        if (dout[s]) care |= f ^ rows[std::size_t{k + s} * W + j];
+      }
+      sl.care[j] = care;
+      sl.tvec[j] = rows[std::size_t{k + n} * W + j] & care;
+    }
+    __syncwarp(tmask);
+    mark(2);
+    // 4. Candidate fanins: n & c equals n on the care set when onset(n) & care is inside c.
+    unsigned adds = d.adds;
+    if (mn + adds > F) adds = F > mn ? F - mn : 0;
+    std::uint16_t res[kRewireMaxAdds];
+    unsigned nres = 0;
+    if (adds > 0) {
+      const unsigned total = k + S;
+      if (d.locality) {
+        for (unsigned u = lane; u < total; u += T) sl.dist[u] = 0xffffu;
+        __syncwarp(tmask);
+        if (lane == 0) sl.dist[k + n] = 0;
+        __syncwarp(tmask);
+        // One hop per pass. A walk cannot be longer than the window, and a pass that
+        // moves no distance is finished. A huge -L therefore costs one window, not L.
+        unsigned hops = total - 1;
+        if (d.locality < hops) hops = d.locality;
+        for (unsigned it = 0; it < hops; ++it) {
+          bool changed = false;
+          for (unsigned s = lane; s < S; s += T) {
+            if (!sl.alive[s]) continue;
+            for (unsigned e = 0; e < sl.m[s]; ++e) {
+              const unsigned u = sl.fan[s * F + e] >> 1;
+              const std::uint32_t ds = sl.dist[k + s], du = sl.dist[u];
+              if (ds + 1 < du) {
+                atomicMin(&sl.dist[u], ds + 1);
+                changed = true;
+              }
+              if (du + 1 < ds) {
+                atomicMin(&sl.dist[k + s], du + 1);
+                changed = true;
+              }
+            }
+          }
+          __syncwarp(tmask);
+          if (!__any_sync(tmask, changed)) break;
+        }
+      }
+      // One lane owns one node and tests both polarities against the same row.
+      // Reservoir order stays u+, u-, next u. A 32-lane tile cannot pack 64 literals
+      // into one ballot, so the two phases use two masks and are drained together.
+      unsigned seen = 0;
+      constexpr unsigned tile_bits = T == 32 ? ~0u : (1u << T) - 1u;
+      for (unsigned ubase = 0; ubase < total; ubase += T) {
+        const unsigned u = ubase + lane;
+        bool eligible = false, pos = false, neg = false;
+        if (u < total) {
+          if (u < kr) eligible = true;
+          else if (u < k) eligible = false;  // padding variables
+          else {
+            const unsigned s = u - k;
+            eligible = sl.alive[s] && s != n && !((tm[s >> 5] >> (s & 31)) & 1u);
+          }
+          if (eligible && d.locality && sl.dist[u] > d.locality) eligible = false;
+          for (unsigned e = 0; eligible && e < mn; ++e)
+            if ((sl.fan[n * F + e] >> 1) == u) eligible = false;
+          if (eligible) {
+            pos = true;
+            neg = true;
+            const std::uint64_t* row = rows + std::size_t{u} * W;
+            for (unsigned j = 0; j < W && (pos || neg); ++j) {
+              const std::uint64_t word = row[j];
+              const std::uint64_t tv = sl.tvec[j];
+              if (tv & ~word) pos = false;
+              if (tv & word) neg = false;
+            }
+          }
+        }
+        unsigned pm = (__ballot_sync(tmask, pos) >> tbase) & tile_bits;
+        unsigned nm = (__ballot_sync(tmask, neg) >> tbase) & tile_bits;
+        if constexpr (P) {
+          const unsigned tb = (__ballot_sync(tmask, eligible) >> tbase) & tile_bits;
+          pst[0] += 1;
+          pst[1] += __popc(tb);
+          pst[2] += __popc(pm) + __popc(nm);
+        }
+        while (pm | nm) {
+          const unsigned b = __ffs(pm | nm) - 1u;
+          const unsigned bit = 1u << b;
+          const unsigned lit = (ubase + b) << 1;
+          if (pm & bit) {
+            pm &= ~bit;
+            ++seen;
+            if (nres < adds) res[nres++] = static_cast<std::uint16_t>(lit);
+            else {
+              const unsigned r = rng.below(seen);
+              if (r < adds) res[r] = static_cast<std::uint16_t>(lit);
+            }
+          }
+          if (nm & bit) {
+            nm &= ~bit;
+            const unsigned nlit = lit | 1u;
+            ++seen;
+            if (nres < adds) res[nres++] = static_cast<std::uint16_t>(nlit);
+            else {
+              const unsigned r = rng.below(seen);
+              if (r < adds) res[r] = static_cast<std::uint16_t>(nlit);
+            }
+          }
+        }
+      }
+    }
+    mark(3);
+    // 5. Add the picked fanins, then remove every fanin the care set does not need.
+    std::uint16_t cur[kMaxList];
+    unsigned len = 0;
+    for (unsigned e = 0; e < mn; ++e) cur[len++] = sl.fan[n * F + e];
+    for (unsigned a = 0; a < nres; ++a) cur[len++] = res[a];
+    std::uint8_t perm[kMaxList];
+    bool rem[kMaxList];
+    for (unsigned i = 0; i < len; ++i) { perm[i] = static_cast<std::uint8_t>(i); rem[i] = false; }
+    for (unsigned i = len; i > 1; --i) {
+      const unsigned j = rng.below(i);
+      const auto t = perm[i - 1]; perm[i - 1] = perm[j]; perm[j] = t;
+    }
+    unsigned left = len;
+    for (unsigned pi = 0; pi < len && left > 1; ++pi) {
+      const unsigned x = perm[pi];
+      bool bad = false;
+      for (unsigned j = lane; j < W; j += T) {
+        std::uint64_t acc = ~0ull;
+        for (unsigned e = 0; e < len; ++e) {
+          if (rem[e] || e == x) continue;
+          const unsigned r = cur[e];
+          const std::uint64_t v = rows[std::size_t{r >> 1} * W + j];
+          acc &= (r & 1u) ? ~v : v;
+        }
+        if ((acc ^ rows[std::size_t{k + n} * W + j]) & sl.care[j]) bad = true;
+      }
+      if (!__any_sync(tmask, bad)) { rem[x] = true; --left; }
+    }
+    mark(4);
+    // 6. Lane 0: level check, area change, commit.
+    if (lane == 0) {
+      std::uint16_t nl[kMaxList];
+      unsigned nlen = 0;
+      for (unsigned e = 0; e < len; ++e) if (!rem[e]) nl[nlen++] = cur[e];
+      bool changed = nlen != mn;
+      for (unsigned e = 0; !changed && e < nlen; ++e) {
+        bool found = false;
+        for (unsigned g = 0; g < mn; ++g) found |= sl.fan[n * F + g] == nl[e];
+        changed = !found;
+      }
+      int accept = 0, delta = 0;
+      bool resort = false;
+      if (changed) {
+        for (unsigned s = 0; s < S; ++s) sl.arr2[s] = sl.arr[s];
+        bool ok = true;
+        {
+          std::uint32_t v[kMaxList];
+          for (unsigned e = 0; e < nlen; ++e) {
+            const unsigned u = nl[e] >> 1;
+            v[e] = u >= k ? sl.arr2[u - k] : leaflev[u];
+          }
+          sl.arr2[n] = merge_arrival(v, nlen);
+          ok = sl.arr2[n] <= req[n];
+        }
+        for (unsigned p = pn + 1; ok && p < na; ++p) {
+          const unsigned s = sl.ord[p];
+          if (!((tm[s >> 5] >> (s & 31)) & 1u)) continue;
+          std::uint32_t v[kRewireMaxFanins];
+          for (unsigned e = 0; e < sl.m[s]; ++e) {
+            const unsigned u = sl.fan[s * F + e] >> 1;
+            v[e] = u >= k ? sl.arr2[u - k] : leaflev[u];
+          }
+          sl.arr2[s] = merge_arrival(v, sl.m[s]);
+          ok = sl.arr2[s] <= req[s];
+        }
+        if (ok) {
+          for (unsigned s = 0; s < S; ++s) { sl.fo2[s] = sl.fo[s]; sl.alive2[s] = sl.alive[s]; }
+          for (unsigned e = 0; e < nlen; ++e) {
+            bool is_new = true;
+            for (unsigned g = 0; g < mn; ++g) is_new &= sl.fan[n * F + g] != nl[e];
+            if (!is_new) continue;
+            const unsigned u = nl[e] >> 1;
+            if (u >= k) {
+              ++sl.fo2[u - k];
+              if (sl.pos[u - k] > pn) resort = true;
+            }
+          }
+          int freed = 0;
+          unsigned sp = 0;
+          for (unsigned g = 0; g < mn; ++g) {
+            bool gone = true;
+            for (unsigned e = 0; e < nlen; ++e) gone &= nl[e] != sl.fan[n * F + g];
+            if (!gone) continue;
+            const unsigned u = sl.fan[n * F + g] >> 1;
+            if (u < k) continue;
+            sl.stk[sp++] = static_cast<std::uint16_t>(u - k);
+            while (sp) {
+              const unsigned s = sl.stk[--sp];
+              if (--sl.fo2[s] == 0 && !dout[s] && sl.alive2[s]) {
+                sl.alive2[s] = 0;
+                resort = true;
+                freed += static_cast<int>(sl.m[s]) - 1;
+                for (unsigned e = 0; e < sl.m[s]; ++e) {
+                  const unsigned c = sl.fan[s * F + e] >> 1;
+                  if (c >= k) sl.stk[sp++] = static_cast<std::uint16_t>(c - k);
+                }
+              }
+            }
+          }
+          delta = (static_cast<int>(nlen) - static_cast<int>(mn)) - freed;
+          accept = delta <= 0;
+        }
+      }
+      if (accept) {
+        for (unsigned e = 0; e < nlen; ++e) sl.fan[n * F + e] = nl[e];
+        sl.m[n] = static_cast<std::uint8_t>(nlen);
+        for (unsigned s = 0; s < S; ++s) {
+          sl.fo[s] = sl.fo2[s];
+          sl.alive[s] = sl.alive2[s];
+          sl.arr[s] = sl.arr2[s];
+        }
+        if (resort) {
+          for (unsigned s = 0; s < S; ++s) sl.vis[s] = 0;
+          unsigned cnt = 0;
+          for (unsigned p = 0; p < na; ++p) {
+            const unsigned root = sl.ord[p];
+            if (!sl.alive[root] || sl.vis[root]) continue;
+            unsigned sp = 0;
+            sl.vis[root] = 1;
+            sl.nxt[root] = 0;
+            sl.stk[sp++] = static_cast<std::uint16_t>(root);
+            while (sp) {
+              const unsigned t = sl.stk[sp - 1];
+              if (sl.nxt[t] < sl.m[t]) {
+                const unsigned u = sl.fan[t * F + sl.nxt[t]++] >> 1;
+                if (u >= k && !sl.vis[u - k]) {
+                  sl.vis[u - k] = 1;
+                  sl.nxt[u - k] = 0;
+                  sl.stk[sp++] = static_cast<std::uint16_t>(u - k);
+                }
+              } else {
+                sl.ord2[cnt++] = static_cast<std::uint16_t>(t);
+                --sp;
+              }
+            }
+          }
+          for (unsigned p = 0; p < cnt; ++p) {
+            sl.ord[p] = sl.ord2[p];
+            sl.pos[sl.ord2[p]] = static_cast<std::uint16_t>(p);
+          }
+          na = cnt;
+        }
+        ctl[0] += delta;
+        ctl[3] += 1;
+      }
+      ctl[1] = accept;
+      ctl[2] = static_cast<int>(na);
+    }
+    __syncwarp(tmask);
+    na = static_cast<unsigned>(ctl[2]);
+    mark(5);
+    // 7. An accepted move changed n's table and, on don't-care minterms, its fanout's.
+    if (ctl[1]) {
+      const unsigned p0 = sl.pos[n];
+      for (unsigned j = lane; j < W; j += T) {
+        for (unsigned p = p0; p < na; ++p) {
+          const unsigned s = sl.ord[p];
+          if (!((tm[s >> 5] >> (s & 31)) & 1u)) continue;
+          std::uint64_t acc = ~0ull;
+          const unsigned ms = sl.m[s];
+          for (unsigned e = 0; e < ms; ++e) {
+            const unsigned r = sl.fan[s * F + e];
+            const std::uint64_t v = rows[std::size_t{r >> 1} * W + j];
+            acc &= (r & 1u) ? ~v : v;
+          }
+          rows[std::size_t{k + s} * W + j] = acc;
+        }
+      }
+      __syncwarp(tmask);
+    }
+    mark(6);
+  }
+
+  // Results.
+  const std::size_t base = std::size_t{inst} * smax;
+  for (unsigned i = lane; i < S * F; i += T) d.rfan[base * F + i] = sl.fan[i];
+  for (unsigned s = 0; s < S; ++s) {
+    bool nz = false, nf = false;
+    if (sl.alive[s]) {
+      for (unsigned j = lane; j < W; j += T) {
+        const std::uint64_t v = rows[std::size_t{k + s} * W + j];
+        nz |= v != 0;
+        nf |= v != ~0ull;
+      }
+    }
+    const bool any_nz = __any_sync(tmask, nz), any_nf = __any_sync(tmask, nf);
+    if (lane == 0) {
+      d.rm[base + s] = sl.m[s];
+      d.ralive[base + s] = sl.alive[s];
+      d.rconst[base + s] = !sl.alive[s] ? 0 : (!any_nz ? 1 : (!any_nf ? 2 : 0));
+    }
+  }
+  mark(7);
+  if constexpr (P) {
+    if (lane == 0) {
+      for (unsigned i = 0; i < 8; ++i) atomicAdd(d.prof + i, static_cast<unsigned long long>(pacc[i]));
+      for (unsigned i = 0; i < 3; ++i) atomicAdd(d.prof + 8 + i, static_cast<unsigned long long>(pst[i]));
+      atomicAdd(d.prof + 11, static_cast<unsigned long long>(d.moves));
+    }
+  }
+  if (lane == 0) {
+    d.racc[inst] = static_cast<std::uint32_t>(ctl[3]);
+    d.rcost[inst] = ctl[0];
+  }
+}
+
+template <unsigned T, bool P>
+__global__ __launch_bounds__(kLanes* kWarpsPerBlock) void rewire_kernel(Dev d) {
+  constexpr unsigned kTpb = kLanes * kWarpsPerBlock / T;
+  const unsigned lane = threadIdx.x & (T - 1);
+  const unsigned tib = threadIdx.x / T;
+  const unsigned slot = blockIdx.x * kTpb + tib;
+  if (slot >= d.slots) return;
+  const unsigned tbase = (threadIdx.x & 31u) & ~(T - 1u);
+  const unsigned tmask = (0xffffffffu >> (32 - T)) << tbase;
+  __shared__ int ctl[kTpb][4];
+  const Slot sl = carve(d, slot);
+  for (unsigned i = slot; i < d.instances; i += d.slots) {
+    const unsigned inst = d.perm ? d.perm[i] : i;
+    run_instance<T, P>(d, sl, inst, lane, tmask, tbase, ctl[tib]);
+    __syncwarp(tmask);
+  }
+}
+
+// ------------------------------------------------------------------------------------
+// Host: launch and rebuild
+// ------------------------------------------------------------------------------------
+
+template <class T>
+struct DevArray {
+  T* ptr = nullptr;
+  ~DevArray() { cudaFree(ptr); }
+  DevArray() = default;
+  DevArray(const DevArray&) = delete;
+  DevArray& operator=(const DevArray&) = delete;
+  cudaError_t alloc(std::size_t n) { return cudaMalloc(&ptr, std::max<std::size_t>(n, 1) * sizeof(T)); }
+  cudaError_t upload(const std::vector<T>& v) {
+    if (auto e = alloc(v.size()); e != cudaSuccess) return e;
+    return v.empty() ? cudaSuccess : cudaMemcpy(ptr, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice);
+  }
+  cudaError_t download(std::vector<T>& v, std::size_t n) {
+    v.resize(n);
+    return n ? cudaMemcpy(v.data(), ptr, n * sizeof(T), cudaMemcpyDeviceToHost) : cudaSuccess;
+  }
+};
+
+#define REWIRE_CUDA(call)                                                                   \
+  do {                                                                                      \
+    if (const cudaError_t e_ = (call); e_ != cudaSuccess)                                   \
+      return std::unexpected(Error{ErrorCode::kLimit, std::string("rewire: ") + cudaGetErrorString(e_)}); \
+  } while (0)
+
+struct RoundResult {
+  std::vector<Replacement> replacements;
+  std::uint32_t windows = 0, applied = 0;
+  std::uint64_t window_ands = 0, accepted = 0, kernel_ns = 0;
+};
+
+Result<RoundResult> run_windows(const std::vector<Window>& windows, const RewireOptions& o,
+                                std::uint32_t seed) {
+  RoundResult out;
+  out.windows = static_cast<std::uint32_t>(windows.size());
+  if (windows.empty()) return out;
+  const unsigned smax = o.window, F = o.fanins, C = o.chains;
+  const std::size_t nw = windows.size(), inst = nw * C;
+  unsigned kmax = kMinK;
+  std::vector<std::uint8_t> hk(nw), hm(nw * smax), hout(nw * smax);
+  std::vector<std::uint16_t> hS(nw), hfan(nw * smax * F);
+  std::vector<std::uint32_t> hreq(nw * smax), hlev(nw * kRewireMaxLeaves);
+  for (std::size_t w = 0; w < nw; ++w) {
+    const auto& win = windows[w];
+    hk[w] = static_cast<std::uint8_t>(win.leaves.size());
+    hS[w] = static_cast<std::uint16_t>(win.roots.size());
+    kmax = std::max<unsigned>(kmax, static_cast<unsigned>(win.leaves.size()));
+    std::copy(win.m.begin(), win.m.end(), hm.begin() + w * smax);
+    std::copy(win.out.begin(), win.out.end(), hout.begin() + w * smax);
+    std::copy(win.req.begin(), win.req.end(), hreq.begin() + w * smax);
+    std::copy(win.fan.begin(), win.fan.end(), hfan.begin() + w * smax * F);
+    std::copy(win.leaflev.begin(), win.leaflev.end(), hlev.begin() + w * kRewireMaxLeaves);
+    out.window_ands += win.ands;
+  }
+  // The device indexes leaves up to the padded k, so the leaf list of a small window is
+  // padded by the device only; window leaves stay below kRewireMaxLeaves.
+  Dev d{};
+  d.instances = static_cast<unsigned>(inst);
+  d.chains = C;
+  d.smax = smax;
+  d.fanins = F;
+  d.adds = o.adds;
+  d.locality = o.locality;
+  d.moves = o.moves;
+  d.seed = seed;
+  d.layout = make_layout(kmax, smax, F);
+  int device = 0, sms = 0;
+  REWIRE_CUDA(cudaGetDevice(&device));
+  REWIRE_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+  std::size_t free_bytes = 0, total_bytes = 0;
+  REWIRE_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
+  const std::size_t budget = std::min<std::size_t>(free_bytes / 3, std::size_t{3} << 30);
+  const unsigned words = 1u << (kmax - kMinK);
+  unsigned tile = rewire_tile(words, inst);
+  int per_sm = 1;
+  cudaError_t occ = cudaSuccess;
+  switch (tile) {
+    case 4: occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, rewire_kernel<4, false>, kThreads, 0); break;
+    case 8: occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, rewire_kernel<8, false>, kThreads, 0); break;
+    case 16: occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, rewire_kernel<16, false>, kThreads, 0); break;
+    default: tile = 32; occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, rewire_kernel<32, false>, kThreads, 0); break;
+  }
+  REWIRE_CUDA(occ);
+  const unsigned ipb = kThreads / tile;
+  std::size_t slots = std::min(inst, static_cast<std::size_t>(sms) * static_cast<unsigned>(std::max(per_sm, 1)) * ipb);
+  slots = std::min<std::size_t>(slots, std::max<std::size_t>(budget / d.layout.stride, ipb));
+  slots = (slots + ipb - 1) / ipb * ipb;
+  d.slots = static_cast<unsigned>(slots);
+  const bool sort_wide = tile <= 4 && inst >= 32768;
+
+  DevArray<std::uint8_t> dk, dm, dout, rm, ralive, rconst, scratch;
+  DevArray<std::uint16_t> dS, dfan, rfan;
+  DevArray<std::uint32_t> dreq, dlev, racc;
+  DevArray<std::int32_t> rcost;
+  DevArray<std::uint32_t> perm;
+  if (sort_wide) {
+    std::vector<std::uint32_t> ord(nw);
+    std::iota(ord.begin(), ord.end(), 0u);
+    std::stable_sort(ord.begin(), ord.end(), [&](std::uint32_t a, std::uint32_t b) { return hS[a] > hS[b]; });
+    std::vector<std::uint32_t> hp;
+    hp.reserve(inst);
+    for (auto w : ord) for (unsigned c = 0; c < C; ++c) hp.push_back(w * C + c);
+    REWIRE_CUDA(perm.upload(hp));
+    d.perm = perm.ptr;
+  }
+  REWIRE_CUDA(dk.upload(hk));
+  REWIRE_CUDA(dS.upload(hS));
+  REWIRE_CUDA(dm.upload(hm));
+  REWIRE_CUDA(dfan.upload(hfan));
+  REWIRE_CUDA(dout.upload(hout));
+  REWIRE_CUDA(dreq.upload(hreq));
+  REWIRE_CUDA(dlev.upload(hlev));
+  REWIRE_CUDA(rm.alloc(inst * smax));
+  REWIRE_CUDA(ralive.alloc(inst * smax));
+  REWIRE_CUDA(rconst.alloc(inst * smax));
+  REWIRE_CUDA(rfan.alloc(inst * smax * F));
+  REWIRE_CUDA(racc.alloc(inst));
+  REWIRE_CUDA(rcost.alloc(inst));
+  REWIRE_CUDA(scratch.alloc(slots * d.layout.stride));
+  d.dk = dk.ptr; d.dS = dS.ptr; d.dm = dm.ptr; d.dfan = dfan.ptr; d.dout = dout.ptr;
+  d.dreq = dreq.ptr; d.dlev = dlev.ptr;
+  d.rm = rm.ptr; d.rfan = rfan.ptr; d.ralive = ralive.ptr; d.rconst = rconst.ptr;
+  d.racc = racc.ptr; d.rcost = rcost.ptr; d.scratch = scratch.ptr;
+
+  const auto t0 = Clock::now();
+  const unsigned blocks = d.slots / ipb;
+#define RW_LAUNCH(T) rewire_kernel<T, false><<<blocks, kThreads>>>(d)
+  switch (tile) {
+    case 4: RW_LAUNCH(4); break;
+    case 8: RW_LAUNCH(8); break;
+    case 16: RW_LAUNCH(16); break;
+    default: RW_LAUNCH(32); break;
+  }
+#undef RW_LAUNCH
+  REWIRE_CUDA(cudaGetLastError());
+  REWIRE_CUDA(cudaDeviceSynchronize());
+  out.kernel_ns = ns_since(t0);
+
+  std::vector<std::uint8_t> frm, falive, fconst;
+  std::vector<std::uint16_t> ffan;
+  std::vector<std::uint32_t> facc;
+  std::vector<std::int32_t> fcost;
+  REWIRE_CUDA(rm.download(frm, inst * smax));
+  REWIRE_CUDA(ralive.download(falive, inst * smax));
+  REWIRE_CUDA(rconst.download(fconst, inst * smax));
+  REWIRE_CUDA(rfan.download(ffan, inst * smax * F));
+  REWIRE_CUDA(racc.download(facc, inst));
+  REWIRE_CUDA(rcost.download(fcost, inst));
+
+  for (std::size_t w = 0; w < nw; ++w) {
+    // The chain with the lowest cost; the first one wins ties.
+    std::size_t best = w * C;
+    for (std::size_t c = 1; c < C; ++c)
+      if (fcost[w * C + c] < fcost[best]) best = w * C + c;
+    out.accepted += facc[best];
+    if (facc[best] == 0) continue;
+    const auto& win = windows[w];
+    const unsigned S = static_cast<unsigned>(win.roots.size());
+    const unsigned k = std::max<unsigned>(kMinK, static_cast<unsigned>(win.leaves.size()));
+    const std::size_t base = best * smax;
+    Replacement rep;
+    std::vector<RepRef> ref(S);
+    std::vector<std::uint32_t> arr(S, 0);
+    std::vector<char> done(S, 0);
+    const auto build = [&](auto&& self, unsigned s) -> void {
+      if (done[s]) return;
+      done[s] = 1;
+      if (fconst[base + s]) {
+        ref[s] = RepRef::old_lit(fconst[base + s] == 1 ? kLitFalse : kLitTrue);
+        return;
+      }
+      std::vector<std::pair<std::uint32_t, RepRef>> items;
+      for (unsigned e = 0; e < frm[base + s]; ++e) {
+        const unsigned r = ffan[(base + s) * F + e];
+        const unsigned u = r >> 1;
+        RepRef x;
+        std::uint32_t a;
+        if (u < k) {
+          x = RepRef::old_lit(make_lit(win.leaves[u], false));
+          a = win.leaflev[u];
+        } else {
+          self(self, u - k);
+          x = ref[u - k];
+          a = arr[u - k];
+        }
+        items.emplace_back(a, (r & 1u) ? !x : x);
+      }
+      std::stable_sort(items.begin(), items.end(),
+                       [](const auto& l, const auto& r) { return l.first < r.first; });
+      while (items.size() > 1) {
+        const auto a = items[0], b = items[1];
+        items.erase(items.begin(), items.begin() + 2);
+        rep.ands.push_back({a.second, b.second});
+        const std::pair<std::uint32_t, RepRef> merged{
+            std::max(a.first, b.first) + 1,
+            RepRef::local(static_cast<std::uint32_t>(rep.ands.size() - 1))};
+        items.insert(std::upper_bound(items.begin(), items.end(), merged,
+                                      [](const auto& l, const auto& r) { return l.first < r.first; }),
+                     merged);
+      }
+      ref[s] = items[0].second;
+      arr[s] = items[0].first;
+    };
+    for (unsigned s = 0; s < S; ++s) {
+      if (!win.out[s]) continue;
+      build(build, s);
+      rep.roots.push_back(win.roots[s]);
+      rep.outputs.push_back(ref[s]);
+    }
+    if (rep.ands.size() > win.ands) continue;
+    out.replacements.push_back(std::move(rep));
+    ++out.applied;
+  }
+  return out;
+}
+
+}  // namespace
+
+Result<Aig> rewire(const Aig& input, std::uint32_t max_depth, const RewireOptions& options,
+                   RewireReport* report) {
+  RewireOptions o = options;
+  o.leaves = std::clamp(o.leaves, kRewireMinLeaves, kRewireMaxLeaves);
+  o.window = std::clamp(o.window, kRewireMinWindow, kRewireMaxWindow);
+  o.fanins = std::clamp(o.fanins, kRewireMinFanins, kRewireMaxFanins);
+  o.adds = std::min(o.adds, kRewireMaxAdds);
+  o.chains = std::clamp(o.chains, 1u, kRewireMaxChains);
+  // Distance past the largest window is the same as reaching every node in it.
+  if (o.locality > o.window + o.leaves) o.locality = o.window + o.leaves;
+  Canonicalizer canon;
+  canon.keep_old_to_new(false);
+  auto start = canon.run(input);
+  if (!start) return std::unexpected(start.error());
+  Aig cur = std::move(*start);
+  const auto t_begin = Clock::now();
+  for (unsigned round = 0; round < o.rounds && cur.num_ands() > 0; ++round) {
+    if (o.seconds > 0 && ns_since(t_begin) > static_cast<std::uint64_t>(o.seconds * 1e9)) break;
+    const auto t_round = Clock::now();
+    RewireRound stats;
+    stats.ands_before = cur.num_ands();
+    auto t = Clock::now();
+    const GraphInfo info(cur);
+    Selector selector(info, o);
+    const std::uint32_t seed = o.seed * 7919u + round;
+    auto windows = selector.select(seed);
+    stats.select_ns = ns_since(t);
+    auto result = run_windows(windows, o, seed);
+    if (!result) return std::unexpected(result.error());
+    stats.windows = result->windows;
+    stats.window_ands = result->window_ands;
+    stats.accepted = result->accepted;
+    stats.kernel_ns = result->kernel_ns;
+    t = Clock::now();
+    if (!result->replacements.empty()) {
+      auto next = canon.run(cur, result->replacements);
+      if (!next) return std::unexpected(next.error());
+      stats.dropped = canon.dropped();
+      stats.applied = result->applied;
+      // Equal AND counts are kept: the structure moved, which the next windows can use.
+      if (next->num_ands() <= cur.num_ands() && depth(*next) <= max_depth) cur = std::move(*next);
+    }
+    stats.rebuild_ns = ns_since(t);
+    stats.ands_after = cur.num_ands();
+    stats.total_ns = ns_since(t_round);
+    if (report) report->rounds.push_back(stats);
+  }
+  return cur;
+}
+
+}  // namespace aig::gpu

@@ -79,3 +79,7 @@ if(EXISTS "${AIG_BENCH_DIR}/b19.aig")
   add_test(NAME gpu_normalize_b19 COMMAND test_gpu_normalize "${AIG_BENCH_DIR}/b19.aig")
   set_tests_properties(gpu_normalize_b19 PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+
+aig_add_gpu_test(test_gpu_rewire test_gpu_rewire.cpp)
+target_include_directories(test_gpu_rewire PRIVATE ../aig)
+target_link_libraries(test_gpu_rewire PRIVATE aig_gpu)
