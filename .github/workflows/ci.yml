@@ -36,15 +36,23 @@ jobs:
 
       # The runner image (ci/runner/Dockerfile) provides CUDA 13.5, GCC 16.2,
       # CMake, Ninja, Python 3 and ABC, so the CEC tests run here too.
-      - name: Configure
+      # Each job is a new container, and checkout deletes the workspace, so a
+      # build directory inside the checkout cannot survive. /work is the volume
+      # that does survive. A one-file change recompiles that file. The cache is
+      # removed and configured again only when cmake rejects it.
+      - name: Configure and build
         run: |
-          rm -rf build
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DAIG_WERROR=ON
-
-      - name: Build
-        run: cmake --build build --parallel
+          build=/work/aig-ci-build
+          configure() {
+            cmake -S . -B "$build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DAIG_WERROR=ON
+          }
+          if ! configure; then
+            rm -rf "$build"
+            configure
+          fi
+          cmake --build "$build" --parallel
 
       # Hold the machine-wide GPU lock so tests do not overlap benchmarks.
       # Wait up to an hour for a running benchmark, then fail with a message.
@@ -53,8 +61,8 @@ jobs:
       - name: Test
         run: |
           flock -w 3600 -E 75 /tmp/aig-ge-gpu.lock bash -c \
-            'probe=build/tests/cuda_device_probe
+            'probe=/work/aig-ci-build/tests/cuda_device_probe
              [[ -x $probe ]] || { echo "::error::$probe was not built"; exit 1; }
              "$probe" || { echo "::error::no usable CUDA device (probe exit $?)"; exit 1; }
-             exec timeout 30m ctest --test-dir build --output-on-failure --parallel 8' \
+             exec timeout 30m ctest --test-dir /work/aig-ci-build --output-on-failure --parallel 8' \
             || { rc=$?; [[ $rc -ne 75 ]] || echo '::error::GPU lock held for over an hour'; exit "$rc"; }

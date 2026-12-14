@@ -113,8 +113,10 @@ it to, so:
   outside contributor (Settings → Actions → General → "Require approval for
   all external contributors");
 - the container has no host access beyond the GPU, the work volume and the
-  lock file, and each job starts in a fresh container (the work volume
-  persists between jobs; CI deletes its build tree before configuring).
+  lock file, and each job starts in a fresh container. The work volume
+  persists. CI keeps the Ninja tree at `/work/aig-ci-build`, beside the
+  checkout, and recompiles what changed. A cache cmake rejects is deleted
+  and configured once more.
 
 Do not add `pull_request_target` workflows or other jobs that run fork code on
 `self-hosted`.
