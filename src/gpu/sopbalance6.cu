@@ -11,6 +11,8 @@
 //
 // The two files share no kernels: the 4-input pass is table driven and `cover` builds on its
 // cut layout, so a common template would couple them for no saving at run time.
+#include <cooperative_groups.h>
+#include <cstdio>
 #include <algorithm>
 #include <chrono>
 #include <vector>
@@ -545,6 +547,9 @@ __device__ bool earlier(const Ranked& a, const Ranked& b) {
   return a.cut.size < b.cut.size;
 }
 
+#ifdef AIG_DIAG
+__device__ unsigned long long g_diag[8];  // pairs, merged, filtered, evaluated, step clk, eval clk, nodes, stored
+#endif
 struct Fastest {
   State s;
   __device__ bool operator()(NodeId node) const {
@@ -555,6 +560,10 @@ struct Fastest {
     if (DeviceAtomic(s.arrival[left]).load(cuda::memory_order_acquire) == kUnset ||
         DeviceAtomic(s.arrival[right]).load(cuda::memory_order_acquire) == kUnset)
       return false;
+#ifdef AIG_DIAG
+    long long t_start = clock64(), t_eval = 0;
+    unsigned long long n_pairs = 0, n_merged = 0, n_filtered = 0, n_eval = 0;
+#endif
     Leaves lefts[2 + kStoredCuts];
     const auto left_count = fanin_cuts(s, left, lefts);
     const auto plain = plain_cut(s, node);
@@ -566,7 +575,13 @@ struct Fastest {
                                                               : load_cut(s, right, j - 1);
       for (unsigned i = 0; i < left_count; ++i) {
         Leaves cut;
+#ifdef AIG_DIAG
+        ++n_pairs;
+#endif
         if (!merge_leaves(lefts[i], other, s.limit, cut)) continue;
+#ifdef AIG_DIAG
+        ++n_merged;
+#endif
         // A leaf set already kept (or the plain AND's) has this same function. The check
         // repeats after unread leaves are dropped.
         bool seen = same_leaves(cut, plain);
@@ -585,7 +600,15 @@ struct Fastest {
         bool dominated = false;
         for (unsigned k = 0; k < count && !dominated; ++k) dominated = dominates(kept[k].cut, cut);
         if (dominated) continue;
+#ifdef AIG_DIAG
+        ++n_filtered;
+        const long long t_e = clock64();
+#endif
         const auto c = evaluate_cut(cut, s.arrival, s.flow);
+#ifdef AIG_DIAG
+        t_eval += clock64() - t_e;
+        ++n_eval;
+#endif
         if (c.tree.delay == kUnset) continue;
         const Ranked ranked{cut, c.tree.delay, c.flow};
         unsigned remaining = 0;
@@ -621,10 +644,140 @@ struct Fastest {
     }
     s.flow[node] = per_use(s, node, least);
     s.choice[node] = best_slot | (count << 12);
+#ifdef AIG_DIAG
+    atomicAdd(&g_diag[0], n_pairs); atomicAdd(&g_diag[1], n_merged);
+    atomicAdd(&g_diag[2], n_filtered); atomicAdd(&g_diag[3], n_eval);
+    atomicAdd(&g_diag[4], (unsigned long long)(clock64() - t_start));
+    atomicAdd(&g_diag[5], (unsigned long long)t_eval);
+    atomicAdd(&g_diag[6], 1ull); atomicAdd(&g_diag[7], (unsigned long long)count);
+#endif
     DeviceAtomic(s.arrival[node]).store(delay, cuda::memory_order_release);
     return true;
   }
 };
+
+// ---- experiment: one group of L lanes per root; the pairs of fanin cuts split over the lanes ----
+struct PairSlot {
+  Leaves pre;  // leaf set before unread leaves are dropped
+  Leaves cut;
+  std::uint32_t delay;
+  float flow;
+  unsigned valid;
+};
+
+template <unsigned L>
+__global__ void fastest_group(State s, unsigned char* scratch, std::size_t per_group) {
+  namespace cg = cooperative_groups;
+  auto tile = cg::tiled_partition<L>(cg::this_thread_block());
+  const unsigned rank = tile.thread_rank();
+  const std::size_t group = std::size_t{blockIdx.x} * (blockDim.x / L) + threadIdx.x / L;
+  const unsigned n_slots = 2 + s.stored;
+  auto* base = scratch + group * per_group;
+  auto* lefts = reinterpret_cast<Leaves*>(base);
+  auto* rights = lefts + n_slots;
+  auto* pairs = reinterpret_cast<PairSlot*>(rights + n_slots);
+  const NodeId count = s.g.node_count - s.g.first_and;
+  for (;;) {
+    NodeId position = 0;
+    if (rank == 0) position = atomicAdd(&s.counters->tiles[0], 1u);
+    position = tile.shfl(position, 0);
+    if (position >= count) return;
+    const NodeId node = s.order[position];
+    const Lit l0 = s.g.fanin0[node], l1 = s.g.fanin1[node];
+    const NodeId left = l0 >> 1, right = l1 >> 1;
+    // Each lane acquires. The release that publishes a fanin also publishes its cuts,
+    // and only the lane that acquired is guaranteed to see those writes.
+    for (;;) {
+      const bool ready =
+          DeviceAtomic(s.arrival[left]).load(cuda::memory_order_acquire) != kUnset &&
+          DeviceAtomic(s.arrival[right]).load(cuda::memory_order_acquire) != kUnset;
+      if (tile.all(ready)) break;
+    }
+    const unsigned left_count = left < s.g.first_and ? 1 : 2 + ((s.choice[left] >> 12) & 15u);
+    const unsigned right_count = right < s.g.first_and ? 1 : 2 + ((s.choice[right] >> 12) & 15u);
+    for (unsigned k = rank; k < left_count; k += L)
+      lefts[k] = k == 0 ? trivial_cut(left) : k == 1 ? plain_cut(s, left) : load_cut(s, left, k - 1);
+    for (unsigned k = rank; k < right_count; k += L)
+      rights[k] = k == 0 ? trivial_cut(right) : k == 1 ? plain_cut(s, right) : load_cut(s, right, k - 1);
+    tile.sync();
+    const auto plain = plain_cut(s, node);
+    const unsigned total = left_count * right_count;
+    for (unsigned p = rank; p < total; p += L) {
+      const unsigned i = p % left_count, j = p / left_count;
+      PairSlot& slot = pairs[p];
+      slot.valid = 0;
+      Leaves cut;
+      if (!merge_leaves(lefts[i], rights[j], s.limit, cut)) continue;
+      // The serial walk drops a pair whose leaves already match a kept cut before it
+      // drops unread leaves. Keep that leaf set so the same pairs are accepted.
+      slot.pre = cut;
+      merge_truth(lefts[i], rights[j], l0 & 1u ? ~Word{0} : 0, l1 & 1u ? ~Word{0} : 0, cut);
+      const auto c = evaluate_cut(cut, s.arrival, s.flow);
+      slot.cut = cut;
+      slot.delay = c.tree.delay;
+      slot.flow = c.flow;
+      slot.valid = 1;
+    }
+    tile.sync();
+    if (rank == 0) {
+      Ranked kept[kStoredCuts];
+      unsigned kept_count = 0;
+      for (unsigned p = 0; p < total; ++p) {
+        const PairSlot& slot = pairs[p];
+        if (!slot.valid) continue;
+        bool seen = same_leaves(slot.pre, plain);
+        for (unsigned k = 0; k < kept_count && !seen; ++k)
+          seen = same_leaves(kept[k].cut, slot.pre);
+        if (seen) continue;
+        const Leaves& cut = slot.cut;
+        if (cut.size != slot.pre.size) {
+          seen = same_leaves(cut, plain);
+          for (unsigned k = 0; k < kept_count && !seen; ++k)
+            seen = same_leaves(kept[k].cut, cut);
+          if (seen) continue;
+        }
+        bool dominated = false;
+        for (unsigned k = 0; k < kept_count && !dominated; ++k) dominated = dominates(kept[k].cut, cut);
+        if (dominated) continue;
+        if (slot.delay == kUnset) continue;
+        const Ranked ranked{cut, slot.delay, slot.flow};
+        unsigned remaining = 0;
+        for (unsigned k = 0; k < kept_count; ++k)
+          if (!dominates(cut, kept[k].cut)) kept[remaining++] = kept[k];
+        kept_count = remaining;
+        unsigned at = kept_count;
+        if (kept_count == s.stored) {
+          if (!earlier(ranked, kept[kept_count - 1])) continue;
+          at = kept_count - 1;
+        } else {
+          ++kept_count;
+        }
+        while (at > 0 && earlier(ranked, kept[at - 1])) {
+          kept[at] = kept[at - 1];
+          --at;
+        }
+        kept[at] = ranked;
+      }
+      for (unsigned k = 0; k < kept_count; ++k) store_cut(s, node, k + 1, kept[k].cut);
+      const auto own = candidate(s, node, 0, s.arrival, s.flow);
+      std::uint32_t delay = own.tree.delay;
+      unsigned best_slot = 0;
+      float least = own.flow, best_flow = own.flow;
+      for (unsigned k = 0; k < kept_count; ++k) {
+        least = min(least, kept[k].flow);
+        if (kept[k].delay < delay || (kept[k].delay == delay && kept[k].flow < best_flow)) {
+          delay = kept[k].delay;
+          best_flow = kept[k].flow;
+          best_slot = k + 1;
+        }
+      }
+      s.flow[node] = per_use(s, node, least);
+      s.choice[node] = best_slot | (kept_count << 12);
+      DeviceAtomic(s.arrival[node]).store(delay, cuda::memory_order_release);
+    }
+    tile.sync();
+  }
+}
 
 __global__ void fastest_walk(State s) {
   detail::tile_traverse<false>(s.g.node_count, s.g.first_and, &s.counters->tiles[0],
@@ -969,13 +1122,48 @@ Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceO
   if (auto status = detail::check(cudaMemsetAsync(counters, 0, sizeof(Counters)), "clear counters");
       !status) return status;
   initialize<<<blocks(g.node_count), kBlockSize>>>(s);
-  fastest_walk<<<std::min(walkers_heavy, std::max(1u, blocks(ands))), kBlockSize>>>(s);
+#ifdef AIG_DIAG
+  { unsigned long long z[8] = {}; cudaMemcpyToSymbol(g_diag, z, sizeof z); }
+#endif
+  // 32 lanes share one node's cut pairs. That is faster while a level does not fill the
+  // GPU: b19 (163520 ANDs, depth 138) goes from 252 ms to 145 ms, and ethernet
+  // (69684 ANDs, depth 32) slows from 47 ms to 93 ms. Wider levels stay one thread per node.
+  if (ands / std::max<std::uint64_t>(graph.depth(), 1) >= 1600) {
+    fastest_walk<<<std::min(walkers_heavy, std::max(1u, blocks(ands))), kBlockSize>>>(s);
+  } else {
+    constexpr unsigned kGroup = 32;
+    int per_sm = 1;
+    if (auto status = detail::check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                                        &per_sm, fastest_group<kGroup>, kBlockSize, 0),
+                                    "sopbalance occupancy");
+        !status)
+      return status;
+    const unsigned grid =
+        static_cast<unsigned>(processors) * static_cast<unsigned>(std::max(per_sm, 1));
+    const std::size_t slots = 2 + s.stored;
+    const std::size_t per_group =
+        (2 * slots * sizeof(Leaves) + slots * slots * sizeof(PairSlot) + 255) / 256 * 256;
+    const std::size_t groups = std::size_t{grid} * (kBlockSize / kGroup);
+    unsigned char* scratch = nullptr;
+    if (auto status = detail::check(cudaMalloc(&scratch, groups * per_group), "sopbalance scratch");
+        !status)
+      return status;
+    fastest_group<kGroup><<<grid, kBlockSize>>>(s, scratch, per_group);
+    const auto sync = detail::check(cudaDeviceSynchronize(), "sopbalance group walk");
+    cudaFree(scratch);
+    if (!sync) return sync;
+  }
   output_arrival<<<po_blocks, kBlockSize>>>(s, s.arrival, &counters->best_depth);
   if (auto status = launched("sopbalance fastest arrivals"); !status) return status;
   std::uint32_t best = 0;
   if (auto status = detail::copy_and_wait(&best, &counters->best_depth, sizeof(best),
                                           cudaMemcpyDeviceToHost, nullptr);
       !status) return status;
+#ifdef AIG_DIAG
+  { unsigned long long d[8]; cudaMemcpyFromSymbol(d, g_diag, sizeof d);
+    std::fprintf(stderr, "DIAG nodes=%llu pairs=%llu merged=%llu filtered=%llu evaluated=%llu stored=%llu step_clk=%llu eval_clk=%llu\n",
+                 d[6], d[0], d[1], d[2], d[3], d[7], d[4], d[5]); }
+#endif
   stats.best_depth = best;
   stats.target = static_cast<std::uint32_t>(
       std::min<std::uint64_t>(graph.depth(), std::uint64_t{best} + options.relax));
