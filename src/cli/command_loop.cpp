@@ -187,7 +187,8 @@ Result<> cmd_rewire(Engine& engine, const std::vector<std::string>& args, std::o
   app.add_option("-G", options.adds, "Fanins added to one node per move (0 to 8, default 4)")
       ->check(CLI::Range(0, 8));
   app.add_option("-L", options.locality,
-                 "Only add fanins within this many edges of the node (default 0 = whole window)");
+                 "Only add fanins within this many edges of the node (default 0 = whole window; "
+                 "larger than the window is capped at the window)");
   app.add_option("-I", options.rounds, "Window rounds (default 10)");
   app.add_option("-M", options.moves, "Moves per window and round (default 2000)");
   app.add_option("-C", options.chains, "Independent chains per window, best kept (1 to 64, default 1)")

@@ -21,7 +21,7 @@ struct RewireOptions {
   unsigned window = kRewireDefaultWindow;   // -N: ANDs a window may hold
   unsigned fanins = kRewireDefaultFanins;   // -F: fanin limit of a multi-input AND
   unsigned adds = kRewireDefaultAdds;       // -G: fanins added to one node per move
-  unsigned locality = 0;                    // -L: candidate distance in edges, 0 = unlimited
+  unsigned locality = 0;                    // -L: candidate distance in edges, 0 = whole window
   unsigned rounds = 10;                     // -I: window selections; each re-cuts the graph
   std::uint32_t moves = 2000;               // -M: moves per window and round
   unsigned chains = 1;                      // -C: independent seeds per window, best one kept

@@ -589,17 +589,29 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
         __syncwarp(tmask);
         if (lane == 0) sl.dist[k + n] = 0;
         __syncwarp(tmask);
-        for (unsigned it = 0; it < d.locality; ++it) {
+        // One hop per pass. A walk cannot be longer than the window, and a pass that
+        // moves no distance is finished. A huge -L therefore costs one window, not L.
+        unsigned hops = total - 1;
+        if (d.locality < hops) hops = d.locality;
+        for (unsigned it = 0; it < hops; ++it) {
+          bool changed = false;
           for (unsigned s = lane; s < S; s += T) {
             if (!sl.alive[s]) continue;
             for (unsigned e = 0; e < sl.m[s]; ++e) {
               const unsigned u = sl.fan[s * F + e] >> 1;
               const std::uint32_t ds = sl.dist[k + s], du = sl.dist[u];
-              if (ds + 1 < du) atomicMin(&sl.dist[u], ds + 1);
-              if (du + 1 < ds) atomicMin(&sl.dist[k + s], du + 1);
+              if (ds + 1 < du) {
+                atomicMin(&sl.dist[u], ds + 1);
+                changed = true;
+              }
+              if (du + 1 < ds) {
+                atomicMin(&sl.dist[k + s], du + 1);
+                changed = true;
+              }
             }
           }
           __syncwarp(tmask);
+          if (!__any_sync(tmask, changed)) break;
         }
       }
       // One lane owns one node and tests both polarities against the same row.
@@ -1120,6 +1132,8 @@ Result<Aig> rewire(const Aig& input, std::uint32_t max_depth, const RewireOption
   o.fanins = std::clamp(o.fanins, kRewireMinFanins, kRewireMaxFanins);
   o.adds = std::min(o.adds, kRewireMaxAdds);
   o.chains = std::clamp(o.chains, 1u, kRewireMaxChains);
+  // Distance past the largest window is the same as reaching every node in it.
+  if (o.locality > o.window + o.leaves) o.locality = o.window + o.leaves;
   Canonicalizer canon;
   canon.keep_old_to_new(false);
   auto start = canon.run(input);

@@ -36,6 +36,28 @@ Aig redundant_chain() {
   return g;
 }
 
+void huge_locality_matches_window() {
+  const auto base = canonicalize(redundant_chain());
+  CHECK_OK(base);
+  if (!base) return;
+  const auto bound = depth(*base);
+  gpu::RewireOptions huge;
+  huge.rounds = 2;
+  huge.moves = 200;
+  huge.seed = 3;
+  huge.locality = 4000000000u;
+  gpu::RewireOptions capped = huge;
+  capped.locality = capped.window + capped.leaves;
+  const auto wide = gpu::rewire(*base, bound, huge);
+  const auto near = gpu::rewire(*base, bound, capped);
+  CHECK_OK(wide);
+  CHECK_OK(near);
+  if (!wide || !near) return;
+  CHECK(wide->num_ands() == near->num_ands());
+  CHECK(depth(*wide) == depth(*near));
+  CHECK(test::truth_tables(*wide) == test::truth_tables(*near));
+}
+
 void random_graphs() {
   std::mt19937_64 rng(7);
   for (int i = 0; i < 24; ++i) {
@@ -59,6 +81,7 @@ void random_graphs() {
 
 int main() {
   check(redundant_chain(), {.rounds = 4, .moves = 400});
+  huge_locality_matches_window();
   random_graphs();
   return aig::test::finish("test_gpu_rewire");
 }
