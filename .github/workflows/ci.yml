@@ -44,21 +44,30 @@ jobs:
       - name: Configure and build
         run: |
           sccache_ver=0.21.0
-          sccache_sha=178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80
+          tar_sha=178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80
+          bin_sha=0d9adcd5f95857aa5a4e04bd9db0d22e95c9f0c395f34f9a85d40e7e233c0889
           # The installed file name has to be sccache. Any other name is treated as a
           # compiler symlink, and the binary re-execs itself.
           tool=/work/sccache-${sccache_ver}/sccache
-          if [[ ! -x $tool ]]; then
+          tarball=/work/sccache-${sccache_ver}.tar.gz
+          url=https://github.com/mozilla/sccache/releases/download/v${sccache_ver}/sccache-v${sccache_ver}-x86_64-unknown-linux-musl.tar.gz
+          [[ -n ${GITHUB_REF:-} ]] || { echo '::error::GITHUB_REF is empty'; exit 1; }
+          # Check both hashes every job. A pull request can write /work, so a
+          # binary left by an earlier job is not trusted.
+          if [[ ! -f $tarball ]] || ! echo "${tar_sha}  $tarball" | sha256sum -c -; then
+            curl -fsSL -o "$tarball" "$url"
+            echo "${tar_sha}  $tarball" | sha256sum -c -
+          fi
+          if [[ ! -x $tool ]] || ! echo "${bin_sha}  $tool" | sha256sum -c -; then
             tmp=$(mktemp -d)
-            url=https://github.com/mozilla/sccache/releases/download/v${sccache_ver}/sccache-v${sccache_ver}-x86_64-unknown-linux-musl.tar.gz
-            curl -fsSL -o "$tmp/sccache.tgz" "$url"
-            echo "${sccache_sha}  $tmp/sccache.tgz" | sha256sum -c -
-            tar -xzf "$tmp/sccache.tgz" -C "$tmp"
+            tar -xzf "$tarball" -C "$tmp"
             mkdir -p "$(dirname "$tool")"
             install -m 0755 "$tmp/sccache-v${sccache_ver}-x86_64-unknown-linux-musl/sccache" "$tool"
             rm -rf "$tmp"
+            echo "${bin_sha}  $tool" | sha256sum -c -
           fi
-          export SCCACHE_DIR=/work/sccache SCCACHE_CACHE_SIZE=8G
+          # One directory per ref, so a pull request cache is not read by main.
+          export SCCACHE_DIR=/work/sccache/${GITHUB_REF//\//_} SCCACHE_CACHE_SIZE=8G
           "$tool" --start-server
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
