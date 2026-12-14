@@ -113,8 +113,22 @@ it to, so:
   outside contributor (Settings → Actions → General → "Require approval for
   all external contributors");
 - the container has no host access beyond the GPU, the work volume and the
-  lock file, and each job starts in a fresh container (the work volume
-  persists between jobs; CI deletes its build tree before configuring).
+  lock file, and each job starts in a fresh container. The work volume
+  persists. `main`'s sccache snapshot lives on the host at
+  `~/.aig-ci/sccache-main` and is mounted read-only at `/sccache-main`.
+  A job can write every path on `/work`, so it cannot update the snapshot.
+  After GitHub reports a successful push to `main`, the host copies that
+  job's cache over the snapshot. Each job re-checks the sccache binary
+  hash and uses `/work/sccache/<ref>` (8 GB, keyed by compiler input).
+  `main` replaces that directory from the snapshot on every push. A pull
+  request copies the snapshot only when its own directory is missing.
+  Other `/work/sccache` directories unused for 7 days are removed; the
+  snapshot is not among them. Each job
+  links its own binaries in the checkout, which checkout removes. The
+  runner loop runs one job at a time; sccache's local disk allows one
+  server. `actions/cache` is not used for the build: entries cannot be
+  updated, the repository limit is 10 GB, and a restored Ninja tree does
+  not skip nvcc because checkout gives every source a new mtime.
 
 Do not add `pull_request_target` workflows or other jobs that run fork code on
 `self-hosted`.
