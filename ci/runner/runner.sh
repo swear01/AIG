@@ -12,6 +12,9 @@ NAME="${AIG_RUNNER_NAME:-aig-gpu}"
 IMAGE="${AIG_RUNNER_IMAGE:-aig-gpu-runner:latest}"
 VOLUME="${AIG_RUNNER_VOLUME:-aig-runner-work}"
 LOCK="${AIG_GPU_LOCK:-/tmp/aig-ge-gpu.lock}"
+# Host directory. Mounted read-only in the job, so pull-request code cannot
+# change it. Replaced only after GitHub reports a successful push to main.
+SEALED="${AIG_SCCACHE_MAIN:-$HOME/.aig-ci/sccache-main}"
 UNIT=aig-gpu-runner.service
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -19,10 +22,55 @@ cmd_build() {
   docker build --pull --build-arg RUNNER_UID="$(id -u)" -t "$IMAGE" "$HERE"
 }
 
+# Copy the main job's cache onto the sealed directory. A pull request can
+# write the work volume, so the decision uses the GitHub job record, not a
+# file the job created. Returns 1 when that record is not visible yet.
+promote_main_cache() {
+  local runner_name=$1 id line conclusion job_name event branch
+  local -a ids
+  mapfile -t ids < <(gh api "repos/$REPO/actions/runs?per_page=10" --jq '.workflow_runs[].id')
+  for id in "${ids[@]}"; do
+    [[ -n $id ]] || continue
+    line=$(gh api "repos/$REPO/actions/runs/$id/jobs" \
+      --jq ".jobs[] | select(.runner_name==\"${runner_name}\") | [.conclusion,.name] | @tsv") || return 1
+    [[ -n $line ]] || continue
+    conclusion=${line%%$'\t'*}
+    job_name=${line#*$'\t'}
+    [[ -n $conclusion && $conclusion != null ]] || return 1
+    if [[ $conclusion != success || $job_name != "CUDA build and tests (self-hosted GPU)" ]]; then
+      return 0
+    fi
+    event=$(gh api "repos/$REPO/actions/runs/$id" --jq .event)
+    branch=$(gh api "repos/$REPO/actions/runs/$id" --jq .head_branch)
+    [[ $event == push && $branch == main ]] || return 0
+    local stage=${SEALED}.stage old=${SEALED}.old
+    rm -rf "$stage"
+    mkdir -p "$stage"
+    docker rm -f aig-sccache-promote >/dev/null 2>&1 || true
+    docker run --rm --name aig-sccache-promote --entrypoint /bin/bash \
+      --mount "type=volume,src=$VOLUME,dst=/work,readonly" \
+      --mount "type=bind,src=$stage,dst=/dest" \
+      "$IMAGE" -c '[[ -d /work/sccache/refs_heads_main ]] && cp -a /work/sccache/refs_heads_main/. /dest/'
+    if [[ -n $(ls -A "$stage") ]]; then
+      rm -rf "$old"
+      mv "$SEALED" "$old"
+      mv "$stage" "$SEALED"
+      rm -rf "$old"
+      echo "sccache: sealed main cache updated from $runner_name"
+    else
+      rm -rf "$stage"
+    fi
+    return 0
+  done
+  return 1
+}
+
 run_once() {
   # The lock must exist as a file; a missing bind source would fail the run.
   [[ -f "$LOCK" ]] || { touch "$LOCK"; chmod 0666 "$LOCK"; }
-  local token id
+  mkdir -p "$SEALED"
+  local token id runner_name rc
+  runner_name="$NAME-$(date +%Y%m%d-%H%M%S)"
   # A runner killed mid-job (stop, reboot) leaves an offline entry whose
   # session lingers on GitHub; remove those and register under a new name.
   # Hosts serving the same repo need distinct AIG_RUNNER_NAME values.
@@ -33,15 +81,25 @@ run_once() {
   token="$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token)" || token=
   [[ -n "$token" && "$token" != null ]] || { echo 'no registration token (gh needs repo admin rights)' >&2; return 1; }
   docker rm -f "$NAME" >/dev/null 2>&1 || true
+  set +e
   printf '%s\n' "$token" | docker run --rm -i --init --name "$NAME" \
     --gpus all \
     --cap-drop ALL --security-opt no-new-privileges \
     --mount "type=volume,src=$VOLUME,dst=/work" \
     --mount "type=bind,src=$LOCK,dst=/tmp/aig-ge-gpu.lock" \
+    --mount "type=bind,src=$SEALED,dst=/sccache-main,readonly" \
     -e RUNNER_URL="https://github.com/$REPO" \
-    -e RUNNER_NAME="$NAME-$(date +%Y%m%d-%H%M%S)" \
+    -e RUNNER_NAME="$runner_name" \
     -e RUNNER_LABELS="self-hosted,linux,x64,gpu" \
     "$IMAGE"
+  rc=$?
+  set -e
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8; do
+    promote_main_cache "$runner_name" && break
+    sleep 4
+  done
+  return "$rc"
 }
 
 cmd_loop() {

@@ -66,15 +66,22 @@ jobs:
             rm -rf "$tmp"
             echo "${bin_sha}  $tool" | sha256sum -c -
           fi
-          # One directory per ref, so a pull request never writes main's cache.
-          # A missing PR directory is seeded from main's, then only the copy is written.
-          # Other ref directories unused for 7 days are removed; the cap is per directory.
+          # /sccache-main is a read-only mount of the host snapshot. The job can
+          # write /work, including a fake refs_heads_main, so that path is never
+          # the seed. main throws away its work-volume directory and copies the
+          # snapshot. A pull request copies the snapshot only when its own
+          # directory is missing. The host replaces the snapshot after GitHub
+          # reports a successful push to main. Other work-volume directories
+          # unused for 7 days are removed; the snapshot is not one of them.
+          [[ -d /sccache-main ]] || { echo '::error::/sccache-main is not mounted'; exit 1; }
           export SCCACHE_DIR=/work/sccache/${GITHUB_REF//\//_} SCCACHE_CACHE_SIZE=8G
-          main_cache=/work/sccache/refs_heads_main
           mkdir -p /work/sccache
           rm -rf "${SCCACHE_DIR}.tmp"
-          if [[ ! -d $SCCACHE_DIR && $SCCACHE_DIR != "$main_cache" && -d $main_cache ]]; then
-            cp -a "$main_cache" "${SCCACHE_DIR}.tmp"
+          if [[ ${GITHUB_EVENT_NAME} == push && ${GITHUB_REF} == refs/heads/main ]]; then
+            rm -rf "$SCCACHE_DIR"
+          fi
+          if [[ ! -d $SCCACHE_DIR && -n $(ls -A /sccache-main) ]]; then
+            cp -a /sccache-main "${SCCACHE_DIR}.tmp"
             mv "${SCCACHE_DIR}.tmp" "$SCCACHE_DIR"
           fi
           mkdir -p "$SCCACHE_DIR"

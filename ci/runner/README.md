@@ -114,11 +114,16 @@ it to, so:
   all external contributors");
 - the container has no host access beyond the GPU, the work volume and the
   lock file, and each job starts in a fresh container. The work volume
-  persists. CI re-checks the sccache binary hash on every job and stores
-  nvcc and g++ outputs under `/work/sccache/<ref>` (8 GB, keyed by compiler
-  input). A new pull request copies `main`'s cache once and then writes
-  only its own directory. Directories not used for 7 days are removed.
-  Each job
+  persists. `main`'s sccache snapshot lives on the host at
+  `~/.aig-ci/sccache-main` and is mounted read-only at `/sccache-main`.
+  A job can write every path on `/work`, so it cannot update the snapshot.
+  After GitHub reports a successful push to `main`, the host copies that
+  job's cache over the snapshot. Each job re-checks the sccache binary
+  hash and uses `/work/sccache/<ref>` (8 GB, keyed by compiler input).
+  `main` replaces that directory from the snapshot on every push. A pull
+  request copies the snapshot only when its own directory is missing.
+  Other `/work/sccache` directories unused for 7 days are removed; the
+  snapshot is not among them. Each job
   links its own binaries in the checkout, which checkout removes. The
   runner loop runs one job at a time; sccache's local disk allows one
   server. `actions/cache` is not used for the build: entries cannot be
