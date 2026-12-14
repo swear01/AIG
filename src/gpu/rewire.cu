@@ -1,14 +1,12 @@
 // `rewire`: windowed RAR. The host cuts the graph into disjoint convex windows and merges
-// each into multi-input ANDs (supernodes); one warp per window runs the move loop on the
-// device; the host rebuilds the windows as AND trees and strashes the result.
+// each into multi-input ANDs (supernodes); a tile of 4 to 32 lanes runs one window's move
+// loop on the device; the host rebuilds the windows as AND trees and strashes the result.
 #include "gpu/rewire.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <cstdio>
-#include <cstdlib>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -30,6 +28,16 @@ std::uint64_t ns_since(Clock::time_point t) {
 
 constexpr unsigned kLanes = 32;
 constexpr unsigned kWarpsPerBlock = 4;
+constexpr unsigned kThreads = kLanes * kWarpsPerBlock;
+
+// Tile width for one window. Measured on an RTX 4090 (kernel time, same AIG bytes at every
+// width). Few windows stay wide: K=11 on b17 wants 32 lanes, K=6 on b17 wants 16. Many
+// windows shrink to about a quarter of the truth-table words, and never below 4: K=11 on
+// netcard wants 8, K=8 and K=6 want 4. One lane was slower than 4.
+inline unsigned rewire_tile(unsigned words, std::size_t instances) {
+  if (instances < 32768) return std::min(32u, std::max(words, 16u));
+  return std::max(4u, words / 4);
+}
 constexpr unsigned kMaxSn = kRewireMaxWindow;  // supernodes per window
 constexpr unsigned kMaxList = kRewireMaxFanins + kRewireMaxAdds;
 constexpr unsigned kMinK = 6;
@@ -332,6 +340,8 @@ struct Dev {
   std::uint32_t* racc;
   std::int32_t* rcost;
   std::uint8_t* scratch;
+  const std::uint32_t* perm;
+  unsigned long long* prof;
 };
 
 struct Rng {
@@ -418,12 +428,22 @@ __device__ Slot carve(const Dev& d, unsigned slot) {
   return s;
 }
 
-constexpr unsigned kFull = 0xffffffffu;
-
-// All lanes run the same scalar control flow on the same random numbers; only lane 0 writes
-// the shared state, followed by __syncwarp. Lanes split the truth-table words.
+// A tile of T lanes owns one instance. All its lanes run the same scalar control flow on the
+// same random numbers; only lane 0 writes the shared state, followed by a tile barrier. Lanes
+// split the truth-table words and the candidate scan.
+template <unsigned T, bool P>
 __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsigned lane,
-                             int* ctl) {
+                             unsigned tmask, unsigned tbase, int* ctl) {
+  std::uint64_t pacc[8] = {0, 0, 0, 0, 0, 0, 0, 0}, pst[4] = {0, 0, 0, 0};
+  std::uint64_t plast = 0;
+  if constexpr (P) plast = clock64();
+  const auto mark = [&](unsigned i) {
+    if constexpr (P) {
+      const std::uint64_t t = clock64();
+      pacc[i] += t - plast;
+      plast = t;
+    }
+  };
   const unsigned w = inst / d.chains;
   const unsigned kr = d.dk[w];
   const unsigned k = kr < kMinK ? kMinK : kr;
@@ -436,12 +456,12 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
   const std::uint32_t* leaflev = d.dlev + std::size_t{w} * kRewireMaxLeaves;
   std::uint64_t* rows = sl.rows;
 
-  for (unsigned i = lane; i < S * F; i += kLanes) sl.fan[i] = d.dfan[std::size_t{w} * smax * F + i];
-  for (unsigned i = lane; i < S; i += kLanes) {
+  for (unsigned i = lane; i < S * F; i += T) sl.fan[i] = d.dfan[std::size_t{w} * smax * F + i];
+  for (unsigned i = lane; i < S; i += T) {
     sl.m[i] = d.dm[std::size_t{w} * smax + i];
     sl.alive[i] = 1;
   }
-  __syncwarp();
+  __syncwarp(tmask);
   if (lane == 0) {
     int cost = 0;
     for (unsigned s = 0; s < S; ++s) sl.fo[s] = dout[s];
@@ -465,10 +485,10 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
     ctl[0] = cost;
     ctl[3] = 0;
   }
-  __syncwarp();
+  __syncwarp(tmask);
   // Truth tables: each lane owns whole word columns, so no lane reads another's words
   // except in the candidate scan, which follows a __syncwarp.
-  for (unsigned j = lane; j < W; j += kLanes) {
+  for (unsigned j = lane; j < W; j += T) {
     for (unsigned i = 0; i < k; ++i) rows[std::size_t{i} * W + j] = var_word(i, j);
     for (unsigned s = 0; s < S; ++s) {
       std::uint64_t acc = ~0ull;
@@ -480,8 +500,9 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
       rows[std::size_t{k + s} * W + j] = acc;
     }
   }
-  __syncwarp();
+  __syncwarp(tmask);
 
+  mark(0);
   Rng rng{(std::uint64_t{d.seed} * 0x9E3779B97F4A7C15ull) ^ (std::uint64_t{inst + 1} * 0xBF58476D1CE4E5B9ull) | 1ull};
   for (int i = 0; i < 4; ++i) rng.next();
   unsigned na = S;
@@ -511,8 +532,9 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
         }
       }
     }
+    mark(1);
     // 3. Care set: flip n, re-simulate its fanout, collect the window outputs that change.
-    for (unsigned j = lane; j < W; j += kLanes) {
+    for (unsigned j = lane; j < W; j += T) {
       std::uint64_t care = 0;
       for (unsigned p = pn; p < na; ++p) {
         const unsigned s = sl.ord[p];
@@ -538,7 +560,8 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
       sl.care[j] = care;
       sl.tvec[j] = rows[std::size_t{k + n} * W + j] & care;
     }
-    __syncwarp();
+    __syncwarp(tmask);
+    mark(2);
     // 4. Candidate fanins: n & c equals n on the care set when onset(n) & care is inside c.
     unsigned adds = d.adds;
     if (mn + adds > F) adds = F > mn ? F - mn : 0;
@@ -547,12 +570,12 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
     if (adds > 0) {
       const unsigned total = k + S;
       if (d.locality) {
-        for (unsigned u = lane; u < total; u += kLanes) sl.dist[u] = 0xffffu;
-        __syncwarp();
+        for (unsigned u = lane; u < total; u += T) sl.dist[u] = 0xffffu;
+        __syncwarp(tmask);
         if (lane == 0) sl.dist[k + n] = 0;
-        __syncwarp();
+        __syncwarp(tmask);
         for (unsigned it = 0; it < d.locality; ++it) {
-          for (unsigned s = lane; s < S; s += kLanes) {
+          for (unsigned s = lane; s < S; s += T) {
             if (!sl.alive[s]) continue;
             for (unsigned e = 0; e < sl.m[s]; ++e) {
               const unsigned u = sl.fan[s * F + e] >> 1;
@@ -561,13 +584,13 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
               if (du + 1 < ds) atomicMin(&sl.dist[k + s], du + 1);
             }
           }
-          __syncwarp();
+          __syncwarp(tmask);
         }
       }
       unsigned seen = 0;
-      for (unsigned base = 0; base < 2 * total; base += kLanes) {
+      for (unsigned base = 0; base < 2 * total; base += T) {
         const unsigned p = base + lane;
-        bool ok = false;
+        bool ok = false, tested = false;
         if (p < 2 * total) {
           const unsigned u = p >> 1;
           bool eligible;
@@ -582,6 +605,7 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
             if ((sl.fan[n * F + e] >> 1) == u) eligible = false;
           if (eligible) {
             ok = true;
+            tested = true;
             const std::uint64_t* row = rows + std::size_t{u} * W;
             const bool neg = p & 1u;
             for (unsigned j = 0; j < W; ++j) {
@@ -590,7 +614,13 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
             }
           }
         }
-        unsigned vm = __ballot_sync(kFull, ok);
+        unsigned vm = (__ballot_sync(tmask, ok) >> tbase);
+        if constexpr (P) {
+          const unsigned tb = __ballot_sync(tmask, tested) >> tbase;
+          pst[0] += 1;
+          pst[1] += __popc(tb);
+          pst[2] += __popc(vm);
+        }
         while (vm) {
           const unsigned b = __ffs(vm) - 1;
           vm &= vm - 1;
@@ -604,6 +634,7 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
         }
       }
     }
+    mark(3);
     // 5. Add the picked fanins, then remove every fanin the care set does not need.
     std::uint16_t cur[kMaxList];
     unsigned len = 0;
@@ -620,7 +651,7 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
     for (unsigned pi = 0; pi < len && left > 1; ++pi) {
       const unsigned x = perm[pi];
       bool bad = false;
-      for (unsigned j = lane; j < W; j += kLanes) {
+      for (unsigned j = lane; j < W; j += T) {
         std::uint64_t acc = ~0ull;
         for (unsigned e = 0; e < len; ++e) {
           if (rem[e] || e == x) continue;
@@ -630,8 +661,9 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
         }
         if ((acc ^ rows[std::size_t{k + n} * W + j]) & sl.care[j]) bad = true;
       }
-      if (!__any_sync(kFull, bad)) { rem[x] = true; --left; }
+      if (!__any_sync(tmask, bad)) { rem[x] = true; --left; }
     }
+    mark(4);
     // 6. Lane 0: level check, area change, commit.
     if (lane == 0) {
       std::uint16_t nl[kMaxList];
@@ -751,12 +783,13 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
       ctl[1] = accept;
       ctl[2] = static_cast<int>(na);
     }
-    __syncwarp();
+    __syncwarp(tmask);
     na = static_cast<unsigned>(ctl[2]);
+    mark(5);
     // 7. An accepted move changed n's table and, on don't-care minterms, its fanout's.
     if (ctl[1]) {
       const unsigned p0 = sl.pos[n];
-      for (unsigned j = lane; j < W; j += kLanes) {
+      for (unsigned j = lane; j < W; j += T) {
         for (unsigned p = p0; p < na; ++p) {
           const unsigned s = sl.ord[p];
           if (!((tm[s >> 5] >> (s & 31)) & 1u)) continue;
@@ -770,27 +803,36 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
           rows[std::size_t{k + s} * W + j] = acc;
         }
       }
-      __syncwarp();
+      __syncwarp(tmask);
     }
+    mark(6);
   }
 
   // Results.
   const std::size_t base = std::size_t{inst} * smax;
-  for (unsigned i = lane; i < S * F; i += kLanes) d.rfan[base * F + i] = sl.fan[i];
+  for (unsigned i = lane; i < S * F; i += T) d.rfan[base * F + i] = sl.fan[i];
   for (unsigned s = 0; s < S; ++s) {
     bool nz = false, nf = false;
     if (sl.alive[s]) {
-      for (unsigned j = lane; j < W; j += kLanes) {
+      for (unsigned j = lane; j < W; j += T) {
         const std::uint64_t v = rows[std::size_t{k + s} * W + j];
         nz |= v != 0;
         nf |= v != ~0ull;
       }
     }
-    const bool any_nz = __any_sync(kFull, nz), any_nf = __any_sync(kFull, nf);
+    const bool any_nz = __any_sync(tmask, nz), any_nf = __any_sync(tmask, nf);
     if (lane == 0) {
       d.rm[base + s] = sl.m[s];
       d.ralive[base + s] = sl.alive[s];
       d.rconst[base + s] = !sl.alive[s] ? 0 : (!any_nz ? 1 : (!any_nf ? 2 : 0));
+    }
+  }
+  mark(7);
+  if constexpr (P) {
+    if (lane == 0) {
+      for (unsigned i = 0; i < 8; ++i) atomicAdd(d.prof + i, static_cast<unsigned long long>(pacc[i]));
+      for (unsigned i = 0; i < 3; ++i) atomicAdd(d.prof + 8 + i, static_cast<unsigned long long>(pst[i]));
+      atomicAdd(d.prof + 11, static_cast<unsigned long long>(d.moves));
     }
   }
   if (lane == 0) {
@@ -799,16 +841,21 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
   }
 }
 
+template <unsigned T, bool P>
 __global__ __launch_bounds__(kLanes* kWarpsPerBlock) void rewire_kernel(Dev d) {
-  const unsigned lane = threadIdx.x & (kLanes - 1);
-  const unsigned wib = threadIdx.x / kLanes;
-  const unsigned slot = blockIdx.x * kWarpsPerBlock + wib;
+  constexpr unsigned kTpb = kLanes * kWarpsPerBlock / T;
+  const unsigned lane = threadIdx.x & (T - 1);
+  const unsigned tib = threadIdx.x / T;
+  const unsigned slot = blockIdx.x * kTpb + tib;
   if (slot >= d.slots) return;
-  __shared__ int ctl[kWarpsPerBlock][4];
+  const unsigned tbase = (threadIdx.x & 31u) & ~(T - 1u);
+  const unsigned tmask = (0xffffffffu >> (32 - T)) << tbase;
+  __shared__ int ctl[kTpb][4];
   const Slot sl = carve(d, slot);
-  for (unsigned inst = slot; inst < d.instances; inst += d.slots) {
-    run_instance(d, sl, inst, lane, ctl[wib]);
-    __syncwarp();
+  for (unsigned i = slot; i < d.instances; i += d.slots) {
+    const unsigned inst = d.perm ? d.perm[i] : i;
+    run_instance<T, P>(d, sl, inst, lane, tmask, tbase, ctl[tib]);
+    __syncwarp(tmask);
   }
 }
 
@@ -887,15 +934,39 @@ Result<RoundResult> run_windows(const std::vector<Window>& windows, const Rewire
   std::size_t free_bytes = 0, total_bytes = 0;
   REWIRE_CUDA(cudaMemGetInfo(&free_bytes, &total_bytes));
   const std::size_t budget = std::min<std::size_t>(free_bytes / 3, std::size_t{3} << 30);
-  std::size_t slots = std::min<std::size_t>(inst, std::size_t{sms} * 24);
-  slots = std::min<std::size_t>(slots, std::max<std::size_t>(budget / d.layout.stride, kWarpsPerBlock));
-  slots = (slots + kWarpsPerBlock - 1) / kWarpsPerBlock * kWarpsPerBlock;
+  const unsigned words = 1u << (kmax - kMinK);
+  unsigned tile = rewire_tile(words, inst);
+  int per_sm = 1;
+  cudaError_t occ = cudaSuccess;
+  switch (tile) {
+    case 4: occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, rewire_kernel<4, false>, kThreads, 0); break;
+    case 8: occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, rewire_kernel<8, false>, kThreads, 0); break;
+    case 16: occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, rewire_kernel<16, false>, kThreads, 0); break;
+    default: tile = 32; occ = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, rewire_kernel<32, false>, kThreads, 0); break;
+  }
+  REWIRE_CUDA(occ);
+  const unsigned ipb = kThreads / tile;
+  std::size_t slots = std::min(inst, static_cast<std::size_t>(sms) * static_cast<unsigned>(std::max(per_sm, 1)) * ipb);
+  slots = std::min<std::size_t>(slots, std::max<std::size_t>(budget / d.layout.stride, ipb));
+  slots = (slots + ipb - 1) / ipb * ipb;
   d.slots = static_cast<unsigned>(slots);
+  const bool sort_wide = tile <= 4 && inst >= 32768;
 
   DevArray<std::uint8_t> dk, dm, dout, rm, ralive, rconst, scratch;
   DevArray<std::uint16_t> dS, dfan, rfan;
   DevArray<std::uint32_t> dreq, dlev, racc;
   DevArray<std::int32_t> rcost;
+  DevArray<std::uint32_t> perm;
+  if (sort_wide) {
+    std::vector<std::uint32_t> ord(nw);
+    std::iota(ord.begin(), ord.end(), 0u);
+    std::stable_sort(ord.begin(), ord.end(), [&](std::uint32_t a, std::uint32_t b) { return hS[a] > hS[b]; });
+    std::vector<std::uint32_t> hp;
+    hp.reserve(inst);
+    for (auto w : ord) for (unsigned c = 0; c < C; ++c) hp.push_back(w * C + c);
+    REWIRE_CUDA(perm.upload(hp));
+    d.perm = perm.ptr;
+  }
   REWIRE_CUDA(dk.upload(hk));
   REWIRE_CUDA(dS.upload(hS));
   REWIRE_CUDA(dm.upload(hm));
@@ -916,7 +987,15 @@ Result<RoundResult> run_windows(const std::vector<Window>& windows, const Rewire
   d.racc = racc.ptr; d.rcost = rcost.ptr; d.scratch = scratch.ptr;
 
   const auto t0 = Clock::now();
-  rewire_kernel<<<d.slots / kWarpsPerBlock, kLanes * kWarpsPerBlock>>>(d);
+  const unsigned blocks = d.slots / ipb;
+#define RW_LAUNCH(T) rewire_kernel<T, false><<<blocks, kThreads>>>(d)
+  switch (tile) {
+    case 4: RW_LAUNCH(4); break;
+    case 8: RW_LAUNCH(8); break;
+    case 16: RW_LAUNCH(16); break;
+    default: RW_LAUNCH(32); break;
+  }
+#undef RW_LAUNCH
   REWIRE_CUDA(cudaGetLastError());
   REWIRE_CUDA(cudaDeviceSynchronize());
   out.kernel_ns = ns_since(t0);
