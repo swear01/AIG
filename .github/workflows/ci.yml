@@ -36,23 +36,42 @@ jobs:
 
       # The runner image (ci/runner/Dockerfile) provides CUDA 13.5, GCC 16.2,
       # CMake, Ninja, Python 3 and ABC, so the CEC tests run here too.
-      # Each job is a new container, and checkout deletes the workspace, so a
-      # build directory inside the checkout cannot survive. /work is the volume
-      # that does survive. A one-file change recompiles that file. The cache is
-      # removed and configured again only when cmake rejects it.
+      # sccache stores nvcc and g++ outputs on the work volume. checkout still
+      # starts from an empty build directory; an unchanged file is a cache hit.
+      # actions/cache is a poor fit here: a cache entry cannot be updated, the
+      # repository limit is 10 GB, and uploading the tree every commit costs
+      # more than the compile it would save.
       - name: Configure and build
         run: |
-          build=/work/aig-ci-build
-          configure() {
-            cmake -S . -B "$build" -G Ninja \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DAIG_WERROR=ON
-          }
-          if ! configure; then
-            rm -rf "$build"
-            configure
+          sccache_ver=0.21.0
+          sccache_sha=178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80
+          # The installed file name has to be sccache. Any other name is treated as a
+          # compiler symlink, and the binary re-execs itself.
+          tool=/work/sccache-${sccache_ver}/sccache
+          if [[ ! -x $tool ]]; then
+            tmp=$(mktemp -d)
+            url=https://github.com/mozilla/sccache/releases/download/v${sccache_ver}/sccache-v${sccache_ver}-x86_64-unknown-linux-musl.tar.gz
+            curl -fsSL -o "$tmp/sccache.tgz" "$url"
+            echo "${sccache_sha}  $tmp/sccache.tgz" | sha256sum -c -
+            tar -xzf "$tmp/sccache.tgz" -C "$tmp"
+            mkdir -p "$(dirname "$tool")"
+            install -m 0755 "$tmp/sccache-v${sccache_ver}-x86_64-unknown-linux-musl/sccache" "$tool"
+            rm -rf "$tmp"
           fi
-          cmake --build "$build" --parallel
+          export SCCACHE_DIR=/work/sccache SCCACHE_CACHE_SIZE=8G
+          "$tool" --start-server
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAIG_WERROR=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER="$tool" \
+            -DCMAKE_CXX_COMPILER_LAUNCHER="$tool" \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER="$tool" \
+            -DCMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES=OFF \
+            -DCMAKE_CUDA_USE_RESPONSE_FILE_FOR_LIBRARIES=OFF \
+            -DCMAKE_CUDA_USE_RESPONSE_FILE_FOR_OBJECTS=OFF
+          cmake --build build --parallel
+          "$tool" --show-stats
+          "$tool" --stop-server
 
       # Hold the machine-wide GPU lock so tests do not overlap benchmarks.
       # Wait up to an hour for a running benchmark, then fail with a message.
@@ -61,8 +80,8 @@ jobs:
       - name: Test
         run: |
           flock -w 3600 -E 75 /tmp/aig-ge-gpu.lock bash -c \
-            'probe=/work/aig-ci-build/tests/cuda_device_probe
+            'probe=build/tests/cuda_device_probe
              [[ -x $probe ]] || { echo "::error::$probe was not built"; exit 1; }
              "$probe" || { echo "::error::no usable CUDA device (probe exit $?)"; exit 1; }
-             exec timeout 30m ctest --test-dir /work/aig-ci-build --output-on-failure --parallel 8' \
+             exec timeout 30m ctest --test-dir build --output-on-failure --parallel 8' \
             || { rc=$?; [[ $rc -ne 75 ]] || echo '::error::GPU lock held for over an hour'; exit "$rc"; }

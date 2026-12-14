@@ -114,9 +114,13 @@ it to, so:
   all external contributors");
 - the container has no host access beyond the GPU, the work volume and the
   lock file, and each job starts in a fresh container. The work volume
-  persists. CI keeps the Ninja tree at `/work/aig-ci-build`, beside the
-  checkout, and recompiles what changed. A cache cmake rejects is deleted
-  and configured once more.
+  persists. CI keeps an sccache directory at `/work/sccache` (nvcc and g++
+  outputs, 8 GB, keyed by compiler input). Each job links its own binaries
+  in the checkout, which checkout removes. The runner loop runs one job at
+  a time; sccache's local disk allows one server. `actions/cache` is not
+  used for the build: entries cannot be updated, the repository limit is
+  10 GB, and a restored Ninja tree does not skip nvcc because checkout
+  gives every source a new mtime.
 
 Do not add `pull_request_target` workflows or other jobs that run fork code on
 `self-hosted`.
