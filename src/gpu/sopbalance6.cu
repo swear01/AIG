@@ -294,7 +294,7 @@ struct Counters {
 };
 constexpr std::size_t kCounterWords = sizeof(Counters) / sizeof(std::uint32_t);
 static_assert(sizeof(Counters) % sizeof(unsigned long long) == 0);
-constexpr std::size_t kNodeArrays = 8;
+constexpr std::size_t kNodeArrays = 9;
 
 // Choice word, written by its own node only: bits 0..3 the fastest candidate, 4..7 the
 // choice of the required cover, 8..11 that of the recovered cover, 12..15 the stored cuts.
@@ -318,6 +318,7 @@ struct State {
   float* flow2;
   std::uint32_t* pending;
   std::uint32_t* choice;
+  std::uint32_t* cover_area;  // area of the recovered cover's chosen cut
   Counters* counters;
   unsigned limit;   // leaves of a cut: 5 or 6
   unsigned stored;  // cuts a node keeps, at most kStoredCuts
@@ -880,7 +881,24 @@ struct Recover {
       } else {
         chosen = c;
       }
+    } else if (limit != kFree) {
+      // The plain AND meets the time. If one fanin is a single-reference AND, a stored
+      // cut may still be a cheaper cone. Ties keep the plain AND.
+      const bool single = (left >= s.g.first_and && s.fanout[left] == 1) ||
+                          (right >= s.g.first_and && s.fanout[right] == 1);
+      if (single) {
+        const auto count = slots(s, node);
+        for (unsigned k = 1; k < count; ++k) {
+          const auto other = candidate(s, node, k, s.arrival2, s.flow2);
+          if (other.tree.delay == kUnset || other.tree.delay > limit) continue;
+          if (other.flow < chosen.flow) {
+            chosen = other;
+            slot = k;
+          }
+        }
+      }
     }
+    s.cover_area[node] = chosen.tree.area;
     s.flow2[node] = per_use(s, node, chosen.flow);
     s.choice[node] |= slot << 8;
     DeviceAtomic(s.arrival2[node]).store(chosen.tree.delay, cuda::memory_order_release);
@@ -904,14 +922,21 @@ struct Recovered {
     auto* used = s.fastest;
     if (DeviceAtomic(used[node]).load(cuda::memory_order_relaxed)) {
       const auto slot = (s.choice[node] >> 8) & 15u;
-      // Every leaf of a stored cut is read; the walk needs no depths.
-      const auto c = candidate(s, node, slot, s.arrival2, s.flow2);
-      for (unsigned i = 0; i < c.cut.size; ++i) {
-        const auto leaf = c.cut.node[i];
-        if (leaf >= s.g.first_and)
-          DeviceAtomic(used[leaf]).store(1u, cuda::memory_order_relaxed);
+      // The area was stored when the cut was chosen. Leaves of a stored cut are all read.
+      if (slot == 0) {
+        const NodeId fanins[2] = {s.g.fanin0[node] >> 1, s.g.fanin1[node] >> 1};
+        for (const NodeId leaf : fanins)
+          if (leaf >= s.g.first_and)
+            DeviceAtomic(used[leaf]).store(1u, cuda::memory_order_relaxed);
+      } else {
+        const auto cut = load_cut(s, node, slot);
+        for (unsigned i = 0; i < cut.size; ++i) {
+          const auto leaf = cut.node[i];
+          if (leaf >= s.g.first_and)
+            DeviceAtomic(used[leaf]).store(1u, cuda::memory_order_relaxed);
+        }
       }
-      *cost += c.tree.area;
+      *cost += s.cover_area[node];
       *records += slot != 0;
     }
     release_fanins(s, node);
@@ -1108,6 +1133,7 @@ Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceO
                 reinterpret_cast<float*>(base + 5 * n),
                 base + 6 * n,
                 base + 7 * n,
+                base + 8 * n,
                 counters,
                 options.leaves,
                 options.cuts - 1};
