@@ -66,8 +66,20 @@ jobs:
             rm -rf "$tmp"
             echo "${bin_sha}  $tool" | sha256sum -c -
           fi
-          # One directory per ref, so a pull request cache is not read by main.
+          # One directory per ref, so a pull request never writes main's cache.
+          # A missing PR directory is seeded from main's, then only the copy is written.
+          # Other ref directories unused for 7 days are removed; the cap is per directory.
           export SCCACHE_DIR=/work/sccache/${GITHUB_REF//\//_} SCCACHE_CACHE_SIZE=8G
+          main_cache=/work/sccache/refs_heads_main
+          mkdir -p /work/sccache
+          rm -rf "${SCCACHE_DIR}.tmp"
+          if [[ ! -d $SCCACHE_DIR && $SCCACHE_DIR != "$main_cache" && -d $main_cache ]]; then
+            cp -a "$main_cache" "${SCCACHE_DIR}.tmp"
+            mv "${SCCACHE_DIR}.tmp" "$SCCACHE_DIR"
+          fi
+          mkdir -p "$SCCACHE_DIR"
+          touch "$SCCACHE_DIR"
+          find /work/sccache -mindepth 1 -maxdepth 1 -type d ! -path "$SCCACHE_DIR" -mtime +7 -exec rm -rf {} +
           "$tool" --start-server
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \

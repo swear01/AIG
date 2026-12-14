@@ -116,7 +116,9 @@ it to, so:
   lock file, and each job starts in a fresh container. The work volume
   persists. CI re-checks the sccache binary hash on every job and stores
   nvcc and g++ outputs under `/work/sccache/<ref>` (8 GB, keyed by compiler
-  input). A pull request's cache is not the one `main` reads. Each job
+  input). A new pull request copies `main`'s cache once and then writes
+  only its own directory. Directories not used for 7 days are removed.
+  Each job
   links its own binaries in the checkout, which checkout removes. The
   runner loop runs one job at a time; sccache's local disk allows one
   server. `actions/cache` is not used for the build: entries cannot be
