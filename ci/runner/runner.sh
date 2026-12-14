@@ -22,6 +22,19 @@ cmd_build() {
   docker build --pull --build-arg RUNNER_UID="$(id -u)" -t "$IMAGE" "$HERE"
 }
 
+# A crash between the two renames leaves the snapshot directory missing.
+# The stage directory is a finished copy; the .old directory is the previous
+# snapshot. Prefer the finished copy.
+restore_sealed() {
+  local stage=${SEALED}.stage old=${SEALED}.old
+  [[ -d $SEALED ]] && return 0
+  if [[ -d $stage ]] && [[ -n $(ls -A "$stage" 2>/dev/null || true) ]]; then
+    mv "$stage" "$SEALED"
+  elif [[ -d $old ]]; then
+    mv "$old" "$SEALED"
+  fi
+}
+
 # Copy the main job's cache onto the sealed directory. A pull request can
 # write the work volume, so the decision uses the GitHub job record, not a
 # file the job created. Returns 1 when that record is not visible yet.
@@ -47,14 +60,24 @@ promote_main_cache() {
     rm -rf "$stage"
     mkdir -p "$stage"
     docker rm -f aig-sccache-promote >/dev/null 2>&1 || true
-    docker run --rm --name aig-sccache-promote --entrypoint /bin/bash \
+    # This function is called from `&&`, which turns set -e off for the whole
+    # call, so the copy's status has to be checked directly.
+    if ! docker run --rm --name aig-sccache-promote --entrypoint /bin/bash \
       --mount "type=volume,src=$VOLUME,dst=/work,readonly" \
       --mount "type=bind,src=$stage,dst=/dest" \
-      "$IMAGE" -c '[[ -d /work/sccache/refs_heads_main ]] && cp -a /work/sccache/refs_heads_main/. /dest/'
+      "$IMAGE" -c '[[ -d /work/sccache/refs_heads_main ]] && cp -a /work/sccache/refs_heads_main/. /dest/'; then
+      echo "sccache: snapshot copy failed for $runner_name" >&2
+      rm -rf "$stage"
+      return 0
+    fi
     if [[ -n $(ls -A "$stage") ]]; then
       rm -rf "$old"
       mv "$SEALED" "$old"
-      mv "$stage" "$SEALED"
+      if ! mv "$stage" "$SEALED"; then
+        mv "$old" "$SEALED" || true
+        echo "sccache: snapshot swap failed; restored the previous one" >&2
+        return 0
+      fi
       rm -rf "$old"
       echo "sccache: sealed main cache updated from $runner_name"
     else
@@ -68,6 +91,7 @@ promote_main_cache() {
 run_once() {
   # The lock must exist as a file; a missing bind source would fail the run.
   [[ -f "$LOCK" ]] || { touch "$LOCK"; chmod 0666 "$LOCK"; }
+  restore_sealed
   mkdir -p "$SEALED"
   local token id runner_name rc
   runner_name="$NAME-$(date +%Y%m%d-%H%M%S)"

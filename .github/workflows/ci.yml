@@ -87,6 +87,7 @@ jobs:
           mkdir -p "$SCCACHE_DIR"
           touch "$SCCACHE_DIR"
           find /work/sccache -mindepth 1 -maxdepth 1 -type d ! -path "$SCCACHE_DIR" -mtime +7 -exec rm -rf {} +
+          trap '[[ -x ${tool:-} ]] && "$tool" --stop-server || true' EXIT
           "$tool" --start-server
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -99,7 +100,6 @@ jobs:
             -DCMAKE_CUDA_USE_RESPONSE_FILE_FOR_OBJECTS=OFF
           cmake --build build --parallel
           "$tool" --show-stats
-          "$tool" --stop-server
 
       # Hold the machine-wide GPU lock so tests do not overlap benchmarks.
       # Wait up to an hour for a running benchmark, then fail with a message.
