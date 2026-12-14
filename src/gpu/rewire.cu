@@ -89,7 +89,11 @@ class Selector {
  public:
   Selector(const GraphInfo& info, const RewireOptions& o)
       : info_(info), o_(o), n_(info.g.num_nodes()), claimed_(n_, 0), in_i_(n_, 0), in_il_(n_, 0),
-        inref_(n_, 0), absorbed_(n_, 0), sn_(n_, -1) {}
+        inref_(n_, 0), absorbed_(n_, 0), sn_(n_, -1) {
+    roots_.reserve(o.window);
+    pool_.reserve(static_cast<std::size_t>(o.window) * o.fanins);
+    span_.reserve(o.window + 1);
+  }
 
   std::vector<Window> select(std::uint32_t seed) {
     const auto& g = info_.g;
@@ -206,48 +210,56 @@ class Selector {
     };
 
     // Supernodes: from the highest node down, absorb a single-fanout child through a
-    // plain edge while the fanin limit allows.
+    // plain edge while the fanin limit allows. ids_ is already descending, and each root
+    // is appended in that order, so the ascending index is the reverse walk. The literal
+    // pool is reused across windows; one stack buffer replaces a vector per supernode.
     std::sort(ids_.begin(), ids_.end(), std::greater<>());
-    std::vector<std::vector<Lit>> lists;
-    std::vector<NodeId> roots;
+    roots_.clear();
+    pool_.clear();
+    span_.clear();
+    span_.push_back(0);
     for (const NodeId x : ids_) {
       if (absorbed_[x]) continue;
-      std::vector<Lit> lits{g.fanin0[x], g.fanin1[x]};
+      Lit lits[kRewireMaxFanins];
+      unsigned nlit = 2;
+      lits[0] = g.fanin0[x];
+      lits[1] = g.fanin1[x];
       for (bool again = true; again;) {
         again = false;
-        for (std::size_t i = 0; i < lits.size() && !again; ++i) {
+        for (unsigned i = 0; i < nlit && !again; ++i) {
           const NodeId c = lit_id(lits[i]);
-          if ((lits[i] & 1u) || in_i_[c] != epoch_ || info_.fc[c] != 1 || lits.size() + 1 > o_.fanins)
+          if ((lits[i] & 1u) || in_i_[c] != epoch_ || info_.fc[c] != 1 || nlit + 1 > o_.fanins)
             continue;
           lits[i] = g.fanin0[c];
-          lits.push_back(g.fanin1[c]);
+          lits[nlit++] = g.fanin1[c];
           absorbed_[c] = 1;
           again = true;
         }
       }
-      std::sort(lits.begin(), lits.end());
-      lits.erase(std::unique(lits.begin(), lits.end()), lits.end());
-      roots.push_back(x);
-      lists.push_back(std::move(lits));
+      std::sort(lits, lits + nlit);
+      nlit = static_cast<unsigned>(std::unique(lits, lits + nlit) - lits);
+      roots_.push_back(x);
+      pool_.insert(pool_.end(), lits, lits + nlit);
+      span_.push_back(static_cast<unsigned>(pool_.size()));
     }
-    std::vector<std::size_t> idx(roots.size());
-    std::iota(idx.begin(), idx.end(), 0);
-    std::sort(idx.begin(), idx.end(), [&](auto a, auto b) { return roots[a] < roots[b]; });
-    for (std::size_t s = 0; s < idx.size(); ++s) sn_[roots[idx[s]]] = static_cast<int>(s);
+    const unsigned ns = static_cast<unsigned>(roots_.size());
+    for (unsigned s = 0; s < ns; ++s) sn_[roots_[ns - 1u - s]] = static_cast<int>(s);
     const unsigned fanins = o_.fanins;
-    w.m.resize(idx.size());
-    w.out.resize(idx.size());
-    w.req.resize(idx.size());
-    w.fan.assign(idx.size() * fanins, 0);
-    w.roots.resize(idx.size());
-    for (std::size_t s = 0; s < idx.size(); ++s) {
-      const NodeId x = roots[idx[s]];
-      const auto& lits = lists[idx[s]];
+    w.m.resize(ns);
+    w.out.resize(ns);
+    w.req.resize(ns);
+    w.fan.assign(static_cast<std::size_t>(ns) * fanins, 0);
+    w.roots.resize(ns);
+    for (unsigned s = 0; s < ns; ++s) {
+      const unsigned src = ns - 1u - s;
+      const NodeId x = roots_[src];
+      const Lit* lits = pool_.data() + span_[src];
+      const unsigned nlit = span_[src + 1] - span_[src];
       w.roots[s] = x;
-      w.m[s] = static_cast<std::uint8_t>(lits.size());
+      w.m[s] = static_cast<std::uint8_t>(nlit);
       w.out[s] = info_.fc[x] != inref_[x];
       w.req[s] = info_.lev[x];
-      for (std::size_t e = 0; e < lits.size(); ++e) {
+      for (unsigned e = 0; e < nlit; ++e) {
         const NodeId c = lit_id(lits[e]);
         const unsigned u = in_i_[c] == epoch_ ? k + static_cast<unsigned>(sn_[c]) : leaf_index(c);
         w.fan[s * fanins + e] = static_cast<std::uint16_t>((u << 1) | (lits[e] & 1u));
@@ -274,6 +286,9 @@ class Selector {
   std::vector<char> absorbed_;
   std::vector<int> sn_;
   std::vector<NodeId> ids_, leaves_, queue_;
+  std::vector<NodeId> roots_;
+  std::vector<Lit> pool_;
+  std::vector<unsigned> span_;
   std::uint32_t epoch_ = 0;
 };
 
@@ -587,13 +602,15 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
           __syncwarp(tmask);
         }
       }
+      // One lane owns one node and tests both polarities against the same row.
+      // Reservoir order stays u+, u-, next u. A 32-lane tile cannot pack 64 literals
+      // into one ballot, so the two phases use two masks and are drained together.
       unsigned seen = 0;
-      for (unsigned base = 0; base < 2 * total; base += T) {
-        const unsigned p = base + lane;
-        bool ok = false, tested = false;
-        if (p < 2 * total) {
-          const unsigned u = p >> 1;
-          bool eligible;
+      constexpr unsigned tile_bits = T == 32 ? ~0u : (1u << T) - 1u;
+      for (unsigned ubase = 0; ubase < total; ubase += T) {
+        const unsigned u = ubase + lane;
+        bool eligible = false, pos = false, neg = false;
+        if (u < total) {
           if (u < kr) eligible = true;
           else if (u < k) eligible = false;  // padding variables
           else {
@@ -604,32 +621,47 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
           for (unsigned e = 0; eligible && e < mn; ++e)
             if ((sl.fan[n * F + e] >> 1) == u) eligible = false;
           if (eligible) {
-            ok = true;
-            tested = true;
+            pos = true;
+            neg = true;
             const std::uint64_t* row = rows + std::size_t{u} * W;
-            const bool neg = p & 1u;
-            for (unsigned j = 0; j < W; ++j) {
-              const std::uint64_t v = neg ? ~row[j] : row[j];
-              if (sl.tvec[j] & ~v) { ok = false; break; }
+            for (unsigned j = 0; j < W && (pos || neg); ++j) {
+              const std::uint64_t word = row[j];
+              const std::uint64_t tv = sl.tvec[j];
+              if (tv & ~word) pos = false;
+              if (tv & word) neg = false;
             }
           }
         }
-        unsigned vm = (__ballot_sync(tmask, ok) >> tbase);
+        unsigned pm = (__ballot_sync(tmask, pos) >> tbase) & tile_bits;
+        unsigned nm = (__ballot_sync(tmask, neg) >> tbase) & tile_bits;
         if constexpr (P) {
-          const unsigned tb = __ballot_sync(tmask, tested) >> tbase;
+          const unsigned tb = (__ballot_sync(tmask, eligible) >> tbase) & tile_bits;
           pst[0] += 1;
           pst[1] += __popc(tb);
-          pst[2] += __popc(vm);
+          pst[2] += __popc(pm) + __popc(nm);
         }
-        while (vm) {
-          const unsigned b = __ffs(vm) - 1;
-          vm &= vm - 1;
-          const std::uint16_t lit = static_cast<std::uint16_t>(base + b);  // (u << 1) | neg
-          ++seen;
-          if (nres < adds) res[nres++] = lit;
-          else {
-            const unsigned r = rng.below(seen);
-            if (r < adds) res[r] = lit;
+        while (pm | nm) {
+          const unsigned b = __ffs(pm | nm) - 1u;
+          const unsigned bit = 1u << b;
+          const unsigned lit = (ubase + b) << 1;
+          if (pm & bit) {
+            pm &= ~bit;
+            ++seen;
+            if (nres < adds) res[nres++] = static_cast<std::uint16_t>(lit);
+            else {
+              const unsigned r = rng.below(seen);
+              if (r < adds) res[r] = static_cast<std::uint16_t>(lit);
+            }
+          }
+          if (nm & bit) {
+            nm &= ~bit;
+            const unsigned nlit = lit | 1u;
+            ++seen;
+            if (nres < adds) res[nres++] = static_cast<std::uint16_t>(nlit);
+            else {
+              const unsigned r = rng.below(seen);
+              if (r < adds) res[r] = static_cast<std::uint16_t>(nlit);
+            }
           }
         }
       }
