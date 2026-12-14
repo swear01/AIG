@@ -1037,7 +1037,9 @@ __global__ void check_trees(std::uint32_t count, std::uint32_t samples, std::uin
     const unsigned vars = 1 + (next() >> 8) % kLeaves;
     Word truth = 0;
     if ((next() >> 8) & 1u) {
-      truth = (Word{next()} << 32) | next();
+      const Word high = next();
+      const Word low = next();
+      truth = (high << 32) | low;
     } else {
       const unsigned cubes = 1 + (next() >> 8) % 4;
       for (unsigned c = 0; c < cubes; ++c) {
@@ -1053,7 +1055,10 @@ __global__ void check_trees(std::uint32_t count, std::uint32_t samples, std::uin
     for (unsigned v = vars; v < kLeaves; ++v)
       truth = (truth & ~variable(v)) | ((truth & ~variable(v)) << (1u << v));
     std::uint32_t arrival[kLeaves];
-    for (auto& time : arrival) time = (next() >> 8) % ((next() >> 28) < 4 ? 40u : 4u);
+    for (auto& time : arrival) {
+      const auto span = (next() >> 28) < 4 ? 40u : 4u;
+      time = (next() >> 8) % span;
+    }
     const NodeId leaves[kLeaves] = {1, 2, 3, 4, 5, 6};
     const auto fast = evaluate_time(truth, vars, arrival);
     const auto slow = evaluate(truth, vars, arrival);
