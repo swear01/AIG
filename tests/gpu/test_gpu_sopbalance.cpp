@@ -213,6 +213,21 @@ void degenerate_graphs() {
   }
 }
 
+// Cut and leaf counts outside the device arrays are rejected before any buffer is sized.
+void wide_options_rejected() {
+  Aig g = Aig::with_inputs(2);
+  g.add_po(g.add_and(g.pi_lit(0), g.pi_lit(1)));
+  auto graph = canonicalize(g);
+  CHECK_OK(graph);
+  if (!graph) return;
+  gpu::RewriteEngine engine;
+  const auto bound = depth(*graph);
+  CHECK_ERR(engine.sop_balance(&*graph, bound, {.leaves = 6, .cuts = 0}), ErrorCode::kUnsupported);
+  CHECK_ERR(engine.sop_balance(&*graph, bound, {.leaves = 6, .cuts = 1}), ErrorCode::kUnsupported);
+  CHECK_ERR(engine.sop_balance(&*graph, bound, {.leaves = 6, .cuts = 17}), ErrorCode::kUnsupported);
+  CHECK_ERR(engine.sop_balance(&*graph, bound, {.leaves = 7, .cuts = 8}), ErrorCode::kUnsupported);
+}
+
 // The snapshot hand-over to and from the other passes, and rejected calls that leave the
 // snapshot alone.
 void resident_snapshot() {
@@ -263,6 +278,7 @@ int main() {
   random_graphs();
   parities();
   degenerate_graphs();
+  wide_options_rejected();
   resident_snapshot();
   return aig::test::finish("test_gpu_sopbalance");
 }

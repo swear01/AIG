@@ -1100,6 +1100,10 @@ Result<std::uint64_t> detail::check_sop_trees6(std::uint32_t samples, std::uint3
 
 Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceOptions& options,
                                              SopBalanceStats& stats, bool timed) {
+  // The device arrays are fixed at kLeaves and kStoredCuts. The CLI clamps, but this is a
+  // public entry: a larger leaf count or a cut count outside 2..16 indexes off those arrays.
+  if (options.cuts < 2 || options.cuts > kStoredCuts + 1 || options.leaves > kLeaves)
+    return std::unexpected("sopbalance: cuts 2 to 16, leaves up to 6");
   auto& work = *sop_balance_;
   const auto g = graph.view();
   const auto ands = g.node_count - g.first_and;
