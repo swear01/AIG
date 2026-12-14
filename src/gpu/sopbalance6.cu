@@ -1,0 +1,1260 @@
+// Depth-oriented restructuring by balanced sums of products over 5- and 6-input cuts
+// (`rewrite -d -K 5|6`), after Mishchenko et al., "Delay Optimization Using SOP Balancing",
+// ICCAD 2011 (ABC `if -g -K 6 -C 8`). The passes and covers are those of sopbalance.cu; this
+// file differs in what a cut holds and how its cover is found:
+//
+//   * a cut keeps up to six leaves and a 64-bit truth table;
+//   * the irredundant cover of a cut is computed when it is evaluated (Minato-Morreale, the
+//     iterative ISOP of the refactor pass), in both polarities, instead of looked up in a
+//     table of all 4-input functions;
+//   * a cover of more than kMaxLocal ANDs is not a candidate (a replacement holds that many).
+//
+// The two files share no kernels: the 4-input pass is table driven and `cover` builds on its
+// cut layout, so a common template would couple them for no saving at run time.
+#include <cooperative_groups.h>
+#include <cstdio>
+#include <algorithm>
+#include <chrono>
+#include <vector>
+
+#include "commit.cuh"
+#include "gpu/rewrite.hpp"
+#include "internal.cuh"
+#include "refactor/factor.hpp"
+#include "rwr/rwr.hpp"
+#include "sopbalance.cuh"
+#include "tiles.cuh"
+
+namespace aig::gpu {
+namespace {
+
+using detail::blocks;
+using detail::DeviceAtomic;
+using detail::kBlockSize;
+using detail::thread_index;
+using Clock = std::chrono::steady_clock;
+using Word = std::uint64_t;
+
+std::uint64_t ns_since(Clock::time_point t) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count();
+}
+
+std::unexpected<Error> backend_error(const Status& status) {
+  return std::unexpected(Error{ErrorCode::kUnsupported, status.error()});
+}
+
+Status launched(const char* kernel) { return detail::check(cudaGetLastError(), kernel); }
+
+constexpr std::uint32_t kUnset = ~0u;   // arrival not known yet
+constexpr std::uint32_t kFree = ~0u;    // no required time: the node is not in the cover
+constexpr std::uint8_t kAbsent = 0xff;  // a leaf the tree does not read
+// A replacement holds at most this many ANDs; larger covers are not candidates.
+constexpr unsigned kMaxLocal = rwr::kMaxSubgraphNodes;
+constexpr unsigned kLeaves = 6;
+constexpr unsigned kMaxCubes = kMaxLocal;  // a cover of more cubes needs more ANDs
+
+// ---- truth tables over up to six variables ----------------------------------------------
+
+// The positions of the table where variable i is one.
+__device__ Word variable(unsigned i) {
+  switch (i) {
+    case 0: return 0xAAAAAAAAAAAAAAAAull;
+    case 1: return 0xCCCCCCCCCCCCCCCCull;
+    case 2: return 0xF0F0F0F0F0F0F0F0ull;
+    case 3: return 0xFF00FF00FF00FF00ull;
+    case 4: return 0xFFFF0000FFFF0000ull;
+    default: return 0xFFFFFFFF00000000ull;
+  }
+}
+
+// The table with variables i < j exchanged.
+__device__ Word swap_variables(Word x, unsigned i, unsigned j) {
+  const unsigned shift = (1u << j) - (1u << i);
+  const Word t = (x ^ (x >> shift)) & variable(i) & ~variable(j);
+  return x ^ t ^ (t << shift);
+}
+
+__device__ bool reads(Word x, unsigned i) {
+  return (((x >> (1u << i)) ^ x) & ~variable(i)) != 0;
+}
+
+// ---- covers and balanced trees ----------------------------------------------------------
+
+struct Cubes {
+  unsigned count;
+  std::uint16_t cube[kMaxCubes];  // two bits per variable: 01 negative literal, 10 positive
+};
+
+__device__ unsigned literals(unsigned cube) { return __popc((cube | (cube >> 1)) & 0x555u); }
+
+// The irredundant cover of `truth`, a function of its first `vars` variables. False when it
+// has more cubes than kMaxCubes.
+__device__ bool cover_of(Word truth, unsigned vars, Cubes& out) {
+  refactor_detail::sop::Cover cover;
+  refactor_detail::sop::isop_word(truth, truth, vars, 0, cover);
+  out.count = cover.size;
+  if (cover.size > kMaxCubes) return false;
+  for (unsigned i = 0; i < cover.size; ++i) out.cube[i] = static_cast<std::uint16_t>(cover.cubes[i]);
+  return true;
+}
+
+__device__ unsigned cover_area(const Cubes& cubes) {
+  unsigned area = cubes.count - 1;
+  for (unsigned c = 0; c < cubes.count; ++c) area += literals(cubes.cube[c]) - 1;
+  return area;
+}
+
+struct Signal {
+  std::uint32_t time;
+  std::uint8_t depth[kLeaves];  // levels between each leaf and this signal
+  Lit lit;
+};
+
+struct Emitter {
+  Lit* ands;
+  NodeId base;
+  unsigned count;
+  __device__ Lit make(Lit a, Lit b) {
+    ands[2 * count] = a;
+    ands[2 * count + 1] = b;
+    return (base + count++) << 1;
+  }
+};
+
+// Joins the two earliest signals until one is left. An OR is the complement of the AND of
+// the complements.
+template <bool Emit>
+__device__ Signal join(Signal* items, unsigned n, bool is_or, Emitter* emitter) {
+  while (n > 1) {
+    unsigned first = 0;
+    for (unsigned i = 1; i < n; ++i)
+      if (items[i].time < items[first].time) first = i;
+    Signal x = items[first];
+    items[first] = items[n - 1];
+    unsigned second = 0;
+    for (unsigned i = 1; i < n - 1; ++i)
+      if (items[i].time < items[second].time) second = i;
+    Signal y = items[second];
+    items[second] = items[n - 2];
+    Signal joined;
+    joined.time = max(x.time, y.time) + 1;
+    for (unsigned k = 0; k < kLeaves; ++k) {
+      const auto deeper = x.depth[k] == kAbsent ? y.depth[k]
+                          : y.depth[k] == kAbsent ? x.depth[k]
+                                                  : max(x.depth[k], y.depth[k]);
+      joined.depth[k] = deeper == kAbsent ? kAbsent : static_cast<std::uint8_t>(deeper + 1);
+    }
+    joined.lit = 0;
+    if constexpr (Emit) {
+      joined.lit = is_or ? emitter->make(x.lit ^ 1u, y.lit ^ 1u) ^ 1u : emitter->make(x.lit, y.lit);
+    }
+    items[n - 2] = joined;
+    --n;
+  }
+  return items[0];
+}
+
+struct Tree {
+  std::uint32_t delay = kUnset;  // kUnset: not a candidate
+  std::uint32_t area = 0;
+  bool negated = false;
+  std::uint8_t depth[kLeaves];
+  Lit output = 0;
+};
+
+// The tree of the cover of `truth` (a function of `vars` variables) for leaves arriving at
+// `arrival`.
+template <bool Emit>
+__device__ Tree sop_tree(Word truth, unsigned vars, const std::uint32_t* arrival,
+                         const NodeId* leaves, Emitter* emitter) {
+  Tree tree;
+  for (auto& d : tree.depth) d = kAbsent;
+  if (truth == 0 || truth == ~Word{0}) {
+    tree.delay = 0;
+    tree.output = truth ? kLitTrue : kLitFalse;
+    return tree;
+  }
+  Cubes cubes;
+  if (!cover_of(truth, vars, cubes)) return tree;
+  tree.area = cover_area(cubes);
+  if (tree.area > kMaxLocal) return tree;
+  Signal products[kMaxCubes];
+  for (unsigned c = 0; c < cubes.count; ++c) {
+    Signal lits[kLeaves];
+    unsigned n = 0;
+    for (unsigned v = 0; v < vars; ++v) {
+      const auto bits = (cubes.cube[c] >> (2 * v)) & 3u;
+      if (!bits) continue;
+      auto& s = lits[n++];
+      s.time = arrival[v];
+      for (auto& d : s.depth) d = kAbsent;
+      s.depth[v] = 0;
+      s.lit = 0;
+      if constexpr (Emit) s.lit = (leaves[v] << 1) | (bits == 2 ? 0u : 1u);
+    }
+    products[c] = join<Emit>(lits, n, false, emitter);
+  }
+  const auto sum = join<Emit>(products, cubes.count, true, emitter);
+  tree.delay = sum.time;
+  for (unsigned k = 0; k < kLeaves; ++k) tree.depth[k] = sum.depth[k];
+  tree.output = sum.lit;
+  return tree;
+}
+
+// The faster polarity, then the smaller.
+__device__ Tree evaluate(Word truth, unsigned vars, const std::uint32_t* arrival) {
+  auto positive = sop_tree<false>(truth, vars, arrival, nullptr, nullptr);
+  auto negative = sop_tree<false>(~truth, vars, arrival, nullptr, nullptr);
+  negative.negated = true;
+  if (negative.delay < positive.delay ||
+      (negative.delay == positive.delay && negative.area < positive.area))
+    return negative;
+  return positive;
+}
+
+// The arrival of a tree that joins the two earliest signals first is the least T with
+// sum 2^(t_i - T) <= 1 (Kraft), computed here without building the tree. A signal more than
+// 24 levels before the latest would round up to a whole unit and could tip the sum over a
+// power of two; those sets are joined one pair at a time instead.
+__device__ std::uint32_t kraft_time(const std::uint32_t* times, unsigned n) {
+  std::uint32_t latest = 0, earliest = ~0u;
+  for (unsigned i = 0; i < n; ++i) {
+    latest = max(latest, times[i]);
+    earliest = min(earliest, times[i]);
+  }
+  if (latest - earliest <= 24) {
+    std::uint32_t sum = 0;
+    for (unsigned i = 0; i < n; ++i) sum += 1u << (24 - (latest - times[i]));
+    std::uint32_t extra = 0;
+    while (sum > (1u << (24 + extra))) ++extra;
+    return latest + extra;
+  }
+  std::uint32_t items[kMaxCubes];
+  for (unsigned i = 0; i < n; ++i) items[i] = times[i];
+  while (n > 1) {
+    unsigned a = 0;
+    for (unsigned i = 1; i < n; ++i)
+      if (items[i] < items[a]) a = i;
+    const auto x = items[a];
+    items[a] = items[--n];
+    unsigned b = 0;
+    for (unsigned i = 1; i < n; ++i)
+      if (items[i] < items[b]) b = i;
+    items[b] = max(x, items[b]) + 1;
+  }
+  return items[0];
+}
+
+// Arrival and ANDs of the cover of `truth`; delay kUnset when it needs more than kMaxLocal.
+__device__ void sop_time(Word truth, unsigned vars, const std::uint32_t* arrival,
+                         std::uint32_t& delay, std::uint32_t& area) {
+  delay = kUnset;
+  area = 0;
+  if (truth == 0 || truth == ~Word{0}) {
+    delay = 0;
+    return;
+  }
+  Cubes cubes;
+  if (!cover_of(truth, vars, cubes)) return;
+  area = cover_area(cubes);
+  if (area > kMaxLocal) return;
+  std::uint32_t products[kMaxCubes];
+  for (unsigned c = 0; c < cubes.count; ++c) {
+    std::uint32_t lits[kLeaves];
+    unsigned n = 0;
+    for (unsigned v = 0; v < vars; ++v)
+      if ((cubes.cube[c] >> (2 * v)) & 3u) lits[n++] = arrival[v];
+    products[c] = kraft_time(lits, n);
+  }
+  delay = kraft_time(products, cubes.count);
+}
+
+// The same choice as evaluate(), without the tree.
+__device__ Tree evaluate_time(Word truth, unsigned vars, const std::uint32_t* arrival) {
+  Tree positive, negative;
+  sop_time(truth, vars, arrival, positive.delay, positive.area);
+  sop_time(~truth, vars, arrival, negative.delay, negative.area);
+  negative.negated = true;
+  if (negative.delay < positive.delay ||
+      (negative.delay == positive.delay && negative.area < positive.area))
+    return negative;
+  return positive;
+}
+
+// ---- per-node state ---------------------------------------------------------------------
+
+struct Counters {
+  std::uint32_t tiles[4];
+  std::uint32_t best_depth;
+  std::uint32_t recovered_depth;
+  std::uint32_t records[2];  // non-AND choices of the required and recovered covers
+  unsigned long long cost[2];
+  std::uint32_t emitted;
+  std::uint32_t new_ands;
+};
+constexpr std::size_t kCounterWords = sizeof(Counters) / sizeof(std::uint32_t);
+static_assert(sizeof(Counters) % sizeof(unsigned long long) == 0);
+constexpr std::size_t kNodeArrays = 9;
+
+// Choice word, written by its own node only: bits 0..3 the fastest candidate, 4..7 the
+// choice of the required cover, 8..11 that of the recovered cover, 12..15 the stored cuts.
+// 0 is the plain AND, p > 0 is stored cut p - 1.
+// At most this many cuts a node stores (`-C` less the plain AND); the choice word packs each
+// slot in four bits.
+constexpr unsigned kStoredCuts = 15;
+constexpr unsigned kNoSlot = 16;  // no candidate qualifies
+// The leaves, then the size, then the table's low and high word.
+constexpr unsigned kCutWords = kLeaves + 3;
+struct State {
+  AigView g;
+  const NodeId* order;  // the ANDs by level
+  const std::uint32_t* fanout;
+  std::uint32_t* cuts;  // kStoredCuts per node, kCutWords each
+  std::uint32_t* arrival;
+  float* flow;
+  std::uint32_t* required;  // required cover
+  std::uint32_t* fastest;   // required times of the fastest cover; later the recovered cover's marks
+  std::uint32_t* arrival2;  // recovered cover
+  float* flow2;
+  std::uint32_t* pending;
+  std::uint32_t* choice;
+  std::uint32_t* cover_area;  // area of the recovered cover's chosen cut
+  Counters* counters;
+  unsigned limit;   // leaves of a cut: 5 or 6
+  unsigned stored;  // cuts a node keeps, at most kStoredCuts
+};
+
+struct Leaves {
+  unsigned size;
+  Word truth;
+  NodeId node[kLeaves];
+};
+
+__device__ Leaves load_cut(const State& s, NodeId node, unsigned slot) {
+  Leaves cut;
+  const auto* word = s.cuts + (std::size_t{node} * s.stored + slot - 1) * kCutWords;
+  cut.size = word[kLeaves];
+  cut.truth = word[kLeaves + 1] | (Word{word[kLeaves + 2]} << 32);
+  for (unsigned i = 0; i < kLeaves; ++i) cut.node[i] = i < cut.size ? word[i] : 0;
+  return cut;
+}
+
+__device__ void store_cut(const State& s, NodeId node, unsigned slot, const Leaves& cut) {
+  auto* word = s.cuts + (std::size_t{node} * s.stored + slot - 1) * kCutWords;
+  for (unsigned i = 0; i < kLeaves; ++i) word[i] = cut.node[i];
+  word[kLeaves] = cut.size;
+  word[kLeaves + 1] = static_cast<std::uint32_t>(cut.truth);
+  word[kLeaves + 2] = static_cast<std::uint32_t>(cut.truth >> 32);
+}
+
+struct Candidate {
+  Tree tree;
+  float flow = 0;
+  Leaves cut;
+  bool plain = false;  // the node's own AND; its depths are known
+};
+
+// Arrival, ANDs and area flow of a stored cut. Its leaves are all read: merge drops the
+// others. The depths of the leaves in the tree come from with_depths, for the chosen
+// candidate only.
+__device__ Candidate evaluate_cut(const Leaves& cut, const std::uint32_t* arrival, const float* flows) {
+  Candidate c;
+  c.cut = cut;
+  std::uint32_t times[kLeaves] = {};
+  for (unsigned i = 0; i < cut.size; ++i) times[i] = arrival[cut.node[i]];
+  c.tree = evaluate_time(cut.truth, cut.size, times);
+  for (auto& d : c.tree.depth) d = kAbsent;
+  if (c.tree.delay == kUnset) return c;
+  c.flow = static_cast<float>(c.tree.area);
+  for (unsigned i = 0; i < cut.size; ++i) c.flow += flows[cut.node[i]];
+  return c;
+}
+
+// Fills the depth of every leaf in the tree the commit builds. The tree reaches the same
+// arrival as evaluate_time.
+__device__ void with_depths(Candidate& c, const std::uint32_t* arrival) {
+  if (c.plain) return;
+  std::uint32_t times[kLeaves] = {};
+  for (unsigned i = 0; i < c.cut.size; ++i) times[i] = arrival[c.cut.node[i]];
+  const auto tree = evaluate(c.cut.truth, c.cut.size, times);
+  for (unsigned k = 0; k < kLeaves; ++k) c.tree.depth[k] = tree.depth[k];
+}
+
+// Candidate `slot` of `node` for leaves arriving at `arrival`, with area flows `flows`.
+__device__ Candidate candidate(const State& s, NodeId node, unsigned slot,
+                               const std::uint32_t* arrival, const float* flows) {
+  Candidate c;
+  if (slot == 0) {
+    c.plain = true;
+    c.cut.size = 2;
+    c.cut.truth = 0;
+    c.cut.node[0] = s.g.fanin0[node] >> 1;
+    c.cut.node[1] = s.g.fanin1[node] >> 1;
+    c.tree.delay = 1 + max(arrival[c.cut.node[0]], arrival[c.cut.node[1]]);
+    c.tree.area = 1;
+    for (auto& d : c.tree.depth) d = kAbsent;
+    c.tree.depth[0] = c.tree.depth[1] = 1;
+    c.flow = 1 + flows[c.cut.node[0]] + flows[c.cut.node[1]];
+    return c;
+  }
+  return evaluate_cut(load_cut(s, node, slot), arrival, flows);
+}
+
+__device__ unsigned slots(const State& s, NodeId node) { return 1 + ((s.choice[node] >> 12) & 15u); }
+
+__device__ float per_use(const State& s, NodeId node, float flow) {
+  return flow / static_cast<float>(max(1u, s.fanout[node]));
+}
+
+// The candidate of least flow whose arrival meets `limit`; ties go to the earlier one.
+// Returns slot kNoSlot when none does.
+__device__ unsigned cheapest(const State& s, NodeId node, std::uint32_t limit,
+                             const std::uint32_t* arrival, const float* flows, Candidate& out) {
+  unsigned chosen = kNoSlot;
+  const auto count = slots(s, node);
+  for (unsigned slot = 0; slot < count; ++slot) {
+    const auto c = candidate(s, node, slot, arrival, flows);
+    if (c.tree.delay == kUnset || c.tree.delay > limit) continue;
+    if (chosen == kNoSlot || c.flow < out.flow ||
+        (c.flow == out.flow && c.tree.delay < out.tree.delay)) {
+      chosen = slot;
+      out = c;
+    }
+  }
+  return chosen;
+}
+
+// The walks visit the ANDs in level order (backwards for the reverse walks), so a tile
+// waits only for lower levels.
+template <class Step>
+struct ByLevel {
+  Step step;
+  const NodeId* order;
+  NodeId first_and;
+  __device__ bool operator()(NodeId position) const { return step(order[position - first_and]); }
+};
+
+// ---- forward walk: cuts and the fastest candidate of every node -------------------------
+// The cuts of a node merge one cut of each fanin: the fanin itself, its plain AND, or one
+// of its stored cuts. Leaves the function does not read are dropped, and so are dominated
+// cuts (leaves containing another kept cut's). The node keeps the kStoredCuts whose
+// balanced cover arrives first, then has the least area flow, then the fewest leaves (the
+// priority cuts of a delay-oriented mapper). Its plain AND is not stored.
+
+__device__ Leaves trivial_cut(NodeId node) {
+  Leaves cut{};
+  if (node == 0) return cut;  // the constant: no leaves, false
+  cut.size = 1;
+  cut.truth = variable(0);
+  cut.node[0] = node;
+  return cut;
+}
+
+__device__ Leaves plain_cut(const State& s, NodeId node) {
+  const Lit a = s.g.fanin0[node], b = s.g.fanin1[node];
+  const Lit low = (a >> 1) < (b >> 1) ? a : b, high = (a >> 1) < (b >> 1) ? b : a;
+  Leaves cut{};
+  cut.size = 2;
+  cut.node[0] = low >> 1;
+  cut.node[1] = high >> 1;
+  cut.truth = (variable(0) ^ (low & 1u ? ~Word{0} : 0)) & (variable(1) ^ (high & 1u ? ~Word{0} : 0));
+  return cut;
+}
+
+// The cuts of a fanin a parent can merge.
+__device__ unsigned fanin_cuts(const State& s, NodeId node, Leaves* out) {
+  out[0] = trivial_cut(node);
+  if (node < s.g.first_and) return 1;
+  out[1] = plain_cut(s, node);
+  const auto stored = (s.choice[node] >> 12) & 15u;
+  for (unsigned k = 0; k < stored; ++k) out[2 + k] = load_cut(s, node, k + 1);
+  return 2 + stored;
+}
+
+// The union of the leaves, if it has at most `limit`.
+__device__ bool merge_leaves(const Leaves& a, const Leaves& b, unsigned limit, Leaves& out) {
+  unsigned n = 0, i = 0, j = 0;
+  while (i < a.size || j < b.size) {
+    if (n == limit) return false;
+    const NodeId x = i < a.size ? a.node[i] : ~0u, y = j < b.size ? b.node[j] : ~0u;
+    const NodeId least = min(x, y);
+    i += x == least;
+    j += y == least;
+    out.node[n++] = least;
+  }
+  for (unsigned k = n; k < kLeaves; ++k) out.node[k] = 0;
+  out.size = n;
+  out.truth = 0;
+  return true;
+}
+
+// The table of `cut` read over the leaves of `out` (a superset of its leaves, both sorted).
+__device__ Word expand(const Leaves& cut, const Leaves& out) {
+  unsigned pos[kLeaves];
+  for (unsigned k = 0, p = 0; k < cut.size; ++k) {
+    while (out.node[p] != cut.node[k]) ++p;
+    pos[k] = p;
+  }
+  Word x = cut.truth;
+  // From the highest variable down: the place a variable moves to holds no variable yet.
+  for (unsigned k = cut.size; k-- > 0;)
+    if (pos[k] != k) x = swap_variables(x, k, pos[k]);
+  return x;
+}
+
+// The function of the AND over the union merge_leaves left in `out`, without the leaves it
+// does not read.
+__device__ void merge_truth(const Leaves& a, const Leaves& b, Word invert_a, Word invert_b,
+                            Leaves& out) {
+  Word x = (expand(a, out) ^ invert_a) & (expand(b, out) ^ invert_b);
+  unsigned kept = 0;
+  for (unsigned k = 0; k < out.size; ++k) {
+    if (!reads(x, k)) continue;
+    if (kept != k) x = swap_variables(x, kept, k);
+    out.node[kept++] = out.node[k];
+  }
+  out.truth = x;
+  for (unsigned k = kept; k < kLeaves; ++k) out.node[k] = 0;
+  out.size = kept;
+}
+
+__device__ bool same_leaves(const Leaves& a, const Leaves& b) {
+  if (a.size != b.size) return false;
+  for (unsigned i = 0; i < a.size; ++i)
+    if (a.node[i] != b.node[i]) return false;
+  return true;
+}
+
+// Whether every leaf of `a` is a leaf of `b`, with `b` larger (both sorted).
+__device__ bool dominates(const Leaves& a, const Leaves& b) {
+  if (a.size >= b.size) return false;
+  unsigned j = 0;
+  for (unsigned i = 0; i < a.size; ++i) {
+    while (j < b.size && b.node[j] < a.node[i]) ++j;
+    if (j == b.size || b.node[j] != a.node[i]) return false;
+  }
+  return true;
+}
+
+struct Ranked {
+  Leaves cut;
+  std::uint32_t delay;
+  float flow;
+};
+
+__device__ bool earlier(const Ranked& a, const Ranked& b) {
+  if (a.delay != b.delay) return a.delay < b.delay;
+  if (a.flow != b.flow) return a.flow < b.flow;
+  return a.cut.size < b.cut.size;
+}
+
+#ifdef AIG_DIAG
+__device__ unsigned long long g_diag[8];  // pairs, merged, filtered, evaluated, step clk, eval clk, nodes, stored
+#endif
+struct Fastest {
+  State s;
+  __device__ bool operator()(NodeId node) const {
+    const Lit l0 = s.g.fanin0[node], l1 = s.g.fanin1[node];
+    const NodeId left = l0 >> 1, right = l1 >> 1;
+    // A node is published after its fanins, and they after every node below them, so the
+    // two fanins being known makes every cut leaf known.
+    if (DeviceAtomic(s.arrival[left]).load(cuda::memory_order_acquire) == kUnset ||
+        DeviceAtomic(s.arrival[right]).load(cuda::memory_order_acquire) == kUnset)
+      return false;
+#ifdef AIG_DIAG
+    long long t_start = clock64(), t_eval = 0;
+    unsigned long long n_pairs = 0, n_merged = 0, n_filtered = 0, n_eval = 0;
+#endif
+    Leaves lefts[2 + kStoredCuts];
+    const auto left_count = fanin_cuts(s, left, lefts);
+    const auto plain = plain_cut(s, node);
+    Ranked kept[kStoredCuts];
+    unsigned count = 0;
+    const auto right_count = right < s.g.first_and ? 1 : 2 + ((s.choice[right] >> 12) & 15u);
+    for (unsigned j = 0; j < right_count; ++j) {
+      const auto other = j == 0 ? trivial_cut(right) : j == 1 ? plain_cut(s, right)
+                                                              : load_cut(s, right, j - 1);
+      for (unsigned i = 0; i < left_count; ++i) {
+        Leaves cut;
+#ifdef AIG_DIAG
+        ++n_pairs;
+#endif
+        if (!merge_leaves(lefts[i], other, s.limit, cut)) continue;
+#ifdef AIG_DIAG
+        ++n_merged;
+#endif
+        // A leaf set already kept (or the plain AND's) has this same function. The check
+        // repeats after unread leaves are dropped.
+        bool seen = same_leaves(cut, plain);
+        for (unsigned k = 0; k < count && !seen; ++k) seen = same_leaves(kept[k].cut, cut);
+        if (seen) continue;
+        const auto size = cut.size;
+        merge_truth(lefts[i], other, l0 & 1u ? ~Word{0} : 0, l1 & 1u ? ~Word{0} : 0, cut);
+        if (cut.size != size) {
+          seen = same_leaves(cut, plain);
+          for (unsigned k = 0; k < count && !seen; ++k) seen = same_leaves(kept[k].cut, cut);
+          if (seen) continue;
+        }
+        // A cut whose leaves contain a kept cut's is dominated and dropped, and a cut drops
+        // the kept cuts it dominates: dominated cuts would fill the slots with leaf sets
+        // from one part of the cone.
+        bool dominated = false;
+        for (unsigned k = 0; k < count && !dominated; ++k) dominated = dominates(kept[k].cut, cut);
+        if (dominated) continue;
+#ifdef AIG_DIAG
+        ++n_filtered;
+        const long long t_e = clock64();
+#endif
+        const auto c = evaluate_cut(cut, s.arrival, s.flow);
+#ifdef AIG_DIAG
+        t_eval += clock64() - t_e;
+        ++n_eval;
+#endif
+        if (c.tree.delay == kUnset) continue;
+        const Ranked ranked{cut, c.tree.delay, c.flow};
+        unsigned remaining = 0;
+        for (unsigned k = 0; k < count; ++k)
+          if (!dominates(cut, kept[k].cut)) kept[remaining++] = kept[k];
+        count = remaining;
+        unsigned at = count;
+        if (count == s.stored) {
+          if (!earlier(ranked, kept[count - 1])) continue;
+          at = count - 1;
+        } else {
+          ++count;
+        }
+        while (at > 0 && earlier(ranked, kept[at - 1])) {
+          kept[at] = kept[at - 1];
+          --at;
+        }
+        kept[at] = ranked;
+      }
+    }
+    for (unsigned k = 0; k < count; ++k) store_cut(s, node, k + 1, kept[k].cut);
+    const auto own = candidate(s, node, 0, s.arrival, s.flow);
+    std::uint32_t delay = own.tree.delay;
+    unsigned best_slot = 0;
+    float least = own.flow, best_flow = own.flow;
+    for (unsigned k = 0; k < count; ++k) {
+      least = min(least, kept[k].flow);
+      if (kept[k].delay < delay || (kept[k].delay == delay && kept[k].flow < best_flow)) {
+        delay = kept[k].delay;
+        best_flow = kept[k].flow;
+        best_slot = k + 1;
+      }
+    }
+    s.flow[node] = per_use(s, node, least);
+    s.choice[node] = best_slot | (count << 12);
+#ifdef AIG_DIAG
+    atomicAdd(&g_diag[0], n_pairs); atomicAdd(&g_diag[1], n_merged);
+    atomicAdd(&g_diag[2], n_filtered); atomicAdd(&g_diag[3], n_eval);
+    atomicAdd(&g_diag[4], (unsigned long long)(clock64() - t_start));
+    atomicAdd(&g_diag[5], (unsigned long long)t_eval);
+    atomicAdd(&g_diag[6], 1ull); atomicAdd(&g_diag[7], (unsigned long long)count);
+#endif
+    DeviceAtomic(s.arrival[node]).store(delay, cuda::memory_order_release);
+    return true;
+  }
+};
+
+// ---- experiment: one group of L lanes per root; the pairs of fanin cuts split over the lanes ----
+struct PairSlot {
+  Leaves pre;  // leaf set before unread leaves are dropped
+  Leaves cut;
+  std::uint32_t delay;
+  float flow;
+  unsigned valid;
+};
+
+template <unsigned L>
+__global__ void fastest_group(State s, unsigned char* scratch, std::size_t per_group) {
+  namespace cg = cooperative_groups;
+  auto tile = cg::tiled_partition<L>(cg::this_thread_block());
+  const unsigned rank = tile.thread_rank();
+  const std::size_t group = std::size_t{blockIdx.x} * (blockDim.x / L) + threadIdx.x / L;
+  const unsigned n_slots = 2 + s.stored;
+  auto* base = scratch + group * per_group;
+  auto* lefts = reinterpret_cast<Leaves*>(base);
+  auto* rights = lefts + n_slots;
+  auto* pairs = reinterpret_cast<PairSlot*>(rights + n_slots);
+  const NodeId count = s.g.node_count - s.g.first_and;
+  for (;;) {
+    NodeId position = 0;
+    if (rank == 0) position = atomicAdd(&s.counters->tiles[0], 1u);
+    position = tile.shfl(position, 0);
+    if (position >= count) return;
+    const NodeId node = s.order[position];
+    const Lit l0 = s.g.fanin0[node], l1 = s.g.fanin1[node];
+    const NodeId left = l0 >> 1, right = l1 >> 1;
+    // Each lane acquires. The release that publishes a fanin also publishes its cuts,
+    // and only the lane that acquired is guaranteed to see those writes.
+    for (;;) {
+      const bool ready =
+          DeviceAtomic(s.arrival[left]).load(cuda::memory_order_acquire) != kUnset &&
+          DeviceAtomic(s.arrival[right]).load(cuda::memory_order_acquire) != kUnset;
+      if (tile.all(ready)) break;
+    }
+    const unsigned left_count = left < s.g.first_and ? 1 : 2 + ((s.choice[left] >> 12) & 15u);
+    const unsigned right_count = right < s.g.first_and ? 1 : 2 + ((s.choice[right] >> 12) & 15u);
+    for (unsigned k = rank; k < left_count; k += L)
+      lefts[k] = k == 0 ? trivial_cut(left) : k == 1 ? plain_cut(s, left) : load_cut(s, left, k - 1);
+    for (unsigned k = rank; k < right_count; k += L)
+      rights[k] = k == 0 ? trivial_cut(right) : k == 1 ? plain_cut(s, right) : load_cut(s, right, k - 1);
+    tile.sync();
+    const auto plain = plain_cut(s, node);
+    const unsigned total = left_count * right_count;
+    for (unsigned p = rank; p < total; p += L) {
+      const unsigned i = p % left_count, j = p / left_count;
+      PairSlot& slot = pairs[p];
+      slot.valid = 0;
+      Leaves cut;
+      if (!merge_leaves(lefts[i], rights[j], s.limit, cut)) continue;
+      // The serial walk drops a pair whose leaves already match a kept cut before it
+      // drops unread leaves. Keep that leaf set so the same pairs are accepted.
+      slot.pre = cut;
+      merge_truth(lefts[i], rights[j], l0 & 1u ? ~Word{0} : 0, l1 & 1u ? ~Word{0} : 0, cut);
+      const auto c = evaluate_cut(cut, s.arrival, s.flow);
+      slot.cut = cut;
+      slot.delay = c.tree.delay;
+      slot.flow = c.flow;
+      slot.valid = 1;
+    }
+    tile.sync();
+    if (rank == 0) {
+      Ranked kept[kStoredCuts];
+      unsigned kept_count = 0;
+      for (unsigned p = 0; p < total; ++p) {
+        const PairSlot& slot = pairs[p];
+        if (!slot.valid) continue;
+        bool seen = same_leaves(slot.pre, plain);
+        for (unsigned k = 0; k < kept_count && !seen; ++k)
+          seen = same_leaves(kept[k].cut, slot.pre);
+        if (seen) continue;
+        const Leaves& cut = slot.cut;
+        if (cut.size != slot.pre.size) {
+          seen = same_leaves(cut, plain);
+          for (unsigned k = 0; k < kept_count && !seen; ++k)
+            seen = same_leaves(kept[k].cut, cut);
+          if (seen) continue;
+        }
+        bool dominated = false;
+        for (unsigned k = 0; k < kept_count && !dominated; ++k) dominated = dominates(kept[k].cut, cut);
+        if (dominated) continue;
+        if (slot.delay == kUnset) continue;
+        const Ranked ranked{cut, slot.delay, slot.flow};
+        unsigned remaining = 0;
+        for (unsigned k = 0; k < kept_count; ++k)
+          if (!dominates(cut, kept[k].cut)) kept[remaining++] = kept[k];
+        kept_count = remaining;
+        unsigned at = kept_count;
+        if (kept_count == s.stored) {
+          if (!earlier(ranked, kept[kept_count - 1])) continue;
+          at = kept_count - 1;
+        } else {
+          ++kept_count;
+        }
+        while (at > 0 && earlier(ranked, kept[at - 1])) {
+          kept[at] = kept[at - 1];
+          --at;
+        }
+        kept[at] = ranked;
+      }
+      for (unsigned k = 0; k < kept_count; ++k) store_cut(s, node, k + 1, kept[k].cut);
+      const auto own = candidate(s, node, 0, s.arrival, s.flow);
+      std::uint32_t delay = own.tree.delay;
+      unsigned best_slot = 0;
+      float least = own.flow, best_flow = own.flow;
+      for (unsigned k = 0; k < kept_count; ++k) {
+        least = min(least, kept[k].flow);
+        if (kept[k].delay < delay || (kept[k].delay == delay && kept[k].flow < best_flow)) {
+          delay = kept[k].delay;
+          best_flow = kept[k].flow;
+          best_slot = k + 1;
+        }
+      }
+      s.flow[node] = per_use(s, node, least);
+      s.choice[node] = best_slot | (kept_count << 12);
+      DeviceAtomic(s.arrival[node]).store(delay, cuda::memory_order_release);
+    }
+    tile.sync();
+  }
+}
+
+__global__ void fastest_walk(State s) {
+  detail::tile_traverse<false>(s.g.node_count, s.g.first_and, &s.counters->tiles[0],
+                               ByLevel<Fastest>{Fastest{s}, s.order, s.g.first_and});
+}
+
+// ---- reverse walk: the required cover, and the required times of the fastest cover ------
+
+__device__ void require(std::uint32_t* times, const State& s, NodeId node, std::uint32_t time) {
+  if (node >= s.g.first_and) atomicMin(times + node, time);
+}
+
+__device__ void release_fanins(const State& s, NodeId node) {
+  const NodeId fanins[2] = {s.g.fanin0[node] >> 1, s.g.fanin1[node] >> 1};
+  for (const NodeId id : fanins) {
+    if (id >= s.g.first_and) DeviceAtomic(s.pending[id]).fetch_sub(1u, cuda::memory_order_acq_rel);
+  }
+}
+
+struct Required {
+  State s;
+  unsigned long long* cost;
+  std::uint32_t* records;
+  __device__ bool operator()(NodeId node) const {
+    if (DeviceAtomic(s.pending[node]).load(cuda::memory_order_acquire)) return false;
+    const auto limit = DeviceAtomic(s.required[node]).load(cuda::memory_order_relaxed);
+    unsigned chosen = 0;
+    if (limit != kFree) {
+      const NodeId left = s.g.fanin0[node] >> 1, right = s.g.fanin1[node] >> 1;
+      if (1 + max(s.arrival[left], s.arrival[right]) <= limit) {
+        require(s.required, s, left, limit - 1);
+        require(s.required, s, right, limit - 1);
+        *cost += 1;
+      } else {
+        Candidate c;
+        chosen = cheapest(s, node, limit, s.arrival, s.flow, c);
+        // The fastest candidate meets every required time this walk assigns.
+        if (chosen == kNoSlot) {
+          chosen = s.choice[node] & 15u;
+          c = candidate(s, node, chosen, s.arrival, s.flow);
+        }
+        with_depths(c, s.arrival);
+        for (unsigned i = 0; i < c.cut.size; ++i)
+          if (c.tree.depth[i] != kAbsent) require(s.required, s, c.cut.node[i], limit - c.tree.depth[i]);
+        *cost += c.tree.area;
+        *records += chosen != 0;
+      }
+    }
+    const auto fast_limit = DeviceAtomic(s.fastest[node]).load(cuda::memory_order_relaxed);
+    if (fast_limit != kFree) {
+      auto c = candidate(s, node, s.choice[node] & 15u, s.arrival, s.flow);
+      with_depths(c, s.arrival);
+      for (unsigned i = 0; i < c.cut.size; ++i)
+        if (c.tree.depth[i] != kAbsent)
+          require(s.fastest, s, c.cut.node[i], fast_limit - c.tree.depth[i]);
+    }
+    s.choice[node] |= chosen << 4;
+    release_fanins(s, node);
+    return true;
+  }
+};
+
+__global__ void required_walk(State s) {
+  unsigned long long cost = 0;
+  std::uint32_t records = 0;
+  detail::tile_traverse<true>(s.g.node_count, s.g.first_and, &s.counters->tiles[1],
+                              ByLevel<Required>{Required{s, &cost, &records}, s.order, s.g.first_and});
+  if (cost) atomicAdd(&s.counters->cost[0], cost);
+  if (records) atomicAdd(&s.counters->records[0], records);
+}
+
+// ---- forward walk: area recovery under the required times of the fastest cover --------
+
+struct Recover {
+  State s;
+  __device__ bool operator()(NodeId node) const {
+    const NodeId left = s.g.fanin0[node] >> 1, right = s.g.fanin1[node] >> 1;
+    if (DeviceAtomic(s.arrival2[left]).load(cuda::memory_order_acquire) == kUnset ||
+        DeviceAtomic(s.arrival2[right]).load(cuda::memory_order_acquire) == kUnset)
+      return false;
+    const auto limit = s.fastest[node];
+    auto chosen = candidate(s, node, 0, s.arrival2, s.flow2);
+    unsigned slot = 0;
+    if (limit != kFree && chosen.tree.delay > limit) {
+      Candidate c;
+      slot = cheapest(s, node, limit, s.arrival2, s.flow2, c);
+      if (slot == kNoSlot) {
+        // Nothing meets the time; the depth check of this cover rejects it.
+        slot = 0;
+        const auto count = slots(s, node);
+        for (unsigned k = 1; k < count; ++k) {
+          const auto other = candidate(s, node, k, s.arrival2, s.flow2);
+          if (other.tree.delay == kUnset) continue;
+          if (other.tree.delay < chosen.tree.delay ||
+              (other.tree.delay == chosen.tree.delay && other.flow < chosen.flow)) {
+            chosen = other;
+            slot = k;
+          }
+        }
+      } else {
+        chosen = c;
+      }
+    } else if (limit != kFree) {
+      // The plain AND meets the time. If one fanin is a single-reference AND, a stored
+      // cut may still be a cheaper cone. Ties keep the plain AND.
+      const bool single = (left >= s.g.first_and && s.fanout[left] == 1) ||
+                          (right >= s.g.first_and && s.fanout[right] == 1);
+      if (single) {
+        const auto count = slots(s, node);
+        for (unsigned k = 1; k < count; ++k) {
+          const auto other = candidate(s, node, k, s.arrival2, s.flow2);
+          if (other.tree.delay == kUnset || other.tree.delay > limit) continue;
+          if (other.flow < chosen.flow) {
+            chosen = other;
+            slot = k;
+          }
+        }
+      }
+    }
+    s.cover_area[node] = chosen.tree.area;
+    s.flow2[node] = per_use(s, node, chosen.flow);
+    s.choice[node] |= slot << 8;
+    DeviceAtomic(s.arrival2[node]).store(chosen.tree.delay, cuda::memory_order_release);
+    return true;
+  }
+};
+
+__global__ void recover_walk(State s) {
+  detail::tile_traverse<false>(s.g.node_count, s.g.first_and, &s.counters->tiles[2],
+                               ByLevel<Recover>{Recover{s}, s.order, s.g.first_and});
+}
+
+// ---- reverse walk: the nodes of the recovered cover -------------------------------------
+
+struct Recovered {
+  State s;
+  unsigned long long* cost;
+  std::uint32_t* records;
+  __device__ bool operator()(NodeId node) const {
+    if (DeviceAtomic(s.pending[node]).load(cuda::memory_order_acquire)) return false;
+    auto* used = s.fastest;
+    if (DeviceAtomic(used[node]).load(cuda::memory_order_relaxed)) {
+      const auto slot = (s.choice[node] >> 8) & 15u;
+      // The area was stored when the cut was chosen. Leaves of a stored cut are all read.
+      if (slot == 0) {
+        const NodeId fanins[2] = {s.g.fanin0[node] >> 1, s.g.fanin1[node] >> 1};
+        for (const NodeId leaf : fanins)
+          if (leaf >= s.g.first_and)
+            DeviceAtomic(used[leaf]).store(1u, cuda::memory_order_relaxed);
+      } else {
+        const auto cut = load_cut(s, node, slot);
+        for (unsigned i = 0; i < cut.size; ++i) {
+          const auto leaf = cut.node[i];
+          if (leaf >= s.g.first_and)
+            DeviceAtomic(used[leaf]).store(1u, cuda::memory_order_relaxed);
+        }
+      }
+      *cost += s.cover_area[node];
+      *records += slot != 0;
+    }
+    release_fanins(s, node);
+    return true;
+  }
+};
+
+__global__ void recovered_walk(State s) {
+  unsigned long long cost = 0;
+  std::uint32_t records = 0;
+  detail::tile_traverse<true>(s.g.node_count, s.g.first_and, &s.counters->tiles[3],
+                              ByLevel<Recovered>{Recovered{s, &cost, &records}, s.order,
+                                                 s.g.first_and});
+  if (cost) atomicAdd(&s.counters->cost[1], cost);
+  if (records) atomicAdd(&s.counters->records[1], records);
+}
+
+// ---- small kernels ----------------------------------------------------------------------
+
+__global__ void initialize(State s) {
+  const NodeId node = thread_index();
+  if (node >= s.g.node_count) return;
+  const bool input = node < s.g.first_and;
+  s.arrival[node] = s.arrival2[node] = input ? 0u : kUnset;
+  s.flow[node] = s.flow2[node] = 0.f;
+  s.required[node] = s.fastest[node] = kFree;
+  s.pending[node] = 0;
+  s.choice[node] = 0;
+}
+
+__global__ void count_uses(State s) {
+  const NodeId node = s.g.first_and + thread_index();
+  if (node >= s.g.node_count) return;
+  const NodeId fanins[2] = {s.g.fanin0[node] >> 1, s.g.fanin1[node] >> 1};
+  for (const NodeId id : fanins) {
+    if (id >= s.g.first_and) atomicAdd(s.pending + id, 1u);
+  }
+}
+
+__global__ void output_arrival(State s, const std::uint32_t* arrival, std::uint32_t* depth) {
+  const auto i = thread_index();
+  if (i < s.g.po_count) atomicMax(depth, arrival[s.g.pos[i] >> 1]);
+}
+
+__global__ void require_outputs(State s, std::uint32_t target) {
+  const auto i = thread_index();
+  if (i >= s.g.po_count) return;
+  const NodeId node = s.g.pos[i] >> 1;
+  if (node < s.g.first_and) return;
+  atomicMin(s.required + node, target);
+  atomicMin(s.fastest + node, target);
+}
+
+__global__ void mark_outputs(State s) {
+  const auto i = thread_index();
+  if (i >= s.g.po_count) return;
+  const NodeId node = s.g.pos[i] >> 1;
+  if (node >= s.g.first_and) s.fastest[node] = 1;
+}
+
+// One replacement per node of the chosen cover that does not keep its AND.
+__global__ void emit(State s, bool recovered, ReplacementRecord* records,
+                     std::uint32_t* winner_by_root) {
+  const NodeId node = s.g.first_and + thread_index();
+  if (node >= s.g.node_count) return;
+  const auto in_cover = recovered ? s.fastest[node] != 0 : s.required[node] != kFree;
+  const auto slot = (s.choice[node] >> (recovered ? 8 : 4)) & 15u;
+  if (!in_cover || slot == 0) return;
+  const auto* arrival = recovered ? s.arrival2 : s.arrival;
+  const auto cut = load_cut(s, node, slot);
+  std::uint32_t times[kLeaves] = {};
+  for (unsigned i = 0; i < cut.size; ++i) times[i] = arrival[cut.node[i]];
+  const auto chosen = evaluate(cut.truth, cut.size, times);
+  const auto index = atomicAdd(&s.counters->emitted, 1u);
+  auto& record = records[index];
+  Emitter emitter{record.ands, s.g.node_count, 0};
+  const auto tree = sop_tree<true>(chosen.negated ? ~cut.truth : cut.truth, cut.size, times,
+                                   cut.node, &emitter);
+  record.match = {node, 1 - static_cast<std::int32_t>(emitter.count), tree.delay, slot, 0};
+  record.output = tree.output ^ (chosen.negated ? 1u : 0u);
+  record.and_count = emitter.count;
+  winner_by_root[node] = index + 1;
+  atomicAdd(&s.counters->new_ands, emitter.count);
+}
+
+// For `samples` random functions of six variables and arrival vectors: the tree the commit
+// would build computes the function, has the ANDs and the arrival evaluate_time predicts, and
+// every leaf arrives at least its depth before the output.
+__global__ void check_trees(std::uint32_t count, std::uint32_t samples, std::uint32_t seed,
+                            unsigned long long* failures) {
+  const auto index = thread_index();
+  if (index >= count) return;
+  auto state = (index * 0x9E3779B9u) ^ seed;
+  const auto next = [&] { return state = state * 1664525u + 1013904223u; };
+  for (std::uint32_t sample = 0; sample < samples; ++sample) {
+    // A function of the first `vars` variables: random, or a sum of a few random cubes
+    // (random tables rarely have a cover that small).
+    const unsigned vars = 1 + (next() >> 8) % kLeaves;
+    Word truth = 0;
+    if ((next() >> 8) & 1u) {
+      const Word high = next();
+      const Word low = next();
+      truth = (high << 32) | low;
+    } else {
+      const unsigned cubes = 1 + (next() >> 8) % 4;
+      for (unsigned c = 0; c < cubes; ++c) {
+        Word product = ~Word{0};
+        for (unsigned v = 0; v < vars; ++v) {
+          const auto r = (next() >> 8) % 3;
+          if (r) product &= r == 1 ? variable(v) : ~variable(v);
+        }
+        truth |= product;
+      }
+    }
+    // Make the table a function of `vars` variables only.
+    for (unsigned v = vars; v < kLeaves; ++v)
+      truth = (truth & ~variable(v)) | ((truth & ~variable(v)) << (1u << v));
+    std::uint32_t arrival[kLeaves];
+    for (auto& time : arrival) {
+      const auto span = (next() >> 28) < 4 ? 40u : 4u;
+      time = (next() >> 8) % span;
+    }
+    const NodeId leaves[kLeaves] = {1, 2, 3, 4, 5, 6};
+    const auto fast = evaluate_time(truth, vars, arrival);
+    const auto slow = evaluate(truth, vars, arrival);
+    bool ok = fast.delay == slow.delay && fast.negated == slow.negated &&
+              (fast.delay == kUnset || fast.area == slow.area);
+    if (ok && slow.delay != kUnset) {
+      Lit ands[2 * kMaxLocal];
+      Emitter emitter{ands, 7, 0};
+      const auto tree = sop_tree<true>(slow.negated ? ~truth : truth, vars, arrival, leaves, &emitter);
+      Word value[7 + kMaxLocal] = {0, variable(0), variable(1), variable(2), variable(3),
+                                   variable(4), variable(5)};
+      std::uint32_t level[7 + kMaxLocal] = {0, arrival[0], arrival[1], arrival[2], arrival[3],
+                                            arrival[4], arrival[5]};
+      const auto read = [&](Lit lit) { return value[lit >> 1] ^ (lit & 1u ? ~Word{0} : 0); };
+      for (unsigned k = 0; k < emitter.count; ++k) {
+        value[7 + k] = read(ands[2 * k]) & read(ands[2 * k + 1]);
+        level[7 + k] = 1 + max(level[ands[2 * k] >> 1], level[ands[2 * k + 1] >> 1]);
+      }
+      const auto output = tree.output ^ (slow.negated ? 1u : 0u);
+      ok = emitter.count == slow.area && read(output) == truth && level[output >> 1] == slow.delay;
+      for (unsigned v = 0; v < vars; ++v)
+        if (slow.depth[v] != kAbsent) ok &= arrival[v] + slow.depth[v] <= slow.delay;
+    }
+    if (!ok) atomicAdd(failures, 1ull);
+  }
+}
+
+}  // namespace
+
+Result<std::uint64_t> detail::check_sop_trees6(std::uint32_t samples, std::uint32_t seed) {
+  constexpr std::uint32_t threads = 4096;
+  WordBuffer buffer;
+  if (auto status = buffer.reserve(2); !status) return backend_error(status);
+  auto* failures = reinterpret_cast<unsigned long long*>(buffer.data());
+  if (auto status = check(cudaMemset(failures, 0, sizeof(*failures)), "clear failures"); !status)
+    return backend_error(status);
+  check_trees<<<blocks(threads), kBlockSize>>>(threads, samples, seed, failures);
+  if (auto status = check(cudaGetLastError(), "check_trees"); !status) return backend_error(status);
+  std::uint64_t count = 0;
+  if (auto status = copy_and_wait(&count, failures, sizeof(count), cudaMemcpyDeviceToHost, nullptr);
+      !status) return backend_error(status);
+  return count;
+}
+
+Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceOptions& options,
+                                             SopBalanceStats& stats, bool timed) {
+  // The device arrays are fixed at kLeaves and kStoredCuts. The CLI clamps, but this is a
+  // public entry: a larger leaf count or a cut count outside 2..16 indexes off those arrays.
+  if (options.cuts < 2 || options.cuts > kStoredCuts + 1 || options.leaves > kLeaves)
+    return std::unexpected("sopbalance: cuts 2 to 16, leaves up to 6");
+  auto& work = *sop_balance_;
+  const auto g = graph.view();
+  const auto ands = g.node_count - g.first_and;
+  auto phase = Clock::now();
+  const auto lap = [&](std::uint64_t& out, const char* what) -> Status {
+    if (!timed) return {};
+    if (auto status = detail::check(cudaStreamSynchronize(nullptr), what); !status) return status;
+    out = ns_since(phase);
+    phase = Clock::now();
+    return {};
+  };
+  evaluator_.selected_view_ = {};
+
+  if (auto status = prepare_schedule(graph, analysis_); !status) return status;
+  const std::size_t n = g.node_count;
+  const std::size_t cut_words = std::size_t{options.cuts - 1} * kCutWords;
+  if (auto status = work.nodes.reserve_released((kNodeArrays + cut_words) * n + kCounterWords);
+      !status) return status;
+  // The counters come first: they hold 64-bit words.
+  auto* counters = reinterpret_cast<Counters*>(work.nodes.data());
+  auto* base = work.nodes.data() + kCounterWords;
+  const State s{g,
+                graph.and_by_level_,
+                analysis_.view().fanout,
+                base + kNodeArrays * n,
+                base,
+                reinterpret_cast<float*>(base + n),
+                base + 2 * n,
+                base + 3 * n,
+                base + 4 * n,
+                reinterpret_cast<float*>(base + 5 * n),
+                base + 6 * n,
+                base + 7 * n,
+                base + 8 * n,
+                counters,
+                options.leaves,
+                options.cuts - 1};
+  const auto walkers = detail::scaled_tile_blocks(ands);
+  int device = 0, processors = 0;
+  if (auto status = detail::check(cudaGetDevice(&device), "cudaGetDevice"); !status) return status;
+  if (auto status = detail::check(
+          cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device),
+          "cudaDeviceGetAttribute"); !status) return status;
+  const auto walkers_heavy = 2u * static_cast<std::uint32_t>(processors);
+  const auto po_blocks = std::max(1u, blocks(g.po_count));
+  if (auto status = detail::check(cudaMemsetAsync(counters, 0, sizeof(Counters)), "clear counters");
+      !status) return status;
+  initialize<<<blocks(g.node_count), kBlockSize>>>(s);
+#ifdef AIG_DIAG
+  { unsigned long long z[8] = {}; cudaMemcpyToSymbol(g_diag, z, sizeof z); }
+#endif
+  // 32 lanes share one node's cut pairs. That is faster while a level does not fill the
+  // GPU: b19 (163520 ANDs, depth 138) goes from 252 ms to 145 ms, and ethernet
+  // (69684 ANDs, depth 32) slows from 47 ms to 93 ms. Wider levels stay one thread per node.
+  if (ands / std::max<std::uint64_t>(graph.depth(), 1) >= 1600) {
+    fastest_walk<<<std::min(walkers_heavy, std::max(1u, blocks(ands))), kBlockSize>>>(s);
+  } else {
+    constexpr unsigned kGroup = 32;
+    int per_sm = 1;
+    if (auto status = detail::check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                                        &per_sm, fastest_group<kGroup>, kBlockSize, 0),
+                                    "sopbalance occupancy");
+        !status)
+      return status;
+    const unsigned grid =
+        static_cast<unsigned>(processors) * static_cast<unsigned>(std::max(per_sm, 1));
+    const std::size_t slots = 2 + s.stored;
+    const std::size_t per_group =
+        (2 * slots * sizeof(Leaves) + slots * slots * sizeof(PairSlot) + 255) / 256 * 256;
+    const std::size_t groups = std::size_t{grid} * (kBlockSize / kGroup);
+    unsigned char* scratch = nullptr;
+    if (auto status = detail::check(cudaMalloc(&scratch, groups * per_group), "sopbalance scratch");
+        !status)
+      return status;
+    fastest_group<kGroup><<<grid, kBlockSize>>>(s, scratch, per_group);
+    const auto sync = detail::check(cudaDeviceSynchronize(), "sopbalance group walk");
+    cudaFree(scratch);
+    if (!sync) return sync;
+  }
+  output_arrival<<<po_blocks, kBlockSize>>>(s, s.arrival, &counters->best_depth);
+  if (auto status = launched("sopbalance fastest arrivals"); !status) return status;
+  std::uint32_t best = 0;
+  if (auto status = detail::copy_and_wait(&best, &counters->best_depth, sizeof(best),
+                                          cudaMemcpyDeviceToHost, nullptr);
+      !status) return status;
+#ifdef AIG_DIAG
+  { unsigned long long d[8]; cudaMemcpyFromSymbol(d, g_diag, sizeof d);
+    std::fprintf(stderr, "DIAG nodes=%llu pairs=%llu merged=%llu filtered=%llu evaluated=%llu stored=%llu step_clk=%llu eval_clk=%llu\n",
+                 d[6], d[0], d[1], d[2], d[3], d[7], d[4], d[5]); }
+#endif
+  stats.best_depth = best;
+  stats.target = static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(graph.depth(), std::uint64_t{best} + options.relax));
+  if (stats.target >= graph.depth()) return lap(stats.select_ns, "GPU sopbalance");
+
+  // ---- the two covers.
+  require_outputs<<<po_blocks, kBlockSize>>>(s, stats.target);
+  count_uses<<<blocks(ands), kBlockSize>>>(s);
+  required_walk<<<walkers, kBlockSize>>>(s);
+  recover_walk<<<walkers, kBlockSize>>>(s);
+  output_arrival<<<po_blocks, kBlockSize>>>(s, s.arrival2, &counters->recovered_depth);
+  if (auto status = launched("sopbalance covers"); !status) return status;
+  if (auto status = detail::check(cudaMemsetAsync(s.fastest, 0, n * sizeof(std::uint32_t)),
+                                  "clear cover marks"); !status) return status;
+  if (auto status = detail::check(cudaMemsetAsync(s.pending, 0, n * sizeof(std::uint32_t)),
+                                  "clear uses"); !status) return status;
+  mark_outputs<<<po_blocks, kBlockSize>>>(s);
+  count_uses<<<blocks(ands), kBlockSize>>>(s);
+  recovered_walk<<<walkers, kBlockSize>>>(s);
+  if (auto status = launched("sopbalance recovered cover"); !status) return status;
+  Counters summary;
+  if (auto status = detail::copy_and_wait(&summary, counters, sizeof(summary),
+                                          cudaMemcpyDeviceToHost, nullptr);
+      !status) return status;
+  stats.cost_required = summary.cost[0];
+  stats.cost_recovered = summary.cost[1];
+  // The required cover meets the target by construction; the recovered one only when every
+  // node found a candidate in time.
+  const bool recovered =
+      summary.recovered_depth <= stats.target && summary.cost[1] < summary.cost[0];
+  stats.cover = recovered ? 2 : 1;
+  const auto count = summary.records[recovered ? 1 : 0];
+  stats.rebuilt = count;
+  if (!count) return lap(stats.select_ns, "GPU sopbalance");
+
+  // ---- the replacements, as a selection for the commit.
+  constexpr auto record_size = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
+  if (auto status = evaluator_.selected_.reserve_released(std::size_t{count} * record_size + n + 1);
+      !status) return status;
+  auto* winner_by_root = evaluator_.selected_.data();
+  auto* candidate_count = winner_by_root + n;
+  auto* records = reinterpret_cast<ReplacementRecord*>(candidate_count + 1);
+  if (auto status = detail::check(cudaMemsetAsync(winner_by_root, 0, n * sizeof(std::uint32_t)),
+                                  "clear sopbalance winners"); !status) return status;
+  if (auto status = detail::check(cudaMemcpyAsync(candidate_count, &counters->records[recovered ? 1 : 0],
+                                                  sizeof(std::uint32_t), cudaMemcpyDeviceToDevice),
+                                  "copy sopbalance count"); !status) return status;
+  emit<<<blocks(ands), kBlockSize>>>(s, recovered, records, winner_by_root);
+  if (auto status = launched("sopbalance replacements"); !status) return status;
+  std::uint32_t new_ands = 0;
+  if (auto status = detail::copy_and_wait(&new_ands, &counters->new_ands, sizeof(new_ands),
+                                          cudaMemcpyDeviceToHost, nullptr);
+      !status) return status;
+  evaluator_.selected_view_ = {candidate_count, candidate_count, records, winner_by_root, 0,
+                               ~0u, new_ands};
+  return lap(stats.select_ns, "GPU sopbalance");
+}
+
+}  // namespace aig::gpu

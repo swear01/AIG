@@ -1859,7 +1859,9 @@ Result<Snapshot> RewriteEngine::sop_balance_impl(const Aig* input, std::uint32_t
     stats.depth_before = stats.depth_after = graph.depth();
     if (!stats.ands_before) break;
     if (auto status = options.area ? area_cover_round(graph, max_depth, stats, profile != nullptr)
-                                   : sop_balance_round(graph, options, stats, profile != nullptr);
+                                   : options.leaves > 4
+                                         ? sop_balance_round_wide(graph, options, stats, profile != nullptr)
+                                         : sop_balance_round(graph, options, stats, profile != nullptr);
         !status) return backend_error(status);
     // The commit does not read the cuts or the per-node arrays. WordBuffer::discard waits for
     // the kernels that read them.

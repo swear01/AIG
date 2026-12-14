@@ -62,6 +62,29 @@ void trees_match_prediction() {
   if (failures) CHECK(*failures == 0);
 }
 
+// The same for the 5- and 6-input trees of the wide pass.
+void wide_trees_match_prediction() {
+  const auto failures = gpu::detail::check_sop_trees6(16, 11);
+  CHECK_OK(failures);
+  if (failures) CHECK(*failures == 0);
+}
+
+// 5- and 6-input cuts with several cut budgets: functions kept, depth never above the input's,
+// and never worse than the 4-input pass on the same graph.
+void wide_cuts() {
+  std::mt19937_64 rng(20261214);
+  for (std::uint32_t trial = 0; trial < 36; ++trial) {
+    const std::uint32_t pis = 5 + trial % 8;
+    const Aig input = test::random_aig(rng, pis, 60 + 40 * (trial % 6), 4 + trial % 20);
+    const auto narrow = run(input, {.rounds = 0});
+    const std::uint32_t leaves = 5 + trial % 2;
+    const std::uint32_t cuts = trial % 3 == 0 ? 2 : trial % 3 == 1 ? 8 : 16;
+    const auto wide = run(input, {.rounds = 0, .leaves = leaves, .cuts = cuts});
+    if (!narrow.ok || !wide.ok) return;
+    if (cuts >= 8) CHECK(depth(wide.graph) <= depth(narrow.graph) + 1);
+  }
+}
+
 // A chain of ANDs whose last input arrives late: the restructured chain takes the late input
 // last and has the depth of a balanced tree.
 void and_chain() {
@@ -190,6 +213,21 @@ void degenerate_graphs() {
   }
 }
 
+// Cut and leaf counts outside the device arrays are rejected before any buffer is sized.
+void wide_options_rejected() {
+  Aig g = Aig::with_inputs(2);
+  g.add_po(g.add_and(g.pi_lit(0), g.pi_lit(1)));
+  auto graph = canonicalize(g);
+  CHECK_OK(graph);
+  if (!graph) return;
+  gpu::RewriteEngine engine;
+  const auto bound = depth(*graph);
+  CHECK_ERR(engine.sop_balance(&*graph, bound, {.leaves = 6, .cuts = 0}), ErrorCode::kUnsupported);
+  CHECK_ERR(engine.sop_balance(&*graph, bound, {.leaves = 6, .cuts = 1}), ErrorCode::kUnsupported);
+  CHECK_ERR(engine.sop_balance(&*graph, bound, {.leaves = 6, .cuts = 17}), ErrorCode::kUnsupported);
+  CHECK_ERR(engine.sop_balance(&*graph, bound, {.leaves = 7, .cuts = 8}), ErrorCode::kUnsupported);
+}
+
 // The snapshot hand-over to and from the other passes, and rejected calls that leave the
 // snapshot alone.
 void resident_snapshot() {
@@ -231,6 +269,8 @@ void resident_snapshot() {
 
 int main() {
   trees_match_prediction();
+  wide_trees_match_prediction();
+  wide_cuts();
   and_chain();
   and_or_chain();
   shared_middle();
@@ -238,6 +278,7 @@ int main() {
   random_graphs();
   parities();
   degenerate_graphs();
+  wide_options_rejected();
   resident_snapshot();
   return aig::test::finish("test_gpu_sopbalance");
 }

@@ -83,6 +83,8 @@ struct SopBalanceOptions {
   std::uint32_t relax = 0;   // levels allowed above the best depth the covers reach
   std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
   bool area = false;         // `cover`: as few 4-input cuts as possible under the depth limit
+  std::uint32_t leaves = 4;  // -K: leaves of a cut (4 to 6)
+  std::uint32_t cuts = 8;    // -C: cuts a node keeps with -K 5 or 6 (2 to 16)
 };
 
 // One named checkpoint. `bytes` is the memory the checkpoint holds by itself: 0 for the
