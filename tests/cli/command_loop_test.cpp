@@ -68,7 +68,9 @@ struct FakeEngine final : aig::cli::Engine {
   Result<> sop_balance(const aig::cli::SopBalanceOptions& o, std::string* report) override {
     calls.push_back((o.area ? "cover " : "sopbalance ") +
                     (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
-                    std::to_string(o.relax) + " " + std::to_string(o.rounds));
+                    std::to_string(o.relax) + " " + std::to_string(o.rounds) +
+                    (o.leaves != 4 ? " K" + std::to_string(o.leaves) : "") +
+                    (o.cuts != 8 ? " C" + std::to_string(o.cuts) : ""));
     if (report) *report = o.area ? "cover: ands=1->1\n" : "rewrite -d: round=1\n";
     return {};
   }
@@ -321,7 +323,13 @@ int main() {
               "rewrite -d -v prints the report before the marker");
     expect_eq(join(r.calls), std::string("sopbalance - 0 1;sopbalance 9 2 0;finish;"),
               "rewrite -d forwards its options to the depth pass");
-    for (const auto* bad : {"rewrite -d --relax -1\n", "rewrite -d -z\n", "rewrite --relax 1\n",
+    auto wide = run("rewrite -d -K 6 -C 12\nrewrite -d -K 5\n", Mode::batch);
+    expect_eq(wide.status, 0, "rewrite -d -K succeeds");
+    expect_eq(join(wide.calls), std::string("sopbalance - 0 1 K6 C12;sopbalance - 0 1 K5;finish;"),
+              "rewrite -d forwards -K and -C");
+    for (const auto* bad : {"rewrite -d -K 3\n", "rewrite -d -K 7\n", "rewrite -d -C 1\n",
+                            "rewrite -d -C 17\n", "rewrite -K 6\n", "rewrite -C 8\n",
+                            "rewrite -d --relax -1\n", "rewrite -d -z\n", "rewrite --relax 1\n",
                             "rewrite -v\n", "sopbalance\n"}) {
       auto rejected = run(bad, Mode::batch);
       expect_eq(rejected.status, 1, (std::string("rejected: ") + bad).c_str());

@@ -69,11 +69,18 @@ Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::
                             "Also accept replacements that remove no AND (ABC rewrite -z)");
   auto* depth_flag = app.add_flag(
       "-d,--depth", depth,
-      "Lower the depth instead: balanced sums of products over 4-input cuts (ABC &if -g -K 4)");
+      "Lower the depth instead: balanced sums of products over 4- to 6-input cuts (ABC if -g)");
   depth_flag->excludes(zero);
   app.add_option("--relax", depth_options.relax,
                  "With -d: levels allowed above the best depth the restructuring reaches (default 0)")
       ->needs(depth_flag);
+  app.add_option("-K", depth_options.leaves, "With -d: leaves of a cut, 4 to 6 (default 4; ABC if -g -K)")
+      ->needs(depth_flag)
+      ->check(CLI::Range(4u, 6u));
+  app.add_option("-C", depth_options.cuts,
+                 "With -d -K 5|6: cuts a node keeps, its own AND included, 2 to 16 (default 8; ABC if -C)")
+      ->needs(depth_flag)
+      ->check(CLI::Range(2u, 16u));
   app.add_flag("-v", verbose, "With -d: print the counts and times of every round when the command ends")
       ->needs(depth_flag);
   auto parsed = parse(app, args, out);
