@@ -255,8 +255,9 @@ __device__ CoverShape shape_of(Word truth, unsigned vars) {
   return shape;
 }
 
-// Shapes by truth table. A cut's table fixes its leaf count (every leaf is read), so the
-// table alone is the key. Many cuts share a function, and an entry costs one L2 read where
+// Shapes by truth table. A cut's table is over all six variables, the ones past its leaf
+// count repeating (variable(0) for one leaf, and merge_truth keeps that form), and it reads
+// exactly variables 0 .. size - 1. So the table fixes the leaf count and alone is the key. Many cuts share a function, and an entry costs one L2 read where
 // the covers cost two ISOPs. A slot is claimed by writing its key and published by `ready`;
 // a lookup that finds a claimed slot not yet ready, or no free slot nearby, computes the
 // shape itself. Either way the shape is the same.
