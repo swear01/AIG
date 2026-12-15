@@ -522,11 +522,11 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
   for (int i = 0; i < 4; ++i) rng.next();
   unsigned na = S;
 
-  // A window stops after P * S rejected moves in a row: a small window runs out of moves
+  // A chain stops after P * S rejected moves in a row: a small window runs out of moves
   // that change it long before M, and accepted plateau moves keep a large one going.
-  const std::uint64_t stall_limit = std::uint64_t{d.patience} * S;
-  std::uint64_t stalled = 0;
-  unsigned moves = 0;
+  const std::uint64_t want = std::uint64_t{d.patience} * S;
+  const unsigned stall_limit = want < d.moves ? static_cast<unsigned>(want) : d.moves;
+  unsigned stalled = 0, moves = 0;
   for (; moves < d.moves && (stall_limit == 0 || stalled < stall_limit); ++moves) {
     // 1. A live node.
     unsigned n = rng.below(S);
