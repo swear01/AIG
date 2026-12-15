@@ -77,8 +77,11 @@ AIG_REFACTOR_HD inline Word low_mask(unsigned var) {
 
 // Morreale ISOP recurrence. Solve the two private cofactors before sharing
 // the uncovered remainder. Each saved frame decreases the support bound.
+// `Cubes` is Cover or any type with its push() and overflow(); a smaller one stops at its
+// own capacity.
+template <class Cubes = Cover>
 AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube prefix,
-                                     Cover& cover) {
+                                     Cubes& cover) {
   struct Frame {
     Word on0, on1, dc0, dc1, r0, r1;
     Cube prefix;
