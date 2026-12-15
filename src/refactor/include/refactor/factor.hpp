@@ -27,12 +27,10 @@ struct Cover {
   Cube cubes[kMaxCubes];
   unsigned size = 0;
 
+  // Past kMaxCubes only the count grows, so overflow() stays true.
   AIG_REFACTOR_HD void push(Cube cube) {
-    if (size == kMaxCubes) {
-      ++size;
-    } else {
-      cubes[size++] = cube;
-    }
+    if (size < kMaxCubes) cubes[size] = cube;
+    ++size;
   }
 
   AIG_REFACTOR_HD bool overflow() const { return size > kMaxCubes; }
