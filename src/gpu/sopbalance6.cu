@@ -15,6 +15,7 @@
 #include <cooperative_groups.h>
 #include <cstdio>
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <vector>
 
@@ -257,28 +258,35 @@ __device__ CoverShape shape_of(Word truth, unsigned vars) {
 
 // Shapes by truth table. A cut's table is over all six variables, the ones past its leaf
 // count repeating (variable(0) for one leaf, and merge_truth keeps that form), and it reads
-// exactly variables 0 .. size - 1. So the table fixes the leaf count and alone is the key. Many cuts share a function, and an entry costs one L2 read where
-// the covers cost two ISOPs. A slot is claimed by writing its key and published by `ready`;
-// a lookup that finds a claimed slot not yet ready, or no free slot nearby, computes the
-// shape itself. Either way the shape is the same.
+// exactly variables 0 .. size - 1. So the table fixes the leaf count and alone is the key.
+// Many cuts share a function. A hit saves two ISOPs. Writing the key claims a slot and
+// `ready` publishes it. A lookup that finds its key still being written or runs out
+// of probes computes the same shape locally.
 struct alignas(8) ShapeEntry {
   Word key;  // 0: free (a constant is never looked up)
   std::uint32_t ready;
   CoverShape shape;
 };
 constexpr unsigned kShapeProbes = 8;
-constexpr std::size_t kShapeSlots = std::size_t{1} << 18;  // 12 MB: stays in L2
+static_assert(std::has_single_bit(kShapeProbes));
+constexpr unsigned kMaxShapeBits = 20;  // 48 MiB at 48 bytes per entry
 
 struct ShapeCache {
   ShapeEntry* entries;
   std::uint32_t mask;  // entries - 1, a power of two less one
+  unsigned shift;     // take the high log2(entries) bits of the product
 };
 
 __device__ CoverShape cached_shape(ShapeCache cache, Word truth, unsigned vars) {
   if (truth == 0 || truth == ~Word{0}) return shape_of(truth, vars);
-  const auto hash = static_cast<std::uint32_t>((truth * 0x9E3779B97F4A7C15ull) >> 32);
+  // Use the high bits so every truth-table bit affects the starting slot.
+  // An odd stride from a separate bit range visits distinct slots even when
+  // many keys start at the same index (the capacity is a power of two).
+  const Word mixed = truth * 0x9E3779B97F4A7C15ull;
+  const auto hash = static_cast<std::uint32_t>(mixed >> cache.shift);
+  const auto step = static_cast<std::uint32_t>(mixed >> (64 - 2 * kMaxShapeBits)) | 1u;
   for (unsigned probe = 0; probe < kShapeProbes; ++probe) {
-    auto& entry = cache.entries[(hash + probe) & cache.mask];
+    auto& entry = cache.entries[(hash + probe * step) & cache.mask];
     cuda::atomic_ref<Word, cuda::thread_scope_device> slot_key(entry.key);
     auto key = slot_key.load(cuda::memory_order_relaxed);
     bool owner = false;
@@ -345,37 +353,18 @@ __device__ Tree evaluate(Word truth, unsigned vars, const std::uint32_t* arrival
   return positive;
 }
 
-// The arrival of a tree that joins the two earliest signals first is the least T with
-// sum 2^(t_i - T) <= 1 (Kraft), computed here without building the tree. A signal more than
-// 24 levels before the latest would round up to a whole unit and could tip the sum over a
-// power of two; those sets are joined one pair at a time instead.
+// Earliest-pair merging gives the least T with sum 2^(t_i - T) <= 1.
+// With up to 16 inputs a leaf is at most 15 levels below the root. Raising
+// earlier inputs to latest - 24 therefore cannot change any tree's arrival.
+// Even 16 equal inputs sum to at most 2^28. For sum > 0, ceil(log2(sum))
+// is the bit width of sum - 1.
 __device__ std::uint32_t kraft_time(const std::uint32_t* times, unsigned n) {
-  std::uint32_t latest = 0, earliest = ~0u;
-  for (unsigned i = 0; i < n; ++i) {
-    latest = max(latest, times[i]);
-    earliest = min(earliest, times[i]);
-  }
-  if (latest - earliest <= 24) {
-    std::uint32_t sum = 0;
-    for (unsigned i = 0; i < n; ++i) sum += 1u << (24 - (latest - times[i]));
-    std::uint32_t extra = 0;
-    while (sum > (1u << (24 + extra))) ++extra;
-    return latest + extra;
-  }
-  std::uint32_t items[kMaxCubes];
-  for (unsigned i = 0; i < n; ++i) items[i] = times[i];
-  while (n > 1) {
-    unsigned a = 0;
-    for (unsigned i = 1; i < n; ++i)
-      if (items[i] < items[a]) a = i;
-    const auto x = items[a];
-    items[a] = items[--n];
-    unsigned b = 0;
-    for (unsigned i = 1; i < n; ++i)
-      if (items[i] < items[b]) b = i;
-    items[b] = max(x, items[b]) + 1;
-  }
-  return items[0];
+  static_assert(kMaxCubes <= 16 && kLeaves <= 16);
+  std::uint32_t latest = 0;
+  for (unsigned i = 0; i < n; ++i) latest = max(latest, times[i]);
+  std::uint32_t sum = 0;
+  for (unsigned i = 0; i < n; ++i) sum += 1u << (24u - min(24u, latest - times[i]));
+  return n ? latest + (32u - __clz(sum - 1) - 24u) : 0;
 }
 
 // Arrival and ANDs of one polarity of `shape`; delay kUnset when it is not a candidate.
@@ -747,13 +736,15 @@ struct Fastest {
 #ifdef AIG_DIAG
         ++n_pairs;
 #endif
+        auto mask = left_masks[i] | other_mask;
+        // Signature collisions only lower this bound on the union size.
+        if (__popcll(mask) > s.limit) continue;
         if (!merge_leaves(lefts[i], other, s.limit, cut)) continue;
 #ifdef AIG_DIAG
         ++n_merged;
 #endif
         // A leaf set already kept (or the plain AND's) has this same function. The check
         // repeats after unread leaves are dropped.
-        auto mask = left_masks[i] | other_mask;
         bool seen = same_leaves(cut, plain);
         for (unsigned k = 0; k < count && !seen; ++k)
           seen = kept[k].mask == mask && same_leaves(kept[k].cut, cut);
@@ -815,17 +806,13 @@ struct Fastest {
     }
     for (unsigned k = 0; k < count; ++k) store_cut(s, node, k + 1, kept[k].cut);
     const auto own = candidate(s, node, 0, s.arrival, s.flow);
-    std::uint32_t delay = own.tree.delay;
-    unsigned best_slot = 0;
-    float least = own.flow, best_flow = own.flow;
-    for (unsigned k = 0; k < count; ++k) {
-      least = min(least, kept[k].flow);
-      if (kept[k].delay < delay || (kept[k].delay == delay && kept[k].flow < best_flow)) {
-        delay = kept[k].delay;
-        best_flow = kept[k].flow;
-        best_slot = k + 1;
-      }
-    }
+    // The kept cuts are sorted by delay, then flow. Ties keep the plain AND.
+    const bool use_cut = count && (kept[0].delay < own.tree.delay ||
+                                   (kept[0].delay == own.tree.delay && kept[0].flow < own.flow));
+    const auto delay = use_cut ? kept[0].delay : own.tree.delay;
+    const unsigned best_slot = use_cut ? 1 : 0;
+    float least = own.flow;
+    for (unsigned k = 0; k < count; ++k) least = min(least, kept[k].flow);
     s.flow[node] = per_use(s, node, least);
     s.choice[node] = best_slot | (count << 12);
 #ifdef AIG_DIAG
@@ -853,10 +840,7 @@ struct PairSlot {
   Word pre_mask, cut_mask;
   std::uint32_t delay;
   float flow;
-  bool valid;      // the leaves fit
   bool evaluated;  // delay and flow are set
-  bool pre_plain;  // `pre` is the plain AND's leaf set
-  bool cut_plain;  // `cut` is
 };
 
 struct Held {
@@ -884,12 +868,13 @@ __device__ bool ranks_before(std::uint32_t delay, float flow, unsigned size, con
 }
 
 template <unsigned L>
-__global__ void fastest_group(State s, PairSlot* scratch) {
+__global__ void fastest_group(State s) {
   static_assert(L > kStoredCuts, "a lane per kept cut and one more");
   namespace cg = cooperative_groups;
   auto tile = cg::tiled_partition<L>(cg::this_thread_block());
   const unsigned rank = tile.thread_rank();
-  PairSlot* pairs = scratch + (std::size_t{blockIdx.x} * (blockDim.x / L) + threadIdx.x / L) * L;
+  __shared__ PairSlot scratch[kBlockSize];
+  PairSlot* pairs = scratch + (threadIdx.x / L) * L;
   PairSlot& mine = pairs[rank];
   const NodeId nodes = s.g.node_count - s.g.first_and;
   for (;;) {
@@ -960,15 +945,12 @@ __global__ void fastest_group(State s, PairSlot* scratch) {
           skip = cannot_rank(cut, last, s.arrival, s.flow);
         }
       }
-      mine.valid = valid;
       mine.evaluated = false;
       if (valid) {
         mine.pre = pre;
         mine.cut = cut;
         mine.pre_mask = pre_mask;
         mine.cut_mask = cut_mask;
-        mine.pre_plain = pre_plain;
-        mine.cut_plain = cut_plain;
         if (!skip) {
           const auto c = evaluate_cut(cut, cached_shape(s.cache, cut.truth, cut.size), s.arrival, s.flow);
           mine.delay = c.tree.delay;
@@ -976,21 +958,21 @@ __global__ void fastest_group(State s, PairSlot* scratch) {
           mine.evaluated = true;
         }
       }
+      // Visit only viable lanes, in the same order. A skipped evaluation may
+      // still be needed if an earlier pair has displaced a kept cut.
+      unsigned live = tile.ballot(valid && !pre_plain && !cut_plain &&
+                                  (!mine.evaluated || mine.delay != kUnset));
       tile.sync();
-      // ---- the pairs in order, as the walk takes them
-      const unsigned end = min(L, total - start);
-      for (unsigned q = 0; q < end; ++q) {
+      for (; live; live &= live - 1) {
+        const unsigned q = __ffs(live) - 1;
         const PairSlot& slot = pairs[q];
-        if (!slot.valid) continue;
         const bool in = rank < count;
         const Word slot_pre_mask = slot.pre_mask, slot_cut_mask = slot.cut_mask;
         const unsigned slot_pre_size = slot.pre.size, slot_cut_size = slot.cut.size;
-        if (slot.pre_plain ||
-            tile.any(in && held.mask == slot_pre_mask && same_leaves(held.cut, slot.pre)))
+        if (tile.any(in && held.mask == slot_pre_mask && same_leaves(held.cut, slot.pre)))
           continue;
         if (slot_cut_size != slot_pre_size &&
-            (slot.cut_plain ||
-             tile.any(in && held.mask == slot_cut_mask && same_leaves(held.cut, slot.cut))))
+            tile.any(in && held.mask == slot_cut_mask && same_leaves(held.cut, slot.cut)))
           continue;
         if (tile.any(in && (held.mask & ~slot_cut_mask) == 0 && dominates(held.cut, slot.cut)))
           continue;
@@ -1008,7 +990,6 @@ __global__ void fastest_group(State s, PairSlot* scratch) {
                                         s.arrival, s.flow);
             mine.delay = c.tree.delay;
             mine.flow = c.flow;
-            mine.evaluated = true;
           }
           tile.sync();
         }
@@ -1023,17 +1004,12 @@ __global__ void fastest_group(State s, PairSlot* scratch) {
           if (rank < static_cast<unsigned>(__popc(staying))) held = moved;
           count = __popc(staying);
         }
-        unsigned last = count;  // the slot the shift ends at
-        if (count == s.stored) {
-          const auto tail = shuffle(tile, held, count - 1);
-          if (!ranks_before(delay, flow, slot_cut_size, tail)) continue;
-          last = count - 1;
-        } else {
-          ++count;
-        }
-        // The kept cuts are sorted, so those the pair ranks before are a suffix.
+        // Count the prefix that stays ahead, including ties.
         const unsigned at =
-            __popc(tile.ballot(rank < last && !ranks_before(delay, flow, slot_cut_size, held)));
+            __popc(tile.ballot(rank < count && !ranks_before(delay, flow, slot_cut_size, held)));
+        if (at == s.stored) continue;
+        const unsigned last = min(count, s.stored - 1);
+        count = last + 1;
         const auto up = shuffle(tile, held, rank ? rank - 1 : 0);
         if (rank > at && rank <= last) {
           held = up;
@@ -1047,31 +1023,19 @@ __global__ void fastest_group(State s, PairSlot* scratch) {
       tile.sync();
     }
     if (rank < count) store_cut(s, node, rank + 1, held.cut);
-    // The least flow, and the fastest cut (then the least flow, then the first).
+    // Lane zero already holds the earliest cut, breaking ties by flow.
     float least = rank < count ? held.flow : INFINITY;
-    std::uint32_t best_delay = rank < count ? held.delay : kUnset;
-    float best_flow = least;
-    unsigned best_slot = rank < count ? rank + 1 : kNoSlot;
-    for (unsigned offset = L / 2; offset; offset /= 2) {
+    for (unsigned offset = L / 2; offset; offset /= 2)
       least = min(least, tile.shfl_down(least, offset));
-      const auto d = tile.shfl_down(best_delay, offset);
-      const auto f = tile.shfl_down(best_flow, offset);
-      const auto k = tile.shfl_down(best_slot, offset);
-      if (d < best_delay || (d == best_delay && (f < best_flow || (f == best_flow && k < best_slot)))) {
-        best_delay = d;
-        best_flow = f;
-        best_slot = k;
-      }
-    }
     __threadfence();
     tile.sync();
     if (rank == 0) {
       const auto own = candidate(s, node, 0, s.arrival, s.flow);
       std::uint32_t delay = own.tree.delay;
       unsigned chosen = 0;
-      if (count && (best_delay < delay || (best_delay == delay && best_flow < own.flow))) {
-        delay = best_delay;
-        chosen = best_slot;
+      if (count && (held.delay < delay || (held.delay == delay && held.flow < own.flow))) {
+        delay = held.delay;
+        chosen = 1;
       }
       s.flow[node] = per_use(s, node, count ? min(own.flow, least) : own.flow);
       s.choice[node] = chosen | (count << 12);
@@ -1327,7 +1291,7 @@ __global__ void emit(State s, bool recovered, ReplacementRecord* records,
 // would build computes the function, has the ANDs and the arrival evaluate_time predicts,
 // every leaf arrives at least its depth before the output, and the bounds of cannot_rank hold.
 __global__ void check_trees(std::uint32_t count, std::uint32_t samples, std::uint32_t seed,
-                            unsigned long long* failures) {
+                            ShapeCache cache, unsigned long long* failures) {
   const auto index = thread_index();
   if (index >= count) return;
   auto state = (index * 0x9E3779B9u) ^ seed;
@@ -1361,7 +1325,7 @@ __global__ void check_trees(std::uint32_t count, std::uint32_t samples, std::uin
       time = (next() >> 8) % span;
     }
     const NodeId leaves[kLeaves] = {1, 2, 3, 4, 5, 6};
-    const auto shape = shape_of(truth, vars);
+    const auto shape = cached_shape(cache, truth, vars);
     const auto fast = evaluate_time(shape, vars, arrival);
     const auto stored = evaluate(shape, vars, arrival);
     const auto slow = evaluate(truth, vars, arrival);
@@ -1411,11 +1375,16 @@ __global__ void check_trees(std::uint32_t count, std::uint32_t samples, std::uin
 Result<std::uint64_t> detail::check_sop_trees6(std::uint32_t samples, std::uint32_t seed) {
   constexpr std::uint32_t threads = 4096;
   WordBuffer buffer;
-  if (auto status = buffer.reserve(2); !status) return backend_error(status);
-  auto* failures = reinterpret_cast<unsigned long long*>(buffer.data());
-  if (auto status = check(cudaMemset(failures, 0, sizeof(*failures)), "clear failures"); !status)
+  // Force contention and exhaustion while comparing against uncached ISOP.
+  constexpr std::size_t bytes = sizeof(unsigned long long) + kShapeProbes * sizeof(ShapeEntry);
+  if (auto status = buffer.reserve(bytes / sizeof(std::uint32_t)); !status)
     return backend_error(status);
-  check_trees<<<blocks(threads), kBlockSize>>>(threads, samples, seed, failures);
+  auto* failures = reinterpret_cast<unsigned long long*>(buffer.data());
+  if (auto status = check(cudaMemset(failures, 0, bytes), "clear tree check"); !status)
+    return backend_error(status);
+  const ShapeCache cache{reinterpret_cast<ShapeEntry*>(failures + 1), kShapeProbes - 1,
+                         64u - std::countr_zero(kShapeProbes)};
+  check_trees<<<blocks(threads), kBlockSize>>>(threads, samples, seed, cache, failures);
   if (auto status = check(cudaGetLastError(), "check_trees"); !status) return backend_error(status);
   std::uint64_t count = 0;
   if (auto status = copy_and_wait(&count, failures, sizeof(count), cudaMemcpyDeviceToHost, nullptr);
@@ -1445,7 +1414,11 @@ Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceO
   if (auto status = prepare_schedule(graph, analysis_); !status) return status;
   const std::size_t n = g.node_count;
   const std::size_t cut_words = std::size_t{options.cuts - 1} * kCutWords;
-  const std::size_t cache_slots = kShapeSlots;
+  // Budget one slot per cut, rounded up. Five-input cuts have fewer distinct
+  // functions, so keep their previous 12 MiB ceiling.
+  const auto max_slots = std::size_t{1} << (options.leaves == 5 ? 18 : kMaxShapeBits);
+  const auto cache_slots = std::bit_ceil(
+      std::clamp(std::size_t{ands} * options.cuts, std::size_t{kShapeProbes}, max_slots));
   const std::size_t cache_words = cache_slots * (sizeof(ShapeEntry) / sizeof(std::uint32_t));
   if (auto status = work.nodes.reserve_released((kNodeArrays + cut_words) * n + kCounterWords +
                                                 cache_words);
@@ -1470,7 +1443,8 @@ Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceO
                 counters,
                 options.leaves,
                 options.cuts - 1,
-                {cache, static_cast<std::uint32_t>(cache_slots - 1)}};
+                {cache, static_cast<std::uint32_t>(cache_slots - 1),
+                 64u - std::countr_zero(cache_slots)}};
   const auto walkers = detail::scaled_tile_blocks(ands);
   int device = 0, processors = 0;
   if (auto status = detail::check(cudaGetDevice(&device), "cudaGetDevice"); !status) return status;
@@ -1505,16 +1479,7 @@ Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceO
       return status;
     const unsigned grid =
         static_cast<unsigned>(processors) * static_cast<unsigned>(std::max(per_sm, 1));
-    const std::size_t groups = std::size_t{grid} * (kBlockSize / kGroup);
-    PairSlot* scratch = nullptr;
-    if (auto status = detail::check(cudaMalloc(&scratch, groups * kGroup * sizeof(PairSlot)),
-                                    "sopbalance scratch");
-        !status)
-      return status;
-    fastest_group<kGroup><<<grid, kBlockSize>>>(s, scratch);
-    const auto sync = detail::check(cudaDeviceSynchronize(), "sopbalance group walk");
-    cudaFree(scratch);
-    if (!sync) return sync;
+    fastest_group<kGroup><<<grid, kBlockSize>>>(s);
   }
   output_arrival<<<po_blocks, kBlockSize>>>(s, s.arrival, &counters->best_depth);
   if (auto status = launched("sopbalance fastest arrivals"); !status) return status;

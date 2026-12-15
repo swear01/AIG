@@ -46,7 +46,9 @@ inline unsigned rewire_tile(unsigned words, std::size_t instances) {
   return std::max(4u, words / 4);
 }
 constexpr unsigned kMaxSn = kRewireMaxWindow;  // supernodes per window
-constexpr unsigned kMaxList = kRewireMaxFanins + kRewireMaxAdds;
+// Added fanins fill only the unused slots of the original list.
+constexpr unsigned kMaxList = kRewireMaxFanins;
+static_assert(kMaxList < 32);  // one bit per fanin
 constexpr unsigned kMinK = 6;
 constexpr unsigned kMaxExpand = 512;  // leaf cap while a cone expands towards the primary inputs
 
@@ -725,7 +727,7 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
     const unsigned mn = sl.m[n];
     // 2. Its transitive fanout inside the window.
     std::uint32_t tm[(kMaxSn + 31) / 32];
-    for (auto& x : tm) x = 0;
+    for (unsigned i = 0; i < (S + 31) / 32; ++i) tm[i] = 0;
     tm[n >> 5] |= 1u << (n & 31);
     const unsigned pn = sl.pos[n];
     for (unsigned p = pn + 1; p < na; ++p) {
@@ -742,8 +744,9 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
     mark(1);
     // 3. Care set: flip n, re-simulate its fanout, collect the window outputs that change.
     for (unsigned j = lane; j < W; j += T) {
-      std::uint64_t care = 0;
-      for (unsigned p = pn; p < na; ++p) {
+      // A window output is observed on every minterm, regardless of its fanout.
+      std::uint64_t care = dout[n] ? ~0ull : 0ull;
+      for (unsigned p = pn; p < na && care != ~0ull; ++p) {
         const unsigned s = sl.ord[p];
         if (!((tm[s >> 5] >> (s & 31)) & 1u)) continue;
         std::uint64_t f;
@@ -877,43 +880,38 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
     for (unsigned e = 0; e < mn; ++e) cur[len++] = sl.fan[n * F + e];
     for (unsigned a = 0; a < nres; ++a) cur[len++] = res[a];
     std::uint8_t perm[kMaxList];
-    bool rem[kMaxList];
-    for (unsigned i = 0; i < len; ++i) { perm[i] = static_cast<std::uint8_t>(i); rem[i] = false; }
+    for (unsigned i = 0; i < len; ++i) perm[i] = static_cast<std::uint8_t>(i);
     for (unsigned i = len; i > 1; --i) {
       const unsigned j = rng.below(i);
       const auto t = perm[i - 1]; perm[i - 1] = perm[j]; perm[j] = t;
     }
-    unsigned left = len;
-    for (unsigned pi = 0; pi < len && left > 1; ++pi) {
-      const unsigned x = perm[pi];
+    unsigned keep = (1u << len) - 1;
+    for (unsigned pi = 0; pi < len && (keep & (keep - 1)); ++pi) {
+      const unsigned trial = keep & ~(1u << perm[pi]);
       bool bad = false;
-      for (unsigned j = lane; j < W; j += T) {
+      for (unsigned j = lane; j < W && !bad; j += T) {
         std::uint64_t acc = ~0ull;
-        for (unsigned e = 0; e < len; ++e) {
-          if (rem[e] || e == x) continue;
-          const unsigned r = cur[e];
+        for (unsigned bits = trial; bits; bits &= bits - 1) {
+          const unsigned r = cur[__ffs(bits) - 1];
           const std::uint64_t v = rows[std::size_t{r >> 1} * W + j];
           acc &= (r & 1u) ? ~v : v;
         }
         if ((acc ^ rows[std::size_t{k + n} * W + j]) & sl.care[j]) bad = true;
       }
-      if (!__any_sync(tmask, bad)) { rem[x] = true; --left; }
+      if (!__any_sync(tmask, bad)) keep = trial;
     }
     mark(4);
-    // 6. Lane 0: level check, area change, commit.
+    // 6. Lane 0: level check, area change, commit. The original literals are unique
+    // and the scan excludes their nodes. Thus the low mn bits are exactly the old
+    // fanins, and walking set bits in increasing order preserves the list order.
     if (lane == 0) {
+      const unsigned original = (1u << mn) - 1;
       std::uint16_t nl[kMaxList];
       unsigned nlen = 0;
-      for (unsigned e = 0; e < len; ++e) if (!rem[e]) nl[nlen++] = cur[e];
-      bool changed = nlen != mn;
-      for (unsigned e = 0; !changed && e < nlen; ++e) {
-        bool found = false;
-        for (unsigned g = 0; g < mn; ++g) found |= sl.fan[n * F + g] == nl[e];
-        changed = !found;
-      }
       int accept = 0, delta = 0;
       bool resort = false;
-      if (changed) {
+      if (keep != original) {
+        for (unsigned bits = keep; bits; bits &= bits - 1) nl[nlen++] = cur[__ffs(bits) - 1];
         for (unsigned s = 0; s < S; ++s) sl.arr2[s] = sl.arr[s];
         bool ok = true;
         {
@@ -938,11 +936,8 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
         }
         if (ok) {
           for (unsigned s = 0; s < S; ++s) { sl.fo2[s] = sl.fo[s]; sl.alive2[s] = sl.alive[s]; }
-          for (unsigned e = 0; e < nlen; ++e) {
-            bool is_new = true;
-            for (unsigned g = 0; g < mn; ++g) is_new &= sl.fan[n * F + g] != nl[e];
-            if (!is_new) continue;
-            const unsigned u = nl[e] >> 1;
+          for (unsigned bits = keep & ~original; bits; bits &= bits - 1) {
+            const unsigned u = cur[__ffs(bits) - 1] >> 1;
             if (u >= k) {
               ++sl.fo2[u - k];
               if (sl.pos[u - k] > pn) resort = true;
@@ -950,11 +945,8 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
           }
           int freed = 0;
           unsigned sp = 0;
-          for (unsigned g = 0; g < mn; ++g) {
-            bool gone = true;
-            for (unsigned e = 0; e < nlen; ++e) gone &= nl[e] != sl.fan[n * F + g];
-            if (!gone) continue;
-            const unsigned u = sl.fan[n * F + g] >> 1;
+          for (unsigned bits = original & ~keep; bits; bits &= bits - 1) {
+            const unsigned u = cur[__ffs(bits) - 1] >> 1;
             if (u < k) continue;
             sl.stk[sp++] = static_cast<std::uint16_t>(u - k);
             while (sp) {
