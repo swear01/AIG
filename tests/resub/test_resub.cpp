@@ -16,6 +16,30 @@ Lit add_or(Aig& g, Lit a, Lit b) {
   return lit_not(g.add_and(lit_not(a), lit_not(b)));
 }
 
+// With only two or three leaves, keep opening the deeper branch even if
+// its nodes are shared and the shallow branch has a single user.
+void check_early_cut_order() {
+  Aig g = Aig::with_inputs(6);
+  const auto a = g.add_and(g.pi_lit(0), g.pi_lit(1));
+  const auto b = g.add_and(a, g.pi_lit(2));
+  const auto deep = g.add_and(b, g.pi_lit(3));
+  const auto shallow = g.add_and(g.pi_lit(4), g.pi_lit(5));
+  const auto root = g.add_and(deep, shallow);
+  g.add_po(root);
+  g.add_po(deep);
+  g.add_po(b);
+  Analysis analysis;
+  analyze(g, analysis);
+  const resub_detail::GraphView view{g.fanin0.data(), g.fanin1.data(), analysis.fanout.data(),
+                                     analysis.level.data(), analysis.rev_level.data(),
+                                     nullptr, nullptr, g.first_and(), g.num_nodes()};
+  resub_detail::Window<resub_detail::FrameStore> w(resub_detail::FrameStore{});
+  w.build(view, lit_id(root), 4);
+  CHECK(w.nl == 4);
+  CHECK(w.find(lit_id(a)) != 0);
+  CHECK(w.find(lit_id(g.pi_lit(4))) == 0);
+}
+
 // n = a | b is one on every row where its only reader n & (a & c) can see it.
 void check_odc_candidate() {
   Aig raw = Aig::with_inputs(3);
@@ -137,6 +161,7 @@ void check_screen_witnesses() {
 }  // namespace
 
 int main() {
+  check_early_cut_order();
   check_odc_candidate();
   check_screen_witnesses();
   return aig::test::finish("test_resub");

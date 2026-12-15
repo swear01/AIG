@@ -153,10 +153,12 @@ struct Window : Store::WindowArrays {
     return slot(s);
   }
 
-  AIG_RESUB_HD void build(GraphView g, NodeId root, std::uint32_t max_leaves) {
+  AIG_RESUB_HD void build(GraphView g, NodeId root, std::uint32_t max_leaves,
+                          bool preserve_levels = false) {
     leaf(nl++) = add(root);
     while (ni < kMaxWindowAnds) {
-      std::uint32_t chosen = nl, cost = 3;
+      std::uint32_t chosen = nl, cost = 3, best_rank = 0, best_level = 0;
+      std::uint64_t seen = 0;
       for (std::uint32_t i = 0; i < nl; ++i) {
         const auto n = id(leaf(i));
         if (n < g.first_and) continue;
@@ -164,8 +166,23 @@ struct Window : Store::WindowArrays {
         const auto next = std::uint32_t{a != 0 && find(a) == 0} +
                           std::uint32_t{b != 0 && b != a && find(b) == 0};
         if (nl - 1 + next > max_leaves) continue;
+        // Break ties by level until four leaves are exposed, so a single
+        // user near the root cannot pull the cut down one branch too soon.
+        // Sharing an input can let the other branch expand for free. A
+        // single-user node is easier to reclaim. Hash collisions only affect
+        // priority. Keep level priority under -l and for wide cuts.
+        std::uint32_t rank = 0;
+        if (!preserve_levels && max_leaves <= 8 && nl >= 4 && next == 2) {
+          const auto bit = [](NodeId v) { return 1ULL << ((v * 0x9e3779b9u) >> 26); };
+          const auto inputs = bit(a) | bit(b);
+          rank = ((seen & inputs) ? 2u : 0u) + (g.fanout[n] == 1);
+          seen |= inputs;
+        }
         if (next < cost ||
-            (next == cost && g.level[n] > g.level[id(leaf(chosen))])) {
+            (next == cost && (rank > best_rank ||
+                              (rank == best_rank && g.level[n] > best_level)))) {
+          best_rank = rank;
+          best_level = g.level[n];
           chosen = i;
           cost = next;
         }
@@ -1064,7 +1081,7 @@ AIG_RESUB_HD inline bool search_root(GraphView g, NodeId root, std::uint32_t max
   }
 
   Window<Store> w(store);
-  w.build(g, root, options.max_leaves);
+  w.build(g, root, options.max_leaves, options.preserve_levels);
   out.n_own = static_cast<std::uint8_t>(w.mffc());
   const std::int32_t min_gain = options.zero_gain ? 0 : 1;
   if constexpr (Screen) {

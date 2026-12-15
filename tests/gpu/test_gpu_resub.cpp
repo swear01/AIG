@@ -66,6 +66,19 @@ Aig add_two_ands() {
   return g;
 }
 
+// The last free leaf lets one branch expand. Opening either of the
+// two branches sharing a and b makes the other free and exposes a conflict.
+Aig reconvergent_cut() {
+  Aig g = Aig::with_inputs(6);
+  const auto a = g.pi_lit(4), b = g.pi_lit(5);
+  const auto p = g.add_and(g.pi_lit(0), g.pi_lit(1));
+  const auto q = g.add_and(g.pi_lit(2), g.pi_lit(3));
+  const auto left = g.add_and(p, g.add_and(a, b));
+  const auto right = g.add_and(q, g.add_and(a, lit_not(b)));
+  g.add_po(g.add_and(left, right));
+  return g;
+}
+
 Aig wide_window() {
   Aig g = Aig::with_inputs(12);
   Lit base = g.pi_lit(0);
@@ -79,14 +92,15 @@ Aig wide_window() {
 
 // Exact fixtures at each insertion budget (formerly the host resub's tests).
 void check_round(const Aig& raw, std::uint32_t budget, std::uint32_t ands,
-                 std::uint32_t leaves = 8) {
+                 std::uint32_t leaves = 8, bool preserve_levels = false) {
   auto graph = canonicalize(raw);
   CHECK_OK(graph);
   if (!graph) return;
   gpu::RewriteEngine engine;
   const auto bound = depth(*graph);
   const auto summary =
-      engine.resub(&*graph, bound, {.max_leaves = leaves, .max_new_nodes = budget});
+      engine.resub(&*graph, bound, {.max_leaves = leaves, .max_new_nodes = budget,
+                                    .preserve_levels = preserve_levels});
   CHECK_OK(summary);
   if (!summary) return;
   check_snapshot(engine, *graph, bound, ands);
@@ -342,6 +356,9 @@ int main() {
   check_round(reuse_side_divisor(), 1, 2);
   check_round(add_two_ands(), 1, 4);
   check_round(add_two_ands(), 2, 2);
+  check_round(reconvergent_cut(), 0, 7, 4);
+  check_round(reconvergent_cut(), 0, 0, 5);
+  check_round(reconvergent_cut(), 0, 7, 5, true);
   check_round(wide_window(), 0, 10, 12);
   scratch_tracks_leaf_limit();
   zero_gain();
