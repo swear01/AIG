@@ -24,7 +24,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `dcrefactor` | `[-N N] [-S S] [-l] [-z] [--max-depth N]` | 同 `refactor`，另把 cut 葉子在圖中不會出現的取值組合當 don't-care 再因式分解。這些組合由 cut 下方的窗口窮舉模擬證明；窗口連同尚未展開的 cut 葉子最多 S 個葉子（6–16，預設 12），葉數不小於 S 的 cut 照精確函數分解。 |
 | `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
 | `fraig` | `[-K K] [-N N] [-W W] [-C N] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。 |
-| `rewire` | `[-K K] [-N N] [-F F] [-G G] [-L L] [-I I] [-M M] [-C C] [-S S] [-T SEC] [--max-depth D] [-v]` | windowed 冗餘加入與移除（對應 ABC `rewire`）：在 window 的 care set 上為多輸入 AND 加入允許的 fanin，再移除不需要的。深度不會增加。 |
+| `rewire` | `[-K K] [-N N] [-F F] [-G G] [-L L] [-I I] [-M M] [-P P] [-C C] [-S S] [-T SEC] [--max-depth D] [-v]` | windowed 冗餘加入與移除（對應 ABC `rewire`）：在 window 的 care set 上為多輸入 AND 加入允許的 fanin，再移除不需要的。深度不會增加。 |
 | `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步；省略時每一步以它開始時的深度為上限，同 ABC 各 pass 的保層，`balance` 降下的層數不會被後面的 pass 用掉。F 用於每個 `resub`（預設 0）。某一步失敗時，之前的步驟已經提交、不會撤銷：錯誤標記之前每個已提交的步驟各印一行 `committed <指令>`，該指令單獨執行就重現那一步（例如 `committed resub -K 6 -N 1 -F 0 --max-depth 7`），client 據此記錄目前的圖。 |
 | `kick3`、`qualrs`、`depthrs`、`cleanrs`、`polish` | `[--max-depth D]` | 具名流程：一串固定的指令當作一條執行，`-h` 列出展開後的步驟，任何一步失敗就停下，之前完成的步驟保留，並以 `committed` 行列出（同 `resyn2rs`）。指定的 D 加到每一步；省略時每一步以它開始時的深度為上限（`resyn2rs` 步驟照它自己的規則逐 pass 保層），`polish` 則以整條流程開始時的深度為每一步的上限，所以流程不會增加深度。`kick3` 是 `resyn2rs -F 3` 後接三輪 `rewrite -d --relax L`、`resyn2rs -F 3`、`refactor -z -N 6`、`resub -z -K 6`、`resyn2rs -F 3`、`fraig`、`resyn2rs -F 3`；前兩輪 L = 4 並以 `rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3` 收尾，第三輪 L = 2、不收尾。`qualrs` 是 `resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs`。`depthrs` 是 `resyn2rs; rewrite -d --rounds 0; resyn2rs`。`cleanrs` 是 `resyn2rs; refactor; rewrite -z; balance`。`polish` 是 `resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z`，給深度已定的圖重複執行。品質與時間見 wiki 的 Benchmarks。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | **尚未實作**：目前解析參數後回報 `rewrite_pair is not implemented`。以下是第二階段的設計：聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
@@ -242,7 +242,7 @@ GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA th
 
 ### `rewire`
 
-`rewire [-K K] [-N N] [-F F] [-G G] [-L L] [-I I] [-M M] [-C C] [-S S] [-T SEC] [--max-depth D] [-v]` 對應 ABC `rewire`（RAR）。ABC 版對每個節點保存全部 PI 的完整真值表，只適用約 16 個輸入以下的電路；本指令改成 window 版，對任意大小的圖都可用。
+`rewire [-K K] [-N N] [-F F] [-G G] [-L L] [-I I] [-M M] [-P P] [-C C] [-S S] [-T SEC] [--max-depth D] [-v]` 對應 ABC `rewire`（RAR）。ABC 版對每個節點保存全部 PI 的完整真值表，只適用約 16 個輸入以下的電路；本指令改成 window 版，對任意大小的圖都可用。
 
 **Window。** 一個 window 是內部節點 I 加葉子 L（|L| ≤ K，預設 11，上限 16）。內部節點的 fanin 都在 I ∪ L。選取從最高層的根往下展開 cut，每次取新增葉子最少者，直到 N 個 AND（預設 96）或葉子達 K，再把 fanin 全在 window 內的 fanout 併入（略過 fanout 超過 32 的節點）；各 window 的內部節點互不相交，葉子可以重疊。輸入數不超過 K 時，cone 可以穿過較寬的 cut 一路展開到 PI，window 的葉子就是 PI，這就是 ABC 的全域情形。window 輸出（有 window 外 fanout 或驅動 PO 的內部節點）一律視為可觀察，葉子的 2^K 種組合一律視為可能出現。因此每個輸出對葉子的函數都被精確保留，節點互不相交的 window 可以同時改寫，沒有相容性 ODC 的問題；代價是失去全域的 ODC 與 SDC。
 
@@ -250,7 +250,7 @@ GPU 在裝置上建立 AND fanout 的 CSR 索引。八葉以內由每個 CUDA th
 
 **一步。** 隨機取一個活的 supernode n，翻轉 n 並只重新模擬它的 fanout cone，window 輸出有任何位元改變處就是 care set，`tvec = tt[n] & care`。候選是不在 n 的 fanout cone 內、尚未是 n 的 fanin 的葉子與活 supernode（正反極性）：`tvec & ~c = 0` 就可以加入（n 的函數在 care 上不變）。每步以 reservoir 抽最多 min(G, F - m) 個（G 預設 4）。加入後以隨機順序逐一嘗試移除每個 fanin，移除後在 care 上函數不變就刪掉。接著檢查：n 與其 fanout 的 AND 樹到達層數（依到達層數排序的 Huffman 合併）不得高於各自原本的層數，以及因 fanout 計數歸零而死去的節點所省下的 AND；總成本變化不超過 0 就接受（允許平台移動以擴散結構）。`-L L > 0` 時候選限制在 n 周圍 L 條邊內（以 window 圖做 Jacobi BFS）。L 大於該 window 的節點數時停在節點數減一，距離不再改變就提前結束；0 表示整個 window，不做這次 BFS。
 
-**回合。** 每回合由主機選 window 並上傳，裝置跑 M 步（預設 2000），主機取每個 window 最佳的鏈，把結果重建成每個輸出的 AND 樹（同樣的到達層數排序合併）並以 `Canonicalizer` 套用；結果若增加 AND 或超過 `--max-depth` 就整輪丟棄。共 I 輪（預設 10），每輪用不同的種子與 window 邊界，`-T` 指定的秒數過後不再開始新的回合。只支援逐節點保層的模式（ABC 的 `-R`）；沒有 share 步驟、mapped 成本（`-M`）、外部 care（`-C`）與 timing（`-t`）。window 選取與重建目前在主機上，是 CPU 工作；kernel 與每個 window 的搜尋都在 GPU 上。
+**回合。** 每回合由主機選 window 並上傳，裝置對每條鏈最多跑 M 步（預設 2000）；連續 P·S 步都沒有被接受（S 是 window 的 supernode 數，P 預設 20）時，這條鏈提早結束，`-P 0` 表示一律跑滿 M 步。小 window 能改變它的步數很快用完，平台移動仍被接受的大 window 會繼續跑。主機取每個 window 最佳的鏈，把結果重建成每個輸出的 AND 樹（同樣的到達層數排序合併）並以 `Canonicalizer` 套用；結果若增加 AND 或超過 `--max-depth` 就整輪丟棄。共 I 輪（預設 10），每輪用不同的種子與 window 邊界，`-T` 指定的秒數過後不再開始新的回合。只支援逐節點保層的模式（ABC 的 `-R`）；沒有 share 步驟、mapped 成本（`-M`）、外部 care（`-C`）與 timing（`-t`）。window 選取與重建目前在主機上，是 CPU 工作；kernel 與每個 window 的搜尋都在 GPU 上。
 
 ### `fraig`
 

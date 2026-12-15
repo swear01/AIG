@@ -63,7 +63,8 @@ struct RewireOptions {
   std::uint32_t adds = 4;       // -G: fanins added to one node per move
   std::uint32_t locality = 0;   // -L: only fanins within this many edges (0 = whole window)
   std::uint32_t rounds = 10;    // -I: window rounds
-  std::uint32_t moves = 2000;   // -M: moves per window and round
+  std::uint32_t moves = 2000;   // -M: move limit per window and round
+  std::uint32_t patience = 20;  // -P: stop after P x supernodes rejected moves in a row
   std::uint32_t chains = 1;     // -C: independent chains per window
   std::uint32_t seed = 1;       // -S
   double seconds = 0;           // -T: stop starting rounds after this (0 = no limit)

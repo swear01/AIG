@@ -23,7 +23,8 @@ struct RewireOptions {
   unsigned adds = kRewireDefaultAdds;       // -G: fanins added to one node per move
   unsigned locality = 0;                    // -L: candidate distance in edges, 0 = whole window
   unsigned rounds = 10;                     // -I: window selections; each re-cuts the graph
-  std::uint32_t moves = 2000;               // -M: moves per window and round
+  std::uint32_t moves = 2000;               // -M: move limit per window and round
+  unsigned patience = 20;                   // -P: a chain stops after P x supernodes rejected moves, 0 = off
   unsigned chains = 1;                      // -C: independent seeds per window, best one kept
   std::uint32_t seed = 1;                   // -S
   double seconds = 0;                       // -T: stop starting rounds after this long, 0 = off

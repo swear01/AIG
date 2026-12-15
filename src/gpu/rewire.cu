@@ -337,7 +337,7 @@ Layout make_layout(unsigned kmax, unsigned smax, unsigned fanins) {
 }
 
 struct Dev {
-  unsigned instances, chains, smax, fanins, adds, locality, moves, slots, seed;
+  unsigned instances, chains, smax, fanins, adds, locality, moves, patience, slots, seed;
   Layout layout;
   // Window descriptors, by window.
   const std::uint8_t* dk;
@@ -522,7 +522,12 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
   for (int i = 0; i < 4; ++i) rng.next();
   unsigned na = S;
 
-  for (unsigned move = 0; move < d.moves; ++move) {
+  // A chain stops after P * S rejected moves in a row: a small window runs out of moves
+  // that change it long before M, and accepted plateau moves keep a large one going.
+  const std::uint64_t want = std::uint64_t{d.patience} * S;
+  const unsigned stall_limit = want < d.moves ? static_cast<unsigned>(want) : d.moves;
+  unsigned stalled = 0, moves = 0;
+  for (; moves < d.moves && (stall_limit == 0 || stalled < stall_limit); ++moves) {
     // 1. A live node.
     unsigned n = rng.below(S);
     for (unsigned t = 0; t < 8 && !sl.alive[n]; ++t) n = rng.below(S);
@@ -829,6 +834,7 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
     }
     __syncwarp(tmask);
     na = static_cast<unsigned>(ctl[2]);
+    stalled = ctl[1] ? 0 : stalled + 1;
     mark(5);
     // 7. An accepted move changed n's table and, on don't-care minterms, its fanout's.
     if (ctl[1]) {
@@ -876,7 +882,7 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
     if (lane == 0) {
       for (unsigned i = 0; i < 8; ++i) atomicAdd(d.prof + i, static_cast<unsigned long long>(pacc[i]));
       for (unsigned i = 0; i < 3; ++i) atomicAdd(d.prof + 8 + i, static_cast<unsigned long long>(pst[i]));
-      atomicAdd(d.prof + 11, static_cast<unsigned long long>(d.moves));
+      atomicAdd(d.prof + 11, static_cast<unsigned long long>(moves));
     }
   }
   if (lane == 0) {
@@ -970,6 +976,7 @@ Result<RoundResult> run_windows(const std::vector<Window>& windows, const Rewire
   d.adds = o.adds;
   d.locality = o.locality;
   d.moves = o.moves;
+  d.patience = o.patience;
   d.seed = seed;
   d.layout = make_layout(kmax, smax, F);
   int device = 0, sms = 0;

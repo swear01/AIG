@@ -85,7 +85,8 @@ int main(int argc, char** argv) {
                                   {.leaves = options.leaves, .window = options.window,
                                    .fanins = options.fanins, .adds = options.adds,
                                    .locality = options.locality, .rounds = options.rounds,
-                                   .moves = options.moves, .chains = options.chains,
+                                   .moves = options.moves, .patience = options.patience,
+                                   .chains = options.chains,
                                    .seed = options.seed, .seconds = options.seconds},
                                   report ? &rounds : nullptr);
       if (report) {
