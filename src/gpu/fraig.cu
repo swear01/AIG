@@ -237,12 +237,21 @@ constexpr std::uint32_t kProofBlocksPerProcessor = 2;
 // The frontier may pass the leaf limit by this factor before the growth gives up on
 // coming back under it.
 constexpr std::uint32_t kFrontierFactor = 8;
+// A large-cone retry borrows the rows of eight threads. Even its largest
+// power-of-two table fits in 16-bit slot indices. Node IDs stay 32-bit.
+constexpr std::uint32_t kLargeJustifyScale = 8;
+using JustifySlot = std::uint16_t;
+constexpr std::uint32_t justify_slots(std::uint32_t max_window) {
+  std::uint32_t slots = 16;
+  while (slots < 4 * max_window) slots *= 2;
+  return slots;
+}
+static_assert(kLargeJustifyScale * justify_slots(kFraigMaxWindow) <= (1u << 16));
 
 // Byte offsets of the arrays of one window, which a warp keeps in shared memory, and the
 // bytes of global memory each thread gets: a 64-bit truth table per cone gate for the
-// enumeration and room for the window arrays when they do not fit in shared memory, or the
-// arrays of a justification thread, whichever is larger. The justification hashes up to
-// twice as many nodes as a window has gates.
+// enumeration and room for the window arrays when they do not fit in shared memory.
+// JustifyLayout sizes the same scratch for the separate justification kernels.
 struct Layout {
   std::uint32_t max_leaves, max_window;
   std::uint32_t nodes, leaves, hash_mask, cone;
@@ -282,11 +291,8 @@ struct Layout {
     l.leaf_node = take(l.leaves, 2);
     l.variable = take(max_leaves, 2);
     l.window_bytes = (at + 15) / 16 * 16;
-    l.justify_capacity = 16;
-    while (l.justify_capacity < 4 * max_window) l.justify_capacity *= 2;
-    // keys and wants per slot, the heap and the list of asked nodes per half slot
-    const std::uint32_t justify_bytes = (9 * l.justify_capacity + 7) / 8 * 8;
-    l.bytes = std::max(l.window_bytes + l.cone * 8, justify_bytes);
+    l.justify_capacity = justify_slots(max_window);
+    // The launch sets bytes once it knows whether the window fits in shared memory.
     return l;
   }
 };
@@ -931,7 +937,7 @@ struct JustifyLayout {
     };
     l.keys = take(l.capacity, 4);
     l.heap = take(l.budget, 4);
-    l.used = take(l.budget, 4);
+    l.used = take(l.budget, sizeof(JustifySlot));
     l.wants = take(l.capacity, 1);
     l.bytes = (at + 7) / 8 * 8;
     return l;
@@ -949,7 +955,7 @@ __device__ std::uint8_t justify(AigView g, const std::uint32_t* level, const Wor
   const auto key = [&](std::uint32_t s) -> NodeId& { return rows.at<NodeId>(l.keys, s); };
   const auto want = [&](std::uint32_t s) -> std::uint8_t& { return rows.at<std::uint8_t>(l.wants, s); };
   const auto heap = [&](std::uint32_t i) -> NodeId& { return rows.at<NodeId>(l.heap, i); };
-  const auto used = [&](std::uint32_t i) -> std::uint32_t& { return rows.at<std::uint32_t>(l.used, i); };
+  const auto used = [&](std::uint32_t i) -> JustifySlot& { return rows.at<JustifySlot>(l.used, i); };
   const std::uint32_t mask = l.capacity - 1;
   std::uint32_t asked = 0, heap_size = 0;
   bool ok = true, over = false;
@@ -962,8 +968,10 @@ __device__ std::uint8_t justify(AigView g, const std::uint32_t* level, const Wor
       if (asked == l.budget) return l.capacity;
       key(s) = n;
       want(s) = 0;
-      used(asked++) = s;
-      // Push onto the max-heap of node IDs.
+      used(asked++) = static_cast<JustifySlot>(s);
+      // Inputs count against the budget and can conflict, but have no fanins
+      // to ask. Only ANDs need a turn in the max-heap.
+      if (n < g.first_and) return s;
       auto i = heap_size++;
       while (i && heap((i - 1) / 2) < n) {
         heap(i) = heap((i - 1) / 2);
@@ -1016,7 +1024,6 @@ __device__ std::uint8_t justify(AigView g, const std::uint32_t* level, const Wor
       heap(i) = heap(c);
       i = c;
     }
-    if (n < g.first_and) continue;
     const std::uint32_t w = want(find(n, false));
     const Lit a = g.fanin0[n], b = g.fanin1[n];
     if (w == 2) {
@@ -2333,21 +2340,22 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     }
     // The cones too large for the working arrays of one thread: again with the arrays of
     // eight threads, on an eighth of the threads, for a few attempts.
-    for (std::uint32_t scale = 8, t = threads / 8 / kBlockSize * kBlockSize; t && scale == 8;
-         scale *= 8) {
+    const auto large_threads = threads / kLargeJustifyScale / kBlockSize * kBlockSize;
+    if (large_threads) {
       if (auto status = clear_counts(); !status) return status;
       take_too_large<<<blocks(listed), kBlockSize>>>(list, listed, proof_status, lists[0],
                                                      open_counts);
       if (auto status = read_counts(counts_now); !status) return status;
       const auto large = counts_now.open;
-      if (!large) break;
-      const auto large_layout = JustifyLayout::make(layout.justify_capacity * scale);
-      const auto batch = std::clamp(t / large, 1u, std::min(attempts, 4u));
-      justify_open<<<blocks(static_cast<std::uint32_t>(std::min<std::size_t>(
-                         std::size_t{large} * batch, t))), kBlockSize>>>(
-          g, a.level, values, representative, work.candidates.data(), lists[0], large, 0, batch,
-          large_layout, scratch, proof_status);
-      if (auto status = launched("justify_open"); !status) return status;
+      if (large) {
+        const auto large_layout = JustifyLayout::make(layout.justify_capacity * kLargeJustifyScale);
+        const auto batch = std::clamp(large_threads / large, 1u, std::min(attempts, 4u));
+        justify_open<<<blocks(static_cast<std::uint32_t>(std::min<std::size_t>(
+                           std::size_t{large} * batch, large_threads))), kBlockSize>>>(
+            g, a.level, values, representative, work.candidates.data(), lists[0], large, 0, batch,
+            large_layout, scratch, proof_status);
+        if (auto status = launched("justify_open"); !status) return status;
+      }
     }
 
     // The other window counterexamples, then sweeps of random patterns while a sweep refutes

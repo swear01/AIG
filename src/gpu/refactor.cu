@@ -73,7 +73,10 @@ __global__ void partition_level(View g, unsigned max_leaves, const std::uint32_t
     const auto count = g.fanout[id] - 1;
     return static_cast<std::uint16_t>(count < kManyRefs ? count : kManyRefs);
   };
-  NodeId cut[refactor_detail::kMaxLeaves];
+  // A leaf already has an entry in ids and refs. Keep its index so looking
+  // up a reference count does not scan the cone on every expansion.
+  static_assert(kPartitionStack <= 256);
+  std::uint8_t cut[refactor_detail::kMaxLeaves];
   unsigned size = 0, leaves = 0, cone = 1;
   const auto visit = [&](NodeId id) -> int {
     for (unsigned j = 0; j < size; ++j) if (ids[j] == id) return int(j);
@@ -84,13 +87,13 @@ __global__ void partition_level(View g, unsigned max_leaves, const std::uint32_t
     const int at = visit(id);
     if (at >= 0) { --refs[at]; continue; }
     ids[size] = id; refs[size++] = other_refs(id);
-    cut[leaves++] = id;
+    cut[leaves++] = static_cast<std::uint8_t>(size - 1);
   }
   for (;;) {
     unsigned best = leaves, cost = 3; NodeId best_id = 0;
     for (unsigned i = 0; i < leaves; ++i) {
-      const NodeId id = cut[i];
-      if (id < g.first_and || refs[visit(id)] != 0) continue;
+      const NodeId id = ids[cut[i]];
+      if (id < g.first_and || refs[cut[i]] != 0) continue;
       unsigned extra = 0;
       for (const NodeId f : {g.fanin0[id] >> 1, g.fanin1[id] >> 1}) extra += visit(f) < 0;
       if (extra < cost || (extra == cost && g.level[id] > g.level[best_id])) {
@@ -104,13 +107,13 @@ __global__ void partition_level(View g, unsigned max_leaves, const std::uint32_t
       const int at = visit(f);
       if (at >= 0) { --refs[at]; continue; }
       ids[size] = f; refs[size++] = other_refs(f);
-      cut[leaves++] = f;
+      cut[leaves++] = static_cast<std::uint8_t>(size - 1);
     }
     ++cone;
   }
   mask[root] = cone >= 2 && (!active || active[root]);
   for (unsigned i = 0; i < leaves; ++i) {
-    const NodeId id = cut[i];
+    const NodeId id = ids[cut[i]];
     if (id < g.first_and || !claim_root(claimed, id)) continue;
     const auto slot = atomicAdd(next_count, 1u);
     if (slot < next_capacity) next[slot] = id;  // overflow is detected from the count
@@ -283,35 +286,37 @@ __global__ void count_partition_roots(const std::uint8_t* mask, NodeId nodes,
 }
 
 // Mark the roots to evaluate: every node whose MFFC cut is not inside another root's cut,
-// starting from the primary outputs. A node joins a frontier once, so each list holds them all.
+// starting from the primary outputs. Each AND can be claimed once, so all frontiers
+// fit consecutively in one queue with one entry per AND.
 Status partition_roots(const View& view, const AigView& graph, unsigned max_leaves,
-                       const std::uint8_t* active, std::uint8_t* mask, DeviceBuffers& buffers,
+                       const std::uint8_t* active, std::uint8_t* mask,
                        cudaStream_t stream, std::uint32_t* mask_roots) {
+  // Only the root mask survives into evaluation and selection.
+  DeviceBuffers buffers{stream};
   const auto nodes = view.num_nodes;
   const std::uint32_t capacity = nodes - view.first_and;
   auto* claimed = buffers.alloc<std::uint32_t>(nodes / 32 + 1);
-  auto* lists = buffers.alloc<std::uint32_t>(2 * std::size_t{capacity});
+  auto* queue = buffers.alloc<std::uint32_t>(capacity);
   auto* counts = buffers.alloc<std::uint32_t>(2);
   if (!counts) return detail::check(buffers.allocation_error, "allocate GPU refactor partition");
   cudaMemsetAsync(claimed, 0, (nodes / 32 + 1) * sizeof(std::uint32_t), stream);
   cudaMemsetAsync(mask, 0, nodes, stream);
   cudaMemsetAsync(counts, 0, 2 * sizeof(std::uint32_t), stream);
-  auto* current = lists;
-  auto* next = lists + capacity;
   seed_po_frontier<<<detail::blocks(graph.po_count), detail::kBlockSize, 0, stream>>>(
-      view, graph.pos, graph.po_count, claimed, current, counts, capacity);
+      view, graph.pos, graph.po_count, claimed, queue, counts, capacity);
   if (auto status = detail::check(cudaGetLastError(), "seed_po_frontier"); !status) return status;
-  std::uint32_t n = 0;
+  std::uint32_t n = 0, head = 0;
   for (;;) {
     if (auto status = detail::copy_and_wait(&n, counts, sizeof(n), cudaMemcpyDeviceToHost, stream);
         !status) return status;
-    if (n > capacity) return std::unexpected("GPU refactor partition claimed a root twice");
+    if (n > capacity - head) return std::unexpected("GPU refactor partition claimed a root twice");
     if (n == 0) break;
     cudaMemsetAsync(counts, 0, sizeof(std::uint32_t), stream);
     partition_level<<<detail::blocks(n), detail::kBlockSize, 0, stream>>>(
-        view, max_leaves, current, n, claimed, mask, active, next, counts, capacity);
+        view, max_leaves, queue + head, n, claimed, mask, active, queue + head + n, counts,
+        capacity - head - n);
     if (auto status = detail::check(cudaGetLastError(), "partition_level"); !status) return status;
-    std::swap(current, next);
+    head += n;
   }
 
   // Learned capacity needs no mask count. The second counter was zeroed at seed time.
@@ -446,7 +451,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   if (ands >= kPartitionMinAnds) {
     auto* mask = partition_buffers.alloc<std::uint8_t>(g.node_count);
     if (!mask) return detail::check(partition_buffers.allocation_error, "allocate GPU refactor root mask");
-    if (auto status = partition_roots(view, g, max_leaves, active, mask, partition_buffers, stream,
+    if (auto status = partition_roots(view, g, max_leaves, active, mask, stream,
                                       similar ? nullptr : &mask_roots);
         !status) return status;
     mffc_cut = true;

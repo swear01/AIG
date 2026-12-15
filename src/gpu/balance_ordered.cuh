@@ -134,28 +134,27 @@ Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
   const auto offset_count = graph.node_count + 1;
   // The recorded trees partition their ANDs. Each owns at least two ANDs
   // and contributes one more leaf than owned ANDs.
-  const auto plan_words = 2 * std::size_t{offset_count} + 3 * std::size_t{ands} + 1;
+  const auto plan_words = std::size_t{offset_count} + 3 * std::size_t{ands} + 1;
   if (auto status = scratch.reserve(nodes + std::max(plan_words, spare_words)); !status)
     return status;
   auto* parents = scratch.data();
-  auto* counts = parents + nodes;
-  auto* offsets = counts + offset_count;
+  auto* offsets = parents + nodes;  // scan leaf counts in place
   auto* flag = offsets + offset_count;
   auto* leaves = flag + 1;
 
   if (auto status = check(cudaMemsetAsync(parents, 0, nodes * sizeof(Lit)),
                           "clear GPU balance parents"); !status) return status;
-  if (auto status = link(parents, counts); !status) return status;
+  if (auto status = link(parents, offsets); !status) return status;
   if (auto status = check(cudaMemsetAsync(flag, 0, sizeof(*flag)), "clear oversized balance flag");
       !status) return status;
-  count_ordered_balance_leaves<<<blocks(offset_count), kBlockSize>>>(graph, parents, counts, flag);
+  count_ordered_balance_leaves<<<blocks(offset_count), kBlockSize>>>(graph, parents, offsets, flag);
   if (auto status = check(cudaGetLastError(), "count GPU balance leaves"); !status) return status;
 
   std::size_t bytes = 0;
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, counts, offsets, offset_count),
+  if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, offsets, offsets, offset_count),
                           "size GPU balance leaf scan"); !status) return status;
   if (auto status = scan.reserve((bytes + sizeof(Lit) - 1) / sizeof(Lit)); !status) return status;
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(scan.data(), bytes, counts, offsets,
+  if (auto status = check(cub::DeviceScan::ExclusiveSum(scan.data(), bytes, offsets, offsets,
                                                       offset_count),
                           "scan GPU balance leaves"); !status) return status;
   std::uint32_t tree_stats[2];
@@ -164,7 +163,8 @@ Status prepare_balance(AigView graph, WordBuffer& scratch, WordBuffer& scan,
     return status;
   leaf_count = tree_stats[0];
   oversized = tree_stats[1];
-  if (!leaf_count) return {};
+  // Small trees take the candidate path, which builds its own leaf lists.
+  if (!oversized) return {};
   plan = {parents, offsets, leaves, leaves + leaf_count};
   return collect_balance_leaves(graph, plan);
 }

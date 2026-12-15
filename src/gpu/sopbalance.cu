@@ -190,13 +190,9 @@ struct Tree {
 };
 
 __device__ unsigned cover_area(unsigned long long cubes) {
-  unsigned area = 0, count = 0;
-  for (; count < 8; ++count) {
-    const auto cube = static_cast<unsigned>(cubes >> (8 * count)) & 0xffu;
-    if (!cube) break;
-    area += __popc(cube & 15u) - 1;
-  }
-  return count ? area + count - 1 : 0;
+  // Products use one fewer AND than literals, and the sum joins the products.
+  const unsigned literals = __popcll(cubes & 0x0f0f0f0f0f0f0f0full);
+  return literals ? literals - 1 : 0;
 }
 
 // The tree of the cover of `truth` for leaves arriving at `arrival`.
@@ -249,20 +245,6 @@ __device__ Tree evaluate(const unsigned long long* table, unsigned truth, const 
   return positive;
 }
 
-// The arrival of a tree that joins the two earliest signals first is the least T with
-// sum 2^(t_i - T) <= 1 (Kraft), computed here without building the tree. Signals more than
-// 16 levels before the latest count as 16: with at most eight signals the sum stays at
-// least 2^-8 away from the next power of two, which the rounding cannot bridge.
-__device__ std::uint32_t kraft_time(const std::uint32_t* times, unsigned n) {
-  std::uint32_t latest = 0;
-  for (unsigned i = 0; i < n; ++i) latest = max(latest, times[i]);
-  std::uint32_t sum = 0;
-  for (unsigned i = 0; i < n; ++i) sum += 1u << (16 - min(latest - times[i], 16u));
-  std::uint32_t extra = 0;
-  while (sum > (1u << (16 + extra))) ++extra;
-  return latest + extra;
-}
-
 // Arrival and ANDs of the cover of `truth`; delay kUnset when it needs more than kMaxLocal.
 __device__ void sop_time(const unsigned long long* table, unsigned truth, const std::uint32_t* arrival,
                          std::uint32_t& delay, std::uint32_t& area) {
@@ -275,20 +257,30 @@ __device__ void sop_time(const unsigned long long* table, unsigned truth, const 
   const auto cubes = table[truth];
   area = cover_area(cubes);
   if (area > kMaxLocal) return;
-  std::uint32_t products[8];
-  unsigned count = 0;
-#pragma unroll
-  for (unsigned c = 0; c < 8; ++c) {
-    const auto cube = static_cast<unsigned>(cubes >> (8 * c)) & 0xffu;
-    if (!cube) break;
-    std::uint32_t literals[kMaxCutLeaves];
-    unsigned n = 0;
-#pragma unroll
+  // Use one Kraft scale for both levels. No path exceeds 16 ANDs, so
+  // raising an earlier literal to latest - 16 cannot change the root time.
+  // Ignore unused variables even when their arrivals are later.
+  static_assert(kMaxLocal <= 16);
+  unsigned support = static_cast<unsigned>(cubes | (cubes >> 32));
+  support |= support >> 16;
+  support |= support >> 8;
+  std::uint32_t latest = 0;
+  for (unsigned v = 0; v < kMaxCutLeaves; ++v)
+    if ((support >> v) & 1u) latest = max(latest, arrival[v]);
+  std::uint32_t weights[kMaxCutLeaves];
+  for (unsigned v = 0; v < kMaxCutLeaves; ++v)
+    weights[v] = 1u << (16 - min(latest - arrival[v], 16u));
+
+  // Round each product's weight up to a power of two, then do the
+  // same for their sum. At most eight products each weigh at most 4 * 2^16.
+  std::uint32_t sum = 0;
+  for (auto rest = cubes; rest; rest >>= 8) {
+    std::uint32_t product = 0;
     for (unsigned v = 0; v < kMaxCutLeaves; ++v)
-      if ((cube >> v) & 1u) literals[n++] = arrival[v];
-    products[count++] = kraft_time(literals, n);
+      if ((rest >> v) & 1u) product += weights[v];
+    sum += 1u << (32 - __clz(product - 1));
   }
-  delay = kraft_time(products, count);
+  delay = latest + (32 - __clz(sum - 1) - 16);
 }
 
 // The same choice as evaluate(), without the tree.
@@ -321,7 +313,7 @@ constexpr std::size_t kNodeArrays = 8;
 
 // Choice word, written by its own node only: bits 0..3 the fastest candidate, 4..7 the
 // choice of the required cover, 8..11 that of the recovered cover, 12..15 the stored cuts.
-// 0 is the plain AND, p > 0 is stored cut p - 1.
+// Bits 16..31 hold the recovered area. Slot 0 is the plain AND, p > 0 is stored cut p - 1.
 constexpr unsigned kStoredCuts = kMaxCutsPerNode - 1;
 static_assert(kMaxCutsPerNode <= 16, "the choice word packs each slot in four bits");
 static_assert(kMaxCutLeaves == 4, "the sum-of-products table covers 4-input functions");
@@ -781,7 +773,8 @@ struct Recover {
       }
     }
     s.flow2[node] = per_use(s, node, chosen.flow);
-    s.choice[node] |= slot << 8;
+    // Save the area so the last walk skips timing both polarities again.
+    s.choice[node] |= (slot << 8) | (chosen.tree.area << 16);
     DeviceAtomic(s.arrival2[node]).store(chosen.tree.delay, cuda::memory_order_release);
     return true;
   }
@@ -803,14 +796,14 @@ struct Recovered {
     auto* used = s.fastest;
     if (DeviceAtomic(used[node]).load(cuda::memory_order_relaxed)) {
       const auto slot = (s.choice[node] >> 8) & 15u;
-      // Every leaf of a stored cut is read; the walk needs no depths.
-      const auto c = candidate(s, node, slot, s.arrival2, s.flow2);
-      for (unsigned i = 0; i < c.cut.size; ++i) {
-        const auto leaf = c.cut.node[i];
+      // Every leaf is read. The recovery walk already chose the polarity.
+      const auto cut = slot ? load_cut(s, node, slot) : plain_cut(s, node);
+      for (unsigned i = 0; i < cut.size; ++i) {
+        const auto leaf = cut.node[i];
         if (leaf >= s.g.first_and)
           DeviceAtomic(used[leaf]).store(1u, cuda::memory_order_relaxed);
       }
-      *cost += c.tree.area;
+      *cost += s.choice[node] >> 16;
       *records += slot != 0;
     }
     release_fanins(s, node);

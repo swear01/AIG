@@ -483,18 +483,18 @@ __device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView 
     }
     warp_gain = __reduce_max_sync(kAll, mine.gain);
   }
-  // Every lane ends with the overall winner.
-  for (unsigned d = 16; d; d >>= 1) {
-    Best other;
-    other.gain = __shfl_xor_sync(kAll, mine.gain, d);
-    other.level = __shfl_xor_sync(kAll, mine.level, d);
-    other.slot = __shfl_xor_sync(kAll, mine.slot, d);
-    other.sub = __shfl_xor_sync(kAll, mine.sub, d);
-    other.index = __shfl_xor_sync(kAll, mine.index, d);
-    if (better(other, mine, prefer_later_ties)) mine = other;
-  }
+  // warp_gain already holds the maximum. Reduce the remaining tie keys in
+  // order. Trial t belongs to lane t % 32, so only its slot and sub need
+  // shuffling. With no valid trial all lanes keep the initial level and index.
+  const auto best_level = __reduce_min_sync(kAll, mine.gain == warp_gain ? mine.level : ~0u);
+  const bool tied = mine.gain == warp_gain && mine.level == best_level;
+  const auto key = prefer_later_ties ? ~mine.index : mine.index;
+  const auto best_key = __reduce_min_sync(kAll, tied ? key : ~0u);
+  const auto from = (prefer_later_ties ? ~best_key : best_key) & 31u;
+  const auto slot = __shfl_sync(kAll, mine.slot, from);
+  const auto sub = __shfl_sync(kAll, mine.sub, from);
   if (lane != 0) return;
-  Match best{root, mine.gain, mine.level, mine.slot, mine.sub};
+  Match best{root, warp_gain, best_level, slot, sub};
   ProductFactoring factor;
   if (min_gain == 0 && best.gain <= kProductFactoringGain &&
       find_product_factoring(g.fanin0, g.fanin1, a.fanout, g.first_and, root,
@@ -713,19 +713,25 @@ __global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, Hash
   for (std::uint32_t k = 0; k < local.prot_count; ++k) dst.prot[k] = local.prot[k];
 }
 
-__global__ void gather_winner_cuts(CutView cuts, LibraryView<true> lib, const SparseClaim* claims,
+// After selection, reuse the claims for a dense list of winners. The original
+// matches and cuts are separate from the claims and still indexed by candidate.
+struct WinnerInput {
+  Match match;
+  WinnerCut cut;
+};
+static_assert(sizeof(WinnerInput) <= sizeof(SparseClaim));
+
+__global__ void gather_winner_cuts(CutView cuts, LibraryView<true> lib, const StoredMatch* matches,
                                    const std::uint32_t* slots, std::uint32_t winners,
-                                   WinnerCut* packed, const WinnerCut* saved_cuts) {
+                                   WinnerInput* packed, const WinnerCut* saved_cuts) {
   const auto i = detail::thread_index();
   if (i >= winners) return;
   const auto index = slots[i];
-  const auto match = claims[index].replacement.match;
-  if ((match.slot & kFactoredSlotBit) || match.slot == kCascadeSlot) {
-    packed[i] = {};
-    return;
-  }
+  const auto match = matches[index].unpack();
+  packed[i].match = match;
+  if ((match.slot & kFactoredSlotBit) || match.slot == kCascadeSlot) return;
   if (saved_cuts) {
-    packed[i] = saved_cuts[index];
+    packed[i].cut = saved_cuts[index];
     return;
   }
   const auto cut = load_cut(cuts, lib, match.root, match.slot);
@@ -734,19 +740,19 @@ __global__ void gather_winner_cuts(CutView cuts, LibraryView<true> lib, const Sp
   WinnerCut dst{};
   for (std::uint32_t k = 0; k < leaves; ++k) dst.leaves[k] = cut.leaves[k];
   dst.meta = cut.truth | (leaves << 16);
-  packed[i] = dst;
+  packed[i].cut = dst;
 }
 
 __global__ void rebuild_winners(AigView g, AnalysisView a, HashView hash, LibraryView<true> lib,
-                                const SparseClaim* claims, const std::uint32_t* slots,
-                                const WinnerCut* packed, std::uint32_t winners,
-                                ReplacementRecord* records) {
+                                const WinnerInput* packed, std::uint32_t winners,
+                                ReplacementRecord* records, std::uint32_t* winner_by_root) {
   const auto i = detail::thread_index();
   if (i >= winners) return;
-  const auto match = claims[slots[i]].replacement.match;
+  const auto match = packed[i].match;
   SlimCandidate local{};
-  materialize_match(g, a, {}, hash, lib, match, local, packed, i);
+  materialize_match(g, a, {}, hash, lib, match, local, &packed[i].cut, 0);
   records[i] = local.replacement;
+  winner_by_root[match.root] = i + 1;
 }
 
 RepRef ref(Lit lit, std::uint32_t node_count) {
@@ -1022,95 +1028,34 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
                                               cudaMemcpyDeviceToHost, stream);
           !status) return status;
       const auto nodes = g.node_count;
-      const auto saved_words = nodes + winners;
-      auto* saved = static_cast<std::uint32_t*>(nullptr);
-      if (saved_words != 0) {
-        if (auto status = detail::check(cudaMalloc(&saved, saved_words * sizeof(*saved)),
-                                        "cudaMalloc");
-            !status) return status;
-        if (auto status = detail::copy_and_wait(saved, selected_.data(),
-                                                saved_words * sizeof(*saved),
-                                                cudaMemcpyDeviceToDevice, stream);
-            !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(saved);
-          return status;
-        }
-      }
-      const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
-      if (auto status = claims_.discard(); !status) {
-        cudaStreamSynchronize(stream);
-        cudaFree(saved);
-        return status;
-      }
-      WinnerCut* packed = nullptr;
+      auto* packed = reinterpret_cast<WinnerInput*>(result);
       if (winners != 0) {
-        if (auto status = detail::check(cudaMalloc(&packed, std::size_t{winners} * sizeof(WinnerCut)),
-                                        "cudaMalloc");
-            !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(saved);
-          return status;
-        }
         gather_winner_cuts<<<blocks(winners), kBlockSize, 0, stream>>>(cuts.view(), expanded_lib,
-            reinterpret_cast<SparseClaim*>(result), saved + nodes, winners, packed, saved_cuts);
-        if (auto status = detail::check(cudaGetLastError(), "gather_winner_cuts"); !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(packed);
-          cudaFree(saved);
+            matches, selected_.data() + nodes, winners, packed, saved_cuts);
+        if (auto status = detail::check(cudaGetLastError(), "gather_winner_cuts"); !status)
           return status;
-        }
       }
-      // Gather has read the table. cudaFree of an ordinary allocation is only
-      // documented to possibly synchronize, so wait before releasing it.
-      if (auto status = detail::check(cudaStreamSynchronize(stream), "GPU winner cuts");
-          !status) {
-        cudaStreamSynchronize(stream);
-        cudaFree(packed);
-        cudaFree(saved);
-        return status;
-      }
+      // discard waits for the gather before releasing the cuts and winner slots.
+      if (auto status = claims_.discard(); !status) return status;
       cuts.view_ = {};
       cuts.revision_ = 0;
-      const auto released = plan ? plan->winners.discard() : cuts.storage_.discard();
-      if (!released) {
-        cudaStreamSynchronize(stream);
-        cudaFree(packed);
-        cudaFree(saved);
-        return released;
-      }
-      if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words);
-          !status) {
-        cudaStreamSynchronize(stream);
-        cudaFree(packed);
-        cudaFree(saved);
+      if (auto status = plan ? plan->winners.discard() : cuts.storage_.discard(); !status)
         return status;
-      }
-      if (saved != nullptr) {
-        if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
-                                                cudaMemcpyDeviceToDevice, stream);
-            !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(packed);
-          cudaFree(saved);
+      if (winners != 0) {
+        // Reconstruct the root map in winner order instead of saving and restoring
+        // the entire table across a possible reallocation of selected_.
+        constexpr auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
+        if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words);
+            !status) return status;
+        if (auto status = detail::check(cudaMemsetAsync(selected_.data(), 0,
+                nodes * sizeof(std::uint32_t), stream), "clear GPU winner indices"); !status)
           return status;
-        }
         auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
-        if (winners != 0)
-          rebuild_winners<<<blocks(winners), kBlockSize, 0, stream>>>(g, analysis.view(), hash, expanded_lib,
-              reinterpret_cast<SparseClaim*>(result), saved + nodes, packed, winners, records);
-        if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(packed);
-          cudaFree(saved);
+        rebuild_winners<<<blocks(winners), kBlockSize, 0, stream>>>(g, analysis.view(), hash,
+            expanded_lib, packed, winners, records, selected_.data());
+        if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status)
           return status;
-        }
-        // The index copy and the packed cuts are ordinary allocations.
-        const auto packed_status = detail::check(cudaFree(packed), "cudaFree");
-        const auto saved_status = detail::check(cudaFree(saved), "cudaFree");
-        if (!packed_status) return packed_status;
-        if (!saved_status) return saved_status;
-        view.records = winners == 0 ? nullptr : records;
+        view.records = records;
         view.winner_by_root = selected_.data();
       }
     }

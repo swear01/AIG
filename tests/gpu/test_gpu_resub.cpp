@@ -92,6 +92,23 @@ void check_round(const Aig& raw, std::uint32_t budget, std::uint32_t ands,
   check_snapshot(engine, *graph, bound, ands);
 }
 
+// One block is enough for this circuit. Crossing from 6 to 7 leaves
+// requires the wider truth storage even when the actual cuts stay small.
+void scratch_tracks_leaf_limit() {
+  auto graph = canonicalize(reuse_literal());
+  CHECK_OK(graph);
+  if (!graph) return;
+  gpu::DeviceAig source;
+  gpu::DeviceAnalysis analysis;
+  CHECK(gpu::upload_resident(*graph, source));
+  CHECK(gpu::analyze_resident(source, analysis));
+  gpu::CandidateEvaluator evaluator;
+  CHECK(evaluator.run_resub_device(source, analysis, depth(*graph), {.max_leaves = 6}));
+  const auto narrow = evaluator.bytes();
+  CHECK(evaluator.run_resub_device(source, analysis, depth(*graph), {.max_leaves = 7}));
+  CHECK(narrow < evaluator.bytes());
+}
+
 void zero_gain() {
   Aig raw = Aig::with_inputs(3);
   const Lit a = raw.pi_lit(0), b = raw.pi_lit(1), c = raw.pi_lit(2);
@@ -326,6 +343,7 @@ int main() {
   check_round(add_two_ands(), 1, 4);
   check_round(add_two_ands(), 2, 2);
   check_round(wide_window(), 0, 10, 12);
+  scratch_tracks_leaf_limit();
   zero_gain();
   many_cones();
   resident_snapshot();

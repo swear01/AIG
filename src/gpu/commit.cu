@@ -92,10 +92,12 @@ __global__ void initialize(Build b, bool parallel, std::uint32_t old_depth) {
   if (!*b.selected.count) return;
   if (i < b.graph.node_count) {
     b.mapping[i] = kWaiting;
-    b.parked_at[i] = 0;
-    b.next_edge[i] = kWaiting;
-    b.parent[i] = i;
-    b.component_head[i] = 0;
+    if (b.parked_at) {
+      b.parked_at[i] = 0;
+      b.next_edge[i] = kWaiting;
+      b.parent[i] = i;
+      b.component_head[i] = 0;
+    }
   }
   if (i < b.capacity) {
     b.pending[i] = 0;
@@ -1078,7 +1080,7 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     return std::unexpected("GPU commit exceeds dependency index capacity");
   }
   if (!balance && selected.added_ands != ~0u &&
-      std::uint64_t{g.node_count} + ands + selected.added_ands >= kLitInvalid / 2) {
+      std::uint64_t{g.node_count} + selected.added_ands >= kLitInvalid / 2) {
     return std::unexpected("GPU commit exceeds node capacity");
   }
   // Every old AND is rebuilt at most once and every winner adds its own ANDs, so the
@@ -1103,18 +1105,23 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     }
   }
   const NodeId capacity = balance ? g.node_count
-      : selected.added_ands != ~0u ? g.node_count + ands + selected.added_ands
+      : selected.added_ands != ~0u ? g.node_count + selected.added_ands
                                    : g.node_count + std::min(ands, max_new_ands);
   const auto hash_size = std::bit_ceil(2 * std::size_t{capacity - g.first_and} + 1);
   constexpr std::size_t state_words = sizeof(State) / sizeof(std::uint32_t);
   static_assert(sizeof(State) % sizeof(std::uint32_t) == 0);
+  // An ordered balance tree needs only the old-to-new mapping. The other
+  // six arrays handle replacement dependencies, cycles and depth retries.
+  const auto old_words = (balance ? 1 : 7) * std::size_t{g.node_count};
   // One spare word lets the raw fanin slots hold aligned 64-bit links.
-  const auto build_words = state_words + 7 * std::size_t{g.node_count} +
+  const auto build_words = state_words + old_words +
                            (followup.storage ? 7 : 6) * std::size_t{capacity} + hash_size + 1;
-  const auto ready_words = !balance
-      ? 2 * std::size_t{g.node_count} + 9 * std::size_t{ands} : 0;
+  // Only the users (3 per AND) and links (5 per AND) need dedicated storage.
+  const auto ready_words = balance ? 0 : 8 * std::size_t{ands};
   // A graph whose levels had to be ranked would stall the tile rebuild too.
-  const bool use_parallel = !balance && ranked && ranked->enabled && a.level && a.rev_level;
+  // The parallel level guesses starting at parent must stop before next_edge.
+  const bool use_parallel = !balance && ranked && ranked->enabled && a.level && a.rev_level &&
+                            capacity <= 3 * std::size_t{g.node_count};
   // The parallel commit does not use the ready queue. It is added to the scratch only when
   // the commit falls back to the ordered rebuild.
   bool with_ready = ready_words && !use_parallel;
@@ -1132,21 +1139,17 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   const auto bind = [&] {
     auto* state = reinterpret_cast<State*>(scratch.data());
     auto* mapping = scratch.data() + state_words;
-    auto* required = mapping + g.node_count;
-    auto* parked_at = required + g.node_count;
-    auto* parent = parked_at + g.node_count;
-    auto* component_head = parent + g.node_count;
-    auto* next_member = component_head + g.node_count;
-    auto* next_edge = next_member + g.node_count;
-    auto* first = next_edge + g.node_count;
+    const auto side = [&](unsigned i) {
+      return balance ? nullptr : mapping + std::size_t{i} * g.node_count;
+    };
+    auto* first = mapping + old_words;
     auto* second = first + capacity;
     auto* level = second + capacity;
     auto* pending = level + capacity;
     auto* live = pending + capacity;
     auto* dense = live + capacity;
     auto* hash = dense + capacity;
-    b = Build{g, a, selected, state, mapping, required, parked_at, parent,
-              component_head, next_member, next_edge,
+    b = Build{g, a, selected, state, mapping, side(1), side(2), side(3), side(4), side(5), side(6),
               first, second, level, pending, live, dense,
               hash, hash_size - 1, capacity, max_depth,
               followup.storage ? hash + hash_size + 1 : nullptr, followup.found};
@@ -1158,9 +1161,10 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   const auto prepare = [&](bool parallel) -> Status {
     if (auto status = check(cudaMemsetAsync(b.hash, 0, hash_size * sizeof(*b.hash)),
                             "clear commit hash"); !status) return status;
-    // The legacy scan is unconditional, even when no winners were selected.
-    if (auto status = check(cudaMemsetAsync(b.live, 0, capacity * sizeof(*b.live)),
-                            "clear live flags"); !status) return status;
+    if (parallel) {
+      if (auto status = check(cudaMemsetAsync(b.live, 0, capacity * sizeof(*b.live)),
+                              "clear live flags"); !status) return status;
+    }
     // The host reads the record after this kernel. Zero it here so a field
     // with no device reader is still defined when it is copied back.
     if (auto status = check(cudaMemsetAsync(b.state, 0, sizeof(State)),
@@ -1210,7 +1214,11 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     }
     if (auto status = prepare(false); !status) return status;
   }
-  const auto finalize = [&] {
+  const auto finalize = [&]() -> Status {
+    // The ordered rebuild is done using live for dependency counts. The scan
+    // reads every flag, including the unused tail and the no-winner case.
+    if (auto status = check(cudaMemsetAsync(b.live, 0, capacity * sizeof(*b.live)),
+                            "clear live flags"); !status) return status;
     prepare_compact<<<1, 1>>>(b);
     if (g.po_count) mark_outputs<<<blocks(g.po_count), kBlockSize>>>(b);
     if (capacity > g.first_and) {
@@ -1244,10 +1252,12 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     }
   };
   if (with_ready && ands) {
-    auto* heads = scratch.data() + build_words;
+    // Until compaction the output's two fanin arrays are free. Each holds
+    // capacity >= g.node_count words, and live is just as large.
+    auto* heads = output.data();
     auto* tasks = heads + g.node_count;
-    auto* dependencies = tasks + ands;
-    auto* users = dependencies + g.node_count;
+    auto* dependencies = b.live;
+    auto* users = scratch.data() + build_words;
     auto* links = users + 3 * std::size_t{ands};
     if (auto status = check(cudaMemsetAsync(heads, 0, (std::size_t{g.node_count} + ands) *
                                                     sizeof(*heads)), "clear GPU ready queue");

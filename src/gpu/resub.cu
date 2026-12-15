@@ -80,12 +80,8 @@ struct WarpRows {
 struct WarpStore : WarpRows {
   // The widest lane truth table of any kernel.
   static constexpr std::uint32_t kTruthWords = 4;
-  // Offsets inside one thread's share, widest elements first so each stays aligned.
-  static constexpr std::uint32_t kTruth = 0;
-  static constexpr std::uint32_t kSample =
-      kTruth + (resub_detail::kMaxWindowNodes + 1) * kTruthWords * sizeof(std::uint64_t);
-  static constexpr std::uint32_t kSlot =
-      kSample + ((resub_detail::kMaxWindowNodes + 1) * sizeof(std::uint32_t) + 7) / 8 * 8;
+  // The slot words start at the base, then come the 32-bit IDs and bytes.
+  static constexpr std::uint32_t kSlot = 0;
   static constexpr std::uint32_t kId = kSlot + resub_detail::kSlots;
   static constexpr std::uint32_t kInside =
       kId + (resub_detail::kMaxWindowNodes + 1) * sizeof(NodeId);
@@ -93,8 +89,17 @@ struct WarpStore : WarpRows {
   static constexpr std::uint32_t kFanin = kLeaf + resub_detail::kMaxLeaves;
   static constexpr std::uint32_t kRemaining = kFanin + 2 * (resub_detail::kMaxConeNodes + 1);
   static constexpr std::uint32_t kDivisor = kRemaining + resub_detail::kMaxWindowNodes + 1;
-  static constexpr std::uint32_t kBytes = (kDivisor + resub_detail::kMaxDivisors + 7) / 8 * 8;
-  static constexpr std::size_t kWarpWords = std::size_t{kBytes} * kLanes / sizeof(std::uint32_t);
+  // At K <= 6 every table fits in one word and the pair loops read no
+  // samples. Putting both arrays last lets these launches omit the tail.
+  static constexpr std::uint32_t kTruth = (kDivisor + resub_detail::kMaxDivisors + 7) / 8 * 8;
+  static constexpr std::uint32_t kTruthBytes =
+      (resub_detail::kMaxWindowNodes + 1) * sizeof(std::uint64_t);
+  static constexpr std::uint32_t kSample = kTruth + kTruthWords * kTruthBytes;
+  static constexpr std::uint32_t kBytes =
+      kSample + ((resub_detail::kMaxWindowNodes + 1) * sizeof(std::uint32_t) + 7) / 8 * 8;
+  static constexpr std::uint32_t warp_words(unsigned leaves) {
+    return (leaves <= 6 ? kTruth + kTruthBytes : kBytes) * kLanes / sizeof(std::uint32_t);
+  }
 
   struct WindowArrays {
     WarpRows store;
@@ -144,12 +149,13 @@ struct WarpStore : WarpRows {
 };
 static_assert(WarpStore::kSlot % 8 == 0 && WarpStore::kId % 4 == 0);
 
-// Each resident block holds one scratch slot. There are as many slots as blocks the device
-// can keep resident, so the search only walks past slots of blocks that have not left yet.
+// Each resident block holds one scratch slot. We need at most the smaller of
+// the resident block limit and the largest grid for this set of roots.
 struct ScratchSlots {
   std::uint32_t* rows;
   std::uint32_t* busy;
   std::uint32_t count;
+  std::uint32_t warp_words;
 };
 
 // Shared memory of a root kernel block: the index of the slot it holds.
@@ -235,7 +241,7 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
   const WarpStore store{{reinterpret_cast<std::uint8_t*>(
                                scratch.rows +
                                (std::size_t{slot} * warps + threadIdx.x / WarpStore::kLanes) *
-                                   WarpStore::kWarpWords),
+                                   scratch.warp_words),
                            threadIdx.x % WarpStore::kLanes, lists}};
   evaluate_resub_root<MaxLeaves, Lanes, Screen, Odc>(graph, max_depth, options, capacity, count,
                                                 candidates, pending, pending_size, pending_count,
@@ -306,13 +312,12 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
 
   const auto offsets = g.node_count + 1;
   const bool wide = options.max_leaves > 8;
-  if (auto status = resub_fanouts_.reserve(2 * std::size_t{offsets} +
-                                          (wide ? 3 : 2) * std::size_t{ands}); !status)
+  if (auto status = resub_fanouts_.reserve_released(2 * std::size_t{offsets} +
+                                                   2 * std::size_t{ands}); !status)
     return status;
   auto* cursor = resub_fanouts_.data();
   auto* begin = cursor + offsets;
   auto* fanouts = begin + offsets;
-  auto* pending = wide ? fanouts + 2 * std::size_t{ands} : nullptr;
   const auto clear_cursor = [&] {
     return detail::check(cudaMemsetAsync(cursor, 0, offsets * sizeof(*cursor), stream),
                          "initialize GPU fanout cursors");
@@ -334,6 +339,9 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
   fanout_index<true><<<blocks(ands), kBlockSize, 0, stream>>>(g, cursor, begin, fanouts);
   if (auto status = detail::check(cudaGetLastError(), "scatter resub fanouts"); !status) return status;
 
+  // Scatter is the last user of the CSR cursors. The screen can queue at most
+  // one root per AND there, even when a larger candidate allocation needs a replay.
+  auto* pending = wide ? cursor : nullptr;
   constexpr auto candidate_words = sizeof(ResubCandidate) / sizeof(std::uint32_t);
   const resub_detail::GraphView input{g.fanin0, g.fanin1, a.fanout, a.level, a.rev_level,
                                      begin, fanouts, g.first_and, g.node_count, follow_up};
@@ -358,14 +366,19 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
             "cudaOccupancyMaxActiveBlocksPerMultiprocessor"); !status) return status;
     resident = std::max(resident, fit);
   }
-  const auto slots = static_cast<std::size_t>(processors) * static_cast<std::size_t>(resident);
+  // The screen uses one lane per root. Even if every root survives, the
+  // exact search needs only four or sixteen lanes per root.
+  const auto lanes = !wide ? 1u : options.max_leaves <= 10 ? 4u : 16u;
+  const auto max_grid = (std::size_t{visited} * lanes + kBlockSize - 1) / kBlockSize;
+  const auto slots = std::min(max_grid, static_cast<std::size_t>(processors) * resident);
   if (slots == 0) return std::unexpected("GPU resub kernels do not fit the device");
-  constexpr auto slot_words = (kBlockSize / WarpStore::kLanes) * WarpStore::kWarpWords;
+  const auto warp_words = WarpStore::warp_words(options.max_leaves);
+  const auto slot_words = (kBlockSize / WarpStore::kLanes) * warp_words;
   // The busy flags follow the rows.
   if (auto status = kernel_scratch_.reserve_released(slots * (slot_words + 1)); !status)
     return status;
   const ScratchSlots scratch{kernel_scratch_.data(), kernel_scratch_.data() + slots * slot_words,
-                             static_cast<std::uint32_t>(slots)};
+                             static_cast<std::uint32_t>(slots), warp_words};
   if (auto status = detail::check(
           cudaMemsetAsync(scratch.busy, 0, slots * sizeof(*scratch.busy), stream),
           "initialize GPU resub scratch slots"); !status) return status;
