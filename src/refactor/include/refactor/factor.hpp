@@ -27,12 +27,10 @@ struct Cover {
   Cube cubes[kMaxCubes];
   unsigned size = 0;
 
+  // Past kMaxCubes only the count grows, so overflow() stays true.
   AIG_REFACTOR_HD void push(Cube cube) {
-    if (size == kMaxCubes) {
-      ++size;
-    } else {
-      cubes[size++] = cube;
-    }
+    if (size < kMaxCubes) cubes[size] = cube;
+    ++size;
   }
 
   AIG_REFACTOR_HD bool overflow() const { return size > kMaxCubes; }
@@ -77,8 +75,12 @@ AIG_REFACTOR_HD inline Word low_mask(unsigned var) {
 
 // Morreale ISOP recurrence. Solve the two private cofactors before sharing
 // the uncovered remainder. Each saved frame decreases the support bound.
+// `Cubes` is Cover or any type with the same push() and overflow(): push() keeps counting
+// past the capacity and overflow() reports that it did, so a smaller one stops at its own
+// capacity instead of returning a truncated cover.
+template <class Cubes>
 AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube prefix,
-                                     Cover& cover) {
+                                     Cubes& cover) {
   struct Frame {
     Word on0, on1, dc0, dc1, r0, r1;
     Cube prefix;

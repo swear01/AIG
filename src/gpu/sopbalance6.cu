@@ -4,9 +4,10 @@
 // file differs in what a cut holds and how its cover is found:
 //
 //   * a cut keeps up to six leaves and a 64-bit truth table;
-//   * the irredundant cover of a cut is computed when it is evaluated (Minato-Morreale, the
-//     iterative ISOP of the refactor pass), in both polarities, instead of looked up in a
-//     table of all 4-input functions;
+//   * the irredundant cover of a cut comes from the iterative Minato-Morreale ISOP of the
+//     refactor pass, in both polarities, instead of a table of all 4-input functions; the
+//     variables of each cube are kept in a hash table keyed by truth table, shared by the
+//     walks and the commit of the round;
 //   * a cover of more than kMaxLocal ANDs is not a candidate (a replacement holds that many).
 //
 // The two files share no kernels: the 4-input pass is table driven and `cover` builds on its
@@ -80,9 +81,15 @@ __device__ bool reads(Word x, unsigned i) {
 
 // ---- covers and balanced trees ----------------------------------------------------------
 
+// A cover of at most kMaxCubes cubes. The ISOP stops at the first cube past that.
 struct Cubes {
-  unsigned count;
+  unsigned count = 0;             // cubes pushed; more than kMaxCubes means too many
   std::uint16_t cube[kMaxCubes];  // two bits per variable: 01 negative literal, 10 positive
+  __device__ void push(std::uint32_t c) {
+    if (count < kMaxCubes) cube[count] = static_cast<std::uint16_t>(c);
+    ++count;
+  }
+  __device__ bool overflow() const { return count > kMaxCubes; }
 };
 
 __device__ unsigned literals(unsigned cube) { return __popc((cube | (cube >> 1)) & 0x555u); }
@@ -90,12 +97,9 @@ __device__ unsigned literals(unsigned cube) { return __popc((cube | (cube >> 1))
 // The irredundant cover of `truth`, a function of its first `vars` variables. False when it
 // has more cubes than kMaxCubes.
 __device__ bool cover_of(Word truth, unsigned vars, Cubes& out) {
-  refactor_detail::sop::Cover cover;
-  refactor_detail::sop::isop_word(truth, truth, vars, 0, cover);
-  out.count = cover.size;
-  if (cover.size > kMaxCubes) return false;
-  for (unsigned i = 0; i < cover.size; ++i) out.cube[i] = static_cast<std::uint16_t>(cover.cubes[i]);
-  return true;
+  out.count = 0;
+  refactor_detail::sop::isop_word(truth, truth, vars, 0, out);
+  return !out.overflow();
 }
 
 __device__ unsigned cover_area(const Cubes& cubes) {
@@ -162,22 +166,14 @@ struct Tree {
   Lit output = 0;
 };
 
-// The tree of the cover of `truth` (a function of `vars` variables) for leaves arriving at
-// `arrival`.
+// The tree of `cubes`, a cover of at most kMaxLocal ANDs over `vars` variables, for leaves
+// arriving at `arrival`. Without Emit only the variables of each cube matter.
 template <bool Emit>
-__device__ Tree sop_tree(Word truth, unsigned vars, const std::uint32_t* arrival,
-                         const NodeId* leaves, Emitter* emitter) {
+__device__ Tree cubes_tree(const Cubes& cubes, unsigned vars, const std::uint32_t* arrival,
+                           const NodeId* leaves, Emitter* emitter) {
   Tree tree;
   for (auto& d : tree.depth) d = kAbsent;
-  if (truth == 0 || truth == ~Word{0}) {
-    tree.delay = 0;
-    tree.output = truth ? kLitTrue : kLitFalse;
-    return tree;
-  }
-  Cubes cubes;
-  if (!cover_of(truth, vars, cubes)) return tree;
   tree.area = cover_area(cubes);
-  if (tree.area > kMaxLocal) return tree;
   Signal products[kMaxCubes];
   for (unsigned c = 0; c < cubes.count; ++c) {
     Signal lits[kLeaves];
@@ -199,6 +195,143 @@ __device__ Tree sop_tree(Word truth, unsigned vars, const std::uint32_t* arrival
   for (unsigned k = 0; k < kLeaves; ++k) tree.depth[k] = sum.depth[k];
   tree.output = sum.lit;
   return tree;
+}
+
+// The tree of the cover of `truth` (a function of `vars` variables) for leaves arriving at
+// `arrival`.
+template <bool Emit>
+__device__ Tree sop_tree(Word truth, unsigned vars, const std::uint32_t* arrival,
+                         const NodeId* leaves, Emitter* emitter) {
+  Tree tree;
+  for (auto& d : tree.depth) d = kAbsent;
+  if (truth == 0 || truth == ~Word{0}) {
+    tree.delay = 0;
+    tree.output = truth ? kLitTrue : kLitFalse;
+    return tree;
+  }
+  Cubes cubes;
+  if (!cover_of(truth, vars, cubes)) return tree;
+  if (cover_area(cubes) > kMaxLocal) {
+    tree.area = cover_area(cubes);
+    return tree;
+  }
+  return cubes_tree<Emit>(cubes, vars, arrival, leaves, emitter);
+}
+
+// The covers of a function in both polarities, as far as timing needs them: the variables
+// of each cube, in the order of the cover. The walks time and build trees from it; only the
+// commit reads the literals, from another ISOP of the polarity it builds.
+constexpr std::uint8_t kNoCover = 0xff;  // more than kMaxLocal ANDs: not a candidate
+struct alignas(4) CoverShape {
+  std::uint8_t count[2];  // cubes of the positive and the negative cover; 0 a constant
+  std::uint8_t pad[2];
+  std::uint8_t support[2][kMaxCubes];
+};
+
+__device__ CoverShape shape_of(Word truth, unsigned vars) {
+  CoverShape shape;
+  shape.pad[0] = shape.pad[1] = 0;
+  for (unsigned polarity = 0; polarity < 2; ++polarity) {
+    const Word f = polarity ? ~truth : truth;
+    auto& count = shape.count[polarity];
+    if (f == 0 || f == ~Word{0}) {
+      count = 0;
+      continue;
+    }
+    Cubes cubes;
+    if (!cover_of(f, vars, cubes) || cover_area(cubes) > kMaxLocal) {
+      count = kNoCover;
+      continue;
+    }
+    count = static_cast<std::uint8_t>(cubes.count);
+    for (unsigned c = 0; c < cubes.count; ++c) {
+      const unsigned cube = cubes.cube[c];
+      unsigned vars_of = 0;
+      for (unsigned v = 0; v < kLeaves; ++v)
+        if ((cube >> (2 * v)) & 3u) vars_of |= 1u << v;
+      shape.support[polarity][c] = static_cast<std::uint8_t>(vars_of);
+    }
+  }
+  return shape;
+}
+
+// Shapes by truth table. A cut's table is over all six variables, the ones past its leaf
+// count repeating (variable(0) for one leaf, and merge_truth keeps that form), and it reads
+// exactly variables 0 .. size - 1. So the table fixes the leaf count and alone is the key. Many cuts share a function, and an entry costs one L2 read where
+// the covers cost two ISOPs. A slot is claimed by writing its key and published by `ready`;
+// a lookup that finds a claimed slot not yet ready, or no free slot nearby, computes the
+// shape itself. Either way the shape is the same.
+struct alignas(8) ShapeEntry {
+  Word key;  // 0: free (a constant is never looked up)
+  std::uint32_t ready;
+  CoverShape shape;
+};
+constexpr unsigned kShapeProbes = 8;
+constexpr std::size_t kShapeSlots = std::size_t{1} << 18;  // 12 MB: stays in L2
+
+struct ShapeCache {
+  ShapeEntry* entries;
+  std::uint32_t mask;  // entries - 1, a power of two less one
+};
+
+__device__ CoverShape cached_shape(ShapeCache cache, Word truth, unsigned vars) {
+  if (truth == 0 || truth == ~Word{0}) return shape_of(truth, vars);
+  const auto hash = static_cast<std::uint32_t>((truth * 0x9E3779B97F4A7C15ull) >> 32);
+  for (unsigned probe = 0; probe < kShapeProbes; ++probe) {
+    auto& entry = cache.entries[(hash + probe) & cache.mask];
+    cuda::atomic_ref<Word, cuda::thread_scope_device> slot_key(entry.key);
+    auto key = slot_key.load(cuda::memory_order_relaxed);
+    bool owner = false;
+    if (key == 0) owner = slot_key.compare_exchange_strong(key, truth, cuda::memory_order_relaxed);
+    if (owner) {
+      const auto shape = shape_of(truth, vars);
+      entry.shape = shape;
+      DeviceAtomic(entry.ready).store(1u, cuda::memory_order_release);
+      return shape;
+    }
+    if (key != truth) continue;
+    if (DeviceAtomic(entry.ready).load(cuda::memory_order_acquire)) return entry.shape;
+    break;
+  }
+  return shape_of(truth, vars);
+}
+
+// The cubes of one polarity of `shape` with every literal positive: enough for timing.
+__device__ void shape_cubes(const CoverShape& shape, unsigned polarity, Cubes& cubes) {
+  cubes.count = shape.count[polarity];
+  for (unsigned c = 0; c < cubes.count; ++c) {
+    unsigned cube = 0;
+    const unsigned vars_of = shape.support[polarity][c];
+    for (unsigned v = 0; v < kLeaves; ++v)
+      if ((vars_of >> v) & 1u) cube |= 2u << (2 * v);
+    cubes.cube[c] = static_cast<std::uint16_t>(cube);
+  }
+}
+
+// sop_tree<false> of one polarity of `shape`.
+__device__ Tree shape_tree(const CoverShape& shape, unsigned polarity, unsigned vars,
+                           const std::uint32_t* arrival) {
+  const auto count = shape.count[polarity];
+  if (count == 0 || count == kNoCover) {
+    Tree tree;
+    for (auto& d : tree.depth) d = kAbsent;
+    if (count == 0) tree.delay = 0;
+    return tree;
+  }
+  Cubes cubes;
+  shape_cubes(shape, polarity, cubes);
+  return cubes_tree<false>(cubes, vars, arrival, nullptr, nullptr);
+}
+
+// evaluate() from the stored shape.
+__device__ Tree evaluate(const CoverShape& shape, unsigned vars, const std::uint32_t* arrival) {
+  auto positive = shape_tree(shape, 0, vars, arrival);
+  auto negative = shape_tree(shape, 1, vars, arrival);
+  negative.negated = true;
+  if (negative.delay < positive.delay ||
+      (negative.delay == positive.delay && negative.area < positive.area))
+    return negative;
+  return positive;
 }
 
 // The faster polarity, then the smaller.
@@ -245,35 +378,36 @@ __device__ std::uint32_t kraft_time(const std::uint32_t* times, unsigned n) {
   return items[0];
 }
 
-// Arrival and ANDs of the cover of `truth`; delay kUnset when it needs more than kMaxLocal.
-__device__ void sop_time(Word truth, unsigned vars, const std::uint32_t* arrival,
-                         std::uint32_t& delay, std::uint32_t& area) {
+// Arrival and ANDs of one polarity of `shape`; delay kUnset when it is not a candidate.
+__device__ void sop_time(const CoverShape& shape, unsigned polarity, unsigned vars,
+                         const std::uint32_t* arrival, std::uint32_t& delay, std::uint32_t& area) {
   delay = kUnset;
   area = 0;
-  if (truth == 0 || truth == ~Word{0}) {
+  const unsigned count = shape.count[polarity];
+  if (count == kNoCover) return;
+  if (count == 0) {
     delay = 0;
     return;
   }
-  Cubes cubes;
-  if (!cover_of(truth, vars, cubes)) return;
-  area = cover_area(cubes);
-  if (area > kMaxLocal) return;
+  area = count - 1;
   std::uint32_t products[kMaxCubes];
-  for (unsigned c = 0; c < cubes.count; ++c) {
+  for (unsigned c = 0; c < count; ++c) {
+    const unsigned vars_of = shape.support[polarity][c];
+    area += __popc(vars_of) - 1;
     std::uint32_t lits[kLeaves];
     unsigned n = 0;
     for (unsigned v = 0; v < vars; ++v)
-      if ((cubes.cube[c] >> (2 * v)) & 3u) lits[n++] = arrival[v];
+      if ((vars_of >> v) & 1u) lits[n++] = arrival[v];
     products[c] = kraft_time(lits, n);
   }
-  delay = kraft_time(products, cubes.count);
+  delay = kraft_time(products, count);
 }
 
 // The same choice as evaluate(), without the tree.
-__device__ Tree evaluate_time(Word truth, unsigned vars, const std::uint32_t* arrival) {
+__device__ Tree evaluate_time(const CoverShape& shape, unsigned vars, const std::uint32_t* arrival) {
   Tree positive, negative;
-  sop_time(truth, vars, arrival, positive.delay, positive.area);
-  sop_time(~truth, vars, arrival, negative.delay, negative.area);
+  sop_time(shape, 0, vars, arrival, positive.delay, positive.area);
+  sop_time(shape, 1, vars, arrival, negative.delay, negative.area);
   negative.negated = true;
   if (negative.delay < positive.delay ||
       (negative.delay == positive.delay && negative.area < positive.area))
@@ -322,6 +456,7 @@ struct State {
   Counters* counters;
   unsigned limit;   // leaves of a cut: 5 or 6
   unsigned stored;  // cuts a node keeps, at most kStoredCuts
+  ShapeCache cache;
 };
 
 struct Leaves {
@@ -347,22 +482,26 @@ __device__ void store_cut(const State& s, NodeId node, unsigned slot, const Leav
   word[kLeaves + 2] = static_cast<std::uint32_t>(cut.truth >> 32);
 }
 
+
 struct Candidate {
   Tree tree;
   float flow = 0;
   Leaves cut;
+  CoverShape shape;
   bool plain = false;  // the node's own AND; its depths are known
 };
 
-// Arrival, ANDs and area flow of a stored cut. Its leaves are all read: merge drops the
-// others. The depths of the leaves in the tree come from with_depths, for the chosen
-// candidate only.
-__device__ Candidate evaluate_cut(const Leaves& cut, const std::uint32_t* arrival, const float* flows) {
+// Arrival, ANDs and area flow of a cut of shape `shape`. Its leaves are all read: merge
+// drops the others. The depths of the leaves in the tree come from with_depths, for the
+// chosen candidate only.
+__device__ Candidate evaluate_cut(const Leaves& cut, const CoverShape& shape,
+                                  const std::uint32_t* arrival, const float* flows) {
   Candidate c;
   c.cut = cut;
+  c.shape = shape;
   std::uint32_t times[kLeaves] = {};
   for (unsigned i = 0; i < cut.size; ++i) times[i] = arrival[cut.node[i]];
-  c.tree = evaluate_time(cut.truth, cut.size, times);
+  c.tree = evaluate_time(shape, cut.size, times);
   for (auto& d : c.tree.depth) d = kAbsent;
   if (c.tree.delay == kUnset) return c;
   c.flow = static_cast<float>(c.tree.area);
@@ -376,7 +515,7 @@ __device__ void with_depths(Candidate& c, const std::uint32_t* arrival) {
   if (c.plain) return;
   std::uint32_t times[kLeaves] = {};
   for (unsigned i = 0; i < c.cut.size; ++i) times[i] = arrival[c.cut.node[i]];
-  const auto tree = evaluate(c.cut.truth, c.cut.size, times);
+  const auto tree = evaluate(c.shape, c.cut.size, times);
   for (unsigned k = 0; k < kLeaves; ++k) c.tree.depth[k] = tree.depth[k];
 }
 
@@ -397,7 +536,8 @@ __device__ Candidate candidate(const State& s, NodeId node, unsigned slot,
     c.flow = 1 + flows[c.cut.node[0]] + flows[c.cut.node[1]];
     return c;
   }
-  return evaluate_cut(load_cut(s, node, slot), arrival, flows);
+  const auto cut = load_cut(s, node, slot);
+  return evaluate_cut(cut, cached_shape(s.cache, cut.truth, cut.size), arrival, flows);
 }
 
 __device__ unsigned slots(const State& s, NodeId node) { return 1 + ((s.choice[node] >> 12) & 15u); }
@@ -536,8 +676,17 @@ __device__ bool dominates(const Leaves& a, const Leaves& b) {
   return true;
 }
 
+// A leaf set as a 64-bit mask of leaf ids modulo 64. Equal sets have equal masks, and a
+// subset's mask is a submask, so most comparisons end here.
+__device__ Word signature(const Leaves& cut) {
+  Word mask = 0;
+  for (unsigned i = 0; i < cut.size; ++i) mask |= Word{1} << (cut.node[i] & 63u);
+  return mask;
+}
+
 struct Ranked {
   Leaves cut;
+  Word mask;  // signature(cut)
   std::uint32_t delay;
   float flow;
 };
@@ -546,6 +695,22 @@ __device__ bool earlier(const Ranked& a, const Ranked& b) {
   if (a.delay != b.delay) return a.delay < b.delay;
   if (a.flow != b.flow) return a.flow < b.flow;
   return a.cut.size < b.cut.size;
+}
+
+// Whether `cut` cannot rank before `last` whatever its cover, from bounds that hold for
+// either polarity. Every leaf is read, so each is a leaf of the tree: the arrival is at least
+// the Kraft time of the leaves, and the tree has at least size - 1 ANDs. The flow bound adds
+// the leaves' flows in the order evaluate_cut does, and float addition is monotone, so it
+// does not exceed the flow evaluate_cut finds.
+__device__ bool cannot_rank(const Leaves& cut, const Ranked& last, const std::uint32_t* arrival,
+                            const float* flows) {
+  std::uint32_t times[kLeaves] = {};
+  for (unsigned i = 0; i < cut.size; ++i) times[i] = arrival[cut.node[i]];
+  const auto bound = cut.size ? kraft_time(times, cut.size) : 0u;
+  if (bound != last.delay) return bound > last.delay;
+  float flow = static_cast<float>(cut.size ? cut.size - 1 : 0);
+  for (unsigned i = 0; i < cut.size; ++i) flow += flows[cut.node[i]];
+  return flow > last.flow;
 }
 
 #ifdef AIG_DIAG
@@ -566,7 +731,9 @@ struct Fastest {
     unsigned long long n_pairs = 0, n_merged = 0, n_filtered = 0, n_eval = 0;
 #endif
     Leaves lefts[2 + kStoredCuts];
+    Word left_masks[2 + kStoredCuts];
     const auto left_count = fanin_cuts(s, left, lefts);
+    for (unsigned i = 0; i < left_count; ++i) left_masks[i] = signature(lefts[i]);
     const auto plain = plain_cut(s, node);
     Ranked kept[kStoredCuts];
     unsigned count = 0;
@@ -574,6 +741,7 @@ struct Fastest {
     for (unsigned j = 0; j < right_count; ++j) {
       const auto other = j == 0 ? trivial_cut(right) : j == 1 ? plain_cut(s, right)
                                                               : load_cut(s, right, j - 1);
+      const auto other_mask = signature(other);
       for (unsigned i = 0; i < left_count; ++i) {
         Leaves cut;
 #ifdef AIG_DIAG
@@ -585,37 +753,52 @@ struct Fastest {
 #endif
         // A leaf set already kept (or the plain AND's) has this same function. The check
         // repeats after unread leaves are dropped.
+        auto mask = left_masks[i] | other_mask;
         bool seen = same_leaves(cut, plain);
-        for (unsigned k = 0; k < count && !seen; ++k) seen = same_leaves(kept[k].cut, cut);
+        for (unsigned k = 0; k < count && !seen; ++k)
+          seen = kept[k].mask == mask && same_leaves(kept[k].cut, cut);
         if (seen) continue;
         const auto size = cut.size;
         merge_truth(lefts[i], other, l0 & 1u ? ~Word{0} : 0, l1 & 1u ? ~Word{0} : 0, cut);
         if (cut.size != size) {
+          mask = signature(cut);
           seen = same_leaves(cut, plain);
-          for (unsigned k = 0; k < count && !seen; ++k) seen = same_leaves(kept[k].cut, cut);
+          for (unsigned k = 0; k < count && !seen; ++k)
+            seen = kept[k].mask == mask && same_leaves(kept[k].cut, cut);
           if (seen) continue;
         }
         // A cut whose leaves contain a kept cut's is dominated and dropped, and a cut drops
         // the kept cuts it dominates: dominated cuts would fill the slots with leaf sets
         // from one part of the cone.
         bool dominated = false;
-        for (unsigned k = 0; k < count && !dominated; ++k) dominated = dominates(kept[k].cut, cut);
+        for (unsigned k = 0; k < count && !dominated; ++k)
+          dominated = (kept[k].mask & ~mask) == 0 && dominates(kept[k].cut, cut);
         if (dominated) continue;
+        unsigned drops = 0;
+        for (unsigned k = 0; k < count; ++k)
+          if ((mask & ~kept[k].mask) == 0 && dominates(cut, kept[k].cut)) drops |= 1u << k;
+        // With every slot taken, a cut that cannot rank before the last kept one changes
+        // nothing unless it dominates a kept cut (which it would drop): skip its covers.
+        if (count == s.stored && !drops && cannot_rank(cut, kept[count - 1], s.arrival, s.flow))
+          continue;
 #ifdef AIG_DIAG
         ++n_filtered;
         const long long t_e = clock64();
 #endif
-        const auto c = evaluate_cut(cut, s.arrival, s.flow);
+        const auto c = evaluate_cut(cut, cached_shape(s.cache, cut.truth, cut.size), s.arrival, s.flow);
 #ifdef AIG_DIAG
         t_eval += clock64() - t_e;
         ++n_eval;
 #endif
         if (c.tree.delay == kUnset) continue;
-        const Ranked ranked{cut, c.tree.delay, c.flow};
-        unsigned remaining = 0;
-        for (unsigned k = 0; k < count; ++k)
-          if (!dominates(cut, kept[k].cut)) kept[remaining++] = kept[k];
-        count = remaining;
+        const Ranked ranked{cut, mask, c.tree.delay, c.flow};
+        if (drops) {
+          unsigned remaining = 0;
+          for (unsigned k = 0; k < count; ++k) {
+            if (!((drops >> k) & 1u)) kept[remaining++] = kept[k];
+          }
+          count = remaining;
+        }
         unsigned at = count;
         if (count == s.stored) {
           if (!earlier(ranked, kept[count - 1])) continue;
@@ -657,32 +840,63 @@ struct Fastest {
   }
 };
 
-// ---- experiment: one group of L lanes per root; the pairs of fanin cuts split over the lanes ----
+// ---- the same walk with one tile of L lanes per node ---------------------------------
+// The lanes take the fanin cut pairs L at a time: each merges one pair and finds its covers
+// unless the kept cuts already rule it out. The tile then takes the pairs in the walk's
+// order. Lane k holds kept cut k in registers, so a check of a pair against the kept cuts is
+// one vote and an insertion is one shuffle. A pair ruled out by kept cuts that have since
+// changed gets its covers then.
+
 struct PairSlot {
   Leaves pre;  // leaf set before unread leaves are dropped
   Leaves cut;
+  Word pre_mask, cut_mask;
   std::uint32_t delay;
   float flow;
-  unsigned valid;
+  bool valid;      // the leaves fit
+  bool evaluated;  // delay and flow are set
+  bool pre_plain;  // `pre` is the plain AND's leaf set
+  bool cut_plain;  // `cut` is
 };
 
+struct Held {
+  Leaves cut;
+  Word mask;
+  std::uint32_t delay;
+  float flow;
+};
+
+template <class T, class Tile>
+__device__ T shuffle(const Tile& tile, const T& value, unsigned lane) {
+  static_assert(sizeof(T) % sizeof(std::uint32_t) == 0);
+  std::uint32_t words[sizeof(T) / sizeof(std::uint32_t)];
+  memcpy(words, &value, sizeof(T));
+  for (auto& w : words) w = tile.shfl(w, lane);
+  T out;
+  memcpy(&out, words, sizeof(T));
+  return out;
+}
+
+__device__ bool ranks_before(std::uint32_t delay, float flow, unsigned size, const Held& b) {
+  if (delay != b.delay) return delay < b.delay;
+  if (flow != b.flow) return flow < b.flow;
+  return size < b.cut.size;
+}
+
 template <unsigned L>
-__global__ void fastest_group(State s, unsigned char* scratch, std::size_t per_group) {
+__global__ void fastest_group(State s, PairSlot* scratch) {
+  static_assert(L > kStoredCuts, "a lane per kept cut and one more");
   namespace cg = cooperative_groups;
   auto tile = cg::tiled_partition<L>(cg::this_thread_block());
   const unsigned rank = tile.thread_rank();
-  const std::size_t group = std::size_t{blockIdx.x} * (blockDim.x / L) + threadIdx.x / L;
-  const unsigned n_slots = 2 + s.stored;
-  auto* base = scratch + group * per_group;
-  auto* lefts = reinterpret_cast<Leaves*>(base);
-  auto* rights = lefts + n_slots;
-  auto* pairs = reinterpret_cast<PairSlot*>(rights + n_slots);
-  const NodeId count = s.g.node_count - s.g.first_and;
+  PairSlot* pairs = scratch + (std::size_t{blockIdx.x} * (blockDim.x / L) + threadIdx.x / L) * L;
+  PairSlot& mine = pairs[rank];
+  const NodeId nodes = s.g.node_count - s.g.first_and;
   for (;;) {
     NodeId position = 0;
     if (rank == 0) position = atomicAdd(&s.counters->tiles[0], 1u);
     position = tile.shfl(position, 0);
-    if (position >= count) return;
+    if (position >= nodes) return;
     const NodeId node = s.order[position];
     const Lit l0 = s.g.fanin0[node], l1 = s.g.fanin1[node];
     const NodeId left = l0 >> 1, right = l1 >> 1;
@@ -696,84 +910,171 @@ __global__ void fastest_group(State s, unsigned char* scratch, std::size_t per_g
     }
     const unsigned left_count = left < s.g.first_and ? 1 : 2 + ((s.choice[left] >> 12) & 15u);
     const unsigned right_count = right < s.g.first_and ? 1 : 2 + ((s.choice[right] >> 12) & 15u);
-    for (unsigned k = rank; k < left_count; k += L)
-      lefts[k] = k == 0 ? trivial_cut(left) : k == 1 ? plain_cut(s, left) : load_cut(s, left, k - 1);
-    for (unsigned k = rank; k < right_count; k += L)
-      rights[k] = k == 0 ? trivial_cut(right) : k == 1 ? plain_cut(s, right) : load_cut(s, right, k - 1);
-    tile.sync();
     const auto plain = plain_cut(s, node);
     const unsigned total = left_count * right_count;
-    for (unsigned p = rank; p < total; p += L) {
-      const unsigned i = p % left_count, j = p / left_count;
-      PairSlot& slot = pairs[p];
-      slot.valid = 0;
-      Leaves cut;
-      if (!merge_leaves(lefts[i], rights[j], s.limit, cut)) continue;
-      // The serial walk drops a pair whose leaves already match a kept cut before it
-      // drops unread leaves. Keep that leaf set so the same pairs are accepted.
-      slot.pre = cut;
-      merge_truth(lefts[i], rights[j], l0 & 1u ? ~Word{0} : 0, l1 & 1u ? ~Word{0} : 0, cut);
-      const auto c = evaluate_cut(cut, s.arrival, s.flow);
-      slot.cut = cut;
-      slot.delay = c.tree.delay;
-      slot.flow = c.flow;
-      slot.valid = 1;
+    unsigned count = 0;  // kept cuts, the same in every lane
+    Held held;           // kept cut `rank`, for rank < count
+    for (unsigned start = 0; start < total; start += L) {
+      // ---- one pair per lane
+      const unsigned p = start + rank;
+      bool valid = false;
+      Leaves pre, cut;
+      Word pre_mask = 0, cut_mask = 0;
+      if (p < total) {
+        const unsigned i = p % left_count, j = p / left_count;
+        const auto a = i == 0 ? trivial_cut(left) : i == 1 ? plain_cut(s, left) : load_cut(s, left, i - 1);
+        const auto b = j == 0 ? trivial_cut(right) : j == 1 ? plain_cut(s, right) : load_cut(s, right, j - 1);
+        valid = merge_leaves(a, b, s.limit, cut);
+        if (valid) {
+          pre = cut;
+          merge_truth(a, b, l0 & 1u ? ~Word{0} : 0, l1 & 1u ? ~Word{0} : 0, cut);
+          pre_mask = signature(pre);
+          cut_mask = cut.size == pre.size ? pre_mask : signature(cut);
+        }
+      }
+      // The scan's checks against the kept cuts so far; the scan repeats them.
+      bool skip = !valid;
+      bool pre_plain = false, cut_plain = false;
+      if (valid) {
+        pre_plain = same_leaves(pre, plain);
+        cut_plain = same_leaves(cut, plain);
+        skip = pre_plain || (cut.size != pre.size && cut_plain);
+      }
+      bool drops = false;
+      for (unsigned k = 0; k < count; ++k) {
+        const Leaves other = shuffle(tile, held.cut, k);
+        const Word other_mask = tile.shfl(held.mask, k);
+        if (skip) continue;
+        skip = (other_mask == pre_mask && same_leaves(other, pre)) ||
+               (cut.size != pre.size && other_mask == cut_mask && same_leaves(other, cut)) ||
+               ((other_mask & ~cut_mask) == 0 && dominates(other, cut));
+        drops = drops || ((cut_mask & ~other_mask) == 0 && dominates(cut, other));
+      }
+      if (count == s.stored) {
+        const auto last_delay = tile.shfl(held.delay, count - 1);
+        const auto last_flow = tile.shfl(held.flow, count - 1);
+        if (!skip && !drops) {
+          Ranked last;
+          last.delay = last_delay;
+          last.flow = last_flow;
+          skip = cannot_rank(cut, last, s.arrival, s.flow);
+        }
+      }
+      mine.valid = valid;
+      mine.evaluated = false;
+      if (valid) {
+        mine.pre = pre;
+        mine.cut = cut;
+        mine.pre_mask = pre_mask;
+        mine.cut_mask = cut_mask;
+        mine.pre_plain = pre_plain;
+        mine.cut_plain = cut_plain;
+        if (!skip) {
+          const auto c = evaluate_cut(cut, cached_shape(s.cache, cut.truth, cut.size), s.arrival, s.flow);
+          mine.delay = c.tree.delay;
+          mine.flow = c.flow;
+          mine.evaluated = true;
+        }
+      }
+      tile.sync();
+      // ---- the pairs in order, as the walk takes them
+      const unsigned end = min(L, total - start);
+      for (unsigned q = 0; q < end; ++q) {
+        const PairSlot& slot = pairs[q];
+        if (!slot.valid) continue;
+        const bool in = rank < count;
+        const Word slot_pre_mask = slot.pre_mask, slot_cut_mask = slot.cut_mask;
+        const unsigned slot_pre_size = slot.pre.size, slot_cut_size = slot.cut.size;
+        if (slot.pre_plain ||
+            tile.any(in && held.mask == slot_pre_mask && same_leaves(held.cut, slot.pre)))
+          continue;
+        if (slot_cut_size != slot_pre_size &&
+            (slot.cut_plain ||
+             tile.any(in && held.mask == slot_cut_mask && same_leaves(held.cut, slot.cut))))
+          continue;
+        if (tile.any(in && (held.mask & ~slot_cut_mask) == 0 && dominates(held.cut, slot.cut)))
+          continue;
+        const unsigned dropped =
+            tile.ballot(in && (slot_cut_mask & ~held.mask) == 0 && dominates(slot.cut, held.cut));
+        if (!slot.evaluated) {
+          if (count == s.stored && !dropped) {
+            Ranked last;
+            last.delay = tile.shfl(held.delay, count - 1);
+            last.flow = tile.shfl(held.flow, count - 1);
+            if (cannot_rank(slot.cut, last, s.arrival, s.flow)) continue;
+          }
+          if (rank == q) {
+            const auto c = evaluate_cut(slot.cut, cached_shape(s.cache, slot.cut.truth, slot.cut.size),
+                                        s.arrival, s.flow);
+            mine.delay = c.tree.delay;
+            mine.flow = c.flow;
+            mine.evaluated = true;
+          }
+          tile.sync();
+        }
+        const std::uint32_t delay = slot.delay;
+        if (delay == kUnset) continue;
+        const float flow = slot.flow;
+        if (dropped) {
+          // Drop the kept cuts the pair dominates, keeping the order of the rest.
+          const unsigned staying = ~dropped & ((1u << count) - 1u);
+          const unsigned from = __fns(staying, 0, rank + 1);
+          const auto moved = shuffle(tile, held, from < L ? from : 0);
+          if (rank < static_cast<unsigned>(__popc(staying))) held = moved;
+          count = __popc(staying);
+        }
+        unsigned last = count;  // the slot the shift ends at
+        if (count == s.stored) {
+          const auto tail = shuffle(tile, held, count - 1);
+          if (!ranks_before(delay, flow, slot_cut_size, tail)) continue;
+          last = count - 1;
+        } else {
+          ++count;
+        }
+        // The kept cuts are sorted, so those the pair ranks before are a suffix.
+        const unsigned at =
+            __popc(tile.ballot(rank < last && !ranks_before(delay, flow, slot_cut_size, held)));
+        const auto up = shuffle(tile, held, rank ? rank - 1 : 0);
+        if (rank > at && rank <= last) {
+          held = up;
+        } else if (rank == at) {
+          held.cut = slot.cut;
+          held.mask = slot_cut_mask;
+          held.delay = delay;
+          held.flow = flow;
+        }
+      }
+      tile.sync();
     }
+    if (rank < count) store_cut(s, node, rank + 1, held.cut);
+    // The least flow, and the fastest cut (then the least flow, then the first).
+    float least = rank < count ? held.flow : INFINITY;
+    std::uint32_t best_delay = rank < count ? held.delay : kUnset;
+    float best_flow = least;
+    unsigned best_slot = rank < count ? rank + 1 : kNoSlot;
+    for (unsigned offset = L / 2; offset; offset /= 2) {
+      least = min(least, tile.shfl_down(least, offset));
+      const auto d = tile.shfl_down(best_delay, offset);
+      const auto f = tile.shfl_down(best_flow, offset);
+      const auto k = tile.shfl_down(best_slot, offset);
+      if (d < best_delay || (d == best_delay && (f < best_flow || (f == best_flow && k < best_slot)))) {
+        best_delay = d;
+        best_flow = f;
+        best_slot = k;
+      }
+    }
+    __threadfence();
     tile.sync();
     if (rank == 0) {
-      Ranked kept[kStoredCuts];
-      unsigned kept_count = 0;
-      for (unsigned p = 0; p < total; ++p) {
-        const PairSlot& slot = pairs[p];
-        if (!slot.valid) continue;
-        bool seen = same_leaves(slot.pre, plain);
-        for (unsigned k = 0; k < kept_count && !seen; ++k)
-          seen = same_leaves(kept[k].cut, slot.pre);
-        if (seen) continue;
-        const Leaves& cut = slot.cut;
-        if (cut.size != slot.pre.size) {
-          seen = same_leaves(cut, plain);
-          for (unsigned k = 0; k < kept_count && !seen; ++k)
-            seen = same_leaves(kept[k].cut, cut);
-          if (seen) continue;
-        }
-        bool dominated = false;
-        for (unsigned k = 0; k < kept_count && !dominated; ++k) dominated = dominates(kept[k].cut, cut);
-        if (dominated) continue;
-        if (slot.delay == kUnset) continue;
-        const Ranked ranked{cut, slot.delay, slot.flow};
-        unsigned remaining = 0;
-        for (unsigned k = 0; k < kept_count; ++k)
-          if (!dominates(cut, kept[k].cut)) kept[remaining++] = kept[k];
-        kept_count = remaining;
-        unsigned at = kept_count;
-        if (kept_count == s.stored) {
-          if (!earlier(ranked, kept[kept_count - 1])) continue;
-          at = kept_count - 1;
-        } else {
-          ++kept_count;
-        }
-        while (at > 0 && earlier(ranked, kept[at - 1])) {
-          kept[at] = kept[at - 1];
-          --at;
-        }
-        kept[at] = ranked;
-      }
-      for (unsigned k = 0; k < kept_count; ++k) store_cut(s, node, k + 1, kept[k].cut);
       const auto own = candidate(s, node, 0, s.arrival, s.flow);
       std::uint32_t delay = own.tree.delay;
-      unsigned best_slot = 0;
-      float least = own.flow, best_flow = own.flow;
-      for (unsigned k = 0; k < kept_count; ++k) {
-        least = min(least, kept[k].flow);
-        if (kept[k].delay < delay || (kept[k].delay == delay && kept[k].flow < best_flow)) {
-          delay = kept[k].delay;
-          best_flow = kept[k].flow;
-          best_slot = k + 1;
-        }
+      unsigned chosen = 0;
+      if (count && (best_delay < delay || (best_delay == delay && best_flow < own.flow))) {
+        delay = best_delay;
+        chosen = best_slot;
       }
-      s.flow[node] = per_use(s, node, least);
-      s.choice[node] = best_slot | (kept_count << 12);
+      s.flow[node] = per_use(s, node, count ? min(own.flow, least) : own.flow);
+      s.choice[node] = chosen | (count << 12);
       DeviceAtomic(s.arrival[node]).store(delay, cuda::memory_order_release);
     }
     tile.sync();
@@ -1009,7 +1310,7 @@ __global__ void emit(State s, bool recovered, ReplacementRecord* records,
   const auto cut = load_cut(s, node, slot);
   std::uint32_t times[kLeaves] = {};
   for (unsigned i = 0; i < cut.size; ++i) times[i] = arrival[cut.node[i]];
-  const auto chosen = evaluate(cut.truth, cut.size, times);
+  const auto chosen = evaluate(cached_shape(s.cache, cut.truth, cut.size), cut.size, times);
   const auto index = atomicAdd(&s.counters->emitted, 1u);
   auto& record = records[index];
   Emitter emitter{record.ands, s.g.node_count, 0};
@@ -1023,8 +1324,8 @@ __global__ void emit(State s, bool recovered, ReplacementRecord* records,
 }
 
 // For `samples` random functions of six variables and arrival vectors: the tree the commit
-// would build computes the function, has the ANDs and the arrival evaluate_time predicts, and
-// every leaf arrives at least its depth before the output.
+// would build computes the function, has the ANDs and the arrival evaluate_time predicts,
+// every leaf arrives at least its depth before the output, and the bounds of cannot_rank hold.
 __global__ void check_trees(std::uint32_t count, std::uint32_t samples, std::uint32_t seed,
                             unsigned long long* failures) {
   const auto index = thread_index();
@@ -1060,10 +1361,29 @@ __global__ void check_trees(std::uint32_t count, std::uint32_t samples, std::uin
       time = (next() >> 8) % span;
     }
     const NodeId leaves[kLeaves] = {1, 2, 3, 4, 5, 6};
-    const auto fast = evaluate_time(truth, vars, arrival);
+    const auto shape = shape_of(truth, vars);
+    const auto fast = evaluate_time(shape, vars, arrival);
+    const auto stored = evaluate(shape, vars, arrival);
     const auto slow = evaluate(truth, vars, arrival);
-    bool ok = fast.delay == slow.delay && fast.negated == slow.negated &&
-              (fast.delay == kUnset || fast.area == slow.area);
+    // Which polarity a non-candidate names does not matter.
+    bool ok = fast.delay == slow.delay &&
+              (fast.delay == kUnset || (fast.negated == slow.negated && fast.area == slow.area));
+    // The bounds cannot_rank uses: the Kraft time of the leaves read, and one AND fewer
+    // than their number.
+    if (fast.delay != kUnset) {
+      std::uint32_t read_times[kLeaves];
+      unsigned read = 0;
+      for (unsigned v = 0; v < vars; ++v)
+        if (reads(truth, v)) read_times[read++] = arrival[v];
+      ok &= (read ? kraft_time(read_times, read) : 0u) <= fast.delay;
+      ok &= (read ? read - 1 : 0u) <= fast.area;
+    }
+    // The stored shape builds the same tree as the cover it was taken from.
+    ok &= stored.delay == slow.delay;
+    if (slow.delay != kUnset) {
+      ok &= stored.negated == slow.negated && stored.area == slow.area;
+      for (unsigned v = 0; v < kLeaves; ++v) ok &= stored.depth[v] == slow.depth[v];
+    }
     if (ok && slow.delay != kUnset) {
       Lit ands[2 * kMaxLocal];
       Emitter emitter{ands, 7, 0};
@@ -1125,11 +1445,15 @@ Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceO
   if (auto status = prepare_schedule(graph, analysis_); !status) return status;
   const std::size_t n = g.node_count;
   const std::size_t cut_words = std::size_t{options.cuts - 1} * kCutWords;
-  if (auto status = work.nodes.reserve_released((kNodeArrays + cut_words) * n + kCounterWords);
+  const std::size_t cache_slots = kShapeSlots;
+  const std::size_t cache_words = cache_slots * (sizeof(ShapeEntry) / sizeof(std::uint32_t));
+  if (auto status = work.nodes.reserve_released((kNodeArrays + cut_words) * n + kCounterWords +
+                                                cache_words);
       !status) return status;
-  // The counters come first: they hold 64-bit words.
+  // The counters come first, then the cache: both hold 64-bit words.
   auto* counters = reinterpret_cast<Counters*>(work.nodes.data());
-  auto* base = work.nodes.data() + kCounterWords;
+  auto* cache = reinterpret_cast<ShapeEntry*>(work.nodes.data() + kCounterWords);
+  auto* base = work.nodes.data() + kCounterWords + cache_words;
   const State s{g,
                 graph.and_by_level_,
                 analysis_.view().fanout,
@@ -1145,7 +1469,8 @@ Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceO
                 base + 8 * n,
                 counters,
                 options.leaves,
-                options.cuts - 1};
+                options.cuts - 1,
+                {cache, static_cast<std::uint32_t>(cache_slots - 1)}};
   const auto walkers = detail::scaled_tile_blocks(ands);
   int device = 0, processors = 0;
   if (auto status = detail::check(cudaGetDevice(&device), "cudaGetDevice"); !status) return status;
@@ -1156,14 +1481,19 @@ Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceO
   const auto po_blocks = std::max(1u, blocks(g.po_count));
   if (auto status = detail::check(cudaMemsetAsync(counters, 0, sizeof(Counters)), "clear counters");
       !status) return status;
+  if (auto status = detail::check(cudaMemsetAsync(cache, 0, cache_slots * sizeof(ShapeEntry)),
+                                  "clear shape cache");
+      !status) return status;
   initialize<<<blocks(g.node_count), kBlockSize>>>(s);
 #ifdef AIG_DIAG
   { unsigned long long z[8] = {}; cudaMemcpyToSymbol(g_diag, z, sizeof z); }
 #endif
-  // 32 lanes share one node's cut pairs. That is faster while a level does not fill the
-  // GPU: b19 (163520 ANDs, depth 138) goes from 252 ms to 145 ms, and ethernet
-  // (69684 ANDs, depth 32) slows from 47 ms to 93 ms. Wider levels stay one thread per node.
-  if (ands / std::max<std::uint64_t>(graph.depth(), 1) >= 1600) {
+  // A tile of kGroup lanes per node, unless an average level alone has an AND for every
+  // thread the one-thread-per-node walk keeps resident: then the walk fills the GPU and does
+  // without the tile's votes. Measured on an RTX 4090 at -K 6, the tile is faster up to
+  // about 18k ANDs a level (b19 37 ms against 122, leon3 56 against 67) and the walk beyond
+  // (sixteen, 116k a level, 454 ms against 682).
+  if (ands / std::max<std::uint64_t>(graph.depth(), 1) >= std::uint64_t{walkers_heavy} * kBlockSize) {
     fastest_walk<<<std::min(walkers_heavy, std::max(1u, blocks(ands))), kBlockSize>>>(s);
   } else {
     constexpr unsigned kGroup = 32;
@@ -1175,15 +1505,13 @@ Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceO
       return status;
     const unsigned grid =
         static_cast<unsigned>(processors) * static_cast<unsigned>(std::max(per_sm, 1));
-    const std::size_t slots = 2 + s.stored;
-    const std::size_t per_group =
-        (2 * slots * sizeof(Leaves) + slots * slots * sizeof(PairSlot) + 255) / 256 * 256;
     const std::size_t groups = std::size_t{grid} * (kBlockSize / kGroup);
-    unsigned char* scratch = nullptr;
-    if (auto status = detail::check(cudaMalloc(&scratch, groups * per_group), "sopbalance scratch");
+    PairSlot* scratch = nullptr;
+    if (auto status = detail::check(cudaMalloc(&scratch, groups * kGroup * sizeof(PairSlot)),
+                                    "sopbalance scratch");
         !status)
       return status;
-    fastest_group<kGroup><<<grid, kBlockSize>>>(s, scratch, per_group);
+    fastest_group<kGroup><<<grid, kBlockSize>>>(s, scratch);
     const auto sync = detail::check(cudaDeviceSynchronize(), "sopbalance group walk");
     cudaFree(scratch);
     if (!sync) return sync;
