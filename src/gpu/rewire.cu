@@ -4,6 +4,8 @@
 #include "gpu/rewire.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -11,11 +13,16 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <thread>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <utility>
 
 #include <cuda_runtime.h>
 
 #include "aig/canon.hpp"
+#include "fraig_sat.hpp"  // available_cpus
 
 namespace aig::gpu {
 namespace {
@@ -85,53 +92,141 @@ struct GraphInfo {
   }
 };
 
-class Selector {
+// A fixed set of worker threads for the host stages of a rewire command. run(n, grain, body)
+// calls body(i, t) for every i in [0, n), t being the index of the calling thread; chunks of
+// `grain` indices are handed out dynamically. Small jobs run on the caller alone.
+class Pool {
  public:
-  Selector(const GraphInfo& info, const RewireOptions& o)
-      : info_(info), o_(o), n_(info.g.num_nodes()), claimed_(n_, 0), in_i_(n_, 0), in_il_(n_, 0),
-        inref_(n_, 0), absorbed_(n_, 0), sn_(n_, -1) {
+  explicit Pool(unsigned threads) : threads_(std::max(1u, threads)) {
+    for (unsigned t = 1; t < threads_; ++t) workers_.emplace_back([this, t] { loop(t); });
+  }
+  ~Pool() {
+    {
+      std::lock_guard lock(mu_);
+      stop_ = true;
+    }
+    wake_.notify_all();
+    for (auto& w : workers_) w.join();
+  }
+  Pool(const Pool&) = delete;
+  Pool& operator=(const Pool&) = delete;
+
+  unsigned threads() const { return threads_; }
+
+  template <class Body>
+  void run(std::size_t n, std::size_t grain, Body&& body) {
+    if (threads_ == 1 || n <= grain) {
+      for (std::size_t i = 0; i < n; ++i) body(i, 0u);
+      return;
+    }
+    std::function<void(std::size_t, unsigned)> f = std::ref(body);
+    {
+      std::lock_guard lock(mu_);
+      job_ = &f;
+      n_ = n;
+      grain_ = grain;
+      next_.store(0, std::memory_order_relaxed);
+      busy_ = threads_ - 1;
+      ++generation_;
+    }
+    wake_.notify_all();
+    work(0);
+    std::unique_lock lock(mu_);
+    done_.wait(lock, [&] { return busy_ == 0; });
+    job_ = nullptr;
+  }
+
+ private:
+  void work(unsigned t) {
+    for (std::size_t b; (b = next_.fetch_add(grain_, std::memory_order_relaxed)) < n_;)
+      for (std::size_t i = b, e = std::min(n_, b + grain_); i < e; ++i) (*job_)(i, t);
+  }
+  void loop(unsigned t) {
+    std::uint64_t seen = 0;
+    for (;;) {
+      {
+        std::unique_lock lock(mu_);
+        wake_.wait(lock, [&] { return stop_ || generation_ != seen; });
+        if (stop_) return;
+        seen = generation_;
+      }
+      work(t);
+      {
+        std::lock_guard lock(mu_);
+        if (--busy_ == 0) done_.notify_one();
+      }
+    }
+  }
+
+  unsigned threads_;
+  std::vector<std::thread> workers_;
+  std::mutex mu_;
+  std::condition_variable wake_, done_;
+  std::function<void(std::size_t, unsigned)>* job_ = nullptr;
+  std::size_t n_ = 0, grain_ = 1;
+  std::atomic<std::size_t> next_{0};
+  unsigned busy_ = 0;
+  std::uint64_t generation_ = 0;
+  bool stop_ = false;
+};
+
+// Grows one window from a root against a claimed set. Each thread has its own grower: a tag
+// per graph node (the window count and an index) points into the entries of the nodes the
+// current window touched.
+class Grower {
+ public:
+  explicit Grower(const RewireOptions& o) : o_(o) {
+    entries_.reserve(std::size_t{o.window} + kMaxExpand + 64);
     roots_.reserve(o.window);
     pool_.reserve(static_cast<std::size_t>(o.window) * o.fanins);
     span_.reserve(o.window + 1);
   }
 
-  std::vector<Window> select(std::uint32_t seed) {
-    const auto& g = info_.g;
-    std::vector<NodeId> order(g.num_ands());
-    std::iota(order.begin(), order.end(), g.first_and());
-    std::mt19937 rng(seed);
-    // Highest roots first, so a window takes the cone under its root before the nodes below
-    // are split into fragments; the jitter moves the window borders from round to round.
-    std::vector<std::uint32_t> key(g.num_nodes());
-    for (const NodeId x : order) key[x] = info_.lev[x] * 4 + rng() % 12;
-    std::sort(order.begin(), order.end(), [&](NodeId x, NodeId y) { return key[x] > key[y]; });
-    std::vector<Window> windows;
-    for (const NodeId root : order) {
-      if (claimed_[root]) continue;
-      if (auto w = grow(root)) windows.push_back(std::move(*w));
-    }
-    return windows;
+  // The window rooted at `root`, if any, and in `ids` the ANDs it claims. When `reads` is
+  // given, it receives every node whose claim the growth read while it was unclaimed: the
+  // result stays the same as long as none of them is claimed.
+  // Each round's graph. Tags of an earlier graph carry an older epoch, so they read as absent.
+  void use(const GraphInfo& info) {
+    info_ = &info;
+    if (tag_.size() < info.g.num_nodes()) tag_.resize(info.g.num_nodes(), 0);
   }
 
- private:
-  std::optional<Window> grow(NodeId root) {
-    const auto& g = info_.g;
+  std::optional<Window> grow(NodeId root, const std::vector<char>& claimed,
+                             std::vector<NodeId>& ids, std::vector<NodeId>* reads) {
+    const auto& g = info_->g;
     const NodeId fa = g.first_and();
     const unsigned cap = o_.window, k_max = o_.leaves;
-    ++epoch_;
-    ids_.clear();
+    if (++epoch_ == (1u << kEpochBits)) {
+      std::fill(tag_.begin(), tag_.end(), 0u);
+      epoch_ = 1;
+    }
+    entries_.clear();
+    ids.clear();
     leaves_.clear();
+    if (reads) reads->clear();
+    // Reads claimed[x]; a node in the table is recorded once.
+    const auto is_claimed = [&](NodeId x, Entry* e) {
+      if (claimed[x]) return true;
+      if (reads && (!e || !e->read)) {
+        reads->push_back(x);
+        if (e) e->read = true;
+      }
+      return false;
+    };
     const auto add_i = [&](NodeId x) {
-      ids_.push_back(x);
-      in_i_[x] = epoch_;
-      in_il_[x] = epoch_;
+      ids.push_back(x);
+      Entry& e = at(x);
+      e.in_i = e.in_il = true;
     };
     const auto add_l = [&](NodeId x) {
-      if (in_il_[x] != epoch_) {
+      Entry& e = at(x);
+      if (!e.in_il) {
         leaves_.push_back(x);
-        in_il_[x] = epoch_;
+        e.in_il = true;
       }
     };
+    const auto in_il = [&](NodeId x) { const Entry* e = find(x); return e && e->in_il; };
+    const auto in_i = [&](NodeId x) { const Entry* e = find(x); return e && e->in_i; };
     const NodeId a0 = lit_id(g.fanin0[root]), a1 = lit_id(g.fanin1[root]);
     if (a0 == 0 || a1 == 0) return std::nullopt;
     add_i(root);
@@ -143,66 +238,67 @@ class Selector {
     const bool global = g.num_pis <= k_max;
     const unsigned expand_limit = global ? kMaxExpand : k_max;
     const unsigned grow_cap = global ? cap : std::max(2u, cap * 3 / 4);
-    while (ids_.size() < grow_cap) {
+    while (ids.size() < grow_cap) {
       int best = -1;
       int best_cost = 1 << 20;
       std::uint32_t best_lev = 0;
       for (std::size_t i = 0; i < leaves_.size(); ++i) {
         const NodeId x = leaves_[i];
-        if (x < fa || claimed_[x]) continue;
+        if (x < fa) continue;
         const NodeId a = lit_id(g.fanin0[x]), b = lit_id(g.fanin1[x]);
         if (a == 0 || b == 0) continue;
-        const int cost = (in_il_[a] != epoch_) + (in_il_[b] != epoch_ && b != a) - 1;
+        const int cost = !in_il(a) + (!in_il(b) && b != a) - 1;
         if (static_cast<int>(leaves_.size()) + cost > static_cast<int>(expand_limit)) continue;
-        if (cost < best_cost || (cost == best_cost && info_.lev[x] > best_lev)) {
+        // The claim is read last, only for a leaf that would become the best.
+        if ((cost < best_cost || (cost == best_cost && info_->lev[x] > best_lev)) &&
+            !is_claimed(x, &at(x))) {
           best = static_cast<int>(i);
           best_cost = cost;
-          best_lev = info_.lev[x];
+          best_lev = info_->lev[x];
         }
       }
       if (best < 0) break;
       const NodeId x = leaves_[best];
       leaves_[best] = leaves_.back();
       leaves_.pop_back();
-      ids_.push_back(x);
-      in_i_[x] = epoch_;
+      ids.push_back(x);
+      at(x).in_i = true;
       add_l(lit_id(g.fanin0[x]));
       add_l(lit_id(g.fanin1[x]));
     }
     // Fanout closure: a node whose fanins are all in the window joins it.
-    queue_.assign(ids_.begin(), ids_.end());
+    queue_.assign(ids.begin(), ids.end());
     queue_.insert(queue_.end(), leaves_.begin(), leaves_.end());
     for (std::size_t qi = 0; qi < queue_.size(); ++qi) {
-      if (ids_.size() >= cap) break;
+      if (ids.size() >= cap) break;
       const NodeId x = queue_[qi];
-      if (info_.begin[x + 1] - info_.begin[x] > 32) continue;
-      for (auto e = info_.begin[x]; e < info_.begin[x + 1]; ++e) {
-        const NodeId f = info_.fanout[e];
-        if (ids_.size() >= cap) break;
-        if (claimed_[f] || in_i_[f] == epoch_) continue;
+      if (info_->begin[x + 1] - info_->begin[x] > 32) continue;
+      for (auto e = info_->begin[x]; e < info_->begin[x + 1]; ++e) {
+        const NodeId f = info_->fanout[e];
+        if (ids.size() >= cap) break;
+        Entry* fe = find(f);
+        if (fe && fe->in_i) continue;
         const NodeId a = lit_id(g.fanin0[f]), b = lit_id(g.fanin1[f]);
-        if (a == 0 || b == 0 || in_il_[a] != epoch_ || in_il_[b] != epoch_) continue;
+        if (a == 0 || b == 0 || !in_il(a) || !in_il(b) || is_claimed(f, fe)) continue;
         add_i(f);
         queue_.push_back(f);
       }
     }
-    if (ids_.size() < 3) return std::nullopt;
+    if (ids.size() < 3) return std::nullopt;
 
     // Leaves: fanins of window nodes outside it.
     Window w;
-    for (const NodeId x : ids_) {
+    for (const NodeId x : ids) {
       for (const NodeId a : {lit_id(g.fanin0[x]), lit_id(g.fanin1[x])}) {
-        if (in_i_[a] != epoch_) {
+        Entry* e = find(a);
+        if (!e || !e->in_i) {
           if (std::find(w.leaves.begin(), w.leaves.end(), a) == w.leaves.end()) w.leaves.push_back(a);
         } else {
-          ++inref_[a];
+          ++e->inref;
         }
       }
     }
-    if (w.leaves.size() > k_max) {
-      for (const NodeId x : ids_) inref_[x] = 0;
-      return std::nullopt;
-    }
+    if (w.leaves.size() > k_max) return std::nullopt;
     std::sort(w.leaves.begin(), w.leaves.end());
     const unsigned k = std::max<unsigned>(kMinK, static_cast<unsigned>(w.leaves.size()));
     const auto leaf_index = [&](NodeId a) {
@@ -210,16 +306,16 @@ class Selector {
     };
 
     // Supernodes: from the highest node down, absorb a single-fanout child through a
-    // plain edge while the fanin limit allows. ids_ is already descending, and each root
-    // is appended in that order, so the ascending index is the reverse walk. The literal
-    // pool is reused across windows; one stack buffer replaces a vector per supernode.
-    std::sort(ids_.begin(), ids_.end(), std::greater<>());
+    // plain edge while the fanin limit allows. Each root is appended in descending order,
+    // so the ascending index is the reverse walk. The literal pool is reused across
+    // windows; one stack buffer replaces a vector per supernode.
+    std::sort(ids.begin(), ids.end(), std::greater<>());
     roots_.clear();
     pool_.clear();
     span_.clear();
     span_.push_back(0);
-    for (const NodeId x : ids_) {
-      if (absorbed_[x]) continue;
+    for (const NodeId x : ids) {
+      if (find(x)->absorbed) continue;
       Lit lits[kRewireMaxFanins];
       unsigned nlit = 2;
       lits[0] = g.fanin0[x];
@@ -228,11 +324,10 @@ class Selector {
         again = false;
         for (unsigned i = 0; i < nlit && !again; ++i) {
           const NodeId c = lit_id(lits[i]);
-          if ((lits[i] & 1u) || in_i_[c] != epoch_ || info_.fc[c] != 1 || nlit + 1 > o_.fanins)
-            continue;
+          if ((lits[i] & 1u) || !in_i(c) || info_->fc[c] != 1 || nlit + 1 > o_.fanins) continue;
           lits[i] = g.fanin0[c];
           lits[nlit++] = g.fanin1[c];
-          absorbed_[c] = 1;
+          find(c)->absorbed = true;
           again = true;
         }
       }
@@ -243,7 +338,8 @@ class Selector {
       span_.push_back(static_cast<unsigned>(pool_.size()));
     }
     const unsigned ns = static_cast<unsigned>(roots_.size());
-    for (unsigned s = 0; s < ns; ++s) sn_[roots_[ns - 1u - s]] = static_cast<int>(s);
+    if (ns < 2) return std::nullopt;
+    for (unsigned s = 0; s < ns; ++s) find(roots_[ns - 1u - s])->sn = s;
     const unsigned fanins = o_.fanins;
     w.m.resize(ns);
     w.out.resize(ns);
@@ -257,41 +353,131 @@ class Selector {
       const unsigned nlit = span_[src + 1] - span_[src];
       w.roots[s] = x;
       w.m[s] = static_cast<std::uint8_t>(nlit);
-      w.out[s] = info_.fc[x] != inref_[x];
-      w.req[s] = info_.lev[x];
+      w.out[s] = info_->fc[x] != find(x)->inref;
+      w.req[s] = info_->lev[x];
       for (unsigned e = 0; e < nlit; ++e) {
         const NodeId c = lit_id(lits[e]);
-        const unsigned u = in_i_[c] == epoch_ ? k + static_cast<unsigned>(sn_[c]) : leaf_index(c);
+        const Entry* ce = find(c);
+        const unsigned u = ce && ce->in_i ? k + ce->sn : leaf_index(c);
         w.fan[s * fanins + e] = static_cast<std::uint16_t>((u << 1) | (lits[e] & 1u));
       }
     }
-    for (const NodeId l : w.leaves) w.leaflev.push_back(info_.lev[l]);
-    w.ands = static_cast<std::uint32_t>(ids_.size());
-    const bool keep = w.roots.size() >= 2;
-    for (const NodeId x : ids_) {
-      claimed_[x] = keep;
-      absorbed_[x] = 0;
-      sn_[x] = -1;
-      inref_[x] = 0;
-    }
-    if (!keep) return std::nullopt;
+    for (const NodeId l : w.leaves) w.leaflev.push_back(info_->lev[l]);
+    w.ands = static_cast<std::uint32_t>(ids.size());
     return w;
   }
 
-  const GraphInfo& info_;
+ private:
+  struct Entry {
+    std::uint32_t inref = 0, sn = 0;
+    bool in_i = false, in_il = false, absorbed = false, read = false;
+  };
+  // A tag is epoch << kIndexBits | entry; epoch 0 is never current.
+  static constexpr unsigned kIndexBits = 12, kEpochBits = 32 - kIndexBits;
+  static_assert(kRewireMaxWindow + kMaxExpand + 64 < (1u << kIndexBits));
+  Entry* find(NodeId x) {
+    const std::uint32_t t = tag_[x];
+    return t >> kIndexBits == epoch_ ? &entries_[t & ((1u << kIndexBits) - 1)] : nullptr;
+  }
+  Entry& at(NodeId x) {
+    if (Entry* e = find(x)) return *e;
+    tag_[x] = (epoch_ << kIndexBits) | static_cast<std::uint32_t>(entries_.size());
+    return entries_.emplace_back();
+  }
+
+  const GraphInfo* info_ = nullptr;
   const RewireOptions& o_;
-  std::uint32_t n_;
-  std::vector<char> claimed_;
-  std::vector<std::uint32_t> in_i_, in_il_, inref_;
-  std::vector<char> absorbed_;
-  std::vector<int> sn_;
-  std::vector<NodeId> ids_, leaves_, queue_;
+  std::vector<std::uint32_t> tag_;
+  std::vector<Entry> entries_;
+  std::uint32_t epoch_ = 0;
+  std::vector<NodeId> leaves_, queue_;
   std::vector<NodeId> roots_;
   std::vector<Lit> pool_;
   std::vector<unsigned> span_;
-  std::uint32_t epoch_ = 0;
 };
 
+// Picks disjoint windows greedily, highest roots first. Roots go in batches: the batch's
+// unclaimed roots grow in parallel against the claims so far, then commit in root order. A
+// root claimed by an earlier window of the batch is skipped; a window whose growth read a
+// node that an earlier window of the batch claimed is grown again, at its turn. The windows
+// are therefore those of the sequential greedy order, whatever the batch sizes and the
+// thread count. A batch holds about twice the roots the last one committed, so large
+// windows, which claim most roots of their batch, waste little growth.
+class Selector {
+ public:
+  static constexpr std::size_t kMaxBatch = 4096;
+
+  Selector(const RewireOptions& o, Pool& pool)
+      : o_(o), pool_(pool), threads_(pool.threads()), growers_(threads_) {}
+
+  std::vector<Window> select(const GraphInfo& info, std::uint32_t seed) {
+    const auto& g = info.g;
+    const NodeId fa = g.first_and();
+    const std::size_t n = g.num_nodes();
+    // Highest roots first, so a window takes the cone under its root before the nodes below
+    // are split into fragments; the jitter moves the window borders from round to round.
+    // The sort compares keys only, on (key, node) pairs packed into one word: the same
+    // comparisons and moves as sorting the nodes by a key table, without its random reads.
+    std::mt19937 rng(seed);
+    std::vector<std::uint64_t> packed(g.num_ands());
+    for (NodeId x = fa; x < n; ++x)
+      packed[x - fa] = (std::uint64_t{info.lev[x] * 4 + rng() % 12} << 32) | x;
+    std::sort(packed.begin(), packed.end(),
+              [](std::uint64_t a, std::uint64_t b) { return a >> 32 > b >> 32; });
+    std::vector<NodeId> order(packed.size());
+    for (std::size_t i = 0; i < packed.size(); ++i) order[i] = static_cast<NodeId>(packed[i]);
+
+    std::vector<char> claimed(n, 0);
+    std::vector<const GraphInfo*> used(threads_, nullptr);
+    std::vector<Window> windows;
+    std::vector<NodeId> pending;
+    std::vector<std::optional<Window>> grown(kMaxBatch);
+    std::vector<std::vector<NodeId>> ids(kMaxBatch), reads(kMaxBatch);
+    const std::size_t min_batch = std::min(std::size_t{threads_} * 8, kMaxBatch);
+    std::size_t batch = min_batch;
+    for (std::size_t next = 0; next < order.size();) {
+      pending.clear();
+      for (; next < order.size() && pending.size() < batch; ++next)
+        if (!claimed[order[next]]) pending.push_back(order[next]);
+      const std::size_t np = pending.size();
+      pool_.run(np, 8, [&](std::size_t i, unsigned t) {
+        grown[i] = grower(t, info, used).grow(pending[i], claimed, ids[i], &reads[i]);
+      });
+      std::size_t committed = 0;
+      for (std::size_t i = 0; i < np; ++i) {
+        if (claimed[pending[i]]) continue;
+        ++committed;
+        bool stale = false;
+        for (const NodeId x : reads[i]) stale |= claimed[x] != 0;
+        // Every earlier root is committed, so growing again gives the sequential window.
+        if (stale) grown[i] = grower(0, info, used).grow(pending[i], claimed, ids[i], nullptr);
+        if (!grown[i]) continue;
+        for (const NodeId x : ids[i]) claimed[x] = 1;
+        windows.push_back(std::move(*grown[i]));
+      }
+      batch = std::clamp(2 * committed, min_batch, kMaxBatch);
+    }
+    return windows;
+  }
+
+ private:
+  // Thread t's grower, set to this round's graph. Each is allocated by its own thread on
+  // first use and lives across rounds.
+  Grower& grower(unsigned t, const GraphInfo& info, std::vector<const GraphInfo*>& used) {
+    if (!growers_[t]) growers_[t] = std::make_unique<Grower>(o_);
+    if (used[t] != &info) {
+      growers_[t]->use(info);
+      used[t] = &info;
+    }
+    return *growers_[t];
+  }
+
+  const RewireOptions& o_;
+  Pool& pool_;
+  unsigned threads_;
+  // Separate allocations: a grower writes its own state on every node it touches.
+  std::vector<std::unique_ptr<Grower>> growers_;
+};
 
 // ------------------------------------------------------------------------------------
 // Device: one warp per window instance
@@ -339,18 +525,19 @@ Layout make_layout(unsigned kmax, unsigned smax, unsigned fanins) {
 struct Dev {
   unsigned instances, chains, smax, fanins, adds, locality, moves, patience, slots, seed;
   Layout layout;
-  // Window descriptors, by window.
+  // Window descriptors, packed: window w owns supernodes soff[w] .. soff[w + 1] (fan holds
+  // F entries per supernode) and leaves loff[w] .. loff[w + 1].
   const std::uint8_t* dk;
-  const std::uint16_t* dS;
+  const std::uint32_t* soff;
+  const std::uint32_t* loff;
   const std::uint8_t* dm;
   const std::uint16_t* dfan;
   const std::uint8_t* dout;
   const std::uint32_t* dreq;
-  const std::uint32_t* dlev;  // kRewireMaxLeaves per window
-  // Results, by instance.
+  const std::uint32_t* dlev;
+  // Results, packed by instance: chain c of window w starts at supernode soff[w] * C + c * S.
   std::uint8_t* rm;
   std::uint16_t* rfan;
-  std::uint8_t* ralive;
   std::uint8_t* rconst;
   std::uint32_t* racc;
   std::int32_t* rcost;
@@ -462,18 +649,18 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
   const unsigned w = inst / d.chains;
   const unsigned kr = d.dk[w];
   const unsigned k = kr < kMinK ? kMinK : kr;
-  const unsigned S = d.dS[w];
+  const unsigned sbase = d.soff[w];
+  const unsigned S = d.soff[w + 1] - sbase;
   const unsigned W = 1u << (k - kMinK);
   const unsigned F = d.fanins;
-  const unsigned smax = d.smax;
-  const std::uint8_t* dout = d.dout + std::size_t{w} * smax;
-  const std::uint32_t* req = d.dreq + std::size_t{w} * smax;
-  const std::uint32_t* leaflev = d.dlev + std::size_t{w} * kRewireMaxLeaves;
+  const std::uint8_t* dout = d.dout + sbase;
+  const std::uint32_t* req = d.dreq + sbase;
+  const std::uint32_t* leaflev = d.dlev + d.loff[w];
   std::uint64_t* rows = sl.rows;
 
-  for (unsigned i = lane; i < S * F; i += T) sl.fan[i] = d.dfan[std::size_t{w} * smax * F + i];
+  for (unsigned i = lane; i < S * F; i += T) sl.fan[i] = d.dfan[std::size_t{sbase} * F + i];
   for (unsigned i = lane; i < S; i += T) {
-    sl.m[i] = d.dm[std::size_t{w} * smax + i];
+    sl.m[i] = d.dm[sbase + i];
     sl.alive[i] = 1;
   }
   __syncwarp(tmask);
@@ -859,7 +1046,7 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
   }
 
   // Results.
-  const std::size_t base = std::size_t{inst} * smax;
+  const std::size_t base = std::size_t{sbase} * d.chains + std::size_t{inst % d.chains} * S;
   for (unsigned i = lane; i < S * F; i += T) d.rfan[base * F + i] = sl.fan[i];
   for (unsigned s = 0; s < S; ++s) {
     bool nz = false, nf = false;
@@ -873,7 +1060,6 @@ __device__ void run_instance(const Dev& d, const Slot& sl, unsigned inst, unsign
     const bool any_nz = __any_sync(tmask, nz), any_nf = __any_sync(tmask, nf);
     if (lane == 0) {
       d.rm[base + s] = sl.m[s];
-      d.ralive[base + s] = sl.alive[s];
       d.rconst[base + s] = !sl.alive[s] ? 0 : (!any_nz ? 1 : (!any_nf ? 2 : 0));
     }
   }
@@ -943,29 +1129,91 @@ struct RoundResult {
   std::uint64_t window_ands = 0, accepted = 0, kernel_ns = 0;
 };
 
+// The replacement of one window: each output becomes an AND tree over its supernode's
+// fanins, merged by arrival level. Empty when the window gains nothing.
+std::optional<Replacement> rebuild_window(const Window& win, unsigned F, const std::uint8_t* m,
+                                          const std::uint8_t* cst, const std::uint16_t* fan) {
+  const unsigned S = static_cast<unsigned>(win.roots.size());
+  const unsigned k = std::max<unsigned>(kMinK, static_cast<unsigned>(win.leaves.size()));
+  Replacement rep;
+  std::vector<RepRef> ref(S);
+  std::vector<std::uint32_t> arr(S, 0);
+  std::vector<char> done(S, 0);
+  std::vector<std::pair<std::uint32_t, RepRef>> items;
+  const auto by_level = [](const auto& l, const auto& r) { return l.first < r.first; };
+  const auto build = [&](auto&& self, unsigned s) -> void {
+    if (done[s]) return;
+    done[s] = 1;
+    if (cst[s]) {
+      ref[s] = RepRef::old_lit(cst[s] == 1 ? kLitFalse : kLitTrue);
+      return;
+    }
+    for (unsigned e = 0; e < m[s]; ++e) {
+      const unsigned u = fan[s * F + e] >> 1;
+      if (u >= k) self(self, u - k);
+    }
+    items.clear();
+    for (unsigned e = 0; e < m[s]; ++e) {
+      const unsigned r = fan[s * F + e];
+      const unsigned u = r >> 1;
+      const RepRef x = u < k ? RepRef::old_lit(make_lit(win.leaves[u], false)) : ref[u - k];
+      items.emplace_back(u < k ? win.leaflev[u] : arr[u - k], (r & 1u) ? !x : x);
+    }
+    std::stable_sort(items.begin(), items.end(), by_level);
+    while (items.size() > 1) {
+      const auto a = items[0], b = items[1];
+      items.erase(items.begin(), items.begin() + 2);
+      rep.ands.push_back({a.second, b.second});
+      const std::pair<std::uint32_t, RepRef> merged{
+          std::max(a.first, b.first) + 1,
+          RepRef::local(static_cast<std::uint32_t>(rep.ands.size() - 1))};
+      items.insert(std::upper_bound(items.begin(), items.end(), merged, by_level), merged);
+    }
+    ref[s] = items[0].second;
+    arr[s] = items[0].first;
+  };
+  for (unsigned s = 0; s < S; ++s) {
+    if (!win.out[s]) continue;
+    build(build, s);
+    rep.roots.push_back(win.roots[s]);
+    rep.outputs.push_back(ref[s]);
+  }
+  if (rep.ands.size() > win.ands) return std::nullopt;
+  return rep;
+}
+
 Result<RoundResult> run_windows(const std::vector<Window>& windows, const RewireOptions& o,
-                                std::uint32_t seed) {
+                                std::uint32_t seed, Pool& pool) {
   RoundResult out;
   out.windows = static_cast<std::uint32_t>(windows.size());
   if (windows.empty()) return out;
-  const unsigned smax = o.window, F = o.fanins, C = o.chains;
+  const unsigned F = o.fanins, C = o.chains;
   const std::size_t nw = windows.size(), inst = nw * C;
-  unsigned kmax = kMinK;
-  std::vector<std::uint8_t> hk(nw), hm(nw * smax), hout(nw * smax);
-  std::vector<std::uint16_t> hS(nw), hfan(nw * smax * F);
-  std::vector<std::uint32_t> hreq(nw * smax), hlev(nw * kRewireMaxLeaves);
+  // Packed by window: offsets first, then every window copies its rows in parallel.
+  std::vector<std::uint32_t> soff(nw + 1, 0), loff(nw + 1, 0);
+  unsigned kmax = kMinK, smax = 1;
   for (std::size_t w = 0; w < nw; ++w) {
     const auto& win = windows[w];
-    hk[w] = static_cast<std::uint8_t>(win.leaves.size());
-    hS[w] = static_cast<std::uint16_t>(win.roots.size());
+    const auto S = static_cast<unsigned>(win.roots.size());
+    soff[w + 1] = soff[w] + S;
+    loff[w + 1] = loff[w] + static_cast<std::uint32_t>(win.leaves.size());
     kmax = std::max<unsigned>(kmax, static_cast<unsigned>(win.leaves.size()));
-    std::copy(win.m.begin(), win.m.end(), hm.begin() + w * smax);
-    std::copy(win.out.begin(), win.out.end(), hout.begin() + w * smax);
-    std::copy(win.req.begin(), win.req.end(), hreq.begin() + w * smax);
-    std::copy(win.fan.begin(), win.fan.end(), hfan.begin() + w * smax * F);
-    std::copy(win.leaflev.begin(), win.leaflev.end(), hlev.begin() + w * kRewireMaxLeaves);
+    smax = std::max(smax, S);
     out.window_ands += win.ands;
   }
+  const std::size_t sn = soff[nw];
+  std::vector<std::uint8_t> hk(nw), hm(sn), hout(sn);
+  std::vector<std::uint16_t> hfan(sn * F);
+  std::vector<std::uint32_t> hreq(sn), hlev(loff[nw]);
+  pool.run(nw, 1024, [&](std::size_t w, unsigned) {
+    const auto& win = windows[w];
+    hk[w] = static_cast<std::uint8_t>(win.leaves.size());
+    std::copy(win.m.begin(), win.m.end(), hm.begin() + soff[w]);
+    std::copy(win.out.begin(), win.out.end(), hout.begin() + soff[w]);
+    std::copy(win.req.begin(), win.req.end(), hreq.begin() + soff[w]);
+    std::copy(win.fan.begin(), win.fan.end(), hfan.begin() + std::size_t{soff[w]} * F);
+    std::copy(win.leaflev.begin(), win.leaflev.end(), hlev.begin() + loff[w]);
+  });
   // The device indexes leaves up to the padded k, so the leaf list of a small window is
   // padded by the device only; window leaves stay below kRewireMaxLeaves.
   Dev d{};
@@ -978,6 +1226,7 @@ Result<RoundResult> run_windows(const std::vector<Window>& windows, const Rewire
   d.moves = o.moves;
   d.patience = o.patience;
   d.seed = seed;
+  // The per-slot scratch fits the largest window of this round, not the -N limit.
   d.layout = make_layout(kmax, smax, F);
   int device = 0, sms = 0;
   REWIRE_CUDA(cudaGetDevice(&device));
@@ -1003,15 +1252,17 @@ Result<RoundResult> run_windows(const std::vector<Window>& windows, const Rewire
   d.slots = static_cast<unsigned>(slots);
   const bool sort_wide = tile <= 4 && inst >= 32768;
 
-  DevArray<std::uint8_t> dk, dm, dout, rm, ralive, rconst, scratch;
-  DevArray<std::uint16_t> dS, dfan, rfan;
-  DevArray<std::uint32_t> dreq, dlev, racc;
+  DevArray<std::uint8_t> dk, dm, dout, rm, rconst, scratch;
+  DevArray<std::uint16_t> dfan, rfan;
+  DevArray<std::uint32_t> dsoff, dloff, dreq, dlev, racc;
   DevArray<std::int32_t> rcost;
   DevArray<std::uint32_t> perm;
   if (sort_wide) {
     std::vector<std::uint32_t> ord(nw);
     std::iota(ord.begin(), ord.end(), 0u);
-    std::stable_sort(ord.begin(), ord.end(), [&](std::uint32_t a, std::uint32_t b) { return hS[a] > hS[b]; });
+    std::stable_sort(ord.begin(), ord.end(), [&](std::uint32_t a, std::uint32_t b) {
+      return soff[a + 1] - soff[a] > soff[b + 1] - soff[b];
+    });
     std::vector<std::uint32_t> hp;
     hp.reserve(inst);
     for (auto w : ord) for (unsigned c = 0; c < C; ++c) hp.push_back(w * C + c);
@@ -1019,22 +1270,23 @@ Result<RoundResult> run_windows(const std::vector<Window>& windows, const Rewire
     d.perm = perm.ptr;
   }
   REWIRE_CUDA(dk.upload(hk));
-  REWIRE_CUDA(dS.upload(hS));
+  REWIRE_CUDA(dsoff.upload(soff));
+  REWIRE_CUDA(dloff.upload(loff));
   REWIRE_CUDA(dm.upload(hm));
   REWIRE_CUDA(dfan.upload(hfan));
   REWIRE_CUDA(dout.upload(hout));
   REWIRE_CUDA(dreq.upload(hreq));
   REWIRE_CUDA(dlev.upload(hlev));
-  REWIRE_CUDA(rm.alloc(inst * smax));
-  REWIRE_CUDA(ralive.alloc(inst * smax));
-  REWIRE_CUDA(rconst.alloc(inst * smax));
-  REWIRE_CUDA(rfan.alloc(inst * smax * F));
+  const std::size_t rn = sn * C;
+  REWIRE_CUDA(rm.alloc(rn));
+  REWIRE_CUDA(rconst.alloc(rn));
+  REWIRE_CUDA(rfan.alloc(rn * F));
   REWIRE_CUDA(racc.alloc(inst));
   REWIRE_CUDA(rcost.alloc(inst));
   REWIRE_CUDA(scratch.alloc(slots * d.layout.stride));
-  d.dk = dk.ptr; d.dS = dS.ptr; d.dm = dm.ptr; d.dfan = dfan.ptr; d.dout = dout.ptr;
-  d.dreq = dreq.ptr; d.dlev = dlev.ptr;
-  d.rm = rm.ptr; d.rfan = rfan.ptr; d.ralive = ralive.ptr; d.rconst = rconst.ptr;
+  d.dk = dk.ptr; d.soff = dsoff.ptr; d.loff = dloff.ptr; d.dm = dm.ptr; d.dfan = dfan.ptr;
+  d.dout = dout.ptr; d.dreq = dreq.ptr; d.dlev = dlev.ptr;
+  d.rm = rm.ptr; d.rfan = rfan.ptr; d.rconst = rconst.ptr;
   d.racc = racc.ptr; d.rcost = rcost.ptr; d.scratch = scratch.ptr;
 
   const auto t0 = Clock::now();
@@ -1051,79 +1303,35 @@ Result<RoundResult> run_windows(const std::vector<Window>& windows, const Rewire
   REWIRE_CUDA(cudaDeviceSynchronize());
   out.kernel_ns = ns_since(t0);
 
-  std::vector<std::uint8_t> frm, falive, fconst;
+  std::vector<std::uint8_t> frm, fconst;
   std::vector<std::uint16_t> ffan;
   std::vector<std::uint32_t> facc;
   std::vector<std::int32_t> fcost;
-  REWIRE_CUDA(rm.download(frm, inst * smax));
-  REWIRE_CUDA(ralive.download(falive, inst * smax));
-  REWIRE_CUDA(rconst.download(fconst, inst * smax));
-  REWIRE_CUDA(rfan.download(ffan, inst * smax * F));
+  REWIRE_CUDA(rm.download(frm, rn));
+  REWIRE_CUDA(rconst.download(fconst, rn));
+  REWIRE_CUDA(rfan.download(ffan, rn * F));
   REWIRE_CUDA(racc.download(facc, inst));
   REWIRE_CUDA(rcost.download(fcost, inst));
 
-  for (std::size_t w = 0; w < nw; ++w) {
+  // Windows rebuild in parallel; the replacements keep the window order.
+  std::vector<std::optional<Replacement>> reps(nw);
+  pool.run(nw, 256, [&](std::size_t w, unsigned) {
     // The chain with the lowest cost; the first one wins ties.
-    std::size_t best = w * C;
-    for (std::size_t c = 1; c < C; ++c)
-      if (fcost[w * C + c] < fcost[best]) best = w * C + c;
-    out.accepted += facc[best];
-    if (facc[best] == 0) continue;
-    const auto& win = windows[w];
-    const unsigned S = static_cast<unsigned>(win.roots.size());
-    const unsigned k = std::max<unsigned>(kMinK, static_cast<unsigned>(win.leaves.size()));
-    const std::size_t base = best * smax;
-    Replacement rep;
-    std::vector<RepRef> ref(S);
-    std::vector<std::uint32_t> arr(S, 0);
-    std::vector<char> done(S, 0);
-    const auto build = [&](auto&& self, unsigned s) -> void {
-      if (done[s]) return;
-      done[s] = 1;
-      if (fconst[base + s]) {
-        ref[s] = RepRef::old_lit(fconst[base + s] == 1 ? kLitFalse : kLitTrue);
-        return;
-      }
-      std::vector<std::pair<std::uint32_t, RepRef>> items;
-      for (unsigned e = 0; e < frm[base + s]; ++e) {
-        const unsigned r = ffan[(base + s) * F + e];
-        const unsigned u = r >> 1;
-        RepRef x;
-        std::uint32_t a;
-        if (u < k) {
-          x = RepRef::old_lit(make_lit(win.leaves[u], false));
-          a = win.leaflev[u];
-        } else {
-          self(self, u - k);
-          x = ref[u - k];
-          a = arr[u - k];
-        }
-        items.emplace_back(a, (r & 1u) ? !x : x);
-      }
-      std::stable_sort(items.begin(), items.end(),
-                       [](const auto& l, const auto& r) { return l.first < r.first; });
-      while (items.size() > 1) {
-        const auto a = items[0], b = items[1];
-        items.erase(items.begin(), items.begin() + 2);
-        rep.ands.push_back({a.second, b.second});
-        const std::pair<std::uint32_t, RepRef> merged{
-            std::max(a.first, b.first) + 1,
-            RepRef::local(static_cast<std::uint32_t>(rep.ands.size() - 1))};
-        items.insert(std::upper_bound(items.begin(), items.end(), merged,
-                                      [](const auto& l, const auto& r) { return l.first < r.first; }),
-                     merged);
-      }
-      ref[s] = items[0].second;
-      arr[s] = items[0].first;
-    };
-    for (unsigned s = 0; s < S; ++s) {
-      if (!win.out[s]) continue;
-      build(build, s);
-      rep.roots.push_back(win.roots[s]);
-      rep.outputs.push_back(ref[s]);
-    }
-    if (rep.ands.size() > win.ands) continue;
-    out.replacements.push_back(std::move(rep));
+    unsigned best = 0;
+    for (unsigned c = 1; c < C; ++c)
+      if (fcost[w * C + c] < fcost[w * C + best]) best = c;
+    if (facc[w * C + best] == 0) return;
+    const std::size_t base = std::size_t{soff[w]} * C + std::size_t{best} * (soff[w + 1] - soff[w]);
+    reps[w] = rebuild_window(windows[w], F, frm.data() + base, fconst.data() + base,
+                             ffan.data() + base * F);
+  });
+  for (std::size_t w = 0; w < nw; ++w) {
+    unsigned best = 0;
+    for (unsigned c = 1; c < C; ++c)
+      if (fcost[w * C + c] < fcost[w * C + best]) best = c;
+    out.accepted += facc[w * C + best];
+    if (!reps[w]) continue;
+    out.replacements.push_back(std::move(*reps[w]));
     ++out.applied;
   }
   return out;
@@ -1147,6 +1355,8 @@ Result<Aig> rewire(const Aig& input, std::uint32_t max_depth, const RewireOption
   if (!start) return std::unexpected(start.error());
   Aig cur = std::move(*start);
   const auto t_begin = Clock::now();
+  Pool pool(detail::available_cpus());
+  Selector selector(o, pool);
   for (unsigned round = 0; round < o.rounds && cur.num_ands() > 0; ++round) {
     if (o.seconds > 0 && ns_since(t_begin) > static_cast<std::uint64_t>(o.seconds * 1e9)) break;
     const auto t_round = Clock::now();
@@ -1154,11 +1364,11 @@ Result<Aig> rewire(const Aig& input, std::uint32_t max_depth, const RewireOption
     stats.ands_before = cur.num_ands();
     auto t = Clock::now();
     const GraphInfo info(cur);
-    Selector selector(info, o);
+
     const std::uint32_t seed = o.seed * 7919u + round;
-    auto windows = selector.select(seed);
+    auto windows = selector.select(info, seed);
     stats.select_ns = ns_since(t);
-    auto result = run_windows(windows, o, seed);
+    auto result = run_windows(windows, o, seed, pool);
     if (!result) return std::unexpected(result.error());
     stats.windows = result->windows;
     stats.window_ands = result->window_ands;
