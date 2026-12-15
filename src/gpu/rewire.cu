@@ -433,7 +433,7 @@ class Selector {
     std::vector<NodeId> pending;
     std::vector<std::optional<Window>> grown(kMaxBatch);
     std::vector<std::vector<NodeId>> ids(kMaxBatch), reads(kMaxBatch);
-    const std::size_t min_batch = std::size_t{threads_} * 8;
+    const std::size_t min_batch = std::min(std::size_t{threads_} * 8, kMaxBatch);
     std::size_t batch = min_batch;
     for (std::size_t next = 0; next < order.size();) {
       pending.clear();
