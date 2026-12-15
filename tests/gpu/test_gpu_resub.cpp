@@ -117,8 +117,17 @@ void scratch_tracks_leaf_limit() {
   CHECK(gpu::upload_resident(*graph, source));
   CHECK(gpu::analyze_resident(source, analysis));
   gpu::CandidateEvaluator evaluator;
+  // Grow the insertion budget in order since the evaluator reuses its buffers.
+  CHECK(evaluator.run_resub_device(source, analysis, depth(*graph),
+                                   {.max_leaves = 6, .max_new_nodes = 0}));
+  const auto no_lists = evaluator.bytes();
   CHECK(evaluator.run_resub_device(source, analysis, depth(*graph), {.max_leaves = 6}));
+  const auto one_list = evaluator.bytes();
+  CHECK(evaluator.run_resub_device(source, analysis, depth(*graph),
+                                   {.max_leaves = 6, .max_new_nodes = 2}));
   const auto narrow = evaluator.bytes();
+  CHECK(no_lists < one_list);
+  CHECK(one_list < narrow);
   CHECK(evaluator.run_resub_device(source, analysis, depth(*graph), {.max_leaves = 7}));
   CHECK(narrow < evaluator.bytes());
 }

@@ -86,6 +86,43 @@ void check_odc_candidate() {
   CHECK(out.n_read == 1 && out.own[2] != root && out.own[2] != out.own[1]);
 }
 
+// Check the pruned iterator against exhaustive enumeration, including both
+// 32-bit mask boundaries and literals in either phase.
+void check_pair_pruning() {
+  using namespace resub_detail;
+  using D = Divisors<FrameStore, 1, 1, false>;
+  D divs(FrameStore{});
+  auto lits = divs.factors();
+  std::mt19937_64 rng(20261216);
+  for (std::uint32_t i = 0; i < kMaxDivisors; ++i) {
+    divs.set_truth(i + 1, D::Table{{rng()}});
+    lits[i] = static_cast<std::uint16_t>(((i + 1) << 1) | (i & 1u));
+  }
+  const auto value = [&](std::uint32_t i) {
+    return divs.phased(lits[i] >> 1, lits[i] & 1u).word[0];
+  };
+  for (const auto rows : {0ULL, 1ULL << 63, 0x8000000100000003ULL, ~0ULL}) {
+    const auto zeros = divs.zeros_on_a_row(D::Table{{rows}}, lits, kMaxDivisors);
+    for (std::uint32_t i = 0; i < kMaxDivisors; ++i) {
+      std::uint32_t visits = 0, previous = i;
+      PositionMask seen;
+      pairs_from<1>(zeros.has(i), zeros, i + 1, kMaxDivisors,
+                    [](std::uint32_t) { return true; },
+                    [&](std::uint32_t j) {
+                      CHECK(j > previous);
+                      previous = j;
+                      seen.set(j);
+                      ++visits;
+                      return false;
+                    });
+      CHECK(visits == (zeros.has(i) ? kMaxDivisors - i - 1 : zeros.count(i + 1, kMaxDivisors)));
+      for (auto j = i + 1; j < kMaxDivisors; ++j) {
+        if ((value(i) & value(j) & rows) == 0) CHECK(seen.has(j));
+      }
+    }
+  }
+}
+
 // The sampled screen of wide windows reads its witness rows: each forces the root value it
 // claims, and a root the exact search accepts always passes the screen.
 void check_screen_witnesses() {
@@ -119,7 +156,8 @@ void check_screen_witnesses() {
       resub_detail::FrameStore store;
       resub_detail::Window<resub_detail::FrameStore> w(store);
       w.build(view, root, 12);
-      using Divisors = resub_detail::Divisors<resub_detail::FrameStore, 4, 1, true>;
+      using Divisors = resub_detail::Divisors<resub_detail::FrameStore,
+                                              resub_detail::kScreenWords, 1, true>;
       Divisors divs(store);
       std::uint32_t rows[Divisors::kWitnesses];
       bool found[Divisors::kWitnesses];
@@ -163,6 +201,7 @@ void check_screen_witnesses() {
 int main() {
   check_early_cut_order();
   check_odc_candidate();
+  check_pair_pruning();
   check_screen_witnesses();
   return aig::test::finish("test_resub");
 }

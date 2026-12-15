@@ -49,6 +49,8 @@ discard base
 
 比較三次 `stats`，先排除超出目標深度的結果，再比 AND 數。若第二條路線必須守住基準深度，將第一個 `stats` 的 `depth` 值傳給 `resub --max-depth`。`stats` 的時間只涵蓋前一條指令。選擇 cut 預算與管理顯存見 [Wiki 使用指南](https://github.com/swear01/AIG/wiki/Usage)。
 
+若優先減少 AND，也可以從同一份輸入分別跑 `resyn2rs` 和 `resyn2rs -F 3`。後者讓每個 `resub` 往扇出方向看三層，尋找不影響輸出的替換。兩條流程都會逐步收緊深度上限，最後的深度可能不同。可在讀圖後先 `checkpoint input`，跑完第一條並記下 `stats`，再 `restore input` 跑第二條，依深度、AND 數與耗時選擇結果。
+
 ## LLM 流程探索
 
 `tools/explore/` 提供讓 LLM 透過 MCP 工具操作一個互動 `aig` 程序的 driver 與 MCP server，以及給 LLM 的指南。本 repo 不含呼叫 LLM 的程式。用法見 [tools/explore/README.md](tools/explore/README.md)。

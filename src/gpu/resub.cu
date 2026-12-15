@@ -54,16 +54,15 @@ __global__ void sort_resub_fanouts(resub_detail::GraphView graph, NodeId* fanout
 
 // Working arrays of the root kernels, in a device buffer instead of the thread stack. The
 // runtime reserves the largest kernel frame for every thread the device can hold, while
-// their register use lets only half of those threads be resident.
+// register pressure limits how many threads can actually be resident.
 //
-// A warp owns WarpStore::kBytes rows of 32 elements, one per lane, so lanes that touch the
-// same element share a cache line. One slice per thread instead makes every access of a
-// warp touch 32 lines.
+// Window arrays interleave lanes at each index. Truth words for the same index and
+// lane stay together. Each thread also has contiguous literal lists after the rows.
 struct WarpRows {
   static constexpr std::uint32_t kLanes = 32;
   std::uint8_t* rows;
   std::uint32_t lane;
-  // The unate and factor lists stay in the kernel frame. The pair loops read them most.
+  // The unate and factor lists of this thread, contiguous.
   std::uint16_t* lists;
 
   template <class T>
@@ -133,7 +132,8 @@ struct WarpStore : WarpRows {
     WarpRows store;
     __device__ explicit MatchArrays(WarpRows s) : store(s) {}
     __device__ std::uint64_t& truth(std::uint32_t i, std::uint32_t word) const {
-      return store.list<std::uint64_t>(kTruth)[i * Words + word];
+      return reinterpret_cast<std::uint64_t*>(store.rows + std::size_t{kTruth} * kLanes)
+          [(std::size_t{i} * kLanes + store.lane) * Words + word];
     }
     __device__ std::uint8_t& divisor(std::uint32_t i) const {
       return store.list<std::uint8_t>(kDivisor)[i];
@@ -154,8 +154,12 @@ static_assert(WarpStore::kSlot % 8 == 0 && WarpStore::kId % 4 == 0);
 struct ScratchSlots {
   std::uint32_t* rows;
   std::uint32_t* busy;
+  // Keep the lists off the thread stack. Rare device faults were observed when
+  // passing pointers to frame-local lists through the search.
+  std::uint32_t* lists;
   std::uint32_t count;
   std::uint32_t warp_words;
+  std::uint32_t list_words;  // per thread
 };
 
 // Shared memory of a root kernel block: the index of the slot it holds.
@@ -237,7 +241,8 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
   __syncthreads();
   const auto slot = held[0];
   constexpr auto warps = kBlockSize / WarpStore::kLanes;
-  std::uint16_t lists[3 * resub_detail::kMaxDivisors];
+  auto* const lists = reinterpret_cast<std::uint16_t*>(
+      scratch.lists + (std::size_t{slot} * kBlockSize + threadIdx.x) * scratch.list_words);
   const WarpStore store{{reinterpret_cast<std::uint8_t*>(
                                scratch.rows +
                                (std::size_t{slot} * warps + threadIdx.x / WarpStore::kLanes) *
@@ -374,11 +379,21 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
   if (slots == 0) return std::unexpected("GPU resub kernels do not fit the device");
   const auto warp_words = WarpStore::warp_words(options.max_leaves);
   const auto slot_words = (kBlockSize / WarpStore::kLanes) * warp_words;
-  // The busy flags follow the rows.
-  if (auto status = kernel_scratch_.reserve_released(slots * (slot_words + 1)); !status)
+  // The lists follow the rows, and the busy flags follow the lists.
+  // N=0 never enumerates pairs, N=1 reuses one list across phases, and
+  // N=2 needs both unate lists plus the inner factors.
+  constexpr std::uint32_t words_per_list =
+      resub_detail::kMaxDivisors * sizeof(std::uint16_t) / word_bytes;
+  static_assert(resub_detail::kMaxDivisors % 2 == 0);
+  const auto list_count = options.max_new_nodes == 2 ? 3u : options.max_new_nodes;
+  const auto per_thread = list_count * words_per_list;
+  const auto list_words = std::size_t{kBlockSize} * per_thread;
+  if (auto status = kernel_scratch_.reserve_released(slots * (slot_words + list_words + 1));
+      !status)
     return status;
-  const ScratchSlots scratch{kernel_scratch_.data(), kernel_scratch_.data() + slots * slot_words,
-                             static_cast<std::uint32_t>(slots), warp_words};
+  auto* const lists = kernel_scratch_.data() + slots * slot_words;
+  const ScratchSlots scratch{kernel_scratch_.data(), lists + slots * list_words, lists,
+                             static_cast<std::uint32_t>(slots), warp_words, per_thread};
   if (auto status = detail::check(
           cudaMemsetAsync(scratch.busy, 0, slots * sizeof(*scratch.busy), stream),
           "initialize GPU resub scratch slots"); !status) return status;
