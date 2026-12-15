@@ -278,14 +278,10 @@ __device__ CoverShape cached_shape(ShapeCache cache, Word truth, unsigned vars) 
   const auto hash = static_cast<std::uint32_t>((truth * 0x9E3779B97F4A7C15ull) >> 32);
   for (unsigned probe = 0; probe < kShapeProbes; ++probe) {
     auto& entry = cache.entries[(hash + probe) & cache.mask];
-    auto key = cuda::atomic_ref<Word, cuda::thread_scope_device>(entry.key).load(
-        cuda::memory_order_relaxed);
+    cuda::atomic_ref<Word, cuda::thread_scope_device> slot_key(entry.key);
+    auto key = slot_key.load(cuda::memory_order_relaxed);
     bool owner = false;
-    if (key == 0) {
-      key = atomicCAS(reinterpret_cast<unsigned long long*>(&entry.key), 0ull,
-                      static_cast<unsigned long long>(truth));
-      owner = key == 0;
-    }
+    if (key == 0) owner = slot_key.compare_exchange_strong(key, truth, cuda::memory_order_relaxed);
     if (owner) {
       const auto shape = shape_of(truth, vars);
       entry.shape = shape;
