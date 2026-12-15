@@ -482,17 +482,19 @@ class Selector {
 };
 
 // ------------------------------------------------------------------------------------
-// Device: one warp per window instance
+// Device: one tile per window instance
 // ------------------------------------------------------------------------------------
 
-// Per-slot scratch layout, bytes from the slot base.
+// Scratch layout of one instance, bytes from its slot base. It depends on the window's
+// padded leaf count and supernode count only, so host and device compute the same one.
 struct Layout {
   std::size_t rows, flip, care, tvec, fan, m, alive, fo, arr, ord, ord2, pos, fo2, alive2, arr2,
       dist, stk, nxt, vis, stride;
 };
 
-Layout make_layout(unsigned kmax, unsigned smax, unsigned fanins) {
-  const std::size_t words = std::size_t{1} << (std::max(kmax, kMinK) - kMinK);
+__host__ __device__ Layout make_layout(unsigned leaves, unsigned S, unsigned fanins) {
+  const unsigned k = leaves < kMinK ? kMinK : leaves;
+  const std::size_t words = std::size_t{1} << (k - kMinK);
   Layout l{};
   std::size_t at = 0;
   const auto take = [&](std::size_t& field, std::size_t bytes) {
@@ -500,33 +502,32 @@ Layout make_layout(unsigned kmax, unsigned smax, unsigned fanins) {
     field = at;
     at += bytes;
   };
-  const std::size_t nodes = std::max(kmax, kMinK) + smax;
+  const std::size_t nodes = k + S;
   take(l.rows, nodes * words * 8);
-  take(l.flip, std::size_t{smax} * words * 8);
+  take(l.flip, std::size_t{S} * words * 8);
   take(l.care, words * 8);
   take(l.tvec, words * 8);
-  take(l.fan, std::size_t{smax} * fanins * 2);
-  take(l.m, smax);
-  take(l.alive, smax);
-  take(l.fo, std::size_t{smax} * 2);
-  take(l.arr, std::size_t{smax} * 4);
-  take(l.ord, std::size_t{smax} * 2);
-  take(l.ord2, std::size_t{smax} * 2);
-  take(l.pos, std::size_t{smax} * 2);
-  take(l.fo2, std::size_t{smax} * 2);
-  take(l.alive2, smax);
-  take(l.arr2, std::size_t{smax} * 4);
+  take(l.fan, std::size_t{S} * fanins * 2);
+  take(l.m, S);
+  take(l.alive, S);
+  take(l.fo, std::size_t{S} * 2);
+  take(l.arr, std::size_t{S} * 4);
+  take(l.ord, std::size_t{S} * 2);
+  take(l.ord2, std::size_t{S} * 2);
+  take(l.pos, std::size_t{S} * 2);
+  take(l.fo2, std::size_t{S} * 2);
+  take(l.alive2, S);
+  take(l.arr2, std::size_t{S} * 4);
   take(l.dist, nodes * 4);
-  take(l.stk, std::size_t{smax} * 2);
-  take(l.nxt, smax);
-  take(l.vis, smax);
+  take(l.stk, std::size_t{S} * 2);
+  take(l.nxt, S);
+  take(l.vis, S);
   l.stride = (at + 255) / 256 * 256;
   return l;
 }
 
 struct Dev {
-  unsigned instances, chains, smax, fanins, adds, locality, moves, patience, slots, seed;
-  Layout layout;
+  unsigned instances, chains, fanins, adds, locality, moves, patience, slots, seed;
   // Window descriptors, packed: window w owns supernodes soff[w] .. soff[w + 1] (fan holds
   // F entries per supernode) and leaves loff[w] .. loff[w + 1].
   const std::uint8_t* dk;
@@ -543,7 +544,10 @@ struct Dev {
   std::uint8_t* rconst;
   std::uint32_t* racc;
   std::int32_t* rcost;
+  // Slot i owns scratch + slot_off[i] .. scratch + slot_off[i + 1] and runs instances
+  // i, i + slots, ... (through perm when set); each carves its own layout from the base.
   std::uint8_t* scratch;
+  const std::uint64_t* slot_off;
   const std::uint32_t* perm;
   unsigned long long* prof;
 };
@@ -606,9 +610,7 @@ struct Slot {
   std::uint32_t *arr, *arr2, *dist;
 };
 
-__device__ Slot carve(const Dev& d, unsigned slot) {
-  std::uint8_t* b = d.scratch + std::size_t{slot} * d.layout.stride;
-  const Layout& l = d.layout;
+__device__ Slot carve(std::uint8_t* b, const Layout& l) {
   Slot s;
   s.rows = reinterpret_cast<std::uint64_t*>(b + l.rows);
   s.flip = reinterpret_cast<std::uint64_t*>(b + l.flip);
@@ -1074,14 +1076,18 @@ __global__ __launch_bounds__(kLanes* kWarpsPerBlock) void rewire_kernel(Dev d) {
   constexpr unsigned kTpb = kLanes * kWarpsPerBlock / T;
   const unsigned lane = threadIdx.x & (T - 1);
   const unsigned tib = threadIdx.x / T;
-  const unsigned slot = blockIdx.x * kTpb + tib;
+  // Slot i is tile i / blocks of block i % blocks: neighbouring slots, which run neighbouring
+  // and often similar windows, spread over the blocks and so over the SMs.
+  const unsigned slot = tib * gridDim.x + blockIdx.x;
   if (slot >= d.slots) return;
   const unsigned tbase = (threadIdx.x & 31u) & ~(T - 1u);
   const unsigned tmask = (0xffffffffu >> (32 - T)) << tbase;
   __shared__ int ctl[kTpb][4];
-  const Slot sl = carve(d, slot);
+  std::uint8_t* const base = d.scratch + d.slot_off[slot];
   for (unsigned i = slot; i < d.instances; i += d.slots) {
     const unsigned inst = d.perm ? d.perm[i] : i;
+    const unsigned w = inst / d.chains;
+    const Slot sl = carve(base, make_layout(d.dk[w], d.soff[w + 1] - d.soff[w], d.fanins));
     run_instance<T, P>(d, sl, inst, lane, tmask, tbase, ctl[tib]);
     __syncwarp(tmask);
   }
@@ -1211,15 +1217,12 @@ Result<RoundResult> run_windows(const std::vector<Window>& windows, const Rewire
   Dev d{};
   d.instances = static_cast<unsigned>(inst);
   d.chains = C;
-  d.smax = smax;
   d.fanins = F;
   d.adds = o.adds;
   d.locality = o.locality;
   d.moves = o.moves;
   d.patience = o.patience;
   d.seed = seed;
-  // The per-slot scratch fits the largest window of this round, not the -N limit.
-  d.layout = make_layout(kmax, smax, F);
   int device = 0, sms = 0;
   REWIRE_CUDA(cudaGetDevice(&device));
   REWIRE_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
@@ -1238,29 +1241,45 @@ Result<RoundResult> run_windows(const std::vector<Window>& windows, const Rewire
   }
   REWIRE_CUDA(occ);
   const unsigned ipb = kThreads / tile;
+  // The slot count is that of a scratch sized for the largest leaf count and the largest
+  // supernode count of the round: more concurrent tiles were measured slower on wide windows.
   std::size_t slots = std::min(inst, static_cast<std::size_t>(sms) * static_cast<unsigned>(std::max(per_sm, 1)) * ipb);
-  slots = std::min<std::size_t>(slots, std::max<std::size_t>(budget / d.layout.stride, ipb));
+  slots = std::min<std::size_t>(slots, std::max<std::size_t>(budget / make_layout(kmax, smax, F).stride, ipb));
   slots = (slots + ipb - 1) / ipb * ipb;
   d.slots = static_cast<unsigned>(slots);
   const bool sort_wide = tile <= 4 && inst >= 32768;
-
-  DevArray<std::uint8_t> dk, dm, dout, rm, rconst, scratch;
-  DevArray<std::uint16_t> dfan, rfan;
-  DevArray<std::uint32_t> dsoff, dloff, dreq, dlev, racc;
-  DevArray<std::int32_t> rcost;
-  DevArray<std::uint32_t> perm;
+  std::vector<std::uint32_t> hp;
   if (sort_wide) {
     std::vector<std::uint32_t> ord(nw);
     std::iota(ord.begin(), ord.end(), 0u);
     std::stable_sort(ord.begin(), ord.end(), [&](std::uint32_t a, std::uint32_t b) {
       return soff[a + 1] - soff[a] > soff[b + 1] - soff[b];
     });
-    std::vector<std::uint32_t> hp;
     hp.reserve(inst);
     for (auto w : ord) for (unsigned c = 0; c < C; ++c) hp.push_back(w * C + c);
+  }
+  // Each slot holds the largest scratch among the instances it runs, each sized for its own
+  // window's leaves and supernodes: far below the round's largest of both on most slots.
+  std::vector<std::uint64_t> hoff(slots + 1, 0);
+  for (std::size_t i = 0; i < inst; ++i) {
+    const std::size_t w = (sort_wide ? hp[i] : i) / C;
+    auto& h = hoff[i % slots + 1];
+    h = std::max<std::uint64_t>(h, make_layout(hk[w], soff[w + 1] - soff[w], F).stride);
+  }
+  for (std::size_t i = 0; i < slots; ++i) hoff[i + 1] += hoff[i];
+
+  DevArray<std::uint8_t> dk, dm, dout, rm, rconst, scratch;
+  DevArray<std::uint16_t> dfan, rfan;
+  DevArray<std::uint32_t> dsoff, dloff, dreq, dlev, racc;
+  DevArray<std::int32_t> rcost;
+  DevArray<std::uint32_t> perm;
+  DevArray<std::uint64_t> slot_off;
+  if (sort_wide) {
     REWIRE_CUDA(perm.upload(hp));
     d.perm = perm.ptr;
   }
+  REWIRE_CUDA(slot_off.upload(hoff));
+  d.slot_off = slot_off.ptr;
   REWIRE_CUDA(dk.upload(hk));
   REWIRE_CUDA(dsoff.upload(soff));
   REWIRE_CUDA(dloff.upload(loff));
@@ -1275,7 +1294,7 @@ Result<RoundResult> run_windows(const std::vector<Window>& windows, const Rewire
   REWIRE_CUDA(rfan.alloc(rn * F));
   REWIRE_CUDA(racc.alloc(inst));
   REWIRE_CUDA(rcost.alloc(inst));
-  REWIRE_CUDA(scratch.alloc(slots * d.layout.stride));
+  REWIRE_CUDA(scratch.alloc(hoff[slots]));
   d.dk = dk.ptr; d.soff = dsoff.ptr; d.loff = dloff.ptr; d.dm = dm.ptr; d.dfan = dfan.ptr;
   d.dout = dout.ptr; d.dreq = dreq.ptr; d.dlev = dlev.ptr;
   d.rm = rm.ptr; d.rfan = rfan.ptr; d.rconst = rconst.ptr;
