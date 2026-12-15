@@ -197,7 +197,10 @@ Result<> cmd_rewire(Engine& engine, const std::vector<std::string>& args, std::o
                  "Only add fanins within this many edges of the node (default 0 = whole window; "
                  "larger than the window is capped at the window)");
   app.add_option("-I", options.rounds, "Window rounds (default 10)");
-  app.add_option("-M", options.moves, "Moves per window and round (default 2000)");
+  app.add_option("-M", options.moves, "Move limit per window and round (default 2000)");
+  app.add_option("-P", options.patience,
+                 "Stop a window after P times its supernode count of rejected moves in a row\n"
+                 "(default 20; 0 = always run all M moves)");
   app.add_option("-C", options.chains, "Independent chains per window, best kept (1 to 64, default 1)")
       ->check(CLI::Range(1, 64));
   app.add_option("-S", options.seed, "Random seed (default 1)");
