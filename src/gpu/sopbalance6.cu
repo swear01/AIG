@@ -6,8 +6,8 @@
 //   * a cut keeps up to six leaves and a 64-bit truth table;
 //   * the irredundant cover of a cut comes from the iterative Minato-Morreale ISOP of the
 //     refactor pass, in both polarities, instead of a table of all 4-input functions; the
-//     variables of each cube are kept in a hash table keyed by truth table, shared by all
-//     walks of the round;
+//     variables of each cube are kept in a hash table keyed by truth table, shared by the
+//     walks and the commit of the round;
 //   * a cover of more than kMaxLocal ANDs is not a candidate (a replacement holds that many).
 //
 // The two files share no kernels: the 4-input pass is table driven and `cover` builds on its
