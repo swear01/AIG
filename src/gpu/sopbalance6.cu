@@ -417,31 +417,37 @@ struct Counters {
 };
 constexpr std::size_t kCounterWords = sizeof(Counters) / sizeof(std::uint32_t);
 static_assert(sizeof(Counters) % sizeof(unsigned long long) == 0);
-constexpr std::size_t kNodeArrays = 9;
+constexpr std::size_t kNodeArrays = 7;
 
 // Choice word, written by its own node only: bits 0..3 the fastest candidate, 4..7 the
-// choice of the required cover, 8..11 that of the recovered cover, 12..15 the stored cuts.
+// choice of the required cover, 8..11 that of the recovered cover, 12..15 the stored cuts,
+// 16..23 the ANDs of the recovered cover's choice.
 // 0 is the plain AND, p > 0 is stored cut p - 1.
 // At most this many cuts a node stores (`-C` less the plain AND); the choice word packs each
 // slot in four bits.
 constexpr unsigned kStoredCuts = 15;
 constexpr unsigned kNoSlot = 16;  // no candidate qualifies
-// The leaves, then the size, then the table's low and high word.
-constexpr unsigned kCutWords = kLeaves + 3;
+static_assert(kMaxLocal <= 0xff);
+// A stored cut is its leaves, then its table. The size is not stored: stored_size finds it
+// from the zeros past the last leaf.
+// With six leaves that is 32 bytes, read as two 16-byte loads. With five the table's high
+// word repeats the low one (variable 5 is not read): 24 bytes, three 8-byte loads.
+constexpr unsigned kCutWords = kLeaves + 2;
+constexpr unsigned kCutWords5 = 5 + 1;
+static_assert(kCutWords * sizeof(std::uint32_t) == 2 * sizeof(uint4));
+static_assert(kCutWords5 * sizeof(std::uint32_t) == 3 * sizeof(uint2));
 struct State {
   AigView g;
   const NodeId* order;  // the ANDs by level
   const std::uint32_t* fanout;
-  std::uint32_t* cuts;  // kStoredCuts per node, kCutWords each
+  std::uint32_t* cuts;  // `stored` per AND, kCutWords each (kCutWords5 at -K 5), aligned
   std::uint32_t* arrival;
-  float* flow;
+  float* flow;  // fastest cover; once the required walk is done, the recovered cover's
   std::uint32_t* required;  // required cover
   std::uint32_t* fastest;   // required times of the fastest cover; later the recovered cover's marks
   std::uint32_t* arrival2;  // recovered cover
-  float* flow2;
   std::uint32_t* pending;
   std::uint32_t* choice;
-  std::uint32_t* cover_area;  // area of the recovered cover's chosen cut
   Counters* counters;
   unsigned limit;   // leaves of a cut: 5 or 6
   unsigned stored;  // cuts a node keeps, at most kStoredCuts
@@ -454,21 +460,63 @@ struct Leaves {
   NodeId node[kLeaves];
 };
 
+// The size of a stored cut. Its leaves are distinct and sorted, so only the first can be node
+// 0 (the constant), and zeros follow the last leaf. A cut with no leaf has a constant table.
+__device__ unsigned stored_size(const Leaves& cut) {
+  for (unsigned v = kLeaves; v > 1; --v)
+    if (cut.node[v - 1]) return v;
+  return cut.node[0] || (cut.truth != 0 && cut.truth != ~Word{0}) ? 1 : 0;
+}
+
+// Only ANDs store cuts.
+__device__ std::uint32_t* cut_at(const State& s, NodeId node, unsigned slot) {
+  return s.cuts + ((std::size_t{node} - s.g.first_and) * s.stored + slot - 1) *
+                      (s.limit == 5 ? kCutWords5 : kCutWords);
+}
+
 __device__ Leaves load_cut(const State& s, NodeId node, unsigned slot) {
+  auto* at = cut_at(s, node, slot);
   Leaves cut;
-  const auto* word = s.cuts + (std::size_t{node} * s.stored + slot - 1) * kCutWords;
-  cut.size = word[kLeaves];
-  cut.truth = word[kLeaves + 1] | (Word{word[kLeaves + 2]} << 32);
-  for (unsigned i = 0; i < kLeaves; ++i) cut.node[i] = i < cut.size ? word[i] : 0;
+  // store_cut wrote zeros past the size.
+  if (s.limit == 5) {
+    const auto* v = reinterpret_cast<const uint2*>(at);
+    const uint2 a = v[0], b = v[1], c = v[2];
+    cut.truth = c.y | (Word{c.y} << 32);
+    cut.node[0] = a.x;
+    cut.node[1] = a.y;
+    cut.node[2] = b.x;
+    cut.node[3] = b.y;
+    cut.node[4] = c.x;
+    cut.node[5] = 0;
+  } else {
+    const auto* v = reinterpret_cast<const uint4*>(at);
+    const uint4 low = v[0], high = v[1];
+    cut.truth = high.z | (Word{high.w} << 32);
+    cut.node[0] = low.x;
+    cut.node[1] = low.y;
+    cut.node[2] = low.z;
+    cut.node[3] = low.w;
+    cut.node[4] = high.x;
+    cut.node[5] = high.y;
+  }
+  cut.size = stored_size(cut);
   return cut;
 }
 
+// `cut` reads all its leaves and holds zeros past them, as merge_truth leaves it.
 __device__ void store_cut(const State& s, NodeId node, unsigned slot, const Leaves& cut) {
-  auto* word = s.cuts + (std::size_t{node} * s.stored + slot - 1) * kCutWords;
-  for (unsigned i = 0; i < kLeaves; ++i) word[i] = cut.node[i];
-  word[kLeaves] = cut.size;
-  word[kLeaves + 1] = static_cast<std::uint32_t>(cut.truth);
-  word[kLeaves + 2] = static_cast<std::uint32_t>(cut.truth >> 32);
+  auto* at = cut_at(s, node, slot);
+  const auto low = static_cast<std::uint32_t>(cut.truth);
+  if (s.limit == 5) {
+    auto* v = reinterpret_cast<uint2*>(at);
+    v[0] = make_uint2(cut.node[0], cut.node[1]);
+    v[1] = make_uint2(cut.node[2], cut.node[3]);
+    v[2] = make_uint2(cut.node[4], low);
+  } else {
+    auto* v = reinterpret_cast<uint4*>(at);
+    v[0] = make_uint4(cut.node[0], cut.node[1], cut.node[2], cut.node[3]);
+    v[1] = make_uint4(cut.node[4], cut.node[5], low, static_cast<std::uint32_t>(cut.truth >> 32));
+  }
 }
 
 
@@ -1125,17 +1173,17 @@ struct Recover {
         DeviceAtomic(s.arrival2[right]).load(cuda::memory_order_acquire) == kUnset)
       return false;
     const auto limit = s.fastest[node];
-    auto chosen = candidate(s, node, 0, s.arrival2, s.flow2);
+    auto chosen = candidate(s, node, 0, s.arrival2, s.flow);
     unsigned slot = 0;
     if (limit != kFree && chosen.tree.delay > limit) {
       Candidate c;
-      slot = cheapest(s, node, limit, s.arrival2, s.flow2, c);
+      slot = cheapest(s, node, limit, s.arrival2, s.flow, c);
       if (slot == kNoSlot) {
         // Nothing meets the time; the depth check of this cover rejects it.
         slot = 0;
         const auto count = slots(s, node);
         for (unsigned k = 1; k < count; ++k) {
-          const auto other = candidate(s, node, k, s.arrival2, s.flow2);
+          const auto other = candidate(s, node, k, s.arrival2, s.flow);
           if (other.tree.delay == kUnset) continue;
           if (other.tree.delay < chosen.tree.delay ||
               (other.tree.delay == chosen.tree.delay && other.flow < chosen.flow)) {
@@ -1154,7 +1202,7 @@ struct Recover {
       if (single) {
         const auto count = slots(s, node);
         for (unsigned k = 1; k < count; ++k) {
-          const auto other = candidate(s, node, k, s.arrival2, s.flow2);
+          const auto other = candidate(s, node, k, s.arrival2, s.flow);
           if (other.tree.delay == kUnset || other.tree.delay > limit) continue;
           if (other.flow < chosen.flow) {
             chosen = other;
@@ -1163,9 +1211,9 @@ struct Recover {
         }
       }
     }
-    s.cover_area[node] = chosen.tree.area;
-    s.flow2[node] = per_use(s, node, chosen.flow);
-    s.choice[node] |= slot << 8;
+    s.flow[node] = per_use(s, node, chosen.flow);
+    // Bits 16..23: the ANDs of the chosen cut, at most kMaxLocal.
+    s.choice[node] |= slot << 8 | chosen.tree.area << 16;
     DeviceAtomic(s.arrival2[node]).store(chosen.tree.delay, cuda::memory_order_release);
     return true;
   }
@@ -1201,7 +1249,7 @@ struct Recovered {
             DeviceAtomic(used[leaf]).store(1u, cuda::memory_order_relaxed);
         }
       }
-      *cost += s.cover_area[node];
+      *cost += (s.choice[node] >> 16) & 0xffu;
       *records += slot != 0;
     }
     release_fanins(s, node);
@@ -1226,7 +1274,7 @@ __global__ void initialize(State s) {
   if (node >= s.g.node_count) return;
   const bool input = node < s.g.first_and;
   s.arrival[node] = s.arrival2[node] = input ? 0u : kUnset;
-  s.flow[node] = s.flow2[node] = 0.f;
+  s.flow[node] = 0.f;
   s.required[node] = s.fastest[node] = kFree;
   s.pending[node] = 0;
   s.choice[node] = 0;
@@ -1413,33 +1461,36 @@ Status RewriteEngine::sop_balance_round_wide(DeviceAig& graph, const SopBalanceO
 
   if (auto status = prepare_schedule(graph, analysis_); !status) return status;
   const std::size_t n = g.node_count;
-  const std::size_t cut_words = std::size_t{options.cuts - 1} * kCutWords;
+  // A whole number of 16-byte vectors, so what follows the cuts stays aligned.
+  const std::size_t cut_words =
+      (std::size_t{ands} * (options.cuts - 1) * (options.leaves == 5 ? kCutWords5 : kCutWords) + 3) &
+      ~std::size_t{3};
   // Budget one slot per cut, rounded up. Five-input cuts have fewer distinct
   // functions, so keep their previous 12 MiB ceiling.
   const auto max_slots = std::size_t{1} << (options.leaves == 5 ? 18 : kMaxShapeBits);
   const auto cache_slots = std::bit_ceil(
       std::clamp(std::size_t{ands} * options.cuts, std::size_t{kShapeProbes}, max_slots));
   const std::size_t cache_words = cache_slots * (sizeof(ShapeEntry) / sizeof(std::uint32_t));
-  if (auto status = work.nodes.reserve_released((kNodeArrays + cut_words) * n + kCounterWords +
-                                                cache_words);
+  if (auto status = work.nodes.reserve_released(cut_words + cache_words + kCounterWords +
+                                                kNodeArrays * n);
       !status) return status;
-  // The counters come first, then the cache: both hold 64-bit words.
-  auto* counters = reinterpret_cast<Counters*>(work.nodes.data());
-  auto* cache = reinterpret_cast<ShapeEntry*>(work.nodes.data() + kCounterWords);
-  auto* base = work.nodes.data() + kCounterWords + cache_words;
+  // The cuts first, at the allocation's alignment, then the cache and the counters (both hold
+  // 64-bit words; the cuts and the cache are whole multiples of them).
+  auto* cuts = work.nodes.data();
+  auto* cache = reinterpret_cast<ShapeEntry*>(work.nodes.data() + cut_words);
+  auto* counters = reinterpret_cast<Counters*>(work.nodes.data() + cut_words + cache_words);
+  auto* base = work.nodes.data() + cut_words + cache_words + kCounterWords;
   const State s{g,
                 graph.and_by_level_,
                 analysis_.view().fanout,
-                base + kNodeArrays * n,
+                cuts,
                 base,
                 reinterpret_cast<float*>(base + n),
                 base + 2 * n,
                 base + 3 * n,
                 base + 4 * n,
-                reinterpret_cast<float*>(base + 5 * n),
+                base + 5 * n,
                 base + 6 * n,
-                base + 7 * n,
-                base + 8 * n,
                 counters,
                 options.leaves,
                 options.cuts - 1,

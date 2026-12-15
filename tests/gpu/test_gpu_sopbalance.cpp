@@ -213,6 +213,23 @@ void degenerate_graphs() {
   }
 }
 
+// Exercise zero- and one-leaf cuts alongside a plain AND with a high PI index.
+// Five ANDs and an odd number of slots also exercise the K=5 alignment tail.
+void packed_short_cuts() {
+  Aig g = Aig::with_inputs(7);
+  const auto a = g.pi_lit(0), b = g.pi_lit(1);
+  const auto x = g.add_and(a, b), y = g.add_and(a, lit_not(b));
+  g.add_po(g.add_and(x, y));  // false
+  g.add_po(make_or(g, x, y));  // a
+  g.add_po(g.add_and(a, g.pi_lit(6)));
+  for (const auto leaves : {5u, 6u}) {
+    for (const auto cuts : {2u, 16u}) {
+      const auto out = run(g, {.leaves = leaves, .cuts = cuts});
+      CHECK(out.ok && depth(out.graph) == 1 && out.graph.num_ands() == 1);
+    }
+  }
+}
+
 // Cut and leaf counts outside the device arrays are rejected before any buffer is sized.
 void wide_options_rejected() {
   Aig g = Aig::with_inputs(2);
@@ -278,6 +295,7 @@ int main() {
   random_graphs();
   parities();
   degenerate_graphs();
+  packed_short_cuts();
   wide_options_rejected();
   resident_snapshot();
   return aig::test::finish("test_gpu_sopbalance");
