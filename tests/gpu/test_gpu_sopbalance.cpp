@@ -99,6 +99,22 @@ void and_chain() {
   CHECK(out.graph.num_ands() == 7);
 }
 
+// One active lane in the last warp, with a dependency crossing every
+// warp boundary in both traversal directions.
+void partial_warp_chain() {
+  for (const auto length : {33u, 129u}) {
+    Aig g = Aig::with_inputs(8);
+    Lit chain = g.pi_lit(0);
+    for (unsigned i = 0; i < length; ++i)
+      chain = g.add_and(lit_not(chain), g.pi_lit(1 + i % 7));
+    g.add_po(chain);
+    for (const auto leaves : {4u, 6u}) {
+      const auto out = run(g, {.leaves = leaves});
+      CHECK(out.ok && out.input_depth == length);
+    }
+  }
+}
+
 // A chain that alternates AND and OR: each 4-input window is a sum of products whose
 // balanced form is shallower.
 void and_or_chain() {
@@ -289,6 +305,7 @@ int main() {
   wide_trees_match_prediction();
   wide_cuts();
   and_chain();
+  partial_warp_chain();
   and_or_chain();
   shared_middle();
   relax();

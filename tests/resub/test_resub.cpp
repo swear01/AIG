@@ -123,6 +123,35 @@ void check_pair_pruning() {
   }
 }
 
+// Reconstruct the old two-pass mask independently. Even when only a high
+// word survives, every position must agree with the selected row: the mask
+// also determines when the sampled search reaches its pair budget.
+void check_zero_mask() {
+  using namespace resub_detail;
+  using D = Divisors<FrameStore, 2, 1, false>;
+  D divs(FrameStore{});
+  auto lits = divs.factors();
+  std::mt19937_64 rng(42);
+  for (std::uint32_t n = 0; n <= kMaxDivisors; ++n) {
+    const D::Table rows{{n % 2 ? rng() : 0, n % 3 ? rng() : 0}};
+    auto kept = rows;
+    for (std::uint32_t i = 0; i < n; ++i) {
+      divs.set_truth(i + 1, D::Table{{rng(), rng()}});
+      lits[i] = static_cast<std::uint16_t>(((i + 1) << 1) | (rng() & 1u));
+      const auto next = kept & divs.phased(i + 1, lits[i] & 1u);
+      if (next.word[0] || next.word[1]) kept = next;
+    }
+    const auto mask = divs.zeros_on_a_row(rows, lits, n);
+    const unsigned word = kept.word[0] ? 0 : 1;
+    const auto row = kept.word[word] & -kept.word[word];
+    for (std::uint32_t i = 0; i < n; ++i) {
+      const auto table = divs.phased(i + 1, lits[i] & 1u);
+      CHECK(mask.has(i) == ((table.word[word] & row) == 0));
+    }
+    CHECK(mask.count(n, kMaxDivisors) == 0);
+  }
+}
+
 // The sampled screen of wide windows reads its witness rows: each forces the root value it
 // claims, and a root the exact search accepts always passes the screen.
 void check_screen_witnesses() {
@@ -202,6 +231,7 @@ int main() {
   check_early_cut_order();
   check_odc_candidate();
   check_pair_pruning();
+  check_zero_mask();
   check_screen_witnesses();
   return aig::test::finish("test_resub");
 }

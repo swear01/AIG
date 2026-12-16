@@ -289,8 +289,18 @@ AIG_RESUB_HD bool for_each_passing(std::uint32_t begin, std::uint32_t end, Pass 
 // Positions in a divisor or literal list, one bit each.
 struct PositionMask {
   std::uint32_t bits[(kMaxDivisors + 31) / 32] = {};
-  AIG_RESUB_HD bool has(std::uint32_t i) const { return (bits[i / 32] >> (i % 32)) & 1u; }
-  AIG_RESUB_HD void set(std::uint32_t i) { bits[i / 32] |= 1u << (i % 32); }
+  // Constant indices let the root kernel select and update the three words in registers.
+  static_assert(kMaxDivisors == 96);
+  AIG_RESUB_HD bool has(std::uint32_t i) const {
+    const auto word = i < 32 ? bits[0] : i < 64 ? bits[1] : bits[2];
+    return (word >> (i % 32)) & 1u;
+  }
+  AIG_RESUB_HD void set(std::uint32_t i) {
+    const auto bit = 1u << (i % 32);
+    if (i < 32) bits[0] |= bit;
+    else if (i < 64) bits[1] |= bit;
+    else bits[2] |= bit;
+  }
   // Set positions in [begin, end).
   AIG_RESUB_HD std::uint32_t count(std::uint32_t begin, std::uint32_t end) const {
     std::uint32_t total = 0;
@@ -532,51 +542,12 @@ struct Divisors : Store::template MatchArrays<Words> {
     auto kept = rows;
     for (std::uint32_t j = 0; j < n; ++j) {
       const auto next = kept & phased(lits[j] >> 1, lits[j] & 1u);
-      if (!(next == Table{})) kept = next;
+      // Kept only shrinks. Every surviving row is one in every accepted
+      // literal and zero in every skipped literal. The group-wide emptiness
+      // test gives all lanes the same mask, even when rows starts empty.
+      if (next == Table{}) zeros.set(j);
+      else kept = next;
     }
-    // This lane's first row of kept, if any.
-    std::uint32_t word = 0;
-    while (word < Words && kept.word[word] == 0) ++word;
-    std::uint32_t bit = 0;
-    if (word < Words) {
-#if defined(__CUDA_ARCH__)
-      bit = static_cast<std::uint32_t>(__ffsll(static_cast<long long>(kept.word[word])) - 1);
-#else
-      bit = static_cast<std::uint32_t>(__builtin_ctzll(kept.word[word]));
-#endif
-    }
-    bool owner = word < Words;
-    // Whether any lane of the group has a row; the group decides together.
-    bool none = !owner;
-    [[maybe_unused]] int source = 0;
-#if defined(__CUDA_ARCH__)
-    if constexpr (Lanes > 1) {
-      // The first lane of the group with a row picks it.
-      constexpr auto group = (1u << Lanes) - 1;
-      const auto first = (threadIdx.x % 32) & ~(Lanes - 1);
-      const auto has = (__ballot_sync(group << first, owner) >> first) & group;
-      source = static_cast<int>(first) + __ffs(static_cast<int>(has)) - 1;
-      owner = has != 0 && static_cast<int>(threadIdx.x % 32) == source;
-      none = has == 0;
-    }
-#endif
-    if (none) {
-      for (std::uint32_t j = 0; j < n; ++j) zeros.set(j);
-      return zeros;
-    }
-    if (owner) {
-      for (std::uint32_t j = 0; j < n; ++j) {
-        const auto value = (Arrays::truth(lits[j] >> 1, word) >> bit) & 1u;
-        if (value == (lits[j] & 1u)) zeros.set(j);
-      }
-    }
-#if defined(__CUDA_ARCH__)
-    if constexpr (Lanes > 1) {
-      constexpr auto group = (1u << Lanes) - 1;
-      const auto first = (threadIdx.x % 32) & ~(Lanes - 1);
-      for (auto& b : zeros.bits) b = __shfl_sync(group << first, b, source);
-    }
-#endif
     return zeros;
   }
 

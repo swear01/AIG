@@ -392,13 +392,21 @@ __device__ Lit balance_resolved(Build b, Lit* work, Lit* spare, std::uint32_t co
 struct RebuildBalance {
   Build b;
   BalanceView trees;
+  NodeId blocked = 0;
 
-  __device__ bool operator()(NodeId root) const {
+  __device__ bool operator()(NodeId root) {
+    // Retry only the missing dependency until it is ready. The full scan
+    // below still acquires each mapping before using its node and level.
+    if (blocked) {
+      if (Atomic(b.mapping[blocked]).load(cuda::memory_order_relaxed) == kWaiting) return false;
+      blocked = 0;
+    }
     if (const auto parent = trees.parents[root]; parent && parent != kLitInvalid) return true;
     const auto resolve = [&](Lit lit) {
       const auto id = lit >> 1;
       if (id < b.graph.first_and) return lit;
       const auto mapped = Atomic(b.mapping[id]).load(cuda::memory_order_acquire);
+      if (mapped == kWaiting) blocked = id;
       return mapped == kWaiting ? kWaiting : mapped ^ (lit & 1u);
     };
     const auto begin = trees.offsets[root];
@@ -425,7 +433,7 @@ struct RebuildBalance {
 };
 
 __global__ void rebuild_balance(Build b, BalanceView trees) {
-  tile_traverse<false>(b.graph.node_count, b.graph.first_and, b.state->next_tile,
+  warp_traverse<false>(b.graph.node_count, b.graph.first_and, b.state->next_tile,
                        RebuildBalance{b, trees});
 }
 

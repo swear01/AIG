@@ -671,7 +671,7 @@ struct Fastest {
 };
 
 __global__ void fastest_walk(State s) {
-  detail::tile_traverse<false>(s.g.node_count, s.g.first_and, &s.counters->tiles[0],
+  detail::warp_traverse<false>(s.g.node_count, s.g.first_and, &s.counters->tiles[0],
                                ByLevel<Fastest>{Fastest{s}, s.order, s.g.first_and});
 }
 
@@ -734,7 +734,7 @@ struct Required {
 __global__ void required_walk(State s) {
   unsigned long long cost = 0;
   std::uint32_t records = 0;
-  detail::tile_traverse<true>(s.g.node_count, s.g.first_and, &s.counters->tiles[1],
+  detail::warp_traverse<true>(s.g.node_count, s.g.first_and, &s.counters->tiles[1],
                               ByLevel<Required>{Required{s, &cost, &records}, s.order, s.g.first_and});
   if (cost) atomicAdd(&s.counters->cost[0], cost);
   if (records) atomicAdd(&s.counters->records[0], records);
@@ -781,7 +781,7 @@ struct Recover {
 };
 
 __global__ void recover_walk(State s) {
-  detail::tile_traverse<false>(s.g.node_count, s.g.first_and, &s.counters->tiles[2],
+  detail::warp_traverse<false>(s.g.node_count, s.g.first_and, &s.counters->tiles[2],
                                ByLevel<Recover>{Recover{s}, s.order, s.g.first_and});
 }
 
@@ -814,7 +814,7 @@ struct Recovered {
 __global__ void recovered_walk(State s) {
   unsigned long long cost = 0;
   std::uint32_t records = 0;
-  detail::tile_traverse<true>(s.g.node_count, s.g.first_and, &s.counters->tiles[3],
+  detail::warp_traverse<true>(s.g.node_count, s.g.first_and, &s.counters->tiles[3],
                               ByLevel<Recovered>{Recovered{s, &cost, &records}, s.order,
                                                  s.g.first_and});
   if (cost) atomicAdd(&s.counters->cost[1], cost);
