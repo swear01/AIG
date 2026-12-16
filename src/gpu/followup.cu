@@ -21,7 +21,7 @@ constexpr std::uint32_t kPoUser = 0x80000000u;
 struct Counters {
   unsigned long long need;  // total AND slots requested by the selected records
   std::uint32_t count;     // node slots handed out
-  std::uint32_t created, killed, dropped, moved, dead, active, keys, overflow, bad;
+  std::uint32_t created, killed, dropped, moved, active, keys, overflow, bad;
   std::uint32_t broken;    // a redirection chain or a hash probe outran its bound
   std::uint32_t stop;      // kStop* bits
   std::uint32_t changed;   // nodes in the change list
@@ -65,18 +65,16 @@ struct Followup::View {
   Lit* pos;
   std::uint32_t* fan;
   std::uint32_t* lvl;
-  std::uint32_t* old;    // fanout when the roots were last listed
+  std::uint8_t* low;     // fanout was at most kFanoutCompared at the last listing
   Lit* redir;            // where the users of a removed node go; a stack link once it is dead
   std::uint32_t* gone;   // one bit per node with a redirection
   NodeId* list;          // active roots, then the nodes the commit redirects
-  NodeId* dead;          // nodes that merged into another during a commit
   NodeId* changed;       // nodes whose marks the commit set
   NodeId* walk;          // the frontier walk, then the winner outputs and the gathered users
   std::uint32_t* noted;  // one bit per node in `changed`
   std::uint32_t* seen;   // one bit per node in `walk`
   std::uint8_t* fresh;   // node is new or has new fanins
   std::uint8_t* touched; // fanout set changed
-  std::uint8_t* root;    // selected for replacement in this round
   std::uint8_t* found;   // the last evaluation found a candidate here
   std::uint8_t* dist;    // hops left from a changed node
   // The users index: a fixed part for the nodes below `indexed`, built from the graph,
@@ -264,7 +262,7 @@ struct Followup::View {
       fanin1[spare] = b;
       lvl[spare] = level;
       fan[spare] = 0;
-      old[spare] = 0;
+      low[spare] = 1;
       pool_head[spare] = kNoNode;
       fresh[spare] = 1;
       // Whoever finds the node in the table must also find its fields.
@@ -332,7 +330,6 @@ struct Followup::View {
       return;
     }
     redirect(node, to);
-    dead[atomicAdd(&c->dead, 1u)] = node;
   }
 
   __device__ void move_po(std::uint32_t i) const {
@@ -387,7 +384,7 @@ __global__ void fu_begin(View p, AnalysisView a, const std::uint32_t* info, std:
   const bool merged = before == kInfoFanoutMerged;
   const bool changed = same && before != kInfoFanoutSame &&
                        (merged || before != min(fanout, kInfoFanoutMerged - 1));
-  p.old[node] = merged ? 0 : changed ? min(before, fanout) : fanout;
+  p.low[node] = merged || (changed && before <= kFanoutCompared) || fanout <= kFanoutCompared;
   p.fresh[node] = !same || (word & kInfoTarget);
   p.found[node] = same && (word & kInfoCarry);
   if (changed) p.touched[node] = 1;
@@ -426,7 +423,7 @@ __global__ void fu_seed(View p, std::uint32_t count) {
   // An input is never removed with a root, so its count only matters as a new fanin.
   const bool seed = p.live(node) &&
       (p.fresh[node] || (node >= p.first_and && p.touched[node] &&
-                         min(p.fan[node], p.old[node]) <= kFanoutCompared));
+                         (p.low[node] || p.fan[node] <= kFanoutCompared)));
   p.dist[node] = seed ? p.hops + 1 : 0;
 }
 
@@ -448,17 +445,17 @@ __global__ void fu_list(View p, std::uint32_t count) {
   if (node >= count || p.halted()) return;
   if (node >= p.first_and && p.live(node) && p.fan[node] != 0 && (p.dist[node] || p.found[node]))
     p.list[atomicAdd(&p.c->active, 1u)] = node;
-  for (auto* marks : {p.fresh, p.touched, p.root, p.found, p.dist}) {
+  for (auto* marks : {p.fresh, p.touched, p.found, p.dist}) {
     if (marks[node]) marks[node] = 0;
   }
-  if (p.old[node] != p.fan[node]) p.old[node] = p.fan[node];
+  p.low[node] = p.fan[node] <= kFanoutCompared;
 }
 
 // The start of a round. One thread.
 __global__ void fu_round_begin(View p) {
   auto& c = *p.c;
   if (c.stop) return;
-  c.active = c.closure = c.replaced = c.users = c.dead = 0;
+  c.active = c.closure = c.replaced = c.users = 0;
   c.need = 0;
   c.replaced_done[0] = c.users_done[0] = 0;
   c.base = c.count;
@@ -482,10 +479,10 @@ __global__ void fu_seed_listed(View p) {
     clear_bit(p.noted, node);
     const bool seed = p.live(node) &&
         (p.fresh[node] || (node >= p.first_and && p.touched[node] &&
-                           min(p.fan[node], p.old[node]) <= kFanoutCompared));
+                           (p.low[node] || p.fan[node] <= kFanoutCompared)));
     const bool carried = p.found[node];
-    p.fresh[node] = p.touched[node] = p.root[node] = p.found[node] = 0;
-    p.old[node] = p.fan[node];
+    p.fresh[node] = p.touched[node] = p.dist[node] = p.found[node] = 0;
+    p.low[node] = p.fan[node] <= kFanoutCompared;
     if (!seed && !carried) return;
     p.dist[node] = seed ? p.hops + 1 : 0;
     if (!test_and_set(p.seen, node)) p.walk[atomicAdd(&p.c->closure, 1u)] = node;
@@ -595,7 +592,9 @@ __global__ void fu_create(View p, const ReplacementRecord* records, const std::u
     if (spare) p.fanin0[spare] = kLitInvalid;
     if ((out >> 1) == root) return;
     outs[w] = out;
-    p.root[root] = 1;
+    // Listing has cleared the distances. Mark winning roots there until
+    // the next seed pass, which visits every noted node before walking.
+    p.dist[root] = 1;
     p.note(root);
   });
 }
@@ -614,7 +613,7 @@ __global__ void fu_redirect(View p, const ReplacementRecord* records,
     }
     const auto root = records[w].match.root;
     const NodeId to = out >> 1;
-    if (to >= p.first_and && to < base && p.root[to]) {
+    if (to >= p.first_and && to < base && p.dist[to]) {
       const auto there = p.lvl[to], here = p.lvl[root];
       if (there > here || (there == here && to > root)) {
         atomicAdd(&p.c->dropped, 1u);
@@ -688,20 +687,13 @@ __global__ void fu_sweep_check(View p, unsigned parity, const std::uint32_t* sel
 
 // Removes the nodes left without a use, and below them every node that loses its last one.
 // A node is claimed for removal once, so the walk from each seed ends.
-__global__ void fu_remove(View p, const ReplacementRecord* records,
-                          const std::uint32_t* winners) {
+__global__ void fu_remove(View p) {
   if (p.halted()) return;
-  const auto count = *winners, dead = p.c->dead, base = p.c->base, end = p.c->count;
-  each(count + dead + (end - base), [&](std::uint32_t i) {
-    NodeId seed;
-    if (i < count) {
-      seed = records[i].match.root;
-      if (seed < p.first_and || seed >= base || !p.is_gone(seed)) return;
-    } else if (i < count + dead) {
-      seed = p.dead[i - count];
-    } else {
-      seed = base + (i - count - dead);
-    }
+  // The sweep list contains every redirected node, both winning roots
+  // and merged users. New nodes without users also need a removal seed.
+  const auto replaced = p.c->replaced, base = p.c->base, end = p.c->count;
+  each(replaced + (end - base), [&](std::uint32_t i) {
+    const NodeId seed = i < replaced ? p.list[i] : base + (i - replaced);
     if (!p.live(seed) || atomicCAS(p.fan + seed, 0u, kDead) != 0u) return;
     NodeId stack = 0;
     std::uint32_t killed = 0;
@@ -797,15 +789,15 @@ Followup::View Followup::view() const {
   const std::size_t n = capacity_;
   const auto mask_words = n / 32 + 1;
   auto* arrays = words + kCounterWords;
-  auto* bits = arrays + 8 * n;
+  auto* bits = arrays + 6 * n;
   // The mark bytes follow the bit masks in the same allocation.
   auto* flags = reinterpret_cast<std::uint8_t*>(bits + 3 * mask_words);
   auto* index = words + index_offset_;
   const std::size_t edges = index_edges();
-  return {fanin0_, fanin1_, pos_, arrays, arrays + n, arrays + 2 * n, arrays + 3 * n,
-          bits, arrays + 4 * n, arrays + 5 * n, arrays + 6 * n, arrays + 7 * n,
+  return {fanin0_, fanin1_, pos_, arrays, arrays + n, flags + 4 * n, arrays + 2 * n,
+          bits, arrays + 3 * n, arrays + 4 * n, arrays + 5 * n,
           bits + mask_words, bits + 2 * mask_words,
-          flags, flags + n, flags + 2 * n, flags + 3 * n, flags + 4 * n,
+          flags, flags + n, flags + 2 * n, flags + 3 * n,
           index, index + indexed_ + 1, index + indexed_ + 1 + edges,
           index + indexed_ + 1 + edges + n, index + indexed_ + 1 + edges + n + pool_,
           reinterpret_cast<Counters*>(words), hash_, first_and_, po_count_, capacity_, indexed_,
@@ -938,7 +930,7 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   const auto mask_words = n / 32 + 1;
   // One allocation holds the per-node arrays, the users index sized for every node slot
   // and the edges they can have, and the scan scratch that builds the index.
-  index_offset_ = kCounterWords + 8 * n + 3 * mask_words + (5 * n + 3) / 4;
+  index_offset_ = kCounterWords + 6 * n + 3 * mask_words + (5 * n + 3) / 4;
   const std::size_t max_edges = 2 * (n - first_and_) + po_count_;
   index_words_ = (n + 1) + max_edges + n + 2 * (max_edges / 4 + 1);
   scan_bytes_ = 0;
@@ -999,10 +991,9 @@ Status Followup::enqueue_sweep(unsigned wave, cudaStream_t stream) {
   return check(cudaGetLastError(), "move follow-up uses");
 }
 
-Status Followup::enqueue_remove(const ReplacementRecord* records, const std::uint32_t* winners,
-                                cudaStream_t stream) {
+Status Followup::enqueue_remove(const std::uint32_t* winners, cudaStream_t stream) {
   const auto p = view();
-  fu_remove<<<grid_, kBlockSize, 0, stream>>>(p, records, winners);
+  fu_remove<<<grid_, kBlockSize, 0, stream>>>(p);
   fu_round_end<<<1, 1, 0, stream>>>(p, winners);
   return check(cudaGetLastError(), "remove follow-up nodes");
 }
@@ -1019,7 +1010,7 @@ Status Followup::enqueue_commit(const ReplacementRecord* records, const std::uin
     if (auto status = enqueue_sweep(wave_, stream); !status) return status;
   }
   fu_sweep_check<<<1, 1, 0, stream>>>(p, wave_ & 1u, selected);
-  return enqueue_remove(records, &p.c->winners, stream);
+  return enqueue_remove(&p.c->winners, stream);
 }
 
 Status Followup::sync(cudaStream_t stream) {
@@ -1070,7 +1061,7 @@ Status Followup::wait_listed(std::uint32_t behind, cudaStream_t stream) const {
   return {};
 }
 
-Status Followup::finish_commit(const ReplacementRecord* records, cudaStream_t stream) {
+Status Followup::finish_commit(cudaStream_t stream) {
   const auto p = view();
   const auto* winners = &p.c->winners;
   // A wave with work left redirects a node no earlier wave did, so the waves end within
@@ -1084,7 +1075,7 @@ Status Followup::finish_commit(const ReplacementRecord* records, cudaStream_t st
     if (stop_ & ~kStopHost) return std::unexpected("GPU follow-up sweep stopped unexpectedly");
   }
   if (auto status = resume(stream); !status) return status;
-  if (auto status = enqueue_remove(records, winners, stream); !status) return status;
+  if (auto status = enqueue_remove(winners, stream); !status) return status;
   return sync(stream);
 }
 
@@ -1104,10 +1095,10 @@ Status Followup::finish(WordBuffer& scratch, WordBuffer& output, AigView& view_o
   auto* second = first + capacity;
   auto* pos = second + capacity;
   // The per-node arrays of the rounds are free now.
-  auto* keys = p.old;
+  auto* keys = p.walk;
   auto* keys_out = p.redir;
   auto* ids = p.fan;
-  auto* sorted = p.dead;
+  auto* sorted = p.changed;
   auto* order = p.lvl;
   if (info) {
     if (auto status = info->reserve(nodes); !status) return status;

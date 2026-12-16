@@ -42,6 +42,7 @@ struct Ready {
   NodeId* users;
   std::uint32_t* links;
   std::uint32_t ands;
+  std::uint32_t record_edges;
   std::uint32_t* cycle_offsets;
 };
 
@@ -569,7 +570,7 @@ __global__ void prepare_ready(Build b, Ready ready, DepthRetry retry) {
     const auto width = 2 * rep->and_count + 1;
     const auto begin = atomicAdd(&b.state->edge_tail, width);
     // Disjoint selected MFFCs bound the total number of local ANDs by ands.
-    if (begin + width > 3 * ready.ands) {
+    if (begin + width > ready.record_edges) {
       atomicExch(&b.state->result.overflow, 1u);
       return;
     }
@@ -1054,13 +1055,19 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
 
 #include "deep_commit.cuh"
 
-// The ANDs the selected winners add together.
-__global__ void count_new_ands(SelectedView selected, std::uint64_t* total) {
+// Return both bounds in the same transfer. Each winner needs two edges
+// per inserted AND and one for the output, even if it inserts no ANDs.
+struct InsertionCount {
+  unsigned long long ands;
+  std::uint32_t winners;
+};
+__global__ void count_new_ands(SelectedView selected, InsertionCount* total) {
   std::uint64_t sum = 0;
   const auto winners = *selected.count;
   for (std::uint32_t i = thread_index(); i < winners; i += gridDim.x * blockDim.x)
     sum += selected.records[i].and_count;
-  if (sum) atomicAdd(reinterpret_cast<unsigned long long*>(total), static_cast<unsigned long long>(sum));
+  if (thread_index() == 0) total->winners = winners;
+  if (sum) atomicAdd(&total->ands, static_cast<unsigned long long>(sum));
 }
 
 }  // namespace
@@ -1094,22 +1101,24 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   // Every old AND is rebuilt at most once and every winner adds its own ANDs, so the
   // winners' total bounds what a rebuild inserts on top of the old ANDs.
   auto max_new_ands = selected.max_new_ands;
+  auto max_winners = ands;
   if (!balance && selected.added_ands == ~0u && max_new_ands == ~0u) {
     if (!selected.records) {
       max_new_ands = 0;
     } else {
-      if (auto status = scan.reserve(sizeof(std::uint64_t) / sizeof(std::uint32_t)); !status)
+      if (auto status = scan.reserve(sizeof(InsertionCount) / sizeof(std::uint32_t)); !status)
         return status;
-      auto* total = reinterpret_cast<std::uint64_t*>(scan.data());
+      auto* total = reinterpret_cast<InsertionCount*>(scan.data());
       if (auto status = check(cudaMemsetAsync(total, 0, sizeof(*total)), "clear GPU commit insertions");
           !status) return status;
       count_new_ands<<<std::min(blocks(ands), 1024u), kBlockSize>>>(selected, total);
       if (auto status = check(cudaGetLastError(), "count GPU commit insertions"); !status)
         return status;
-      std::uint64_t inserted = 0;
+      InsertionCount inserted{};
       if (auto status = copy_and_wait(&inserted, total, sizeof(inserted), cudaMemcpyDeviceToHost, nullptr);
           !status) return status;
-      max_new_ands = static_cast<std::uint32_t>(std::min<std::uint64_t>(inserted, ands));
+      max_new_ands = static_cast<std::uint32_t>(std::min<std::uint64_t>(inserted.ands, ands));
+      max_winners = std::min(ands, inserted.winners);
     }
   }
   const NodeId capacity = balance ? g.node_count
@@ -1124,8 +1133,12 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   // One spare word lets the raw fanin slots hold aligned 64-bit links.
   const auto build_words = state_words + old_words +
                            (followup.storage ? 7 : 6) * std::size_t{capacity} + hash_size + 1;
-  // Only the users (3 per AND) and links (5 per AND) need dedicated storage.
-  const auto ready_words = balance ? 0 : 8 * std::size_t{ands};
+  // Original fanins use two links per AND. Only record edges need both
+  // a user and a link. Each drain sees a subset of the winners. Programs
+  // duplicating more than the original ANDs (SOP covers) only reference
+  // ancestors, so the ordered build resolves them before this queue.
+  const auto record_edges = 2 * std::min(ands, capacity - g.node_count) + max_winners;
+  const auto ready_words = balance ? 0 : 2 * (std::size_t{ands} + record_edges);
   // A graph whose levels had to be ranked would stall the tile rebuild too.
   // The parallel level guesses starting at parent must stop before next_edge.
   const bool use_parallel = !balance && ranked && ranked->enabled && a.level && a.rev_level &&
@@ -1266,12 +1279,12 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     auto* tasks = heads + g.node_count;
     auto* dependencies = b.live;
     auto* users = scratch.data() + build_words;
-    auto* links = users + 3 * std::size_t{ands};
+    auto* links = users + record_edges;
     if (auto status = check(cudaMemsetAsync(heads, 0, (std::size_t{g.node_count} + ands) *
                                                     sizeof(*heads)), "clear GPU ready queue");
         !status) return status;
     // Depth assignment has already finished using required.
-    ready = {heads, dependencies, tasks, users, links, ands, b.required};
+    ready = {heads, dependencies, tasks, users, links, ands, record_edges, b.required};
     drain_ready();
   }
   if (ands) {

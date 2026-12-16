@@ -82,7 +82,7 @@ struct Rounds {
     if (!rounds.resume(nullptr) || !rounds.enqueue_carry_found(nullptr) ||
         !rounds.enqueue_commit(device, winners, local_base, 1, nullptr) || !rounds.sync(nullptr))
       return false;
-    if (rounds.sweeping() && !rounds.finish_commit(device, nullptr)) return false;
+    if (rounds.sweeping() && !rounds.finish_commit(nullptr)) return false;
     if (rounds.stopped() & (kStopRestart | kStopBroken)) return false;
     shrank = !(rounds.stopped() & kStopDone);
     return true;
@@ -152,6 +152,32 @@ void listed_roots() {
   CHECK(list(a, kInfoSame | (2u << kInfoFanoutShift)).empty());
 }
 
+// Removing a redundant root merges its user, then the next user. All
+// three redirects must still seed removal after the host drains the waves.
+void merged_users() {
+  auto graph = Aig::with_inputs(4);
+  const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2), d = graph.pi_lit(3);
+  const Lit x = graph.add_and(a, b), redundant = graph.add_and(a, x);
+  const Lit left = graph.add_and(c, redundant), right = graph.add_and(c, x);
+  graph.add_po(graph.add_and(d, left));
+  graph.add_po(graph.add_and(d, right));
+  Rounds rounds;
+  const std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
+  CHECK(rounds.begin(graph, info));
+  CHECK(rounds.listed().empty());
+  const gpu::ReplacementRecord records[] = {{{lit_id(redundant), 1, 1, 0, 0}, x, 0, {}}};
+  bool shrank = false;
+  CHECK(rounds.commit(records, graph.num_nodes(), shrank));
+  CHECK(shrank && rounds.rounds.ands() == 3);
+  WordBuffer scratch, output;
+  gpu::AigView view;
+  CHECK(rounds.rounds.finish(scratch, output, view, nullptr).has_value());
+  const auto compact = download(view, graph.num_pis);
+  CHECK_OK(check_topological(compact));
+  CHECK(compact.num_ands() == 3);
+  CHECK(test::truth_tables(compact) == test::truth_tables(graph));
+}
+
 void commit_in_place() {
   auto graph = Aig::with_inputs(4);
   const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2), d = graph.pi_lit(3);
@@ -208,6 +234,7 @@ void commit_in_place() {
 
 int main() {
   listed_roots();
+  merged_users();
   commit_in_place();
   return test::finish("test_gpu_followup");
 }

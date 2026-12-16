@@ -60,7 +60,7 @@ class Followup {
   Status wait_listed(std::uint32_t behind, cudaStream_t stream) const;
   // Finishes the moves, removals and summary of a round stopped for its sweeps. The
   // winner count is the one the commit kept on the device.
-  Status finish_commit(const ReplacementRecord* records, cudaStream_t stream);
+  Status finish_commit(cudaStream_t stream);
   // Clears a stop the host has handled, so enqueued kernels run again.
   Status resume(cudaStream_t stream);
 
@@ -103,8 +103,7 @@ class Followup {
   std::size_t index_edges() const { return index_edges_; }
   Status build_users(cudaStream_t stream);
   Status enqueue_sweep(unsigned wave, cudaStream_t stream);
-  Status enqueue_remove(const ReplacementRecord* records, const std::uint32_t* winners,
-                        cudaStream_t stream);
+  Status enqueue_remove(const std::uint32_t* winners, cudaStream_t stream);
 
   mutable WordBuffer words_;
   // Word offsets of the users index and of its scan scratch in words_, and their room.

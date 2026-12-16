@@ -152,6 +152,45 @@ void check_zero_mask() {
   }
 }
 
+// An eight-bit window index plus a phase does not fit in a byte. With
+// one gate the second list must encode the divisor position instead.
+// The top four rows are don't-cares and must not affect classification.
+void check_divisor_classification() {
+  using namespace resub_detail;
+  using D = Divisors<FrameStore, 1, 1, false>;
+  D divs(FrameStore{});
+  Window<FrameStore> w(FrameStore{});
+  constexpr unsigned pos = kMaxDivisors - 1, index = kMaxWindowNodes;
+  divs.divisor(pos) = index;
+  w.id(index) = 1;
+  const std::uint32_t levels[] = {0, 1};
+  GraphView g{};
+  g.level = levels;
+  for (unsigned budget = 0; budget <= 2; ++budget) {
+    for (unsigned bits = 0; bits < 256; ++bits) {
+      std::uint32_t counts[2] = {};
+      // Clear slots so a missed write cannot reuse the previous case.
+      w.inner_index(0) = 0;
+      divs.unates(0)[0] = divs.unates(1)[0] = 0;
+      const auto hit = divs.classify(g, w, pos, D::Table{{bits}}, D::Table{{3}},
+                                     D::Table{{12}}, 2, budget, counts);
+      const auto expected = (bits & 15) == 3 ? D::Literal::positive
+                          : (bits & 15) == 12 ? D::Literal::negative : D::Literal::none;
+      CHECK(hit == expected);
+      for (unsigned phase = 0; phase < 2; ++phase) {
+        const auto pair = (bits >> (phase * 2)) & 3u;
+        const bool eligible = budget && expected == D::Literal::none && (pair == 0 || pair == 3);
+        CHECK(counts[phase] == static_cast<unsigned>(eligible));
+        if (!counts[phase]) continue;
+        if (budget == 1 && phase == 1)
+          CHECK(w.inner_index(0) == 2 * pos + (pair == 0));
+        else
+          CHECK(divs.unates(phase)[0] == 2 * index + (pair == 0));
+      }
+    }
+  }
+}
+
 // Target rows 0 and 1. The outer literals at 5 and 1 both cover the
 // target, in opposite phases. The two varying literals at 4 and 2 can
 // clear it together while covering row 2. Index 3 is too deep.
@@ -171,7 +210,12 @@ void check_inner_factors() {
   }
   const auto outer = divs.unates(0);
   const D::Table target{{3}};
-  const auto count = divs.find_unates(g, w, target, 2, 0, outer);
+  std::uint32_t counts[2] = {};
+  for (std::uint32_t i = 0; i < divs.count; ++i) {
+    const auto table = divs.truth(divs.divisor(i));
+    CHECK(divs.classify(g, w, i, table, target, ~target, 3, 2, counts) == D::Literal::none);
+  }
+  const auto count = counts[0];
   CHECK(count == 2 && outer[0] == 10 && outer[1] == 3);
   const auto n = divs.collect_inner(g, w, 1, outer, count);
   CHECK(n == 2 && w.inner_index(0) == 4 && w.inner_index(1) == 2);
@@ -260,6 +304,7 @@ int main() {
   check_odc_candidate();
   check_pair_pruning();
   check_zero_mask();
+  check_divisor_classification();
   check_inner_factors();
   check_screen_witnesses();
   return aig::test::finish("test_resub");

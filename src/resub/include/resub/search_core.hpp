@@ -141,7 +141,8 @@ struct Window : Store::WindowArrays {
   AIG_RESUB_HD explicit Window(Store store) : Store::WindowArrays(store) { remaining(0) = 0; }
 
   // Simulation is finished before the two-gate search. Reuse its fanin
-  // bytes for the window indices eligible for the inverted inner AND.
+  // bytes first for packed one-gate unates or, with a two-gate budget,
+  // for the window indices eligible for the inverted inner AND.
   AIG_RESUB_HD std::uint8_t& inner_index(std::uint32_t i) const {
     static_assert(kMaxDivisors <= 2 * (kMaxConeNodes + 1));
     return fanin(i / 2, i % 2);
@@ -384,14 +385,6 @@ struct Truth {
     return result;
   }
 
-  // One on every row of `on` and zero on every row of `off`.
-  AIG_RESUB_HD bool agrees(const Truth& on, const Truth& off) const {
-    bool same = true;
-    for (std::uint32_t i = 0; i < Words; ++i)
-      same &= ((on.word[i] & ~word[i]) | (off.word[i] & word[i])) == 0;
-    return all_rows<Lanes>(same);
-  }
-
   AIG_RESUB_HD bool operator==(const Truth& other) const {
     bool same = true;
     for (std::uint32_t i = 0; i < Words; ++i) same &= word[i] == other.word[i];
@@ -493,12 +486,6 @@ struct Divisors : Store::template MatchArrays<Words> {
     const auto bits = Arrays::sample(index);
     return inv ? ~bits : bits;
   }
-  AIG_RESUB_HD void sample_divisors() {
-    if constexpr (kUseSamples) {
-      for (std::uint32_t i = 0; i < count; ++i) Arrays::sample(divisor(i)) = truth(divisor(i)).sample();
-    }
-  }
-
   // Whether some row of `rows` is one in each of the n literals. No AND of two of them
   // is then zero on all of `rows`, so the pair loop over them can be skipped.
   AIG_RESUB_HD bool common_row(const Table& rows, List lits, std::uint32_t n) const {
@@ -507,33 +494,33 @@ struct Divisors : Store::template MatchArrays<Words> {
     return !(kept == Table{});
   }
 
-  AIG_RESUB_HD std::uint32_t find_unates(GraphView g, const Window<Store>& w,
-                                        const Table& required_rows, std::uint32_t max_level,
-                                        std::uint32_t exclude, List out) const {
-    std::uint32_t n = 0;
-    [[maybe_unused]] const auto rows = kUseSamples ? required_rows.sample() : 0;
-    for_each_passing<Lanes>(
-        0, count,
-        [&](std::uint32_t i) {
-          const std::uint32_t index = divisor(i);
-          if (index == exclude) return false;
-          if constexpr (kUseSamples) {
-            // The sample is local; the level is a global load.
-            const auto bits = Arrays::sample(index);
-            if ((rows & ~bits) != 0 && (rows & bits) != 0) return false;
-          }
-          return g.level[w.id(index)] <= max_level;
-        },
-        [&](std::uint32_t i) {
-          const std::uint32_t index = divisor(i);
-          const auto table = truth(index);
-          if (table.contains(required_rows)) out[n++] = static_cast<std::uint16_t>(index << 1);
-          else if (table.contains(required_rows, true)) {
-            out[n++] = static_cast<std::uint16_t>((index << 1) | 1u);
-          }
-          return false;
-        });
-    return n;
+  // Once constants are ruled out, both row sets are nonempty. The four
+  // containment tests identify literal matches and unates of either phase
+  // from one load of the truth table. Only unmatched divisors feed pairs.
+  enum class Literal { none, positive, negative };
+  AIG_RESUB_HD Literal classify(GraphView g, const Window<Store>& w, std::uint32_t i,
+                                const Table& table, const Table& target, const Table& opposite,
+                                std::uint32_t required, std::uint32_t budget,
+                                std::uint32_t* counts) const {
+    const bool on = table.contains(target), inv_on = table.contains(target, true);
+    const bool off = table.contains(opposite), inv_off = table.contains(opposite, true);
+    if (inv_on && off) return Literal::negative;
+    if (on && inv_off) return Literal::positive;
+    const auto index = divisor(i);
+    if (!budget || g.level[w.id(index)] >= required) return Literal::none;
+    if constexpr (kUseSamples) Arrays::sample(index) = table.sample();
+    if (on || inv_on) unates(0)[counts[0]++] = static_cast<std::uint16_t>((index << 1) | inv_on);
+    if (off || inv_off) {
+      if (budget == 1) {
+        // Only one list is allocated. A divisor position and its phase fit
+        // in a byte, even when the window index needs all eight bits.
+        static_assert(kMaxDivisors <= 128);
+        w.inner_index(counts[1]++) = static_cast<std::uint8_t>((i << 1) | inv_off);
+      } else {
+        unates(1)[counts[1]++] = static_cast<std::uint16_t>((index << 1) | inv_off);
+      }
+    }
+    return Literal::none;
   }
 
   // Positions in the divisor list, one bit each.
@@ -1174,11 +1161,14 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
     return found;
   }
   divs.collect_sides(g, w, required);
+  std::uint32_t counts[2] = {};
+  const auto budget = best.n_own >= min_gain + 1 ? max_new : 0;
   for (std::uint32_t i = 0; i < divs.count; ++i) {
     const std::uint32_t idx = divs.divisor(i);
     const auto table = divs.truth(idx);
-    const bool inv = table.agrees(opposite, target);
-    if (!inv && !table.agrees(target, opposite)) continue;
+    const auto literal = divs.classify(g, w, i, table, target, opposite, required, budget, counts);
+    if (literal == decltype(literal)::none) continue;
+    const bool inv = literal == decltype(literal)::negative;
     Trial trial;
     trial.output = make_lit(w.id(idx), inv);
     trial.level = g.level[w.id(idx)];
@@ -1188,18 +1178,21 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
       if (found) return true;
     }
   }
-  if (found || max_new == 0 || best.n_own < min_gain + 1) return found;
+  if (found || !budget || !required) return found;
 
-  if (required == 0) return false;
-  divs.sample_divisors();
-  std::uint32_t counts[2];
   for (std::uint32_t phase = 0; phase < 2; ++phase) {
-    const auto& t = phase == 0 ? target : opposite;
     const auto& other = phase == 0 ? opposite : target;
     [[maybe_unused]] const auto other_rows = divs.kUseSamples ? other.sample() : 0;
     // Only the two-gate search needs both lists after this loop.
     const auto unate = divs.unates(max_new == 1 ? 0 : phase);
-    const auto count = counts[phase] = divs.find_unates(g, w, t, required - 1, 0, unate);
+    const auto count = counts[phase];
+    if (count < 2) continue;
+    if (max_new == 1 && phase == 1) {
+      for (std::uint32_t j = 0; j < count; ++j) {
+        const auto entry = w.inner_index(j);
+        unate[j] = static_cast<std::uint16_t>((divs.divisor(entry >> 1) << 1) | (entry & 1u));
+      }
+    }
     if (divs.common_row(other, unate, count)) continue;
     // As in match_two, each unate outside `zeros` pairs only with those in it.
     const auto zeros = divs.zeros_on_a_row(other, unate, count);

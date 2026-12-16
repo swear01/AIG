@@ -89,7 +89,7 @@ struct WarpStore : WarpRows {
   static constexpr std::uint32_t kRemaining = kFanin + 2 * (resub_detail::kMaxConeNodes + 1);
   static constexpr std::uint32_t kDivisor = kRemaining + resub_detail::kMaxWindowNodes + 1;
   // The truth and sample rows are last so launches can omit unused storage.
-  // K <= 6 needs only one word per table. N=0 stops before sample_divisors().
+  // K <= 6 needs only one word per table. N=0 skips pair samples.
   static constexpr std::uint32_t kTruth = (kDivisor + resub_detail::kMaxDivisors + 7) / 8 * 8;
   static constexpr std::uint32_t kTruthBytes =
       (resub_detail::kMaxWindowNodes + 1) * sizeof(std::uint64_t);

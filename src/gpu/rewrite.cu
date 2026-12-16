@@ -134,9 +134,7 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
         break;
       }
       if (rounds.sweeping()) {
-        const auto selected = evaluator_.selected_view();
-        if (auto status = rounds.finish_commit(selected.records, nullptr);
-            !status) return status;
+        if (auto status = rounds.finish_commit(nullptr); !status) return status;
         // Resub searches the batch's neighbourhood once, as ABC visits each node once.
         if (resub_options) break;
         // The round is complete; the frontier enqueued after it was skipped.
@@ -200,8 +198,7 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       if (auto status = rounds.sync(nullptr); !status) return status;
       if (rounds.stopped() & detail::kStopRestart) continue;
       if (rounds.sweeping()) {
-        if (auto status = rounds.finish_commit(selected.records, nullptr);
-            !status) return status;
+        if (auto status = rounds.finish_commit(nullptr); !status) return status;
       }
       // Further resub rounds walk long chains one step at a time, and the chains they
       // leave keep later passes from cutting depth.
