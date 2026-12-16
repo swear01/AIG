@@ -178,6 +178,45 @@ void merged_users() {
   CHECK(test::truth_tables(compact) == test::truth_tables(graph));
 }
 
+// The second hop must include the narrow branch even when its sibling
+// switches the whole frontier to a scan of the live ANDs.
+void wide_frontier() {
+  constexpr unsigned width = 257;
+  auto graph = Aig::with_inputs(width + 8);
+  const auto pi = [&](unsigned i) { return graph.pi_lit(i); };
+  const Lit x = graph.add_and(pi(0), pi(1)), redundant = graph.add_and(x, pi(0));
+  const Lit seed = graph.add_and(redundant, pi(2));
+  const Lit wide = graph.add_and(seed, pi(3)), narrow = graph.add_and(seed, pi(4));
+  const Lit side = graph.add_and(pi(5), narrow);
+  Lit last = 0;
+  for (unsigned i = 0; i < width; ++i) {
+    last = graph.add_and(lit_not(wide), pi(i + 8));
+    graph.add_po(last);
+  }
+  const Lit joined = graph.add_and(side, last);
+  const Lit boundary = graph.add_and(joined, pi(6));
+  graph.add_po(graph.add_and(boundary, pi(7)));  // hop five
+  graph.add_po(graph.add_and(pi(6), pi(7)));     // unrelated
+
+  // A carried root already has a list slot when the third hop reaches
+  // it. It must still expand to the boundary, without being listed twice.
+  Rounds rounds;
+  std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
+  info[lit_id(joined)] |= kInfoCarry;
+  CHECK(rounds.begin(graph, info));
+  CHECK(rounds.listed() == std::vector<NodeId>{lit_id(joined)});
+  CHECK(cudaMemset(rounds.rounds.input().found + lit_id(joined), 1, 1) == cudaSuccess);
+  const gpu::ReplacementRecord records[] = {{{lit_id(redundant), 1, 1, 0, 0}, x, 0, {}}};
+  bool shrank = false;
+  CHECK(rounds.commit(records, graph.num_nodes(), shrank));
+  CHECK(shrank);
+  // x changed users and seed changed fanins. The remaining reachable
+  // roots through hop four occupy consecutive IDs, in construction order.
+  std::vector<NodeId> expected{lit_id(x)};
+  for (auto id = lit_id(seed); id <= lit_id(boundary); ++id) expected.push_back(id);
+  CHECK(rounds.listed() == expected);
+}
+
 void commit_in_place() {
   auto graph = Aig::with_inputs(4);
   const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2), d = graph.pi_lit(3);
@@ -235,6 +274,7 @@ void commit_in_place() {
 int main() {
   listed_roots();
   merged_users();
+  wide_frontier();
   commit_in_place();
   return test::finish("test_gpu_followup");
 }

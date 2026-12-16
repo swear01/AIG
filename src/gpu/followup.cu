@@ -18,6 +18,9 @@ constexpr std::uint32_t kFanoutCompared = 2;
 // A user in the index is an AND, or a PO with this bit set.
 constexpr std::uint32_t kPoUser = 0x80000000u;
 
+// A 4-leaf cut looks down four hops from a root.
+constexpr unsigned kHops = 4;
+
 struct Counters {
   unsigned long long need;  // total AND slots requested by the selected records
   std::uint32_t count;     // node slots handed out
@@ -25,7 +28,8 @@ struct Counters {
   std::uint32_t broken;    // a redirection chain or a hash probe outran its bound
   std::uint32_t stop;      // kStop* bits
   std::uint32_t changed;   // nodes in the change list
-  std::uint32_t closure;   // nodes in the frontier walk
+  std::uint32_t pull[kHops];         // walk this hop by scanning fanins
+  std::uint32_t reached[kHops + 1];  // seed list, then new entries at each hop
   std::uint32_t replaced;  // nodes redirected in this commit, in the order of their waves
   std::uint32_t users;     // users gathered by the sweep waves
   std::uint32_t replaced_done[2], users_done[2];  // where each wave starts, by parity
@@ -89,7 +93,14 @@ struct Followup::View {
   HashView hash;
   NodeId first_and;
   std::uint32_t po_count, capacity, indexed, pool;
-  unsigned hops;  // how far above a change a root is listed
+
+  // Every hop appends a separate segment. Its readers never observe an
+  // increment of the tail before the corresponding node has been stored.
+  __device__ std::uint32_t walk_size(unsigned hop) const {
+    std::uint32_t size = 0;
+    for (unsigned i = 0; i <= hop; ++i) size += c->reached[i];
+    return size;
+  }
 
   __device__ bool halted() const { return c->stop != 0; }
   __device__ bool live(NodeId id) const { return fanin0[id] != kLitInvalid; }
@@ -424,7 +435,7 @@ __global__ void fu_seed(View p, std::uint32_t count) {
   const bool seed = p.live(node) &&
       (p.fresh[node] || (node >= p.first_and && p.touched[node] &&
                          (p.low[node] || p.fan[node] <= kFanoutCompared)));
-  p.dist[node] = seed ? p.hops + 1 : 0;
+  p.dist[node] = seed ? kHops + 1 : 0;
 }
 
 // One fanout hop over the whole graph. Levels are tightened where the graph changed.
@@ -455,7 +466,9 @@ __global__ void fu_list(View p, std::uint32_t count) {
 __global__ void fu_round_begin(View p) {
   auto& c = *p.c;
   if (c.stop) return;
-  c.active = c.closure = c.replaced = c.users = 0;
+  c.active = c.replaced = c.users = 0;
+  for (auto& count : c.reached) count = 0;
+  for (auto& flag : c.pull) flag = 0;
   c.need = 0;
   c.replaced_done[0] = c.users_done[0] = 0;
   c.base = c.count;
@@ -468,6 +481,16 @@ __global__ void fu_round_begin(View p) {
   // not stop it again.
   c.room = std::uint64_t{c.keys} + c.live + 2 > p.hash.mask && c.keys > c.live;
   if (c.relink || c.room) c.stop |= kStopHost;
+}
+
+// Compare one warp walking the widest row (even slower for linked users)
+// with the per-thread work of scanning the graph. The current hop reads
+// only its own slot while discoveries plan the next hop.
+__device__ inline void plan_hop(View p, NodeId node, unsigned hop) {
+  if (hop == kHops) return;
+  const auto threads = gridDim.x * blockDim.x;
+  const auto rows = (p.c->count - p.first_and + threads - 1) / threads;
+  if (p.fan[node] > rows * warpSize) atomicExch(&p.c->pull[hop], 1u);
 }
 
 // The changed nodes that seed the walk, and the roots the last evaluation found a
@@ -484,35 +507,63 @@ __global__ void fu_seed_listed(View p) {
     p.fresh[node] = p.touched[node] = p.dist[node] = p.found[node] = 0;
     p.low[node] = p.fan[node] <= kFanoutCompared;
     if (!seed && !carried) return;
-    p.dist[node] = seed ? p.hops + 1 : 0;
-    if (!test_and_set(p.seen, node)) p.walk[atomicAdd(&p.c->closure, 1u)] = node;
+    if (seed) {
+      p.dist[node] = kHops + 1;
+      plan_hop(p, node, 0);
+    }
+    if (!test_and_set(p.seen, node)) p.walk[atomicAdd(&p.c->reached[0], 1u)] = node;
   });
 }
 
 // One fanout hop from the walked nodes `from` hops left. Every node reached first at
 // this hop has the same distance, so plain stores suffice.
-__global__ void fu_hop(View p, unsigned from) {
+__global__ void fu_hop(View p, unsigned hop) {
   if (p.halted()) return;
+  const auto end = p.walk_size(hop);
+  const auto from = kHops + 1 - hop;
   const auto to = static_cast<std::uint8_t>(from - 1);
-  each_warp(p.c->closure, [&](std::uint32_t i, unsigned lane) {
-    const NodeId node = p.walk[i];
-    if (p.dist[node] != from) return;
-    p.for_users_lanes(node, lane, [&](std::uint32_t user) {
-      if ((user & kPoUser) || !p.reads(user, node) || p.dist[user] >= to) return;
-      p.dist[user] = to;
+  // The seed list consumed the fresh marks. Alternate the two distance
+  // arrays so a scan reads a stable frontier even for adjacent ANDs.
+  const bool odd = hop & 1;
+  const auto* current = odd ? p.fresh : p.dist;
+  auto* next = odd ? p.dist : p.fresh;
+  const auto visited = [&](NodeId id) { return current[id] || next[id]; };
+  const auto reach = [&](NodeId user, NodeId a, NodeId b) {
+    next[user] = to;
+    plan_hop(p, user, hop + 1);
+    atomicMin(p.lvl + user, 1 + max(p.lvl[a], p.lvl[b]));
+    if (!test_and_set(p.seen, user))
+      p.walk[end + atomicAdd(&p.c->reached[hop + 1], 1u)] = user;
+  };
+  if (p.c->pull[hop]) {
+    each(p.c->count - p.first_and, [&](std::uint32_t i) {
+      const NodeId user = p.first_and + i;
+      if (!p.live(user) || visited(user)) return;
       const NodeId a = p.fanin0[user] >> 1, b = p.fanin1[user] >> 1;
-      atomicMin(p.lvl + user, 1 + max(p.lvl[a], p.lvl[b]));
-      if (!test_and_set(p.seen, user)) p.walk[atomicAdd(&p.c->closure, 1u)] = user;
+      if (current[a] == from || current[b] == from) reach(user, a, b);
+    });
+    return;
+  }
+  // Carried roots occupy seed slots even if reached on a later hop.
+  // Other entries can be sources only in the most recent segment.
+  const auto seeds = p.c->reached[0];
+  const auto recent = hop ? p.c->reached[hop] : 0u;
+  each_warp(seeds + recent, [&](std::uint32_t i, unsigned lane) {
+    const NodeId node = p.walk[i < seeds ? i : end - recent + (i - seeds)];
+    if (current[node] != from) return;
+    p.for_users_lanes(node, lane, [&](std::uint32_t user) {
+      if ((user & kPoUser) || !p.reads(user, node) || visited(user)) return;
+      reach(user, p.fanin0[user] >> 1, p.fanin1[user] >> 1);
     });
   });
 }
 
 __global__ void fu_list_walk(View p) {
   if (p.halted()) return;
-  each(p.c->closure, [&](std::uint32_t i) {
+  each(p.walk_size(kHops), [&](std::uint32_t i) {
     const NodeId node = p.walk[i];
     clear_bit(p.seen, node);
-    p.dist[node] = 0;
+    p.dist[node] = p.fresh[node] = 0;
     if (node >= p.first_and && p.live(node) && p.fan[node] != 0)
       p.list[atomicAdd(&p.c->active, 1u)] = node;
   });
@@ -801,7 +852,7 @@ Followup::View Followup::view() const {
           index, index + indexed_ + 1, index + indexed_ + 1 + edges,
           index + indexed_ + 1 + edges + n, index + indexed_ + 1 + edges + n + pool_,
           reinterpret_cast<Counters*>(words), hash_, first_and_, po_count_, capacity_, indexed_,
-          pool_, hops_};
+          pool_};
 }
 
 FollowupInput Followup::input() const {
@@ -964,14 +1015,14 @@ Status Followup::enqueue_frontier(std::uint32_t device_roots, cudaStream_t strea
     first_ = false;
     fu_seed<<<blocks(count_), kBlockSize, 0, stream>>>(p, count_);
     if (const auto ands = count_ - first_and_; ands) {
-      for (unsigned hop = 0; hop < hops_; ++hop)
+      for (unsigned hop = 0; hop < kHops; ++hop)
         fu_spread<<<blocks(ands), kBlockSize, 0, stream>>>(p, count_);
     }
     fu_list<<<blocks(count_), kBlockSize, 0, stream>>>(p, count_);
   } else {
     fu_seed_listed<<<grid_, kBlockSize, 0, stream>>>(p);
-    for (unsigned from = hops_ + 1; from >= 2; --from)
-      fu_hop<<<grid_, kBlockSize, 0, stream>>>(p, from);
+    for (unsigned hop = 0; hop < kHops; ++hop)
+      fu_hop<<<grid_, kBlockSize, 0, stream>>>(p, hop);
     fu_list_walk<<<grid_, kBlockSize, 0, stream>>>(p);
   }
   fu_listed<<<1, 1, 0, stream>>>(p, device_roots, posted_);

@@ -167,8 +167,11 @@ struct ReverseLevel {
     const NodeId left = g.fanin0[node] >> 1, right = g.fanin1[node] >> 1;
     atomicMax(levels + left, level);
     atomicMax(levels + right, level);
-    detail::DeviceAtomic(pending[left]).fetch_sub(1u, cuda::memory_order_release);
-    detail::DeviceAtomic(pending[right]).fetch_sub(1u, cuda::memory_order_release);
+    // Publish both maxima with one release fence. Each pending counter's
+    // RMW chain carries it to the acquire load that observes zero.
+    cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_device);
+    detail::DeviceAtomic(pending[left]).fetch_sub(1u, cuda::memory_order_relaxed);
+    detail::DeviceAtomic(pending[right]).fetch_sub(1u, cuda::memory_order_relaxed);
     return true;
   }
 };
@@ -529,10 +532,14 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
     if (auto status = detail::check(cudaMemcpyAsync(pending, data, n * sizeof(*data),
                                     cudaMemcpyDeviceToDevice, stream), "copy GPU AND uses");
         !status) return status;
-    const auto tiles = detail::tile_blocks(ands);
-    forward_levels<<<tiles, kBlockSize, 0, stream>>>(graph, data + n, data + 3 * n + 1, data + 4 * n + 3);
+    // Grow beyond the small grid only when there are two tiles per worker.
+    // Claiming every tile up front disables stall detection on narrow graphs.
+    // The reverse walk tolerates more workers while its atomics are in flight.
+    const auto workers = std::max(detail::tile_blocks(ands), blocks(ands) / 2);
+    forward_levels<<<std::min(workers, 256u), kBlockSize, 0, stream>>>(
+        graph, data + n, data + 3 * n + 1, data + 4 * n + 3);
     if (auto status = detail::check(cudaGetLastError(), "forward_levels"); !status) return status;
-    reverse_levels<<<detail::scaled_tile_blocks(ands), kBlockSize, 0, stream>>>(
+    reverse_levels<<<std::min(workers, 1024u), kBlockSize, 0, stream>>>(
         graph, data + 2 * n, pending, data + 3 * n + 2, data + 4 * n + 3);
     if (auto status = detail::check(cudaGetLastError(), "reverse_levels"); !status) return status;
     // A stall means the frontier is too narrow to keep the tile workers busy.

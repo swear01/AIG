@@ -3,9 +3,9 @@
 // structural hash, the fanout counts and the levels are updated only where a round touched
 // them. One renumbering at the end of the pass restores the compact topological form.
 //
-// After the first frontier every step works from lists: the commit records the nodes whose
-// marks it sets, the next frontier walks up from them through a users index, and the commit
-// moves the users of a replaced node through the same index. Every kernel reads its counts
+// After the first frontier the commit lists the nodes whose marks it sets. The next
+// frontier walks their users index or scans fanins for a hop with a wide fanout. The
+// commit uses the same index to move users. Every kernel reads its counts
 // from the device and does nothing once the rounds have stopped, so rounds can be enqueued
 // without reading anything back in between.
 #pragma once
@@ -122,9 +122,6 @@ class Followup {
   std::size_t index_edges_ = 0;  // users in the base of the index
   std::uint32_t grid_ = 0;     // blocks of the list kernels
   unsigned wave_ = 0;          // sweep waves enqueued in the current round
-  // A changed node reaches the roots this many fanout hops above it, the depth a 4-leaf
-  // cut looks down.
-  unsigned hops_ = 4;
   bool edited_ = false, first_ = true, sweeping_ = false, hash_full_ = false;
   bool host_evaluate_ = false;
   // Mapped host words the listing kernel writes: the stop word, then the listings so far.
