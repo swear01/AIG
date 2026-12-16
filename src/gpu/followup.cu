@@ -107,7 +107,7 @@ struct Followup::View {
   __device__ bool is_gone(NodeId id) const { return (gone[id >> 5] >> (id & 31u)) & 1u; }
 
   __device__ void note(NodeId id) const {
-    if (!test_and_set(noted, id)) changed[atomicAdd(&c->changed, 1u)] = id;
+    if (pool && !test_and_set(noted, id)) changed[atomicAdd(&c->changed, 1u)] = id;
   }
   __device__ void mark_fresh(NodeId id) const {
     fresh[id] = 1;
@@ -121,6 +121,7 @@ struct Followup::View {
   // Records that `user` now reads `node`. Without room the index misses the user until
   // it is rebuilt, and the sweeps scan the whole graph meanwhile.
   __device__ void link(std::uint32_t user, NodeId node) const {
+    if (!pool) return;
     const auto at = atomicAdd(&c->linked, 1u);
     if (at >= pool) {
       atomicExch(&c->relink, 1u);
@@ -274,7 +275,7 @@ struct Followup::View {
       lvl[spare] = level;
       fan[spare] = 0;
       low[spare] = 1;
-      pool_head[spare] = kNoNode;
+      if (pool) pool_head[spare] = kNoNode;
       fresh[spare] = 1;
       // Whoever finds the node in the table must also find its fields.
       __threadfence();
@@ -688,7 +689,7 @@ __global__ void fu_gather(View p, unsigned parity) {
     // clear the marks, so a ring of one slot per node holds every wave.
     if (!test_and_set(p.seen, user)) p.walk[atomicAdd(&p.c->users, 1u) % p.capacity] = user;
   };
-  if (p.c->relink) {
+  if (!p.pool || p.c->relink) {
     if (first == end) return;
     each(max(p.c->count, p.po_count), [&](std::uint32_t i) {
       if (i < p.po_count) p.move_po(i);
@@ -843,14 +844,15 @@ Followup::View Followup::view() const {
   auto* bits = arrays + 6 * n;
   // The mark bytes follow the bit masks in the same allocation.
   auto* flags = reinterpret_cast<std::uint8_t*>(bits + 3 * mask_words);
-  auto* index = words + index_offset_;
-  const std::size_t edges = index_edges();
+  auto* index = pool_ ? index_base() + index_offset_ : nullptr;
+  auto* users = index ? index + indexed_ + 1 : nullptr;
+  auto* heads = users ? users + index_edges() : nullptr;
+  auto* links = heads ? heads + n : nullptr;
   return {fanin0_, fanin1_, pos_, arrays, arrays + n, flags + 4 * n, arrays + 2 * n,
           bits, arrays + 3 * n, arrays + 4 * n, arrays + 5 * n,
           bits + mask_words, bits + 2 * mask_words,
           flags, flags + n, flags + 2 * n, flags + 3 * n,
-          index, index + indexed_ + 1, index + indexed_ + 1 + edges,
-          index + indexed_ + 1 + edges + n, index + indexed_ + 1 + edges + n + pool_,
+          index, users, heads, links, links ? links + pool_ : nullptr,
           reinterpret_cast<Counters*>(words), hash_, first_and_, po_count_, capacity_, indexed_,
           pool_};
 }
@@ -899,7 +901,10 @@ Status Followup::discard() {
 Status Followup::build_users(cudaStream_t stream) {
   // Users of the live ANDs and the POs; the pool takes a quarter more before the index is
   // built again, which keeps the rebuilds a fixed share of the edits.
-  const std::size_t edges = 2 * std::size_t{live_ands_} + po_count_;
+  // During a sweep live_ands_ does not yet include newly interned nodes.
+  // Bound the deferred index by all assigned AND slots, including holes.
+  const auto ands = deferred_index_ ? count_ - first_and_ : live_ands_;
+  const std::size_t edges = 2 * std::size_t{ands} + po_count_;
   indexed_ = count_;
   index_edges_ = edges;
   pool_ = static_cast<std::uint32_t>(edges / 4 + 1);
@@ -910,7 +915,7 @@ Status Followup::build_users(cudaStream_t stream) {
   const auto p = view();
   // The pool heads count, then place, the users of each node before they become heads.
   auto* counts = p.pool_head;
-  auto* begin = words_.data() + index_offset_;
+  auto* begin = index_base() + index_offset_;
   if (auto status = check(cudaMemsetAsync(counts, 0, (indexed_ + 1) * sizeof(*counts), stream),
                           "count follow-up users"); !status) return status;
   const auto threads = std::max(count_ - first_and_, po_count_);
@@ -921,7 +926,7 @@ Status Followup::build_users(cudaStream_t stream) {
                                                         indexed_ + 1, stream),
                           "size follow-up user scan"); !status) return status;
   if (bytes > scan_bytes_) return std::unexpected("GPU follow-up user scan exceeds its reservation");
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(words_.data() + scan_offset_, bytes, counts, begin,
+  if (auto status = check(cub::DeviceScan::ExclusiveSum(index_base() + scan_offset_, bytes, counts, begin,
                                                         indexed_ + 1, stream),
                           "scan follow-up users"); !status) return status;
   if (auto status = check(cudaMemsetAsync(counts, 0, (indexed_ + 1) * sizeof(*counts), stream),
@@ -943,7 +948,8 @@ Followup::~Followup() {
 }
 
 Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::uint32_t capacity,
-                       AnalysisView analysis, const std::uint32_t* info, HashView hash) {
+                       AnalysisView analysis, const std::uint32_t* info, HashView hash,
+                       WordBuffer* deferred_index) {
   if (!posted_) {
     void* word = nullptr;
     if (auto status = check(cudaHostAlloc(&word, 2 * sizeof(std::uint32_t), cudaHostAllocMapped),
@@ -979,9 +985,11 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   }
   const std::size_t n = capacity;
   const auto mask_words = n / 32 + 1;
-  // One allocation holds the per-node arrays, the users index sized for every node slot
-  // and the edges they can have, and the scan scratch that builds the index.
-  index_offset_ = kCounterWords + 6 * n + 3 * mask_words + (5 * n + 3) / 4;
+  // Resub has only one frontier. Its first sweeps can scan fanins, so
+  // the index is needed only when a cascade continues on the host.
+  deferred_index_ = deferred_index;
+  const auto arrays = kCounterWords + 6 * n + 3 * mask_words + (5 * n + 3) / 4;
+  index_offset_ = deferred_index_ ? 0 : arrays;
   const std::size_t max_edges = 2 * (n - first_and_) + po_count_;
   index_words_ = (n + 1) + max_edges + n + 2 * (max_edges / 4 + 1);
   scan_bytes_ = 0;
@@ -991,8 +999,8 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
                           "size follow-up user scan"); !status) return status;
   // CUB wants its workspace on a 256-byte boundary.
   scan_offset_ = (index_offset_ + index_words_ + 63) / 64 * 64;
-  if (auto status = words_.reserve_released(scan_offset_ + (scan_bytes_ + 3) / 4); !status)
-    return status;
+  const auto words = deferred_index_ ? arrays : scan_offset_ + (scan_bytes_ + 3) / 4;
+  if (auto status = words_.reserve_released(words); !status) return status;
   // The index is placed by view(), which needs its sizes before the first build.
   indexed_ = 0;
   index_edges_ = 0;
@@ -1004,6 +1012,7 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
     return status;
   fu_begin<<<blocks(count_), kBlockSize>>>(p, analysis, info, count_);
   if (auto status = check(cudaGetLastError(), "start follow-up rounds"); !status) return status;
+  if (deferred_index_) return {};
   return build_users(nullptr);
 }
 
@@ -1031,6 +1040,7 @@ Status Followup::enqueue_frontier(std::uint32_t device_roots, cudaStream_t strea
 }
 
 Status Followup::enqueue_carry_found(cudaStream_t stream) {
+  if (deferred_index_) return {};
   fu_carry_found<<<grid_, kBlockSize, 0, stream>>>(view());
   return check(cudaGetLastError(), "carry follow-up candidates");
 }
@@ -1080,7 +1090,14 @@ Status Followup::sync(cudaStream_t stream) {
   host_evaluate_ = c.evaluate;
   edited_ = c.rounds != 0;
   counts_ = {c.rounds, c.committed, c.dropped, c.created, c.killed};
-  if (c.relink && (stop_ & kStopHost) && !sweeping_) {
+  if (deferred_index_ && sweeping_ && !pool_) {
+    // Selection and the first waves have finished. The winning records
+    // live separately, so the claims can now hold the sweep index.
+    if (auto status = deferred_index_->reserve_released(scan_offset_ + (scan_bytes_ + 3) / 4);
+        !status) return status;
+    return build_users(stream);
+  }
+  if (!deferred_index_ && c.relink && (stop_ & kStopHost) && !sweeping_) {
     // The pool ran out. Index the graph as it is now and go on.
     if (auto status = build_users(stream); !status) return status;
   }

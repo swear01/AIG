@@ -1173,8 +1173,7 @@ Status CandidateEvaluator::prepare_followup_device(const FollowupInput& in,
   // candidates, so the enqueued rounds allocate nothing.
   const auto nodes = in.capacity;
   const auto size = capacity.candidates;
-  const auto rank_words = 3 * std::size_t{nodes} * sizeof(detail::Rank) / sizeof(std::uint32_t);
-  if (auto status = claims_.reserve(rank_words + nodes + size + 2); !status) return status;
+  if (auto status = claims_.reserve(detail::claim_words(nodes, size)); !status) return status;
   const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
   return selected_.reserve(size + std::size_t{size} * record_words);
 }

@@ -111,7 +111,8 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     }
     if (auto status = rounds.begin(const_cast<Lit*>(g.fanin0), const_cast<Lit*>(g.fanin1),
                                    const_cast<Lit*>(g.pos), g, capacity, analysis_.view(),
-                                   followup_info_.data(), hash); !status) return status;
+                                   followup_info_.data(), hash,
+                                   resub_options ? &evaluator_.claims_ : nullptr); !status) return status;
     // Rewrite rounds whose roots and candidates fit the buffers of earlier rounds are
     // enqueued in batches that read nothing back; each round stops the batch where the
     // host has to act. Refactor and resub rounds are evaluated by the host.

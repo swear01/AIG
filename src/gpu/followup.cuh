@@ -32,9 +32,12 @@ class Followup {
   ~Followup();
   // The fanin arrays are consecutive in the graph's node allocation. They are edited
   // in place up to `capacity`. `hash` holds exactly the graph's ANDs, and `analysis`
-  // holds its fanout counts and exact levels.
+  // holds its fanout counts and exact levels. For a single round, deferred_index
+  // can be borrowed after selection if the enqueued sweeps leave work. It must
+  // remain available through finish(). A restart begins a new round set.
   Status begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::uint32_t capacity,
-               AnalysisView analysis, const std::uint32_t* info, HashView hash);
+               AnalysisView analysis, const std::uint32_t* info, HashView hash,
+               WordBuffer* deferred_index = nullptr);
 
   // Enqueues the start of a round and its frontier: the roots whose best candidate can
   // differ from the last evaluation go to the list and their count to active_count().
@@ -106,7 +109,11 @@ class Followup {
   Status enqueue_remove(const std::uint32_t* winners, cudaStream_t stream);
 
   mutable WordBuffer words_;
-  // Word offsets of the users index and of its scan scratch in words_, and their room.
+  // The index and scan share words_ or a deferred, single-round workspace.
+  WordBuffer* deferred_index_ = nullptr;
+  std::uint32_t* index_base() const {
+    return deferred_index_ ? deferred_index_->data() : words_.data();
+  }
   std::size_t index_offset_ = 0, index_words_ = 0, scan_offset_ = 0, scan_bytes_ = 0;
   Lit* fanin0_ = nullptr;
   Lit* fanin1_ = nullptr;

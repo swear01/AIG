@@ -274,8 +274,8 @@ AIG_RESUB_HD bool all_rows(bool condition) {
 #if defined(__CUDA_ARCH__)
   if constexpr (Lanes > 1) {
     // Each subgroup shares a root and takes the same branches at every vote.
-    static_assert(Lanes == 4 || Lanes == 16);
-    constexpr auto mask = (1u << Lanes) - 1;
+    static_assert(Lanes == 16 || Lanes == 32);
+    constexpr auto mask = 0xffffffffu >> (32 - Lanes);
     const auto first_lane = (threadIdx.x % 32) & ~(Lanes - 1);
     return __all_sync(mask << first_lane, condition);
   }
@@ -290,7 +290,7 @@ template <std::uint32_t Lanes, class Pass, class Body>
 AIG_RESUB_HD bool for_each_passing(std::uint32_t begin, std::uint32_t end, Pass pass, Body body) {
 #if defined(__CUDA_ARCH__)
   if constexpr (Lanes > 1) {
-    constexpr auto group = (1u << Lanes) - 1;
+    constexpr auto group = 0xffffffffu >> (32 - Lanes);
     const auto first = (threadIdx.x % 32) & ~(Lanes - 1);
     for (auto base = begin; base < end; base += Lanes) {
       const auto j = base + lane<Lanes>();
@@ -326,21 +326,20 @@ struct PositionMask {
     else if (i < 64) bits[1] |= bit;
     else bits[2] |= bit;
   }
-  // Set positions in [begin, end).
-  AIG_RESUB_HD std::uint32_t count(std::uint32_t begin, std::uint32_t end) const {
-    std::uint32_t total = 0;
-    for (std::uint32_t w = 0; w < (kMaxDivisors + 31) / 32; ++w) {
-      auto b = bits[w];
-      const auto low = w * 32;
-      if (begin > low) b = begin - low >= 32 ? 0 : b & (~0u << (begin - low));
-      if (end < low + 32) b = end <= low ? 0 : b & ((1u << (end - low)) - 1);
+  // Count unordered pairs with at least one marked position. There
+  // are z * (n - z) mixed pairs and z * (z - 1) / 2 with both marked.
+  // Only the first n positions can be marked.
+  AIG_RESUB_HD std::uint32_t pair_count(std::uint32_t n) const {
+    if (n < 2) return 0;
+    std::uint32_t z = 0;
+    for (const auto word : bits) {
 #if defined(__CUDA_ARCH__)
-      total += static_cast<std::uint32_t>(__popc(b));
+      z += __popc(word);
 #else
-      total += static_cast<std::uint32_t>(__builtin_popcount(b));
+      z += static_cast<std::uint32_t>(__builtin_popcount(word));
 #endif
     }
-    return total;
+    return z * (2 * n - z - 1) / 2;
   }
 };
 
@@ -438,12 +437,17 @@ struct Truth {
     }
 #if defined(__CUDA_ARCH__)
     if constexpr (Lanes > 1) {
-      constexpr auto mask = (1u << Lanes) - 1;
+      constexpr auto mask = 0xffffffffu >> (32 - Lanes);
       const auto first = (threadIdx.x % 32) & ~(Lanes - 1);
-      std::uint32_t all = 0;
-      for (std::uint32_t s = 0; s < Lanes; ++s)
-        all |= __shfl_sync(mask << first, part, first + s) << (s * kPer);
+      // Each lane contributes disjoint bits to the same sample.
+      auto all = part << (l * kPer);
+#if __CUDA_ARCH__ >= 800
+      return __reduce_or_sync(mask << first, all);
+#else
+      for (unsigned delta = 1; delta < Lanes; delta *= 2)
+        all |= __shfl_xor_sync(mask << first, all, delta, Lanes);
       return all;
+#endif
     }
 #endif
     return part;
@@ -1072,6 +1076,15 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
       }
       // Each factor outside `zeros` pairs only with those in it.
       const auto zeros = divs.zeros_on_a_row(clear, factors, n);
+      if constexpr (Sampled) {
+        // A hit and a budget overrun both request exact verification.
+        // Charge the whole list once before looking at any of its pairs.
+        trials += zeros.pair_count(n);
+        if (trials > kScreenPairTrials) {
+          found = true;
+          return;
+        }
+      }
       for (std::uint32_t i = 0; i < n; ++i) {
         const bool any = zeros.has(i);
         const auto ai = factors[i] >> 1;
@@ -1081,15 +1094,6 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
         const bool a_deep = !invert && deep(factors[i]);
         [[maybe_unused]] const auto a_rows =
             divs.kUseSamples ? divs.sampled(ai, factors[i] & 1u) & clear_rows : 0;
-        if constexpr (Sampled) {
-          // A sampled match never publishes `best`: found only sends the root to the
-          // exact search, which is also what an exhausted budget asks for.
-          trials += any ? n - i - 1 : zeros.count(i + 1, n);
-          if (trials > kScreenPairTrials) {
-            found = true;
-            return;
-          }
-        }
         const auto pass = [&](std::uint32_t j) {
           if (a_deep && deep(factors[j])) return false;
           if constexpr (divs.kUseSamples) {
@@ -1297,8 +1301,11 @@ AIG_RESUB_HD inline bool search_root(GraphView g, NodeId root, std::uint32_t max
     found = match<Store, words_per_lane, Lanes, false, Odc>(store, g, root, w, required, min_gain,
                                                 options.max_new_nodes, options.odc_levels, out);
   } else if constexpr (MaxLeaves > 8 && !Screen) {
+    // A group wider than the truth table repeats assignments. Every
+    // actual row still participates in the same containment tests.
+    constexpr auto words_per_lane = Lanes > 16 ? 1 : 16 / Lanes;
     if (w.nl <= 10)
-      found = match<Store, 16 / Lanes, Lanes, false, Odc>(store, g, root, w, required, min_gain,
+      found = match<Store, words_per_lane, Lanes, false, Odc>(store, g, root, w, required, min_gain,
                                               options.max_new_nodes, options.odc_levels, out);
     else if constexpr (MaxLeaves > 10)
       found = match<Store, 64 / Lanes, Lanes, false, Odc>(store, g, root, w, required, min_gain,

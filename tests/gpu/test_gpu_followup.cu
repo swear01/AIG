@@ -25,7 +25,8 @@ struct Rounds {
   Followup rounds;
   std::uint32_t capacity = 0;
 
-  bool begin(const Aig& graph, std::span<const std::uint32_t> info) {
+  bool begin(const Aig& graph, std::span<const std::uint32_t> info,
+             WordBuffer* deferred_index = nullptr) {
     const auto nodes = graph.num_nodes();
     capacity = nodes + graph.num_ands();
     if (!gpu::upload_resident(graph, source) || !gpu::analyze_resident(source, analysis) ||
@@ -46,7 +47,7 @@ struct Rounds {
       return false;
     const gpu::AigView view{first, second, pos, nodes, graph.first_and(), graph.num_pos()};
     return rounds.begin(first, second, pos, view, capacity, analysis.view(), info_words.data(),
-                        hash).has_value();
+                        hash, deferred_index).has_value();
   }
 
   std::vector<NodeId> listed() {
@@ -152,30 +153,66 @@ void listed_roots() {
   CHECK(list(a, kInfoSame | (2u << kInfoFanoutShift)).empty());
 }
 
-// Removing a redundant root merges its user, then the next user. All
-// three redirects must still seed removal after the host drains the waves.
-void merged_users() {
-  auto graph = Aig::with_inputs(4);
-  const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2), d = graph.pi_lit(3);
-  const Lit x = graph.add_and(a, b), redundant = graph.add_and(a, x);
-  const Lit left = graph.add_and(c, redundant), right = graph.add_and(c, x);
-  graph.add_po(graph.add_and(d, left));
-  graph.add_po(graph.add_and(d, right));
-  Rounds rounds;
-  const std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
-  CHECK(rounds.begin(graph, info));
-  CHECK(rounds.listed().empty());
-  const gpu::ReplacementRecord records[] = {{{lit_id(redundant), 1, 1, 0, 0}, x, 0, {}}};
-  bool shrank = false;
-  CHECK(rounds.commit(records, graph.num_nodes(), shrank));
-  CHECK(shrank && rounds.rounds.ands() == 3);
+void check_output(Rounds& rounds, const Aig& graph, std::uint32_t ands) {
   WordBuffer scratch, output;
   gpu::AigView view;
   CHECK(rounds.rounds.finish(scratch, output, view, nullptr).has_value());
   const auto compact = download(view, graph.num_pis);
   CHECK_OK(check_topological(compact));
-  CHECK(compact.num_ands() == 3);
+  CHECK(compact.num_ands() == ands);
   CHECK(test::truth_tables(compact) == test::truth_tables(graph));
+}
+
+// One sweep can move both an inverted PO and an AND without an index.
+void single_sweep() {
+  auto graph = Aig::with_inputs(3);
+  const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2);
+  const Lit x = graph.add_and(a, b), redundant = graph.add_and(a, x);
+  graph.add_po(lit_not(redundant));
+  graph.add_po(graph.add_and(c, redundant));
+  WordBuffer index;
+  Rounds rounds;
+  std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
+  info[lit_id(redundant)] |= kInfoCarry;
+  CHECK(rounds.begin(graph, info, &index));
+  CHECK(rounds.listed() == std::vector<NodeId>{lit_id(redundant)});
+  CHECK(index.bytes() == 0);
+  const gpu::ReplacementRecord records[] = {{{lit_id(redundant), 1, 1, 0, 0}, x, 0, {}}};
+  bool shrank = false;
+  CHECK(rounds.commit(records, graph.num_nodes(), shrank));
+  CHECK(shrank && index.bytes() == 0);
+  check_output(rounds, graph, 2);
+}
+
+// Removing a redundant root merges its user, then the next user. The
+// second sweep must also find the newly appended AND that reads left.
+void merged_users(bool deferred) {
+  auto graph = Aig::with_inputs(5);
+  const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2), d = graph.pi_lit(3);
+  const Lit e = graph.pi_lit(4);
+  const Lit x = graph.add_and(a, b), redundant = graph.add_and(a, x);
+  const Lit left = graph.add_and(c, redundant), right = graph.add_and(c, x);
+  graph.add_po(graph.add_and(d, left));
+  graph.add_po(graph.add_and(d, right));
+  const Lit side = graph.add_and(graph.add_and(c, left), e);
+  graph.add_po(side);
+  WordBuffer index;
+  Rounds rounds;
+  const std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
+  CHECK(rounds.begin(graph, info, deferred ? &index : nullptr));
+  CHECK(rounds.listed().empty());
+  CHECK(index.bytes() == 0);
+  const Lit local = make_lit(graph.num_nodes());
+  const gpu::ReplacementRecord records[] = {
+      {{lit_id(redundant), 1, 1, 0, 0}, x, 0, {}},
+      {{lit_id(side), 1, 2, 0, 0}, local, 1, {left, e}},
+  };
+  bool shrank = false;
+  CHECK(rounds.commit(records, graph.num_nodes(), shrank));
+  CHECK((index.bytes() != 0) == deferred);
+  CHECK(rounds.rounds.counts().created == 1);
+  CHECK(shrank && rounds.rounds.ands() == 4);
+  check_output(rounds, graph, 4);
 }
 
 // The second hop must include the narrow branch even when its sibling
@@ -273,7 +310,9 @@ void commit_in_place() {
 
 int main() {
   listed_roots();
-  merged_users();
+  single_sweep();
+  merged_users(false);
+  merged_users(true);
   wide_frontier();
   commit_in_place();
   return test::finish("test_gpu_followup");

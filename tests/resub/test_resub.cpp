@@ -158,8 +158,9 @@ void check_pair_pruning() {
   };
   for (const auto rows : {0ULL, 1ULL << 63, 0x8000000100000003ULL, ~0ULL}) {
     const auto zeros = divs.zeros_on_a_row(D::Table{{rows}}, lits, kMaxDivisors);
+    std::uint32_t visits = 0;
     for (std::uint32_t i = 0; i < kMaxDivisors; ++i) {
-      std::uint32_t visits = 0, previous = i;
+      std::uint32_t previous = i;
       PositionMask seen;
       pairs_from<1>(zeros.has(i), zeros, i + 1, kMaxDivisors,
                     [](std::uint32_t) { return true; },
@@ -170,11 +171,12 @@ void check_pair_pruning() {
                       ++visits;
                       return false;
                     });
-      CHECK(visits == (zeros.has(i) ? kMaxDivisors - i - 1 : zeros.count(i + 1, kMaxDivisors)));
       for (auto j = i + 1; j < kMaxDivisors; ++j) {
+        CHECK(seen.has(j) == (zeros.has(i) || zeros.has(j)));
         if ((value(i) & value(j) & rows) == 0) CHECK(seen.has(j));
       }
     }
+    CHECK(visits == zeros.pair_count(kMaxDivisors));
   }
 }
 
@@ -203,7 +205,11 @@ void check_zero_mask() {
       const auto table = divs.phased(i + 1, lits[i] & 1u);
       CHECK(mask.has(i) == ((table.word[word] & row) == 0));
     }
-    CHECK(mask.count(n, kMaxDivisors) == 0);
+    for (auto i = n; i < kMaxDivisors; ++i) CHECK(!mask.has(i));
+    std::uint32_t pairs = 0;
+    for (std::uint32_t i = 0; i < n; ++i)
+      for (auto j = i + 1; j < n; ++j) pairs += mask.has(i) || mask.has(j);
+    CHECK(pairs == mask.pair_count(n));
   }
 }
 
