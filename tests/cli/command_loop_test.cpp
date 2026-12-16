@@ -22,6 +22,8 @@ struct FakeEngine final : aig::cli::Engine {
   bool fail_finish = false;
   // Depth reported by stats; each pass lowers it by `shrink` (a pass that removes levels).
   std::uint64_t depth = 3;
+  std::vector<std::uint64_t> and_counts;
+  std::size_t stats_calls = 0, fail_stats = 0;
   std::uint64_t shrink = 0;
   int resubs = 0, fail_resub = 0;  // the resub call that fails, counting from 1; 0 = none
   void pass_done() { depth = depth > shrink ? depth - shrink : 0; }
@@ -108,7 +110,9 @@ struct FakeEngine final : aig::cli::Engine {
   }
   Result<aig::cli::Stats> stats() override {
     calls.push_back("stats");
-    return aig::cli::Stats{.ands = 7, .depth = depth, .pis = 2, .pos = 1};
+    const auto ands = stats_calls < and_counts.size() ? and_counts[stats_calls] : 7;
+    if (++stats_calls == fail_stats) return std::unexpected("stats failed");
+    return aig::cli::Stats{.ands = ands, .depth = depth, .pis = 2, .pos = 1};
   }
   Result<> write(const std::filesystem::path& p) override {
     calls.push_back("write " + p.string());
@@ -208,6 +212,52 @@ int main() {
     for (const auto& step : resyn2rs_steps)
       expected += bound(step, 7) + (step.starts_with("resub") ? " F2;" : ";");
     expect_eq(join(r.calls), expected + "finish;", "resyn2rs forwards -F to every resub");
+  }
+  {
+    // With an explicit bound only the gain comparison needs stats. A tie
+    // keeps F=2. A larger resub gain switches all three remaining searches.
+    for (const bool widen : {false, true}) {
+      FakeEngine engine;
+      engine.and_counts = {100, 80, widen ? 61u : 60u};
+      auto r = run("resyn2rs --compact --max-depth 7\n", Mode::batch, engine);
+      const std::string f = widen ? " F3;" : " F2;";
+      expect_eq(r.status, 0, "compact succeeds");
+      expect_eq(join(r.calls),
+                "balance 7;stats;resub 7 6 2 F2;stats;rewrite 7;stats;refactor 7;balance 7;"
+                "resub 7 8 2" + f + "rewrite 7 z;resub 7 10 2" + f +
+                "balance 7;refactor 7 z;resub 7 12 2" + f + "rewrite 7 z;balance 7;finish;",
+                "compact chooses the remaining ODC levels from the first two gains");
+    }
+  }
+  {
+    FakeEngine engine;
+    engine.depth = 20;
+    engine.shrink = 1;
+    engine.and_counts = {105, 100, 80, 75};
+    auto r = run("resyn2rs --compact\n", Mode::batch, engine);
+    expect_eq(join(r.calls), std::string(
+        "stats;balance 20;stats;resub 19 6 2 F2;stats;rewrite 18;stats;refactor 17;"
+        "stats;balance 16;stats;resub 15 8 2 F3;stats;rewrite 14 z;stats;resub 13 10 2 F3;"
+        "stats;balance 12;stats;refactor 11 z;stats;resub 10 12 2 F3;stats;rewrite 9 z;"
+        "stats;balance 8;finish;"), "compact reuses each step's depth snapshot");
+  }
+  {
+    FakeEngine engine;
+    engine.fail_resub = 2;
+    auto r = run("resyn2rs --compact -F 0 --max-depth 9\n", Mode::batch, engine);
+    expect_eq(join(r.calls), std::string("balance 9;resub 9 6 2;rewrite 9;refactor 9;balance 9;"
+                                         "resub 9 8 2;"), "explicit F0 disables adaptation");
+    expect_eq(r.out, std::string("committed balance --max-depth 9\n"
+                                 "committed resub -K 6 -N 2 -F 0 --max-depth 9\n"
+                                 "committed rewrite --max-depth 9\n"
+                                 "committed refactor --max-depth 9\n"
+                                 "committed balance --max-depth 9\nerror: resub failed\n"),
+              "compact reports the actual completed commands");
+    engine.fail_stats = 1;
+    auto interrupted = run("resyn2rs --compact --max-depth 9\n", Mode::batch, engine);
+    expect_eq(interrupted.out, std::string("committed balance --max-depth 9\n"
+                                           "error: stats failed\n"),
+              "a stats failure preserves the committed prefix");
   }
   {
     // A failed step leaves the steps before it committed; they are listed before the error,

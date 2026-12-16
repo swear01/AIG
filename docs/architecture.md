@@ -25,7 +25,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
 | `fraig` | `[-K K] [-N N] [-W W] [-C N] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。 |
 | `rewire` | `[-K K] [-N N] [-F F] [-G G] [-L L] [-I I] [-M M] [-P P] [-C C] [-S S] [-T SEC] [--max-depth D] [-v]` | windowed 冗餘加入與移除（對應 ABC `rewire`）：在 window 的 care set 上為多輸入 AND 加入允許的 fanin，再移除不需要的。深度不會增加。 |
-| `resyn2rs` | `[-F F] [--max-depth D]` | 依 ABC 順序立即執行 18 個 pass。指定的 D 用於每一步；省略時每一步以它開始時的深度為上限，同 ABC 各 pass 的保層，`balance` 降下的層數不會被後面的 pass 用掉。F 用於每個 `resub`（預設 0）。某一步失敗時，之前的步驟已經提交、不會撤銷：錯誤標記之前每個已提交的步驟各印一行 `committed <指令>`，該指令單獨執行就重現那一步（例如 `committed resub -K 6 -N 1 -F 0 --max-depth 7`），client 據此記錄目前的圖。 |
+| `resyn2rs` | `[--compact] [-F F] [--max-depth D]` | 預設依 ABC 順序立即執行 18 個 pass，`--compact` 改用 13 個 pass。指定的 D 用於每一步；省略時每一步以它開始時的深度為上限，同 ABC 各 pass 的保層，`balance` 降下的層數不會被後面的 pass 用掉。明訂 F 時每個 `resub` 都用該值。省略 F 時，標準流程用 0，`--compact` 依第一組 `resub` 和 `rewrite` 的結果決定。某一步失敗時，之前的步驟已經提交、不會撤銷：錯誤標記之前每個已提交的步驟各印一行 `committed <指令>`，該指令單獨執行就重現那一步（例如 `committed resub -K 6 -N 1 -F 0 --max-depth 7`），client 據此記錄目前的圖。 |
 | `kick3`、`qualrs`、`depthrs`、`cleanrs`、`polish` | `[--max-depth D]` | 具名流程：一串固定的指令當作一條執行，`-h` 列出展開後的步驟，任何一步失敗就停下，之前完成的步驟保留，並以 `committed` 行列出（同 `resyn2rs`）。指定的 D 加到每一步；省略時每一步以它開始時的深度為上限（`resyn2rs` 步驟照它自己的規則逐 pass 保層），`polish` 則以整條流程開始時的深度為每一步的上限，所以流程不會增加深度。`kick3` 是 `resyn2rs -F 3` 後接三輪 `rewrite -d --relax L`、`resyn2rs -F 3`、`refactor -z -N 6`、`resub -z -K 6`、`resyn2rs -F 3`、`fraig`、`resyn2rs -F 3`；前兩輪 L = 4 並以 `rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3` 收尾，第三輪 L = 2、不收尾。`qualrs` 是 `resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs`。`depthrs` 是 `resyn2rs; rewrite -d --rounds 0; resyn2rs`。`cleanrs` 是 `resyn2rs; refactor; rewrite -z; balance`。`polish` 是 `resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z`，給深度已定的圖重複執行。品質與時間見 wiki 的 Benchmarks。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | **尚未實作**：目前解析參數後回報 `rewrite_pair is not implemented`。以下是第二階段的設計：聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 目前沒有佇列，`run` 直接回報成功；佇列是 `rewrite_pair` 的未來設計，見「指令排程與自動 kernel fusion」。 |
@@ -223,6 +223,30 @@ CUDA 的每個執行緒依序處理分到的根，留在裝置上計算 cut、�
 每個 cut 依序試精確函數的兩個相位，再試 don't-care 區間（根在 care 列上的值為下界，加上所有 don't-care 列為上界）的兩個相位，以 Morreale ISOP 求區間內的覆蓋，再沿用 `refactor` 的因式分解與建構。同 gain 時先比新根層數，較淺者勝；同 gain 且同層時，先試的精確結果優先。只有一個 AND 的 cone 對 `refactor` 沒有更小的寫法，對 `dcrefactor` 可能變成常數或一個葉子，所以也會評估。
 
 care 集合、區間與窗口的陣列放在 `refactor` 的裝置工作區，`dcrefactor` 的 kernel frame 和 `refactor` 一樣大，不會讓 CUDA 為每個執行緒保留更多 stack；`refactor` 用另外實例化的 kernel，工作區大小不變。窗口模擬每個 cut 最多 2^(S−6) 個 word，`dcrefactor` 單條指令的時間約為 `refactor -z` 的 1.5–4 倍。
+
+### `resyn2rs --compact`
+
+這條流程把各種 cut 寬度的搜尋集中到 `-N 2`，仍可選常數、現有 literal 或只加一個 AND 的替換。省去四次獨立的 `-N 1` 搜尋和第二次普通 `rewrite`。K6 的雙閘搜尋移到第一次 `rewrite` 之前，讓它先評估平衡後的圖。以下列出省略 `-F` 時的步驟，F 代表依前段結果選出的層數。
+
+```text
+balance
+resub -K 6 -N 2 -F 2
+rewrite
+refactor
+balance
+resub -K 8 -N 2 -F F
+rewrite -z
+resub -K 10 -N 2 -F F
+balance
+refactor -z
+resub -K 12 -N 2 -F F
+rewrite -z
+balance
+```
+
+省略 `-F` 時，第一個 `resub` 看兩層 fanout。從快照摘要讀取三個 AND 數，分別是該步開始前的 A、完成後的 B，以及緊接的 `rewrite` 完成後的 C。若 A−B 大於 B−C，後三次 `resub` 的 F 為 3，否則為 2。指定 `-F`（包括 0）則覆蓋全部四次搜尋，第一次搜尋的 `-F 2` 也會被取代。
+
+兩種流程的深度與錯誤處理相同。未指定 D 時，每步沿用進入該步時的深度，決定 F 的三個摘要也沿用這些讀取。指定 D 時，摘要只用來決定 F，不改動 D。讀取摘要或執行步驟失敗時，`committed` 逐行列出已完成的步驟、實際 F 和當步深度上限。整條流程不另存圖，也不增加 GPU 工作區的種類。
 
 ### `resub`
 

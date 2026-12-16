@@ -49,7 +49,24 @@ discard base
 
 比較三次 `stats`，先排除超出目標深度的結果，再比 AND 數。若第二條路線必須守住基準深度，將第一個 `stats` 的 `depth` 值傳給 `resub --max-depth`。`stats` 的時間只涵蓋前一條指令。選擇 cut 預算與管理顯存見 [Wiki 使用指南](https://github.com/swear01/AIG/wiki/Usage)。
 
-若優先減少 AND，也可以從同一份輸入分別跑 `resyn2rs` 和 `resyn2rs -F 3`。後者讓每個 `resub` 往扇出方向看三層，尋找不影響輸出的替換。兩條流程都會逐步收緊深度上限，最後的深度可能不同。可在讀圖後先 `checkpoint input`，跑完第一條並記下 `stats`，再 `restore input` 跑第二條，依深度、AND 數與耗時選擇結果。
+### 想在較短時間內減少 AND
+
+從同一份輸入比較 `resyn2rs` 和 `resyn2rs --compact`。後者跑 13 步，第一個 `resub` 往扇出方向看兩層。如果它比接著的 `rewrite` 省下更多 AND，後面三次搜尋就看三層。也可用 `resyn2rs --compact -F 3` 固定四次都看三層，或用 `-F 0` 關閉這項搜尋。
+
+```text
+read in.aig
+checkpoint input
+resyn2rs
+stats
+write standard.aig
+restore input
+resyn2rs --compact
+stats
+write compact.aig
+discard input
+```
+
+兩條流程都逐步收緊深度上限，最後深度可能不同。先挑符合深度要求的結果，再比較 AND 數和 `last_ms`。上例會覆寫兩個輸出檔。若顯存有限，可分兩次 `read in.aig`，省去檢查點。若有更多時間，還可試完整的 `resyn2rs -F 3`。
 
 ## LLM 流程探索
 

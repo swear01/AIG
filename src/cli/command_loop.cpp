@@ -12,6 +12,7 @@
 #include <optional>
 #include <ostream>
 #include <ranges>
+#include <span>
 #include <sstream>
 
 namespace aig::cli {
@@ -249,11 +250,15 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
              [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Run the balance, rewrite, refactor and resubstitution sequence", "resyn2rs");
   std::optional<std::uint32_t> max_depth;
-  std::uint32_t odc_levels = 0;
+  bool compact = false;
+  std::optional<std::uint32_t> fixed_odc;
+  app.add_flag("--compact", compact,
+               "Run 13 passes with resub -N 2. Unless -F is given, start at -F 2 and switch to -F 3 "
+               "if the first resub removes more ANDs than the following rewrite");
   app.add_option("--max-depth", max_depth,
                  "Global logic depth limit for every pass (default: the depth each pass starts from)");
-  app.add_option("-F", odc_levels,
-                 "Fanout levels of observability don't-cares in every resub (0 to 9, default 0)")
+  app.add_option("-F", fixed_odc,
+                 "Fix observability don't-care levels for every resub (0 to 9, default 0 without --compact)")
       ->check(CLI::Range(0, 9));
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
@@ -271,19 +276,43 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
       {balance}, {resub, 8, 2}, {rewrite}, {resub, 10}, {rewrite_zero}, {resub, 10, 2},
       {balance}, {resub, 12}, {refactor_zero}, {resub, 12, 2}, {rewrite_zero}, {balance},
   };
+  constexpr Step compact_steps[] = {
+      {balance}, {resub, 6, 2}, {rewrite}, {refactor}, {balance}, {resub, 8, 2},
+      {rewrite_zero}, {resub, 10, 2}, {balance}, {refactor_zero}, {resub, 12, 2},
+      {rewrite_zero}, {balance},
+  };
+  const std::span<const Step> sequence = compact ? std::span<const Step>(compact_steps)
+                                                 : std::span<const Step>(steps);
+  auto odc_levels = fixed_odc.value_or(compact ? 2u : 0u);
+  const bool adaptive = compact && !fixed_odc;
+  std::int64_t before_resub = 0, before_rewrite = 0;
   // A failed step leaves the graph as the steps before it made it. Those steps stay committed,
   // and are listed before the error, each as the command that repeats it.
   std::vector<std::string> committed;
-  for (const auto step : steps) {
+  const auto fail = [&](const std::string& error) -> Result<> {
+    for (const auto& line : committed) out << "committed " << line << '\n';
+    return std::unexpected(error);
+  };
+  for (const auto step : sequence) {
     Result<> status;
     std::string command;
     // Like ABC, each step keeps the depth it starts from unless D is given, so the levels a
     // balance removes stay removed.
     auto bound = max_depth;
-    if (!bound) {
+    // Read just the three boundaries of the first resub/rewrite pair. With
+    // per-step depth limits these stats are already needed for the next pass.
+    const bool measure = adaptive && ((step.pass == resub && step.leaves == 6) ||
+                                      step.pass == rewrite || step.pass == refactor);
+    if (!bound || measure) {
       auto now = engine.stats();
-      if (!now) return std::unexpected(now.error());
-      bound = static_cast<std::uint32_t>(now->depth);
+      if (!now) return fail(now.error());
+      if (!bound) bound = static_cast<std::uint32_t>(now->depth);
+      if (measure) {
+        const auto ands = static_cast<std::int64_t>(now->ands);
+        if (step.pass == resub) before_resub = ands;
+        else if (step.pass == rewrite) before_rewrite = ands;
+        else if (before_resub - before_rewrite > before_rewrite - ands) odc_levels = 3;
+      }
     }
     switch (step.pass) {
       case balance:
@@ -309,10 +338,7 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
                               step.new_nodes, odc_levels, *bound);
         break;
     }
-    if (!status) {
-      for (const auto& line : committed) out << "committed " << line << '\n';
-      return status;
-    }
+    if (!status) return fail(status.error());
     committed.push_back(std::move(command));
   }
   return {};
