@@ -88,16 +88,17 @@ struct WarpStore : WarpRows {
   static constexpr std::uint32_t kFanin = kLeaf + resub_detail::kMaxLeaves;
   static constexpr std::uint32_t kRemaining = kFanin + 2 * (resub_detail::kMaxConeNodes + 1);
   static constexpr std::uint32_t kDivisor = kRemaining + resub_detail::kMaxWindowNodes + 1;
-  // At K <= 6 every table fits in one word and the pair loops read no
-  // samples. Putting both arrays last lets these launches omit the tail.
+  // The truth and sample rows are last so launches can omit unused storage.
+  // K <= 6 needs only one word per table. N=0 stops before sample_divisors().
   static constexpr std::uint32_t kTruth = (kDivisor + resub_detail::kMaxDivisors + 7) / 8 * 8;
   static constexpr std::uint32_t kTruthBytes =
       (resub_detail::kMaxWindowNodes + 1) * sizeof(std::uint64_t);
   static constexpr std::uint32_t kSample = kTruth + kTruthWords * kTruthBytes;
   static constexpr std::uint32_t kBytes =
       kSample + ((resub_detail::kMaxWindowNodes + 1) * sizeof(std::uint32_t) + 7) / 8 * 8;
-  static constexpr std::uint32_t warp_words(unsigned leaves) {
-    return (leaves <= 6 ? kTruth + kTruthBytes : kBytes) * kLanes / sizeof(std::uint32_t);
+  static constexpr std::uint32_t warp_words(unsigned leaves, unsigned new_nodes) {
+    const auto bytes = leaves <= 6 ? kTruth + kTruthBytes : new_nodes == 0 ? kSample : kBytes;
+    return bytes * kLanes / sizeof(std::uint32_t);
   }
 
   struct WindowArrays {
@@ -377,7 +378,7 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
   const auto max_grid = (std::size_t{visited} * lanes + kBlockSize - 1) / kBlockSize;
   const auto slots = std::min(max_grid, static_cast<std::size_t>(processors) * resident);
   if (slots == 0) return std::unexpected("GPU resub kernels do not fit the device");
-  const auto warp_words = WarpStore::warp_words(options.max_leaves);
+  const auto warp_words = WarpStore::warp_words(options.max_leaves, options.max_new_nodes);
   const auto slot_words = (kBlockSize / WarpStore::kLanes) * warp_words;
   // The lists follow the rows, and the busy flags follow the lists.
   // N=0 never enumerates pairs, N=1 reuses one list across phases, and

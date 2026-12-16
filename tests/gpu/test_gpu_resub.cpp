@@ -128,8 +128,13 @@ void scratch_tracks_leaf_limit() {
   const auto narrow = evaluator.bytes();
   CHECK(no_lists < one_list);
   CHECK(one_list < narrow);
+  CHECK(evaluator.run_resub_device(source, analysis, depth(*graph),
+                                   {.max_leaves = 7, .max_new_nodes = 0}));
+  const auto wide = evaluator.bytes();
+  CHECK(narrow < wide);
   CHECK(evaluator.run_resub_device(source, analysis, depth(*graph), {.max_leaves = 7}));
-  CHECK(narrow < evaluator.bytes());
+  // Adding a gate now needs both a list and the sample rows.
+  CHECK(evaluator.bytes() - wide > one_list - no_lists);
 }
 
 void zero_gain() {
