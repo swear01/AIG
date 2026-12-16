@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "aig/aig.hpp"
 #include "refactor/options.hpp"
@@ -73,6 +74,33 @@ AIG_REFACTOR_HD inline Word low_mask(unsigned var) {
   }
 }
 
+// With one variable left, a nonempty interval either allows the whole
+// space or fixes one literal. Each cofactor repeats through the word.
+AIG_REFACTOR_HD inline Word isop_one(Word on, Word allowed, Cube prefix, Cover& cover) {
+  if (!on || cover.overflow()) return 0;
+  if (allowed == ~Word{0}) {
+    cover.push(prefix);
+    return ~Word{0};
+  }
+  cover.push(prefix | ((on & 1u) ? 1u : 2u));
+  return on;
+}
+
+// Solve the last two variables directly, in the same low, high, common
+// order as the stack below. With fewer variables the cofactors coincide.
+AIG_REFACTOR_HD inline Word isop_two(Word on, Word allowed, Cube prefix, Cover& cover) {
+  const auto split = [](Word bits) {
+    bits &= low_mask(1);
+    return bits | (bits << 2);
+  };
+  const Word on0 = split(on), on1 = split(on >> 2);
+  const Word dc0 = split(allowed), dc1 = split(allowed >> 2);
+  const auto r0 = isop_one(on0 & ~dc1, dc0, prefix | 4u, cover);
+  const auto r1 = isop_one(on1 & ~dc0, dc1, prefix | 8u, cover);
+  const auto common = isop_one((on0 & ~r0) | (on1 & ~r1), dc0 & dc1, prefix, cover);
+  return common | (r0 & low_mask(1)) | (r1 & ~low_mask(1));
+}
+
 // Morreale ISOP recurrence. Solve the two private cofactors before sharing
 // the uncovered remainder. Each saved frame decreases the support bound.
 // `Cubes` is Cover or any type with the same push() and overflow(): push() keeps counting
@@ -87,11 +115,13 @@ AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube
     unsigned var;
     unsigned next;
   };
-  Frame frames[6];
+  // The small bounded cover used by SOP balancing keeps its own push policy.
+  constexpr unsigned direct = std::is_same_v<Cubes, Cover> ? 2 : 0;
+  Frame frames[6 - direct];
   unsigned pending = 0;
   while (true) {
     if (cover.overflow()) return 0;
-    while (on && allowed != ~Word{0} && vars > 0) {
+    while (on && allowed != ~Word{0} && vars > direct) {
       const unsigned var = --vars;
       const unsigned shift = 1u << var;
       const Word mask = low_mask(var);
@@ -112,8 +142,12 @@ AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube
 
     Word result = 0;
     if (on) {
-      cover.push(prefix);
-      result = ~Word{0};
+      if constexpr (direct) {
+        result = isop_two(on, allowed, prefix, cover);
+      } else {
+        cover.push(prefix);
+        result = ~Word{0};
+      }
     }
     if (cover.overflow()) return 0;
 

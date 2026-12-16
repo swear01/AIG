@@ -152,6 +152,34 @@ void check_zero_mask() {
   }
 }
 
+// Target rows 0 and 1. The outer literals at 5 and 1 both cover the
+// target, in opposite phases. The two varying literals at 4 and 2 can
+// clear it together while covering row 2. Index 3 is too deep.
+void check_inner_factors() {
+  using namespace resub_detail;
+  using D = Divisors<FrameStore, 1, 1, false>;
+  D divs(FrameStore{});
+  Window<FrameStore> w(FrameStore{});
+  const std::uint32_t levels[] = {0, 1, 1, 2, 1, 2};
+  GraphView g{};
+  g.level = levels;
+  const std::uint64_t bits[] = {0, 4, 6, 5, 5, 7};
+  for (auto i : {5u, 4u, 1u, 3u, 2u}) {
+    w.id(i) = i;
+    divs.divisor(divs.count++) = static_cast<std::uint8_t>(i);
+    divs.set_truth(i, D::Table{{bits[i]}});
+  }
+  const auto outer = divs.unates(0);
+  const D::Table target{{3}};
+  const auto count = divs.find_unates(g, w, target, 2, 0, outer);
+  CHECK(count == 2 && outer[0] == 10 && outer[1] == 3);
+  const auto n = divs.collect_inner(g, w, 1, outer, count);
+  CHECK(n == 2 && w.inner_index(0) == 4 && w.inner_index(1) == 2);
+  const auto factors = divs.factors();
+  const auto pairs = divs.find_factors(D::Table{{4}}, target, w, n, factors);
+  CHECK(pairs == 2 && factors[0] == 8 && factors[1] == 4);
+}
+
 // The sampled screen of wide windows reads its witness rows: each forces the root value it
 // claims, and a root the exact search accepts always passes the screen.
 void check_screen_witnesses() {
@@ -232,6 +260,7 @@ int main() {
   check_odc_candidate();
   check_pair_pruning();
   check_zero_mask();
+  check_inner_factors();
   check_screen_witnesses();
   return aig::test::finish("test_resub");
 }

@@ -140,6 +140,13 @@ struct Window : Store::WindowArrays {
 
   AIG_RESUB_HD explicit Window(Store store) : Store::WindowArrays(store) { remaining(0) = 0; }
 
+  // Simulation is finished before the two-gate search. Reuse its fanin
+  // bytes for the window indices eligible for the inverted inner AND.
+  AIG_RESUB_HD std::uint8_t& inner_index(std::uint32_t i) const {
+    static_assert(kMaxDivisors <= 2 * (kMaxConeNodes + 1));
+    return fanin(i / 2, i % 2);
+  }
+
   AIG_RESUB_HD std::uint32_t probe(NodeId n) const {
     auto s = (n * 0x9e3779b9u) >> 24;
     while (slot(s) != 0 && id(slot(s)) != n) s = (s + 1) & (kSlots - 1);
@@ -551,37 +558,52 @@ struct Divisors : Store::template MatchArrays<Words> {
     return zeros;
   }
 
-  // The divisors no deeper than max_level, by position.
-  AIG_RESUB_HD Mask shallow(GraphView g, const Window<Store>& w, std::uint32_t max_level) const {
-    Mask mask;
-    for (std::uint32_t i = 0; i < count; ++i)
-      if (g.level[w.id(divisor(i))] <= max_level) mask.set(i);
-    return mask;
+  // For C & !(A & B), both inner factors must vary on the target rows.
+  // If A is always one there, B must be zero there. If A is always zero,
+  // use A itself. In either case a factor F is zero on the target and one
+  // on C & opposite, so C & !F would have matched in the one-gate search.
+  // Its original-fanin veto cannot apply: if both fanins survived as
+  // divisors, the MFFC would have size one and match_two would not run.
+  //
+  // The outer unates are a subsequence of the divisors. Remove their
+  // indices regardless of polarity, preserving order, once for all choices of C.
+  AIG_RESUB_HD std::uint32_t collect_inner(GraphView g, const Window<Store>& w,
+                                           std::uint32_t max_level, List outer,
+                                           std::uint32_t outer_count) const {
+    std::uint32_t n = 0, cursor = 0;
+    for (std::uint32_t i = 0; i < count; ++i) {
+      const auto index = divisor(i);
+      if (cursor < outer_count && index == (outer[cursor] >> 1)) {
+        ++cursor;
+        continue;
+      }
+      if (g.level[w.id(index)] <= max_level) w.inner_index(n++) = index;
+    }
+    return n;
   }
 
-  // find_unates over the divisors of `allowed`, followed by common_row(clear, out, n), in one
-  // pass: returns zero, with no list, when some row of `clear` is one in every unate, or
-  // when fewer than two are found, since no pair can then clear `clear`.
+  // Keep the factors covering required_rows and intersect them with clear
+  // in the same pass. A surviving row rules out every pair.
   AIG_RESUB_HD std::uint32_t find_factors(const Table& required_rows, const Table& clear,
-                                          const Mask& allowed, std::uint32_t exclude,
+                                          const Window<Store>& w, std::uint32_t available,
                                           List out) const {
     std::uint32_t n = 0;
     auto kept = clear;
-    [[maybe_unused]] const auto rows = kUseSamples ? required_rows.sample() : 0;
+    // The screen already has just two words. Compare them directly instead
+    // of loading a second, smaller sample for every outer literal.
+    constexpr bool prefilter = kUseSamples && !Sampled;
+    [[maybe_unused]] const auto rows = prefilter ? required_rows.sample() : 0;
     for_each_passing<Lanes>(
-        0, count,
+        0, available,
         [&](std::uint32_t i) {
-          if (!allowed.has(i)) return false;
-          const std::uint32_t index = divisor(i);
-          if (index == exclude) return false;
-          if constexpr (kUseSamples) {
-            const auto bits = Arrays::sample(index);
+          if constexpr (prefilter) {
+            const auto bits = Arrays::sample(w.inner_index(i));
             if ((rows & ~bits) != 0 && (rows & bits) != 0) return false;
           }
           return true;
         },
         [&](std::uint32_t i) {
-          const std::uint32_t index = divisor(i);
+          const std::uint32_t index = w.inner_index(i);
           const auto table = truth(index);
           if (table.contains(required_rows)) {
             out[n++] = static_cast<std::uint16_t>(index << 1);
@@ -993,15 +1015,16 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
                            const Truth<Words, Lanes, Sampled>& opposite, bool complement,
                            typename Divisors<Store, Words, Lanes, Sampled>::List outer,
                            std::uint32_t count, std::uint32_t exact_index,
-                           const typename Divisors<Store, Words, Lanes, Sampled>::Mask& inner_levels,
                            bool& found, RootCandidate& best,
                            [[maybe_unused]] std::uint32_t& trials) {
   using Table = Truth<Words, Lanes, Sampled>;
   const Table zero{};
+  if (count == 0) return;
+  const auto available = divs.collect_inner(g, w, required - 2, outer, count);
   // Too deep to feed the inner gate.
   const auto deep = [&](std::uint16_t entry) { return g.level[w.id(entry >> 1)] > required - 2; };
   // AND-AND keeps an outer C only when no row of C & opposite is one in every later unate it
-  // may pair with (common_row below). One backward pass finds those outers from the ANDs of
+  // may pair with. One backward pass finds those outers from the ANDs of
   // all later unates and of the later ones that are not deep.
   typename Divisors<Store, Words, Lanes, Sampled>::Mask pairs;
   {
@@ -1029,7 +1052,7 @@ AIG_RESUB_HD void match_two(GraphView g, NodeId root, const Window<Store>& w,
       [[maybe_unused]] const auto clear_rows = divs.kUseSamples ? clear.sample() : 0;
       std::uint32_t n = 0;
       if (invert) {
-        n = divs.find_factors(keep, clear, inner_levels, ci, factors);
+        n = divs.find_factors(keep, clear, w, available, factors);
         if (n == 0) continue;
       } else {
         if (!pairs.has(k)) continue;
@@ -1214,13 +1237,11 @@ AIG_RESUB_HD bool match(Store store, GraphView g, NodeId root, Window<Store>& w,
   }
   if (found || max_new < 2 || best.n_own < min_gain + 2 || required < 2) return found;
   std::uint32_t trials = 0;
-  // Divisors that may feed the inner gate of a two-gate chain.
-  const auto inner_levels = divs.shallow(g, w, required - 2);
   for (std::uint32_t phase = 0; phase < 2; ++phase) {
     const auto& t = phase == 0 ? target : opposite;
     const auto& other = phase == 0 ? opposite : target;
     match_two(g, root, w, required, min_gain, divs, t, other, phase != 0, divs.unates(phase),
-              counts[phase], Sampled ? 0 : exact_index, inner_levels, found, best, trials);
+              counts[phase], Sampled ? 0 : exact_index, found, best, trials);
     if constexpr (Sampled) {
       if (found) return true;
     }

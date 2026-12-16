@@ -3,12 +3,47 @@
 
 #include "aig/dont_care.hpp"
 #include "gpu/rewrite.hpp"
+#include "refactor/factor.hpp"
 #include "refactor/options.hpp"
 #include "test_util.hpp"
 
 namespace {
 
 using namespace aig;
+
+// A custom cover follows the full stack recurrence used by SOP balancing.
+// The direct base case must preserve its cube order, including don't-cares.
+void check_isop_base() {
+  using namespace refactor_detail::sop;
+  struct ReferenceCover : Cover {};
+  const auto compare = [](Word on, Word allowed, unsigned vars, unsigned used = 0) {
+    ReferenceCover reference;
+    Cover direct;
+    reference.size = direct.size = used;
+    const auto expected = isop_word(on, allowed, vars, 0, reference);
+    CHECK(isop_word(on, allowed, vars, 0, direct) == expected);
+    CHECK(direct.size == reference.size);
+    for (unsigned i = used; i < direct.size && i < reference.size && i < kMaxCubes; ++i)
+      CHECK(direct.cubes[i] == reference.cubes[i]);
+  };
+  // XOR needs two cubes. Overflow on the second or first insertion.
+  constexpr Word parity = 0x6666666666666666ULL;
+  for (unsigned used : {kMaxCubes - 2, kMaxCubes - 1, kMaxCubes})
+    compare(parity, parity, 2, used);
+  // Every on/allowed interval over three variables, repeated through the word.
+  for (unsigned on = 0; on < 256; ++on) {
+    for (unsigned allowed = on; allowed < 256; ++allowed) {
+      if (on & ~allowed) continue;
+      constexpr Word repeat = 0x0101010101010101ULL;
+      compare(on * repeat, allowed * repeat, 3);
+    }
+  }
+  std::mt19937_64 rng(20261216);
+  for (unsigned i = 0; i < 4096; ++i) {
+    const Word on = rng();
+    compare(on, i % 2 ? on : on | rng(), 6);
+  }
+}
 
 void refactor_snapshot(gpu::RewriteEngine& engine) {
   Aig g = Aig::with_inputs(6);
@@ -198,6 +233,7 @@ void dont_care_random(gpu::RewriteEngine& engine) {
 }  // namespace
 
 int main() {
+  check_isop_base();
   aig::gpu::RewriteEngine device;
   refactor_snapshot(device);
   wide_cut(device);
