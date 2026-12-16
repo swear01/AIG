@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <numeric>
 #include <random>
+#include <vector>
 
 #include "aig/canon.hpp"
 #include "analysis/analysis.hpp"
@@ -11,6 +12,76 @@
 namespace {
 
 using namespace aig;
+
+struct IndexedGraph {
+  const Aig& g;
+  Analysis analysis;
+  std::vector<std::uint32_t> offsets;
+  std::vector<resub_detail::FanoutEdge> edges;
+
+  explicit IndexedGraph(const Aig& graph) : g(graph), offsets(g.num_nodes() + 1) {
+    analyze(g, analysis);
+    for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
+      ++offsets[lit_id(g.fanin0[v]) + 1];
+      ++offsets[lit_id(g.fanin1[v]) + 1];
+    }
+    std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
+    edges.resize(offsets.back());
+    auto next = offsets;
+    for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
+      const Lit a = g.fanin0[v], b = g.fanin1[v];
+      edges[next[lit_id(a)]++] = resub_detail::FanoutEdge::make(v, a, b);
+      edges[next[lit_id(b)]++] = resub_detail::FanoutEdge::make(v, b, a);
+    }
+  }
+
+  resub_detail::GraphView view() const {
+    return {g.fanin0.data(), g.fanin1.data(), analysis.fanout.data(), analysis.level.data(),
+            analysis.rev_level.data(), offsets.data(), edges.data(), g.first_and(), g.num_nodes()};
+  }
+};
+
+void check_fanout_edges() {
+  auto g = Aig::with_inputs(1);
+  const Lit a = g.pi_lit(0);
+  const auto x = lit_id(g.add_and(lit_not(a), kLitFalse));
+  const auto y = lit_id(g.add_and(kLitTrue, a));
+  g.add_po(a);  // Break the fanout tie without adding an AND to either row.
+  const IndexedGraph indexed(g);
+  const auto check = [](resub_detail::FanoutEdge edge, NodeId user, bool inverted, Lit sibling) {
+    CHECK(edge.user == user && edge.inverted() == inverted && edge.sibling() == sibling);
+  };
+  // Both constants share row zero. The PI is on opposite sides in its two users.
+  check(indexed.edges[0], x, false, lit_not(a));
+  check(indexed.edges[1], y, true, a);
+  check(indexed.edges[2], x, true, kLitFalse);
+  check(indexed.edges[3], y, false, kLitTrue);
+
+  // The shorter row can be on either side. Reuse needs a match of
+  // both polarities and a user outside the MFFC.
+  resub_detail::Window<resub_detail::FrameStore> w(resub_detail::FrameStore{});
+  const auto xi = w.add(x);
+  w.add(y);
+  const auto reuse = [&](Lit left, Lit right) {
+    resub_detail::Trial trial;
+    return trial.gate(indexed.view(), w, left, right);
+  };
+  CHECK(reuse(kLitFalse, lit_not(a)) == make_lit(x));
+  CHECK(reuse(lit_not(a), kLitFalse) == make_lit(x));
+  CHECK(reuse(a, kLitTrue) == make_lit(y));
+  CHECK(reuse(a, kLitFalse) == make_lit(g.num_nodes()));
+  CHECK(reuse(lit_not(a), kLitTrue) == make_lit(g.num_nodes()));
+  w.remaining(xi) = 0;
+  CHECK(reuse(lit_not(a), kLitFalse) == make_lit(g.num_nodes()));
+
+  constexpr NodeId max_id = kMaxNodeId >> 1;  // All 30 bits set.
+  for (const bool inverted : {false, true}) {
+    for (const auto sibling : {make_lit(max_id), make_lit(max_id, true)}) {
+      check(resub_detail::FanoutEdge::make(max_id, make_lit(1, inverted), sibling),
+            max_id, inverted, sibling);
+    }
+  }
+}
 
 Lit add_or(Aig& g, Lit a, Lit b) {
   return lit_not(g.add_and(lit_not(a), lit_not(b)));
@@ -50,24 +121,8 @@ void check_odc_candidate() {
   CHECK_OK(graph);
   if (!graph) return;
   const auto& g = *graph;
-  Analysis analysis;
-  analyze(g, analysis);
-  std::vector<std::uint32_t> begin(g.num_nodes() + 1);
-  for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
-    ++begin[lit_id(g.fanin0[v]) + 1];
-    ++begin[lit_id(g.fanin1[v]) + 1];
-  }
-  std::partial_sum(begin.begin(), begin.end(), begin.begin());
-  std::vector<NodeId> fanouts(begin.back());
-  auto next = begin;
-  for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
-    fanouts[next[lit_id(g.fanin0[v])]++] = v;
-    fanouts[next[lit_id(g.fanin1[v])]++] = v;
-  }
-  const resub_detail::GraphView view{g.fanin0.data(), g.fanin1.data(), analysis.fanout.data(),
-                                     analysis.level.data(), analysis.rev_level.data(),
-                                     begin.data(), fanouts.data(), g.first_and(),
-                                     g.num_nodes()};
+  const IndexedGraph indexed(g);
+  const auto view = indexed.view();
   // Find the AND of a | b: its fanins are the complemented inputs.
   NodeId root = 0;
   for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
@@ -234,24 +289,8 @@ void check_screen_witnesses() {
     CHECK_OK(graph);
     if (!graph || graph->num_ands() == 0) continue;
     const auto& g = *graph;
-    Analysis analysis;
-    analyze(g, analysis);
-    std::vector<std::uint32_t> begin(g.num_nodes() + 1);
-    for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
-      ++begin[lit_id(g.fanin0[v]) + 1];
-      ++begin[lit_id(g.fanin1[v]) + 1];
-    }
-    std::partial_sum(begin.begin(), begin.end(), begin.begin());
-    std::vector<NodeId> fanouts(begin.back());
-    auto next = begin;
-    for (NodeId v = g.first_and(); v < g.num_nodes(); ++v) {
-      fanouts[next[lit_id(g.fanin0[v])]++] = v;
-      fanouts[next[lit_id(g.fanin1[v])]++] = v;
-    }
-    const resub_detail::GraphView view{g.fanin0.data(), g.fanin1.data(), analysis.fanout.data(),
-                                       analysis.level.data(), analysis.rev_level.data(),
-                                       begin.data(), fanouts.data(), g.first_and(),
-                                       g.num_nodes()};
+    const IndexedGraph indexed(g);
+    const auto view = indexed.view();
     const auto bound = depth(g);
     for (NodeId root = g.first_and(); root < g.num_nodes(); ++root) {
       resub_detail::FrameStore store;
@@ -300,6 +339,7 @@ void check_screen_witnesses() {
 }  // namespace
 
 int main() {
+  check_fanout_edges();
   check_early_cut_order();
   check_odc_candidate();
   check_pair_pruning();

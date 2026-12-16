@@ -12,6 +12,7 @@ namespace {
 
 using detail::blocks;
 using detail::kBlockSize;
+using resub_detail::FanoutEdge;
 using resub_detail::RootCandidate;
 using ResubCandidate = detail::SelectionCandidate<std::extent_v<decltype(RootCandidate::own)>,
                                                   std::extent_v<decltype(RootCandidate::prot)>,
@@ -24,19 +25,23 @@ static_assert(sizeof(RootCandidate::ands) <= sizeof(ReplacementRecord::ands));
 // Removed nodes of a follow-up round (an invalid fanin) stay out of the index.
 template <bool Scatter>
 __global__ void fanout_index(AigView graph, std::uint32_t* cursor, const std::uint32_t* begin,
-                             NodeId* fanouts) {
+                             FanoutEdge* fanouts) {
   const auto node = graph.first_and + detail::thread_index();
   if (node >= graph.node_count || graph.fanin0[node] == kLitInvalid) return;
-  const NodeId fanins[] = {graph.fanin0[node] >> 1, graph.fanin1[node] >> 1};
-  for (const auto fanin : fanins) {
-    const auto index = atomicAdd(cursor + fanin, 1u);
-    if constexpr (Scatter) fanouts[begin[fanin] + index] = node;
-  }
+  const auto a = graph.fanin0[node], b = graph.fanin1[node];
+  const auto put = [&](Lit input, Lit sibling) {
+    const auto id = lit_id(input);
+    const auto index = atomicAdd(cursor + id, 1u);
+    if constexpr (Scatter)
+      fanouts[begin[id] + index] = FanoutEdge::make(node, input, sibling);
+  };
+  put(a, b);
+  put(b, a);
 }
 
 // CPU resub visits each CSR row in node order. Use that same order for wide
 // device searches so a bounded divisor list takes the same prefix.
-__global__ void sort_resub_fanouts(resub_detail::GraphView graph, NodeId* fanouts) {
+__global__ void sort_resub_fanouts(resub_detail::GraphView graph, FanoutEdge* fanouts) {
   const auto node = detail::thread_index();
   if (node >= graph.node_count) return;
   const auto begin = graph.fanout_begin[node], end = graph.fanout_begin[node + 1];
@@ -44,7 +49,7 @@ __global__ void sort_resub_fanouts(resub_detail::GraphView graph, NodeId* fanout
   for (auto i = begin + 1; i < end; ++i) {
     const auto value = fanouts[i];
     auto j = i;
-    while (j > begin && fanouts[j - 1] > value) {
+    while (j > begin && fanouts[j - 1].user > value.user) {
       fanouts[j] = fanouts[j - 1];
       --j;
     }
@@ -318,12 +323,15 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
 
   const auto offsets = g.node_count + 1;
   const bool wide = options.max_leaves > 8;
-  if (auto status = resub_fanouts_.reserve_released(2 * std::size_t{offsets} +
-                                                   2 * std::size_t{ands}); !status)
-    return status;
-  auto* cursor = resub_fanouts_.data();
+  // Search (including any replay) finishes before selection needs its
+  // claim tables. Borrow that buffer for the cursors, offsets and edges.
+  constexpr auto edge_words = sizeof(FanoutEdge) / sizeof(std::uint32_t);
+  static_assert(sizeof(FanoutEdge) == 2 * sizeof(std::uint32_t));
+  const auto index_words = 2 * std::size_t{offsets} + 2 * std::size_t{ands} * edge_words;
+  if (auto status = claims_.reserve_released(index_words); !status) return status;
+  auto* cursor = claims_.data();
   auto* begin = cursor + offsets;
-  auto* fanouts = begin + offsets;
+  auto* fanouts = reinterpret_cast<FanoutEdge*>(begin + offsets);
   const auto clear_cursor = [&] {
     return detail::check(cudaMemsetAsync(cursor, 0, offsets * sizeof(*cursor), stream),
                          "initialize GPU fanout cursors");

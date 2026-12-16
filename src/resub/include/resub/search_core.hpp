@@ -42,6 +42,23 @@ inline constexpr std::uint32_t kScreenPairTrials = 4096;
 // candidates as well as four, at half the loads.
 inline constexpr std::uint32_t kScreenWords = 2;
 
+// Oriented from the node owning a CSR row to one of its AND users.
+// Resub reserves two high bits of a node ID for replacement references,
+// so a sibling literal and the polarity of this input fit in one word.
+struct alignas(8) FanoutEdge {
+  NodeId user;
+  std::uint32_t inputs;
+
+  AIG_RESUB_HD static std::uint32_t encode(Lit input, Lit sibling) {
+    return (sibling << 1) | (input & 1u);
+  }
+  AIG_RESUB_HD static FanoutEdge make(NodeId user, Lit input, Lit sibling) {
+    return {user, encode(input, sibling)};
+  }
+  AIG_RESUB_HD Lit sibling() const { return inputs >> 1; }
+  AIG_RESUB_HD bool inverted() const { return (inputs & 1u) != 0; }
+};
+
 struct GraphView {
   const Lit* fanin0;
   const Lit* fanin1;
@@ -49,7 +66,7 @@ struct GraphView {
   const std::uint32_t* level;
   const std::uint32_t* rev_level;
   const std::uint32_t* fanout_begin;
-  const NodeId* fanout_nodes;
+  const FanoutEdge* fanout_edges;
   NodeId first_and;
   NodeId node_count;
   // A follow-up round of a device pass: IDs are no longer topological but levels still
@@ -730,18 +747,15 @@ struct Divisors : Store::template MatchArrays<Words> {
       const auto begin = g.fanout_begin[n], end = g.fanout_begin[n + 1];
       if (end - begin > fanout_limit) continue;
       for (auto j = begin; j < end && count < capacity; ++j) {
-        const auto next = g.fanout_nodes[j];
-        const auto a = g.fanin0[next], b = g.fanin1[next];
-        const bool left = lit_id(a) == n;
-        const auto side = left ? b : a;
+        const auto edge = g.fanout_edges[j];
+        const auto next = edge.user, side = edge.sibling();
         const auto sibling = w.find(lit_id(side));
         // Node zero is a known constant. Other inputs need a truth table
         // and must stay outside the MFFC (including the root).
         if (lit_id(side) != 0 && (sibling == 0 || w.remaining(sibling) == 0)) continue;
         if (g.level[next] > required || w.find(next) != 0) continue;
         const auto added = w.add(next);
-        set_truth(added, phased(index, lit_is_complement(left ? a : b)) &
-                             phased(sibling, lit_is_complement(side)));
+        set_truth(added, phased(index, edge.inverted()) & phased(sibling, lit_is_complement(side)));
         divisor(count++) = added;
       }
     }
@@ -774,7 +788,7 @@ struct Divisors : Store::template MatchArrays<Words> {
     };
     if (!listed(root)) return false;
     for (auto i = g.fanout_begin[root]; i < g.fanout_begin[root + 1]; ++i) {
-      if (g.level[g.fanout_nodes[i]] > limit) return false;
+      if (g.level[g.fanout_edges[i].user] > limit) return false;
     }
     const auto base = w.nodes + 1;
     std::uint32_t count = 0;
@@ -794,7 +808,7 @@ struct Divisors : Store::template MatchArrays<Words> {
         continue;
       }
       for (auto i = begin; i < end; ++i) {
-        const auto u = g.fanout_nodes[i];
+        const auto u = g.fanout_edges[i].user;
         if (g.level[u] > limit || find(u, count) != count) continue;
         if (count == capacity) {
           // The root is not a window output, so every direct fanout must fit.
@@ -813,7 +827,7 @@ struct Divisors : Store::template MatchArrays<Words> {
       const auto v = w.id(base + j);
       bool inner = g.level[v] < limit && listed(v);
       for (auto i = g.fanout_begin[v]; inner && i < g.fanout_begin[v + 1]; ++i)
-        inner = find(g.fanout_nodes[i], window) != window;
+        inner = find(g.fanout_edges[i].user, window) != window;
       if (!inner) outputs |= std::uint64_t{1} << j;
     }
     // A node at or below the lowest leaf cannot depend on the cone.
@@ -955,12 +969,17 @@ struct Trial {
   AIG_RESUB_HD Lit gate(GraphView g, const Window<Store>& w, Lit a, Lit b) {
     const auto a_id = lit_id(a), b_id = lit_id(b);
     if (a_id < g.node_count && b_id < g.node_count && g.fanout_begin != nullptr) {
-      const auto small = g.fanout[a_id] <= g.fanout[b_id] ? a_id : b_id;
+      const bool first = g.fanout[a_id] <= g.fanout[b_id];
+      const auto small = first ? a_id : b_id;
+      // The row identifies one input. The encoded word checks its
+      // polarity and the entire other literal without reading the user.
+      const auto inputs = FanoutEdge::encode(first ? a : b, first ? b : a);
       const auto begin = g.fanout_begin[small], end = g.fanout_begin[small + 1];
       if (end - begin <= g.fanout_limit()) {
         for (auto i = begin; i < end; ++i) {
-          const auto n = g.fanout_nodes[i];
-          if (!matches(g, n, a, b)) continue;
+          const auto edge = g.fanout_edges[i];
+          if (edge.inputs != inputs) continue;
+          const auto n = edge.user;
           const auto index = w.find(n);
           if (index != 0 && w.remaining(index) != 0) return make_lit(n);
         }
