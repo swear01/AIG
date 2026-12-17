@@ -1201,11 +1201,14 @@ Status CandidateEvaluator::rewrite_followup_device(const FollowupInput& in,
   begin_followup_device<<<1, 1, 0, stream>>>(in.halt, in.listed, count);
   const LibraryView<true> lib{library_.data(), library_.data() + kGraphOffset + library_graphs_};
   CutView cuts;
+  // Each warp evaluates one root. Give variable-cost work a wider grid than
+  // the one-thread-per-node follow-up kernels, bounded by the root capacity.
+  const auto search_grid = std::min(grid * 16u, 1 + (roots - 1) / kEvalWarps);
   if (auto status = enumerate_listed_device(g, a.fanout, in.roots, listed, roots,
-                                            kernel_scratch_.data(), cuts, grid, stream);
+                                            kernel_scratch_.data(), cuts, search_grid, stream);
       !status) return status;
   using detail::kBlockSize;
-  evaluate_roots<true, true, true><<<grid, kBlockSize, 0, stream>>>(
+  evaluate_roots<true, true, true><<<search_grid, kBlockSize, 0, stream>>>(
       g, a, cuts, hash, lib, max_depth, 1, false, capacity.candidates, count, matches, nullptr,
       in.roots, nullptr, roots, saved_cuts, in.found, listed);
   check_followup_device<<<1, 1, 0, stream>>>(count, capacity.candidates, in.stop,

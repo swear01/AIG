@@ -240,6 +240,30 @@ void followup_round() {
   check_snapshot(engine, input, bound, result->ands);
 }
 
+// Mix one-word, four-word and screened tables in short follow-up lists.
+// Roots using different table widths can run concurrently on different warps.
+void mixed_table_widths() {
+  std::mt19937_64 rng(20261217);
+  gpu::RewriteEngine engine;
+  unsigned followups = 0;
+  for (unsigned i = 0; i < 16; ++i) {
+    auto graph = canonicalize(test::random_aig(rng, 10, 4096, 1024));
+    CHECK_OK(graph);
+    if (!graph) return;
+    const auto bound = depth(*graph);
+    for (const unsigned k : {8u, 12u}) {
+      gpu::RoundStats stats;
+      const auto result = engine.resub(&*graph, bound, {.max_leaves = k, .max_new_nodes = 2},
+                                        &stats);
+      CHECK_OK(result);
+      if (!result) return;
+      followups += stats.followup_rounds;
+      check_snapshot(engine, *graph, bound, result->ands);
+    }
+  }
+  CHECK(followups > 0);
+}
+
 void two_new_ands(std::uint32_t leaves) {
   // (a & c) | (!a & b & c) = (a | b) & c. Keep c live as a divisor
   // while its fanins make the cut wide.
@@ -379,6 +403,7 @@ int main() {
   many_cones();
   resident_snapshot();
   followup_round();
+  mixed_table_widths();
   two_new_ands(4);
   for (std::uint32_t leaves = 8; leaves <= 12; ++leaves) {
     leaf_window(leaves);

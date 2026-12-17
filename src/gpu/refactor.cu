@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cub/block/block_radix_sort.cuh>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -10,6 +9,7 @@
 #include "choose.cuh"
 #include "hash.cuh"
 #include "refactor/window.hpp"
+#include "root_order.cuh"
 
 namespace aig::gpu {
 namespace {
@@ -189,47 +189,6 @@ __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsi
       replacement.ands[2 * n] = packed.ands[n][0];
       replacement.ands[2 * n + 1] = packed.ands[n][1];
     }
-  }
-}
-
-// Keep adjacent roots with similar two-level cuts in the same warp.
-// This is only a scheduling key; the full evaluator still visits every root.
-__device__ unsigned refactor_key(View g, NodeId root) {
-  const auto kind = [&](NodeId n) {
-    if (n < g.first_and) return 0u;
-    return g.fanout[n] == 1 ? 3u : g.fanout[n] == 2 ? 2u : 1u;
-  };
-  const auto branch = [&](NodeId n) {
-    if (n < g.first_and) return 0u;
-    const auto a = kind(g.fanin0[n] >> 1), b = kind(g.fanin1[n] >> 1);
-    return (kind(n) << 4) | (max(a, b) << 2) | min(a, b);
-  };
-  const auto a = branch(g.fanin0[root] >> 1), b = branch(g.fanin1[root] >> 1);
-  return (max(a, b) << 12) | (min(a, b) << 6) | min(g.level[root], 63u);
-}
-
-constexpr unsigned kBinThreads = 256;
-constexpr unsigned kBinItems = 16;
-constexpr unsigned kBinRoots = kBinThreads * kBinItems;
-
-__global__ void order_refactor_roots(View g, NodeId* order) {
-  // The key uses 18 bits. Low bits break ties by node ID and padding sorts last.
-  static_assert(kBinRoots < (1u << (32 - 18)));
-  using Sort = cub::BlockRadixSort<unsigned, kBinThreads, kBinItems>;
-  __shared__ typename Sort::TempStorage temp;
-  unsigned keys[kBinItems];
-  const unsigned start = blockIdx.x * kBinRoots;
-  const NodeId first = g.first_and + start;
-#pragma unroll
-  for (unsigned k = 0; k < kBinItems; ++k) {
-    const unsigned i = k * kBinThreads + threadIdx.x;
-    keys[k] = first + i < g.num_nodes ? refactor_key(g, first + i) * kBinRoots + i : ~0u;
-  }
-  Sort(temp).SortBlockedToStriped(keys);
-#pragma unroll
-  for (unsigned k = 0; k < kBinItems; ++k) {
-    const unsigned i = k * kBinThreads + threadIdx.x;
-    if (first + i < g.num_nodes) order[start + i] = first + (keys[k] % kBinRoots);
   }
 }
 
@@ -564,9 +523,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   if (ands >= 65536 && ands < detail::kSparseCandidateAnds) {
     if (auto status = claims_.reserve_released(ands); !status) return status;
     order = claims_.data();
-    const auto groups = (ands + kBinRoots - 1) / kBinRoots;
-    order_refactor_roots<<<groups, kBinThreads, 0, stream>>>(view, order);
-    if (auto status = detail::check(cudaGetLastError(), "order GPU refactor roots"); !status)
+    if (auto status = detail::group_roots(view, nullptr, ands, order, stream); !status)
       return status;
   }
   const auto collect = [&]<class Candidate, bool Sparse>() -> Status {
@@ -709,13 +666,22 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
   View view{g.fanin0, g.fanin1, a.fanout, a.level, nullptr, g.first_and, g.node_count};
   view.follow_up = true;
   view.dc_support = refactor_dc_support_;
+  // Long follow-up lists also benefit from grouping roots. Keep the input
+  // list intact for the caller and use the overflow list as-is on replay.
+  const auto* ordered = in.roots;
+  if (n >= 131072 && n < detail::kSparseCandidateAnds) {
+    if (auto status = claims_.reserve_released(n); !status) return status;
+    if (auto status = detail::group_roots(view, in.roots, n, claims_.data(), nullptr); !status)
+      return status;
+    ordered = claims_.data();
+  }
   const auto stack = reserved_stack();
   const auto evaluate = [&](RefactorCandidate* records, std::uint32_t capacity,
                             const NodeId* list, std::uint32_t listed, NodeId* overflow) -> Status {
     const auto launch = [&]<unsigned Words, bool Dc>() -> Status {
       using Scratch = RootScratch<Packed, Words, Dc>;
       if (auto status = detail::scratch_thread_cap(scratch_threads_); !status) return status;
-      const auto roots = list ? list : in.roots;
+      const auto roots = list ? list : ordered;
       const auto work = list ? listed : n;
       const auto threads = std::min(work, scratch_threads_);
       Scratch* scratch = nullptr;
@@ -750,7 +716,8 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
   const auto* records = reinterpret_cast<const RefactorCandidate*>(results_.data());
   if (!candidates) return {};
   return detail::choose_candidates(in.capacity, candidates, records, count, selected, claims_,
-                                   selected_, false, selected_view_, nullptr, false, true);
+                                   selected_, false, selected_view_, nullptr, ordered != in.roots,
+                                   true);
 }
 
 }  // namespace aig::gpu

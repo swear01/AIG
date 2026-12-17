@@ -308,8 +308,8 @@ void commit_in_place() {
 
 // Independent (a & b) | (a & !b) roots exercise a short list, partial
 // warps and a replay when the follow-up candidate buffer overflows.
-void refactor_short_lists() {
-  constexpr unsigned copies = 16385;
+void search_list_sizes() {
+  constexpr unsigned copies = 174763;  // 524,289 ANDs, a partial group for both searches.
   auto graph = Aig::with_inputs(copies + 1);
   const auto a = graph.pi_lit(0);
   std::vector<NodeId> roots;
@@ -335,17 +335,33 @@ void refactor_short_lists() {
   std::uint32_t candidates = 0, winners = 0;
   CHECK(!evaluator.run_followup(input, rounds.hash, 2, &leaves, candidates, winners));
   input.roots = list.data();
-  for (unsigned n : {1u, 31u, 32u, 33u, 2049u, 4097u, copies}) {
+  for (unsigned n : {1u, 31u, 32u, 33u, 2049u, 4097u, 16385u, 131073u}) {
     input.count = n;
     CHECK(evaluator.run_followup(input, rounds.hash, 2, &leaves, candidates, winners).has_value());
     CHECK(candidates == n && winners == n);
+  }
+
+  // A fresh evaluator has to replay the grouped scan to store all winners.
+  gpu::CandidateEvaluator resub;
+  CHECK(resub.run_resub_device(rounds.source, rounds.analysis, 2, {.max_leaves = 12}).has_value());
+  CHECK(cudaMemcpy(&winners, resub.selected_view().count, sizeof(winners),
+                   cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(winners == copies);
+  for (const unsigned k : {6u, 12u}) {
+    const ResubSearchOptions options{.max_leaves = k, .max_new_nodes = 2};
+    for (unsigned n : {1u, 31u, 32u, 33u, 2049u}) {
+      input.count = n;
+      CHECK(resub.run_followup(input, rounds.hash, 2, nullptr, candidates, winners,
+                                &options).has_value());
+      CHECK(candidates == n && winners == n);
+    }
   }
 }
 
 }  // namespace
 
 int main() {
-  refactor_short_lists();
+  search_list_sizes();
   listed_roots();
   single_sweep();
   merged_users(false);

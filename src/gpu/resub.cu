@@ -6,6 +6,7 @@
 
 #include "choose.cuh"
 #include "resub/search_core.hpp"
+#include "root_order.cuh"
 
 namespace aig::gpu {
 namespace {
@@ -61,8 +62,8 @@ __global__ void sort_resub_fanouts(resub_detail::GraphView graph, FanoutEdge* fa
 // runtime reserves the largest kernel frame for every thread the device can hold, while
 // register pressure limits how many threads can actually be resident.
 //
-// Window arrays interleave lanes at each index. Truth words for the same index and
-// lane stay together. Each thread also has contiguous literal lists after the rows.
+// Window and truth arrays interleave lanes at each index. Each thread
+// also has contiguous literal lists after the rows.
 struct WarpRows {
   static constexpr std::uint32_t kLanes = 32;
   std::uint8_t* rows;
@@ -141,8 +142,10 @@ struct WarpStore : WarpRows {
     WarpRows store;
     __device__ explicit MatchArrays(WarpRows s) : store(s) {}
     __device__ std::uint64_t& truth(std::uint32_t i, std::uint32_t word) const {
+      // Roots with different table widths may share these rows across warps.
+      // Keep the lane as the innermost index for every width.
       return reinterpret_cast<std::uint64_t*>(store.rows + std::size_t{kTruth} * kLanes)
-          [(std::size_t{i} * kLanes + store.lane) * Words + word];
+          [(std::size_t{i} * Words + word) * kLanes + store.lane];
     }
     __device__ std::uint8_t& divisor(std::uint32_t i) const {
       return store.list<std::uint8_t>(kDivisor)[i];
@@ -168,6 +171,7 @@ struct ScratchSlots {
   std::uint32_t* lists;
   std::uint32_t warp_words;
   std::uint32_t list_words;  // per thread
+  unsigned shift;  // log2 physical lanes per root for short one-lane searches
 };
 
 // The roots a one-lane kernel evaluates: the listed ones, or every AND when there is no
@@ -236,28 +240,34 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
                                      std::uint32_t* pending_count, RootList list,
                                      ScratchSlots scratch) {
   static_assert(kBlockSize % WarpStore::kLanes == 0 && WarpStore::kLanes % Lanes == 0);
-  const auto slot = blockIdx.x;
-  constexpr auto warps = kBlockSize / WarpStore::kLanes;
+  // Short lists spread over more warps while retaining dense scratch indices.
+  // Only a single-lane search can have a nonzero shift, and it needs no refill.
+  const unsigned shift = Lanes == 1 ? scratch.shift : 0;
+  const auto tid = detail::thread_index();
+  const auto thread = tid >> shift;
+  if ((thread << shift) != tid) return;
+  constexpr auto width = WarpStore::kLanes;
   auto* const lists = reinterpret_cast<std::uint16_t*>(
-      scratch.lists + (std::size_t{slot} * kBlockSize + threadIdx.x) * scratch.list_words);
-  const WarpStore store{{reinterpret_cast<std::uint8_t*>(
-                               scratch.rows +
-                               (std::size_t{slot} * warps + threadIdx.x / WarpStore::kLanes) *
-                                   scratch.warp_words),
-                           threadIdx.x % WarpStore::kLanes, lists}};
-  // The same lanes reuse their own rows and lists for the whole launch.
-  // All lanes, including those outside a partial batch, rejoin at the shuffle.
+      scratch.lists + std::size_t{thread} * scratch.list_words);
+  auto* const rows = scratch.rows + std::size_t{thread / width} * scratch.warp_words;
+  const WarpStore store{{reinterpret_cast<std::uint8_t*>(rows), thread % width, lists}};
   const auto roots = list.roots ? list.count : graph.node_count - graph.first_and;
   const auto end = Lanes > 1 ? pending_size : roots;
-  constexpr auto batch = WarpStore::kLanes / Lanes;
-  const auto lane = threadIdx.x % WarpStore::kLanes;
+  constexpr auto batch = width / Lanes;
+  const auto lane = thread % width;
   for (;;) {
-    auto first = lane == 0 ? atomicAdd(scratch.next + (Lanes > 1), batch) : 0u;
-    first = __shfl_sync(0xffffffffu, first, 0);
-    if (first >= end) return;
+    auto index = thread;
+    if (!shift) {
+      // All lanes, including those outside a partial batch, rejoin at the shuffle.
+      const auto start = lane == 0 ? atomicAdd(scratch.next + (Lanes > 1), batch) : 0u;
+      const auto first = __shfl_sync(0xffffffffu, start, 0);
+      if (first >= end) return;
+      index = first + lane / Lanes;
+    }
     evaluate_resub_root<MaxLeaves, Lanes, Screen, Odc>(
         graph, max_depth, options, capacity, count, candidates, pending, pending_size,
-        pending_count, list, store, first + lane / Lanes);
+        pending_count, list, store, index);
+    if (shift) return;
   }
 }
 
@@ -318,7 +328,6 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
     selected_view_ = {count, selected, nullptr, nullptr};
     return {};
   }
-  const RootList list{roots, root_count, found};
 
   const auto offsets = g.node_count + 1;
   const bool wide = options.max_leaves > 8;
@@ -331,7 +340,9 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
   // Otherwise every nonempty search would free and regrow the same buffer.
   const auto estimated_slots = std::size_t{visited / 16 + 1};
   const auto claim_words = detail::claim_words(select_nodes, estimated_slots);
-  if (auto status = claims_.reserve_released(std::max(index_words, claim_words)); !status)
+  const bool group = visited >= (1u << 19) && visited < detail::kSparseCandidateAnds;
+  const auto search_words = index_words + (group ? visited : 0u);
+  if (auto status = claims_.reserve_released(std::max(search_words, claim_words)); !status)
     return status;
   auto* cursor = claims_.data();
   auto* begin = cursor + offsets;
@@ -367,6 +378,15 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
     sort_resub_fanouts<<<blocks(g.node_count), kBlockSize, 0, stream>>>(input, fanouts);
     if (auto status = detail::check(cudaGetLastError(), "sort resub fanouts"); !status) return status;
   }
+  // Keep the order beyond both the fanout index and the verification queue.
+  // A capacity replay reads the same permutation before selection reuses it.
+  RootList list{roots, root_count, found};
+  if (group) {
+    auto* order = claims_.data() + index_words;
+    if (auto status = detail::group_roots(input, roots, visited, order, stream); !status)
+      return status;
+    list = {order, visited, found};
+  }
   // One scratch slot per block the device can keep resident, for the kernel that fits most.
   int device = 0, processors = 0, resident = 0;
   if (auto status = detail::check(cudaGetDevice(&device), "cudaGetDevice"); !status) return status;
@@ -388,7 +408,8 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
   // Cap both grids by the first pass. For the largest two-gate truth tables,
   // leaving one block per SM unused reduces cache pressure and scratch.
   if (options.max_leaves > 10 && options.max_new_nodes == 2 && resident > 1) --resident;
-  const auto slots = std::min<std::size_t>(blocks(visited), std::size_t(processors) * resident);
+  const auto block_cap = std::size_t(processors) * resident;
+  const auto slots = std::min<std::size_t>(blocks(visited), block_cap);
   if (slots == 0) return std::unexpected("GPU resub kernels do not fit the device");
   const auto warp_words = WarpStore::warp_words(options.max_leaves, options.max_new_nodes);
   const auto slot_words = (kBlockSize / WarpStore::kLanes) * warp_words;
@@ -405,20 +426,24 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
       !status)
     return status;
   auto* const lists = kernel_scratch_.data() + slots * slot_words;
+  unsigned shift = 0;
+  if (follow_up && slots < block_cap) {
+    while (shift < 5 && (slots << shift) <= block_cap) ++shift;
+  }
   const ScratchSlots scratch{kernel_scratch_.data(), pending_count + 1, lists, warp_words,
-                             per_thread};
+                             per_thread, shift};
   const auto grid = static_cast<std::uint32_t>(slots);
   const auto evaluate_with = [&]<bool Odc>(std::uint32_t capacity) -> Status {
     if (auto status = results_.reserve_released(std::size_t{capacity} * candidate_words); !status)
       return status;
     auto* candidates = reinterpret_cast<ResubCandidate*>(results_.data());
     if (!wide) {
-      evaluate_resub_roots<8, 1, false, Odc><<<grid, kBlockSize, 0, stream>>>(
+      evaluate_resub_roots<8, 1, false, Odc><<<grid << shift, kBlockSize, 0, stream>>>(
           input, max_depth, options, capacity, count, candidates, nullptr, 0, nullptr, list,
           scratch);
       return detail::check(cudaGetLastError(), "evaluate_resub_roots");
     }
-    evaluate_resub_roots<12, 1, true, Odc><<<grid, kBlockSize, 0, stream>>>(
+    evaluate_resub_roots<12, 1, true, Odc><<<grid << shift, kBlockSize, 0, stream>>>(
         input, max_depth, options, capacity, count, candidates, pending, 0, pending_count, list,
         scratch);
     if (auto status = detail::check(cudaGetLastError(), "screen resub roots"); !status) return status;
