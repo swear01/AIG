@@ -28,7 +28,7 @@
 | `dcrefactor [-z] [-N 2..12] [-S 6..16]` | 同 `refactor`，但 cut 葉子不會出現的取值組合當 don't-care（由連同 cut 葉子共 S 個葉子的窗口窮舉模擬證明；葉數不小於 S 的 cut 照精確函數分解）；較慢，與 `resyn2rs` 交替時比多跑 `resyn2rs` 更省 AND。 |
 | `resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]` | Boolean resubstitution，最多 N 個新 AND；`-F` 加入可觀察性 don't-care。 |
 | `fraig [-K K] [-N N] [-W W] [-C N] [--rounds N]` | 合併已證明功能等價的節點；`-C` 是裝置留下的配對交給 CPU SAT 時每次的衝突上限（0 = 不跑 SAT）。 |
-| `resyn2rs [-F F]` | 18 個 pass 的 resyn2rs 腳本，一條指令。 |
+| `resyn2rs [--compact] [-F F]` | 預設跑 18 步。`--compact` 跑 13 步，依第一次 resub 和 rewrite 的 AND 降幅選擇看兩層或三層 fanout。明訂 F 時所有 resub 使用同一個值。 |
 | `kick3` | 具名流程：`resyn2rs -F 3` 後接三輪擾動（`rewrite -d`、`refactor -z`、`resub -z`、`fraig`）加回收。AND 最少，花費比 `resyn2rs` 高很多。 |
 | `qualrs` | 具名流程：`resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs`。AND 與深度都比 `resyn2rs` 少。 |
 | `depthrs` | 具名流程：`resyn2rs; rewrite -d --rounds 0; resyn2rs`。深度最低，通常多花一些 AND。 |
@@ -78,7 +78,9 @@ Commands (every command accepts --max-depth N, default = the engine cap; a pass 
 - dcrefactor [-z] [-N 2..12] [-S 6..16]: refactor that treats leaf-value combinations the graph never produces as don't-cares (proven by exhaustively simulating a window of S leaves, cut leaves included; a cut with S or more leaves is factored exactly); slower than refactor, alternating it with resyn2rs saves more ANDs than extra resyn2rs.
 - resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]: Boolean resubstitution with up to N new ANDs; -F adds observability don't-cares.
 - fraig [-K K] [-N N] [-W W] [-C N] [--rounds N]: merge proven functionally-equivalent nodes.
-- resyn2rs [-F F]: the 18-pass resyn2rs script in one command.
+- resyn2rs [--compact] [-F F] runs 18 passes by default. Try --compact for 13 passes with
+  two or three fanout levels chosen from early area gains. Explicit -F fixes the level count
+  for every resub. Compare both from the same checkpoint within the depth limit.
 - Named flows, good starting points (each a fixed sequence run as one command):
   kick3 (resyn2rs -F 3, then three rounds of depth kick + refactor -z/resub -z/fraig + recovery; fewest ANDs, up to tens of times the cost of resyn2rs),
   qualrs (resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs: fewer ANDs and levels),

@@ -1,10 +1,10 @@
 # AIG Improve on GPU
 
-一個在 GPU 上執行的組合 AIG 最佳化引擎。第一個研究目標是在固定時間和深度上限下，藉由多輸出重合成找到更小的 AIG。時間預算由外部重複下達改寫指令達成，引擎本身每條指令只跑一輪。
+一個在 GPU 上執行的組合 AIG 最佳化引擎。可在深度上限內減少 AND，也能先降低深度，再回收面積。支援單一 pass、多輪搜尋和具名流程。
 
 首版提供 AIG → AIG 最佳化，讀寫 AIGER。AIG 和其他電路表示之間的轉換留到下一階段。
 
-專案以 Linux 為開發、測試與部署平台，使用 C++23、GCC 和 `nvcc`。只有 CUDA 建置，所有指令都在 GPU 上執行。
+專案以 Linux 為開發、測試與部署平台，使用 C++23、GCC 和 `nvcc`。只支援 CUDA 建置。`fraig` 的 SAT 求解以及 `rewire` 的 window 選取與重建使用 CPU。
 
 [架構與開發規則](docs/architecture.md)定義資料表示、改寫語意、工具鏈和驗收方式。使用說明、指令參考、內部設計與效能量測見 [wiki](https://github.com/swear01/AIG/wiki)。
 
@@ -25,6 +25,48 @@ CI 在自架的 GPU runner 上做 CUDA Release 建置並跑完整 `ctest`（含 
 `aig -f <script>` 跑批次腳本，遇到第一個錯誤就停並以非零狀態退出；`aig` 從 stdin 逐行讀指令（互動模式，錯誤後繼續，EOF 時曾失敗就非零退出）。每條指令結束時印一行 `ok` 或 `error: <訊息>`。`aig -t N` 設定 `fraig` SAT 階段的 CPU 執行緒數上限，預設使用程序可用的所有 CPU，也可與 `-f` 一起使用。
 
 探索時可用 `checkpoint NAME` 記住目前的圖，`restore NAME` 回到它（逐位元相同，可重複），`discard NAME` 刪除，`checkpoints` 列出各自佔用的記憶體；`stats` 的 `last_ms` 是前一條指令的牆鐘時間。檢查點留在裝置上，只存與相鄰版本的差異，見[架構](docs/architecture.md)的「檢查點」。
+
+### 從同一張圖比較兩條流程
+
+把以下內容存成 `compare.aigs`，在 `in.aig` 所在目錄執行 `aig -f compare.aigs`。兩條路線都從 `resyn2rs` 的結果出發，會覆寫同名的 `depth.aig` 和 `area.aig`。
+
+```text
+read in.aig
+resyn2rs
+stats
+checkpoint base
+rewrite -d -K 6 -C 8 -v
+resyn2rs
+stats
+write depth.aig
+restore base
+resub -K 8 -N 2
+refactor -z
+stats
+write area.aig
+discard base
+```
+
+比較三次 `stats`，先排除超出目標深度的結果，再比 AND 數。若第二條路線必須守住基準深度，將第一個 `stats` 的 `depth` 值傳給 `resub --max-depth`。`stats` 的時間只涵蓋前一條指令。選擇 cut 預算與管理顯存見 [Wiki 使用指南](https://github.com/swear01/AIG/wiki/Usage)。
+
+### 想在較短時間內減少 AND
+
+從同一份輸入比較 `resyn2rs` 和 `resyn2rs --compact`。後者跑 13 步，第一個 `resub` 往扇出方向看兩層。如果它比接著的 `rewrite` 省下更多 AND，後面三次搜尋就看三層。也可用 `resyn2rs --compact -F 3` 固定四次都看三層，或用 `-F 0` 關閉這項搜尋。
+
+```text
+read in.aig
+checkpoint input
+resyn2rs
+stats
+write standard.aig
+restore input
+resyn2rs --compact
+stats
+write compact.aig
+discard input
+```
+
+兩條流程都逐步收緊深度上限，最後深度可能不同。先挑符合深度要求的結果，再比較 AND 數和 `last_ms`。上例會覆寫兩個輸出檔。若顯存有限，可分兩次 `read in.aig`，省去檢查點。若有更多時間，還可試完整的 `resyn2rs -F 3`。
 
 ## LLM 流程探索
 

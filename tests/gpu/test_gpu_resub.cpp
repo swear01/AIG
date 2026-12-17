@@ -66,6 +66,19 @@ Aig add_two_ands() {
   return g;
 }
 
+// The last free leaf lets one branch expand. Opening either of the
+// two branches sharing a and b makes the other free and exposes a conflict.
+Aig reconvergent_cut() {
+  Aig g = Aig::with_inputs(6);
+  const auto a = g.pi_lit(4), b = g.pi_lit(5);
+  const auto p = g.add_and(g.pi_lit(0), g.pi_lit(1));
+  const auto q = g.add_and(g.pi_lit(2), g.pi_lit(3));
+  const auto left = g.add_and(p, g.add_and(a, b));
+  const auto right = g.add_and(q, g.add_and(a, lit_not(b)));
+  g.add_po(g.add_and(left, right));
+  return g;
+}
+
 Aig wide_window() {
   Aig g = Aig::with_inputs(12);
   Lit base = g.pi_lit(0);
@@ -79,17 +92,49 @@ Aig wide_window() {
 
 // Exact fixtures at each insertion budget (formerly the host resub's tests).
 void check_round(const Aig& raw, std::uint32_t budget, std::uint32_t ands,
-                 std::uint32_t leaves = 8) {
+                 std::uint32_t leaves = 8, bool preserve_levels = false) {
   auto graph = canonicalize(raw);
   CHECK_OK(graph);
   if (!graph) return;
   gpu::RewriteEngine engine;
   const auto bound = depth(*graph);
   const auto summary =
-      engine.resub(&*graph, bound, {.max_leaves = leaves, .max_new_nodes = budget});
+      engine.resub(&*graph, bound, {.max_leaves = leaves, .max_new_nodes = budget,
+                                    .preserve_levels = preserve_levels});
   CHECK_OK(summary);
   if (!summary) return;
   check_snapshot(engine, *graph, bound, ands);
+}
+
+// One block is enough for this circuit. Crossing from 6 to 7 leaves
+// requires the wider truth storage even when the actual cuts stay small.
+void scratch_tracks_leaf_limit() {
+  auto graph = canonicalize(reuse_literal());
+  CHECK_OK(graph);
+  if (!graph) return;
+  gpu::DeviceAig source;
+  gpu::DeviceAnalysis analysis;
+  CHECK(gpu::upload_resident(*graph, source));
+  CHECK(gpu::analyze_resident(source, analysis));
+  gpu::CandidateEvaluator evaluator;
+  // Grow the insertion budget in order since the evaluator reuses its buffers.
+  CHECK(evaluator.run_resub_device(source, analysis, depth(*graph),
+                                   {.max_leaves = 6, .max_new_nodes = 0}));
+  const auto no_lists = evaluator.bytes();
+  CHECK(evaluator.run_resub_device(source, analysis, depth(*graph), {.max_leaves = 6}));
+  const auto one_list = evaluator.bytes();
+  CHECK(evaluator.run_resub_device(source, analysis, depth(*graph),
+                                   {.max_leaves = 6, .max_new_nodes = 2}));
+  const auto narrow = evaluator.bytes();
+  CHECK(no_lists < one_list);
+  CHECK(one_list < narrow);
+  CHECK(evaluator.run_resub_device(source, analysis, depth(*graph),
+                                   {.max_leaves = 7, .max_new_nodes = 0}));
+  const auto wide = evaluator.bytes();
+  CHECK(narrow < wide);
+  CHECK(evaluator.run_resub_device(source, analysis, depth(*graph), {.max_leaves = 7}));
+  // Adding a gate now needs both a list and the sample rows.
+  CHECK(evaluator.bytes() - wide > one_list - no_lists);
 }
 
 void zero_gain() {
@@ -261,6 +306,30 @@ void followup_round() {
   check_snapshot(engine, input, bound, result->ands);
 }
 
+// Mix one-word, four-word and screened tables in short follow-up lists.
+// Roots using different table widths can run concurrently on different warps.
+void mixed_table_widths() {
+  std::mt19937_64 rng(20261217);
+  gpu::RewriteEngine engine;
+  unsigned followups = 0;
+  for (unsigned i = 0; i < 16; ++i) {
+    auto graph = canonicalize(test::random_aig(rng, 10, 4096, 1024));
+    CHECK_OK(graph);
+    if (!graph) return;
+    const auto bound = depth(*graph);
+    for (const unsigned k : {8u, 12u}) {
+      gpu::RoundStats stats;
+      const auto result = engine.resub(&*graph, bound, {.max_leaves = k, .max_new_nodes = 2},
+                                        &stats);
+      CHECK_OK(result);
+      if (!result) return;
+      followups += stats.followup_rounds;
+      check_snapshot(engine, *graph, bound, result->ands);
+    }
+  }
+  CHECK(followups > 0);
+}
+
 void two_new_ands(std::uint32_t leaves) {
   // (a & c) | (!a & b & c) = (a | b) & c. Keep c live as a divisor
   // while its fanins make the cut wide.
@@ -309,6 +378,33 @@ void leaf_window(std::uint32_t leaves) {
   CHECK(stats.candidates == 2);
   CHECK(stats.commit.gain_sum == 6);
   check_snapshot(engine, input, bound, leaves - 2);
+}
+
+// The pivot's AND-user row is either the last scanned row or the
+// first omitted row. A separate PO reference is not an AND edge.
+void fanout_scan_boundary() {
+  gpu::RewriteEngine engine;
+  for (unsigned users : {32u, 33u}) {
+    Aig input = Aig::with_inputs(8);
+    const auto pivot = input.add_and(input.pi_lit(0), input.pi_lit(1));
+    input.add_po(pivot);
+    for (unsigned i = 0; i < users; ++i) {
+      Lit other = input.pi_lit(2);
+      for (unsigned j = 0; j < 5; ++j)
+        other = input.add_and(other, lit_not_cond(input.pi_lit(3 + j), (i >> j) & 1u));
+      input.add_po(input.add_and(lit_not_cond(pivot, i == 32), other));
+    }
+    auto graph = canonicalize(input);
+    CHECK_OK(graph);
+    if (!graph) return;
+    const auto bound = depth(*graph);
+    for (unsigned levels : {0u, 2u}) {
+      const auto result = engine.resub(&*graph, bound,
+          {.max_leaves = 12, .max_new_nodes = 2, .odc_levels = levels});
+      CHECK_OK(result);
+      if (result) check_snapshot(engine, *graph, bound, result->ands);
+    }
+  }
 }
 
 void sparse_wide_truth() {
@@ -391,18 +487,24 @@ int main() {
   check_round(reuse_side_divisor(), 1, 2);
   check_round(add_two_ands(), 1, 4);
   check_round(add_two_ands(), 2, 2);
+  check_round(reconvergent_cut(), 0, 7, 4);
+  check_round(reconvergent_cut(), 0, 0, 5);
+  check_round(reconvergent_cut(), 0, 7, 5, true);
   check_round(wide_window(), 0, 10, 12);
+  scratch_tracks_leaf_limit();
   zero_gain();
   many_cones();
   resident_snapshot();
   empty_search_reuse();
   idle_followup_depth();
   followup_round();
+  mixed_table_widths();
   two_new_ands(4);
   for (std::uint32_t leaves = 8; leaves <= 12; ++leaves) {
     leaf_window(leaves);
     two_new_ands(leaves);
   }
+  fanout_scan_boundary();
   sparse_wide_truth();
   odc_root_fanouts();
   odc_random();

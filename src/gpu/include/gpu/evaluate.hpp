@@ -117,8 +117,7 @@ class CandidateEvaluator {
 
   std::size_t bytes() const {
     return library_.bytes() + hash_.bytes() + matches_.bytes() + results_.bytes() +
-           claims_.bytes() + selected_.bytes() + resub_fanouts_.bytes() + resub_scan_.bytes() +
-           kernel_scratch_.bytes();
+           claims_.bytes() + selected_.bytes() + resub_scan_.bytes() + kernel_scratch_.bytes();
   }
 
  private:
@@ -145,7 +144,7 @@ class CandidateEvaluator {
   // Candidate and winner counts, then a root count, ahead of the follow-up matches.
   static constexpr std::size_t kFollowupHeader = 3;
   detail::WordBuffer library_, hash_, matches_, results_, claims_, selected_;
-  detail::WordBuffer resub_fanouts_, resub_scan_;
+  detail::WordBuffer resub_scan_;
   // Working arrays of the refactor and resub root kernels.
   detail::WordBuffer kernel_scratch_;
   std::uint32_t scratch_threads_ = 0;  // most threads one of them launches; 0 until asked
