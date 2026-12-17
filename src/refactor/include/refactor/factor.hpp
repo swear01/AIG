@@ -366,8 +366,8 @@ class Factor {
       return {product, size, 0};
     }
 
-    Cube repeated = 0;
-    const Cube divisor = pick_divisor(cubes, size, repeated);
+    const Cube repeated = most_frequent_literals(cubes, size);
+    const Cube divisor = repeated & (Cube{0} - repeated);
     if (!divisor) return {0, 0, 0};
 
     // Literals with the same quotient form one OR divisor. Comparing the
@@ -487,7 +487,7 @@ class Factor {
     return result;
   }
 
-  AIG_REFACTOR_HD static Cube pick_divisor(const Cube* cubes, unsigned size, Cube& repeated) {
+  AIG_REFACTOR_HD static Cube most_frequent_literals(const Cube* cubes, unsigned size) {
     // Count all literal polarities in parallel. Plane j holds bit j
     // of the frequency of each signed literal, including count 256.
     constexpr unsigned width = 9;
@@ -503,12 +503,13 @@ class Factor {
     }
 
     // Discard counts below two, then keep only the maximum, MSB first.
+    Cube repeated = 0;
     for (unsigned j = 1; j < width; ++j) repeated |= planes[j];
     for (unsigned j = width; j-- > 0;) {
       const auto higher = repeated & planes[j];
       if (higher) repeated = higher;
     }
-    return repeated & (Cube{0} - repeated);
+    return repeated;
   }
 
   AIG_REFACTOR_HD static bool same_quotient(const Cube* cubes, unsigned size, Cube a, Cube b) {
