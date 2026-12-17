@@ -121,7 +121,7 @@ struct FrameStore {
     mutable std::uint8_t inside_[kMaxWindowAnds];
     mutable std::uint8_t leaf_[kMaxLeaves];
     mutable std::uint8_t fanin_[kMaxConeNodes + 1][2];
-    mutable std::uint8_t remaining_[kMaxWindowNodes + 1];
+    mutable std::uint8_t remaining_[kMaxConeNodes + 1];
   };
 
   template <std::uint32_t Words>
@@ -155,6 +155,14 @@ struct Window : Store::WindowArrays {
   using Store::WindowArrays::slot;
   std::uint32_t nodes = 0, ni = 0, nl = 0;
 
+  // Only cone nodes can be removed. Side divisors can have indices
+  // above bit 63 and are never part of the MFFC.
+  static_assert(kMaxConeNodes < 64);
+  std::uint64_t removed = 0;
+  AIG_RESUB_HD bool in_mffc(std::uint32_t index) const {
+    return index < 64 && ((removed >> index) & 1u);
+  }
+
   AIG_RESUB_HD explicit Window(Store store) : Store::WindowArrays(store) { remaining(0) = 0; }
 
   // Simulation is finished before the two-gate search. Reuse its fanin
@@ -175,7 +183,6 @@ struct Window : Store::WindowArrays {
     const auto s = probe(n);
     if (slot(s) == 0) {
       id(++nodes) = n;
-      remaining(nodes) = kManyRefs;
       slot(s) = static_cast<std::uint8_t>(nodes);
     }
     return slot(s);
@@ -225,6 +232,7 @@ struct Window : Store::WindowArrays {
         auto fi = find(lit_id(lit));
         if (fi == 0 && lit_id(lit) != 0) {
           fi = add(lit_id(lit));
+          remaining(fi) = kManyRefs;
           leaf(nl++) = fi;
         }
         fanin(index, i) = static_cast<std::uint8_t>((fi << 1) | (lit & 1u));
@@ -250,6 +258,7 @@ struct Window : Store::WindowArrays {
     for (auto i = ni; i != 0; --i) {
       const auto index = inside(i - 1);
       if (remaining(index) != 0) continue;
+      removed |= 1ULL << index;
       ++count;
       const auto a = fanin(index, 0) >> 1, b = fanin(index, 1) >> 1;
       if (remaining(a) != 0) --remaining(a);
@@ -761,7 +770,7 @@ struct Divisors : Store::template MatchArrays<Words> {
       const auto n = w.id(index);
       const auto a = w.fanin(index, 0), b = w.fanin(index, 1);
       set_truth(index, phased(a >> 1, a & 1u) & phased(b >> 1, b & 1u));
-      if (w.remaining(index) != 0 && g.level[n] <= required) divisor(count++) = index;
+      if (!w.in_mffc(index) && g.level[n] <= required) divisor(count++) = index;
     }
   }
 
@@ -780,7 +789,7 @@ struct Divisors : Store::template MatchArrays<Words> {
         const auto sibling = w.find(lit_id(side));
         // Node zero is a known constant. Other inputs need a truth table
         // and must stay outside the MFFC (including the root).
-        if (lit_id(side) != 0 && (sibling == 0 || w.remaining(sibling) == 0)) continue;
+        if (lit_id(side) != 0 && (sibling == 0 || w.in_mffc(sibling))) continue;
         if (g.level[next] > required) continue;
         // add also returns the existing index. Probe the window only once.
         const auto before = w.nodes;
@@ -1012,7 +1021,7 @@ struct Trial {
           if (edge.inputs != inputs) continue;
           const auto n = edge.user;
           const auto index = w.find(n);
-          if (index != 0 && w.remaining(index) != 0) return make_lit(n);
+          if (index != 0 && !w.in_mffc(index)) return make_lit(n);
         }
       }
     }
@@ -1343,7 +1352,7 @@ AIG_RESUB_HD inline bool search_root(GraphView g, NodeId root, std::uint32_t max
 
   for (std::uint32_t i = 0, count = 0; i < w.ni; ++i) {
     const auto index = w.inside(i);
-    if (w.remaining(index) == 0) out.own[count++] = w.id(index);
+    if (w.in_mffc(index)) out.own[count++] = w.id(index);
   }
   out.n_prot = 0;
   const auto protect = [&](Lit lit) {

@@ -484,17 +484,25 @@ class Factor {
   }
 
   AIG_REFACTOR_HD static Cube pick_divisor(const Cube* cubes, unsigned size, Cube& repeated) {
-    unsigned frequencies[2 * kMaxLeaves]{};
+    // Count all literal polarities in parallel. Plane j holds bit j
+    // of the frequency of each signed literal, including count 256.
+    constexpr unsigned width = 9;
+    static_assert(kMaxCubes < (1u << width));
+    Cube planes[width]{};
     for (unsigned i = 0; i < size; ++i) {
-      for (Cube bits = cubes[i]; bits; bits &= bits - 1) ++frequencies[first_bit(bits)];
-    }
-    unsigned best = 1;
-    for (unsigned i = 0; i < 2 * kMaxLeaves; ++i) {
-      if (frequencies[i] > best) {
-        best = frequencies[i];
-        repeated = 0;
+      Cube carry = cubes[i];
+      for (auto& plane : planes) {
+        const auto next = plane & carry;
+        plane ^= carry;
+        carry = next;
       }
-      if (best > 1 && frequencies[i] == best) repeated |= Cube{1} << i;
+    }
+
+    // Discard counts below two, then keep only the maximum, MSB first.
+    for (unsigned j = 1; j < width; ++j) repeated |= planes[j];
+    for (unsigned j = width; j-- > 0;) {
+      const auto higher = repeated & planes[j];
+      if (higher) repeated = higher;
     }
     return repeated & (Cube{0} - repeated);
   }

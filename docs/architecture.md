@@ -216,9 +216,13 @@ GPU 先建立 AND 的唯一正相使用者連結，循連結計算各樹的葉�
 
 每個根從兩個 fanin 開始擴張 cut，優先展開引入最少新葉子的 AND。遇到已收進 cut 的節點時共用它，沿 reconvergence 往回收。擴張以 48 個節點為上限，包含根與葉子。預設先評估最多 6 葉的 cut。CUDA 在深度至多 32 層、至少有 8,192 個 AND 的快照上先評估最多 5 葉，以保留較小 cut 的因式分解機會。接著繼續擴張到指定上限，有新展開的 AND 才評估第二個 cut。依拓撲順序計算帶極性的真值表，7 到 12 葉時依序使用多個 64-bit word。 [ABC cut](https://github.com/berkeley-abc/abc/blob/master/src/base/abci/abcReconv.c)
 
+每次展開節點時，window 會記下兩個 fanin 在 window 內的索引與極性，每個 fanin 用一個位元組。常數 0 固定使用第 48 號槽，繼續擴張 cut 時仍然有效。計算 MFFC 與真值表時直接讀這些索引。每個葉子的索引與尚未納入 window 的 fanin 數量各用一個位元組。
+
 若變數的兩個 cofactor 互補，先把該變數提為 XOR，再對剩餘函數的兩個相位求 ISOP。每相位最多 256 個 cube。
 
 `refactor` 和 `dcrefactor` 求單一 64 位元 word 的 ISOP 時，最後兩個變數直接求解，堆疊最多保存四層。先解低、高分支各自必須覆蓋的列，再解兩者共用的餘項，保持原本的 cube 順序與溢位判定。`rewrite -d` 的小型 cover 維持原本的六層實作。
+
+選擇因式時，用九個位元遮罩同時計算最多 24 種帶極性的 literal 各出現幾次。第 j 個遮罩保存每個次數的第 j 位，可表示到 256。先排除只出現一次或從未出現的 literal，再從最高位往下篩出所有並列最高者，照原本的位元順序選第一個。建立區域 AND 時，用 32 位元遮罩記錄出現過的輸入配對。對應位元為 0 就能跳過查找，為 1 仍要核對兩個完整的 literal 才能重用。
 
 提取共同 literal 與相同的代數商，最後和 XOR 一起組成 AIG。三個以上 literal 的乘積或和，先合併 AND 已是 MFFC 外舊節點的一對，層數最低的優先；沒有這種配對時，合併最早到達的兩個。超出搜尋預算的相位捨棄。 [ABC Kit](https://github.com/berkeley-abc/abc/tree/master/src/bool/kit)
 
@@ -238,7 +242,7 @@ CUDA 的每個 warp 先處理固定的一批根，每個執行緒負責一個根
 
 每個 cut 依序試精確函數的兩個相位，再試 don't-care 區間（根在 care 列上的值為下界，加上所有 don't-care 列為上界）的兩個相位，以 Morreale ISOP 求區間內的覆蓋，再沿用 `refactor` 的因式分解與建構。同 gain 時先比新根層數，較淺者勝；同 gain 且同層時，先試的精確結果優先。只有一個 AND 的 cone 對 `refactor` 沒有更小的寫法，對 `dcrefactor` 可能變成常數或一個葉子，所以也會評估。
 
-care 集合、區間與窗口的陣列放在 `refactor` 的裝置工作區，`dcrefactor` 的 kernel frame 和 `refactor` 一樣大，不會讓 CUDA 為每個執行緒保留更多 stack；`refactor` 用另外實例化的 kernel，工作區大小不變。窗口模擬每個 cut 最多 2^(S−6) 個 word，`dcrefactor` 單條指令的時間約為 `refactor -z` 的 1.5–4 倍。
+care 集合、區間與支援窗口的陣列放在 `dcrefactor` 的裝置工作區。`refactor` 使用獨立的 kernel 實例，省去這些陣列。兩種實例的每執行緒 stack 大小由編譯器決定，可用 `cuobjdump --dump-resource-usage` 分別檢查。窗口模擬每個 cut 最多 2^(S−6) 個 word，`dcrefactor` 單條指令的時間約為 `refactor -z` 的 1.5–4 倍。
 
 ### `resyn2rs --compact`
 
@@ -302,7 +306,9 @@ cut 確定後，求出其中可回收的 MFFC。Divisor 來自 cut 葉子、MFFC
 
 **裝置工作區。** 根搜尋和 `refactor` 共用可重用的緩衝區。每個 block 依編號獨佔一個 slot，warp 透過原子計數器自行領取下一批根，同一批 lane 持續重用自己的資料。初篩與完整搜尋分開計數，重跑時一併歸零。slot 數取裝置可同時常駐的 block 數與初篩所需 block 數的較小者。即使所有根都要完整驗證，工作區也不會再按 lane 數放大。當 `-K 11/12` 且 `-N 2`，每個 SM 的 block 上限再少一個，至少保留一個，以減少同時使用的工作區。`resub.cu` 的暫存器上限為每個執行緒 128 個，實際常駐數由 CUDA 查詢。window 陣列依索引交錯存放各 lane 的元素，同一索引、同一 lane 的真值表 word 連續存放。
 
-每個執行緒的 window、雜湊、divisor、真值表與樣本合計在 `-K 4..6` 為 2,576 bytes（每個節點一個 word，不存樣本）。`-K 7..12` 在 `-N 0` 時只搜尋常數與現成 literal，不進入配對階段，因此省去 632 bytes 的配對樣本，共 6,344 bytes。寬 cut 的 128 列初篩仍會執行。`-K 7..12` 搭配 `-N 1/2` 時共 6,976 bytes。另在裝置緩衝區連續存放每個執行緒的 literal 清單，每張最多 96 個 16 位元項目。`-N 0` 不配置清單，`-N 1` 的兩個相位輪用一張（192 bytes），第二相位的項目先借用模擬完畢的 fanin 空間，以一個位元組存 divisor 清單位置和極性。第一相位用完後再換回 window 索引，`-N 2` 保留兩張 unate 清單與一張內層配對清單（576 bytes）。這是單次搜尋的需求，後續指令可沿用先前已擴充的緩衝區。
+每個 cone 最多有 48 個 AND 和 12 個葉子。計算 MFFC 時，以一個 64 位元遮罩記錄可移除的節點，之後查遮罩即可判斷節點是否屬於 MFFC。稍後加入的旁支 divisor 不在 MFFC 內，索引達到 64 時直接略過位移。GPU 在算完 MFFC 後把引用計數區改用來存放最多 96 個 divisor 的索引。
+
+每個執行緒的 window、雜湊、divisor、真值表與樣本合計在 `-K 4..6` 為 2,424 bytes（每個節點一個 word，不存樣本）。`-K 7..12` 在 `-N 0` 時只搜尋常數與現成 literal，不進入配對階段，因此省去 632 bytes 的配對樣本，共 6,192 bytes。寬 cut 的 128 列初篩仍會執行。`-K 7..12` 搭配 `-N 1/2` 時共 6,824 bytes。另在裝置緩衝區連續存放每個執行緒的 literal 清單，每張最多 96 個 16 位元項目。`-N 0` 不配置清單，`-N 1` 的兩個相位輪用一張（192 bytes），第二相位的項目先借用模擬完畢的 fanin 空間，以一個位元組存 divisor 清單位置和極性。第一相位用完後再換回 window 索引，`-N 2` 保留兩張 unate 清單與一張內層配對清單（576 bytes）。這是單次搜尋的需求，後續指令可沿用先前已擴充的緩衝區。
 
 候選保留在裝置上，host 讀回根和候選數量等摘要來安排後續 kernel。候選超過現有容量時依實數配置，對同一快照重跑評估再選擇。提交沿用共用的裝置快照與深度修復流程。
 

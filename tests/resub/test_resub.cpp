@@ -60,7 +60,7 @@ void check_fanout_edges() {
   // The shorter row can be on either side. Reuse needs a match of
   // both polarities and a user outside the MFFC.
   resub_detail::Window<resub_detail::FrameStore> w(resub_detail::FrameStore{});
-  const auto xi = w.add(x);
+  w.build(indexed.view(), x, 4);
   w.add(y);
   const auto reuse = [&](Lit left, Lit right) {
     resub_detail::Trial trial;
@@ -71,7 +71,7 @@ void check_fanout_edges() {
   CHECK(reuse(a, kLitTrue) == make_lit(y));
   CHECK(reuse(a, kLitFalse) == make_lit(g.num_nodes()));
   CHECK(reuse(lit_not(a), kLitTrue) == make_lit(g.num_nodes()));
-  w.remaining(xi) = 0;
+  CHECK(w.mffc() == 1);
   CHECK(reuse(lit_not(a), kLitFalse) == make_lit(g.num_nodes()));
 
   constexpr NodeId max_id = kMaxNodeId >> 1;  // All 30 bits set.
@@ -81,6 +81,36 @@ void check_fanout_edges() {
             max_id, inverted, sibling);
     }
   }
+}
+
+// The root occupies bit 1. A side node at index 65 must not alias it,
+// even when used as the sibling of a node at index 64.
+void check_side_indices() {
+  using namespace resub_detail;
+  auto g = Aig::with_inputs(2);
+  const Lit a = g.pi_lit(0);
+  const Lit root = g.add_and(a, g.pi_lit(1));
+  const Lit blocked = g.add_and(a, root);
+  Lit previous = a, last = a;
+  for (unsigned i = 0; i < 62; ++i) {
+    previous = last;
+    last = g.add_and(previous, kLitTrue);
+  }
+  const auto pair = g.add_and(previous, last);
+  g.add_po(pair);
+  g.add_po(blocked);
+  const IndexedGraph indexed(g);
+  const auto view = indexed.view();
+  Window<FrameStore> w(FrameStore{});
+  w.build(view, lit_id(root), 4);
+  CHECK(w.mffc() == 1);
+  Divisors<FrameStore, 1, 1, false> divs(FrameStore{});
+  divs.collect_cone(view, w, 100);
+  divs.collect_sides(view, w, 100);
+  CHECK(w.find(lit_id(blocked)) == 0);
+  CHECK(w.find(lit_id(previous)) == 64);
+  CHECK(w.find(lit_id(last)) == 65);
+  CHECK(w.find(lit_id(pair)) == 66);
 }
 
 Lit add_or(Aig& g, Lit a, Lit b) {
@@ -367,6 +397,7 @@ void check_screen_witnesses() {
 
 int main() {
   check_fanout_edges();
+  check_side_indices();
   check_early_cut_order();
   check_odc_candidate();
   check_pair_pruning();

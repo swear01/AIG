@@ -63,8 +63,10 @@ using Packed = PackedReplacement<kMaxWindow>;
 
 struct Window {
   NodeId nodes[kMaxWindow];
-  unsigned leaves[kMaxLeaves];
-  unsigned missing[kMaxLeaves];
+  // Each byte encodes a fanin index and its phase. Slot kMaxWindow holds zero.
+  std::uint16_t fanins[kMaxWindow];
+  std::uint8_t leaves[kMaxLeaves];
+  std::uint8_t missing[kMaxLeaves];  // Zero, one or two fanins outside the window.
   // Uses of each leaf outside the window; only kept up to date by grow_mffc().
   unsigned refs[kMaxLeaves];
   unsigned n_nodes = 0;
@@ -77,15 +79,15 @@ struct Window {
     return i;
   }
 
-  AIG_RF_HD void add_leaf(const View& g, NodeId id) {
-    if (id == 0) return;
+  AIG_RF_HD unsigned add_leaf(const View& g, NodeId id) {
+    if (id == 0) return kMaxWindow;
     if (const unsigned at = find(id); at < n_nodes) {
       if (mffc) {
         for (unsigned i = 0; i < n_leaves; ++i) {
           if (leaves[i] == at) --refs[i];
         }
       }
-      return;
+      return at;
     }
     for (unsigned i = 0; i < n_leaves; ++i) {
       const NodeId leaf = nodes[leaves[i]];
@@ -97,13 +99,21 @@ struct Window {
     missing[n_leaves] = unsigned(a && find(a) == n_nodes) + unsigned(b && find(b) == n_nodes);
     refs[n_leaves] = g.fanout[id] - 1;
     leaves[n_leaves++] = n_nodes;
-    nodes[n_nodes++] = id;
+    nodes[n_nodes] = id;
+    return n_nodes++;
+  }
+
+  AIG_RF_HD void expand(const View& g, unsigned i) {
+    const auto id = nodes[i];
+    const Lit a = g.fanin0[id], b = g.fanin1[id];
+    const auto left = (add_leaf(g, a >> 1) << 1) | (a & 1u);
+    const auto right = (add_leaf(g, b >> 1) << 1) | (b & 1u);
+    fanins[i] = static_cast<std::uint16_t>(left | (right << 8));
   }
 
   AIG_RF_HD void start(const View& g, NodeId root) {
     nodes[n_nodes++] = root;
-    add_leaf(g, g.fanin0[root] >> 1);
-    add_leaf(g, g.fanin1[root] >> 1);
+    expand(g, 0);
   }
 
   // Reconvergence-driven cut over the root's MFFC only: a leaf is expanded when every use of
@@ -127,11 +137,11 @@ struct Window {
       }
       if (best == n_leaves || n_leaves - 1 + cost > max_leaves || n_nodes + cost > kMaxWindow)
         return;
+      const auto index = leaves[best];
       leaves[best] = leaves[--n_leaves];
       missing[best] = missing[n_leaves];
       refs[best] = refs[n_leaves];
-      add_leaf(g, g.fanin0[best_id] >> 1);
-      add_leaf(g, g.fanin1[best_id] >> 1);
+      expand(g, index);
     }
   }
 
@@ -153,18 +163,16 @@ struct Window {
       }
       if (best == n_leaves || n_leaves - 1 + cost > max_leaves ||
           n_nodes + cost > kMaxWindow) return;
+      const auto index = leaves[best];
       leaves[best] = leaves[--n_leaves];
       missing[best] = missing[n_leaves];
-      add_leaf(g, g.fanin0[best_id] >> 1);
-      add_leaf(g, g.fanin1[best_id] >> 1);
+      expand(g, index);
     }
   }
 };
 
 struct Cone {
   std::uint8_t order[kMaxWindow];
-  // Each byte holds the fanin slot and complement bit, like an AIG literal.
-  std::uint16_t fanins[kMaxWindow];
   unsigned n_internal = 0;
 
   AIG_RF_HD Cone(const View& g, const Window& w) {
@@ -178,10 +186,6 @@ struct Cone {
         --pos;
       }
       order[pos] = i;
-      const Lit a = g.fanin0[w.nodes[i]], b = g.fanin1[w.nodes[i]];
-      const auto left = (w.find(a >> 1) << 1) | (a & 1u);
-      const auto right = (w.find(b >> 1) << 1) | (b & 1u);
-      fanins[i] = left | (right << 8);
     }
   }
 
@@ -198,7 +202,7 @@ struct Cone {
       const NodeId id = w.nodes[slot];
       if (slot != 0 && incoming[slot] != g.fanout[id]) continue;
       out.own[out.n_own++] = id;
-      const unsigned pair = fanins[slot];
+      const unsigned pair = w.fanins[slot];
       const auto left = (pair >> 1) & 0x7f;
       const auto right = pair >> 9;
       if (left < w.n_nodes) ++incoming[left];
@@ -224,14 +228,14 @@ struct Cone {
     };
     const unsigned words = w.n_leaves <= 6 ? 1 : 1u << (w.n_leaves - 6);
     for (unsigned word = 0; word < words; ++word) {
-      value[w.n_nodes] = 0;  // the constant is outside the window
+      value[kMaxWindow] = 0;  // the constant is outside the window
       for (unsigned var = 0; var < w.n_leaves; ++var) {
         value[w.leaves[var]] = var < 6 ? patterns[var]
             : std::uint64_t{0} - ((word >> (var - 6)) & 1u);
       }
       for (unsigned i = 0; i < n_internal; ++i) {
         const unsigned slot = order[i];
-        const unsigned pair = fanins[slot];
+        const unsigned pair = w.fanins[slot];
         const auto a = value[(pair >> 1) & 0x7f] ^ (std::uint64_t{0} - (pair & 1u));
         const auto b = value[pair >> 9] ^ (std::uint64_t{0} - ((pair >> 8) & 1u));
         value[slot] = a & b;
@@ -297,11 +301,17 @@ class Builder {
       // Keeping old references below the root makes every batch acyclic.
       if (below_root(hit) && !owns(hit)) return hit << 1;
     }
-    for (unsigned i = 0; i < packed_.n_local; ++i) {
-      if (packed_.ands[i][0] == a && packed_.ands[i][1] == b)
-        return (g_.num_nodes + i) << 1;
+    // A clear bit rules out an existing local AND. On collisions the
+    // full pair still decides whether to reuse a gate.
+    const auto bit = 1u << ((a ^ (b >> 1)) & 31u);
+    if (local_pairs_ & bit) {
+      for (unsigned i = 0; i < packed_.n_local; ++i) {
+        if (packed_.ands[i][0] == a && packed_.ands[i][1] == b)
+          return (g_.num_nodes + i) << 1;
+      }
     }
     if (packed_.n_local == budget_) return kLitInvalid;
+    local_pairs_ |= bit;
     const unsigned i = packed_.n_local++;
     packed_.ands[i][0] = a;
     packed_.ands[i][1] = b;
@@ -395,6 +405,7 @@ class Builder {
   Lookup lookup_;
   PackedReplacement<LocalCapacity>& packed_;
   unsigned budget_;
+  std::uint32_t local_pairs_ = 0;
   std::uint32_t* levels_;
   unsigned* remap_;
 };

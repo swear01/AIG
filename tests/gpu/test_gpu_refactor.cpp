@@ -6,6 +6,7 @@
 #include "gpu/rewrite.hpp"
 #include "refactor/factor.hpp"
 #include "refactor/options.hpp"
+#include "refactor/window.hpp"
 #include "test_util.hpp"
 
 namespace {
@@ -43,6 +44,64 @@ void check_isop_base() {
   for (unsigned i = 0; i < 4096; ++i) {
     const Word on = rng();
     compare(on, i % 2 ? on : on | rng(), 6);
+  }
+}
+
+// Expand (x & !y) & true under a third input. The constant must retain
+// its own slot as the window grows from two leaves to three.
+void check_window_growth() {
+  using namespace refactor_detail;
+  const Lit left[] = {0, 0, 0, 0, 2, 8, 10};
+  const Lit right[] = {0, 0, 0, 0, 5, 1, 6};
+  const std::uint32_t refs[] = {1, 1, 1, 1, 1, 1, 1};
+  const std::uint32_t levels[] = {0, 0, 0, 0, 1, 2, 3};
+  const View graph{left, right, refs, levels, nullptr, 4, 7};
+  Window window;
+  window.start(graph, 6);
+  std::uint64_t values[kMaxWindow + 1], truth;
+  window.grow(graph, 2);
+  Cone(graph, window).truth(window, &truth, values);
+  CHECK(window.n_leaves == 2 && truth == 0x8888888888888888ULL);
+  window.grow(graph, 3);
+  Cone(graph, window).truth(window, &truth, values);
+  CHECK(window.n_leaves == 3 && truth == 0x0808080808080808ULL);
+
+  // Both pairs set bit zero. A collision still needs a full comparison.
+  const auto miss = [](Lit, Lit) { return ~NodeId{0}; };
+  Packed packed{};
+  Workspace<kMaxWindow> ws;
+  Builder builder(graph, window, miss, packed, 2, ws.levels, ws.remap);
+  CHECK(builder.and_lit(2, 4) == 14);
+  CHECK(builder.and_lit(3, 6) == 16);
+  CHECK(builder.and_lit(4, 2) == 14);
+  CHECK(builder.and_lit(6, 3) == 16);
+  CHECK(packed.n_local == 2);
+}
+
+// Stop at the first factor so the first literal exposes the frequency
+// winner, including ties and carries across the 127/128 boundary.
+void check_divisor_order() {
+  using namespace refactor_detail::sop;
+  struct Probe {
+    unsigned first = 0;
+    Lit leaf(unsigned var, bool negated) {
+      first = 2 * var + !negated;
+      return kLitInvalid;
+    }
+    Lit and_lit(Lit, Lit) { return kLitInvalid; }
+  };
+  for (unsigned frequency : {127u, 128u, 129u, 255u}) {
+    FactorScratch<> scratch;
+    auto& cubes = scratch.cover.cubes;
+    for (unsigned i = 0; i < 256; ++i) {
+      cubes[i] = i < frequency ? 2u : 0u;
+      for (unsigned var = 0; var < 8; ++var)
+        cubes[i] |= (1u + ((i >> var) & 1u)) << (2 * var + 2);
+    }
+    sort_cubes(cubes, 256);
+    Probe probe;
+    Factor<Probe>(probe, scratch.cubes, scratch.joins).run(cubes, 256);
+    CHECK(probe.first == (frequency < 128 ? 2u : 1u));
   }
 }
 
@@ -270,6 +329,8 @@ void dont_care_random(gpu::RewriteEngine& engine) {
 int main() {
   check_isop_base();
   check_cube_order();
+  check_divisor_order();
+  check_window_growth();
   aig::gpu::RewriteEngine device;
   refactor_batches(device);
   refactor_snapshot(device);

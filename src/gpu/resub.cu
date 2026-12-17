@@ -92,7 +92,10 @@ struct WarpStore : WarpRows {
   static constexpr std::uint32_t kLeaf = kInside + resub_detail::kMaxWindowAnds;
   static constexpr std::uint32_t kFanin = kLeaf + resub_detail::kMaxLeaves;
   static constexpr std::uint32_t kRemaining = kFanin + 2 * (resub_detail::kMaxConeNodes + 1);
-  static constexpr std::uint32_t kDivisor = kRemaining + resub_detail::kMaxWindowNodes + 1;
+  // After mffc() the removal mask replaces the cone reference counts.
+  // Side divisors need only an ID and a truth table.
+  static_assert(resub_detail::kMaxConeNodes + 1 <= resub_detail::kMaxDivisors);
+  static constexpr std::uint32_t kDivisor = kRemaining;
   // The truth and sample rows are last so launches can omit unused storage.
   // K <= 6 needs only one word per table. N=0 skips pair samples.
   static constexpr std::uint32_t kTruth = (kDivisor + resub_detail::kMaxDivisors + 7) / 8 * 8;
