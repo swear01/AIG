@@ -601,27 +601,51 @@ struct Divisors : Store::template MatchArrays<Words> {
     // of loading a second, smaller sample for every outer literal.
     constexpr bool prefilter = kUseSamples && !Sampled;
     [[maybe_unused]] const auto rows = prefilter ? required_rows.sample() : 0;
-    for_each_passing<Lanes>(
-        0, available,
-        [&](std::uint32_t i) {
-          if constexpr (prefilter) {
-            const auto bits = Arrays::sample(w.inner_index(i));
-            if ((rows & ~bits) != 0 && (rows & bits) != 0) return false;
-          }
-          return true;
-        },
-        [&](std::uint32_t i) {
-          const std::uint32_t index = w.inner_index(i);
-          const auto table = truth(index);
-          if (table.contains(required_rows)) {
-            out[n++] = static_cast<std::uint16_t>(index << 1);
-            kept = kept & table;
-          } else if (table.contains(required_rows, true)) {
-            out[n++] = static_cast<std::uint16_t>((index << 1) | 1u);
-            kept = kept & ~table;
-          }
-          return false;
-        });
+    const auto append = [&](std::uint32_t index, const Table& table) {
+      if (table.contains(required_rows)) {
+        out[n++] = static_cast<std::uint16_t>(index << 1);
+        kept = kept & table;
+      } else if (table.contains(required_rows, true)) {
+        out[n++] = static_cast<std::uint16_t>((index << 1) | 1u);
+        kept = kept & ~table;
+      }
+    };
+    if constexpr (Sampled) {
+      // Issue several independent index and table loads before consuming any
+      // result. Pad the tail with the first valid entry, then skip its copies.
+      constexpr unsigned batch = 8;
+      for (std::uint32_t j = 0; j < available; j += batch) {
+        Table tables[batch];
+        std::uint32_t indices[batch];
+#if defined(__CUDACC__)
+#pragma unroll
+#endif
+        for (unsigned k = 0; k < batch; ++k) {
+          indices[k] = w.inner_index(j + k < available ? j + k : j);
+          tables[k] = truth(indices[k]);
+        }
+#if defined(__CUDACC__)
+#pragma unroll
+#endif
+        for (unsigned k = 0; k < batch; ++k)
+          if (j + k < available) append(indices[k], tables[k]);
+      }
+    } else {
+      for_each_passing<Lanes>(
+          0, available,
+          [&](std::uint32_t i) {
+            if constexpr (prefilter) {
+              const auto bits = Arrays::sample(w.inner_index(i));
+              if ((rows & ~bits) != 0 && (rows & bits) != 0) return false;
+            }
+            return true;
+          },
+          [&](std::uint32_t i) {
+            const std::uint32_t index = w.inner_index(i);
+            append(index, truth(index));
+            return false;
+          });
+    }
     return n < 2 || !(kept == Table{}) ? 0 : n;
   }
 
@@ -757,8 +781,11 @@ struct Divisors : Store::template MatchArrays<Words> {
         // Node zero is a known constant. Other inputs need a truth table
         // and must stay outside the MFFC (including the root).
         if (lit_id(side) != 0 && (sibling == 0 || w.remaining(sibling) == 0)) continue;
-        if (g.level[next] > required || w.find(next) != 0) continue;
+        if (g.level[next] > required) continue;
+        // add also returns the existing index. Probe the window only once.
+        const auto before = w.nodes;
         const auto added = w.add(next);
+        if (w.nodes == before) continue;
         set_truth(added, phased(index, edge.inverted()) & phased(sibling, lit_is_complement(side)));
         divisor(count++) = added;
       }

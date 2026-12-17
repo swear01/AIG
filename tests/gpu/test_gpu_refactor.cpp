@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <random>
 #include <vector>
 
@@ -43,6 +44,40 @@ void check_isop_base() {
     const Word on = rng();
     compare(on, i % 2 ? on : on | rng(), 6);
   }
+}
+
+void check_cube_order() {
+  using namespace refactor_detail::sop;
+  std::mt19937 rng(4821);
+  for (unsigned size = 0; size <= kMaxCubes; ++size) {
+    std::vector<Cube> cubes(size);
+    for (auto& cube : cubes) cube = rng() % 97;
+    auto expected = cubes;
+    std::sort(expected.begin(), expected.end());
+    sort_cubes(cubes.data(), size);
+    CHECK(cubes == expected);
+  }
+}
+
+// Independent copies of (a & b) | (a & !b) each reduce to a. The first
+// scan and the overflow replay both end in partial warps. The quarter-sized
+// buffer leaves 65,537 roots for replay, enough to reuse warps on a 128-SM GPU.
+void refactor_batches(gpu::RewriteEngine& engine) {
+  constexpr unsigned copies = 262149;
+  Aig g = Aig::with_inputs(copies + 1);
+  const auto a = g.pi_lit(0);
+  for (unsigned i = 1; i <= copies; ++i) {
+    const auto b = g.pi_lit(i);
+    const auto lo = g.add_and(a, b);
+    const auto hi = g.add_and(a, lit_not(b));
+    g.add_po(lit_not(g.add_and(lit_not(lo), lit_not(hi))));
+  }
+  const auto summary = engine.refactor(&g, 2, kRefactorDefaultLeaves, false);
+  CHECK_OK(summary);
+  if (!summary) return;
+  CHECK(summary->ands == 0);
+  const auto current = engine.download();
+  CHECK(current && current->pos == std::vector<Lit>(copies, a));
 }
 
 void refactor_snapshot(gpu::RewriteEngine& engine) {
@@ -234,7 +269,9 @@ void dont_care_random(gpu::RewriteEngine& engine) {
 
 int main() {
   check_isop_base();
+  check_cube_order();
   aig::gpu::RewriteEngine device;
+  refactor_batches(device);
   refactor_snapshot(device);
   wide_cut(device);
   equal_area_shorter_mux(device);

@@ -286,14 +286,20 @@ AIG_REFACTOR_HD inline void isop(const Word* truth, unsigned vars, bool compleme
 }
 
 AIG_REFACTOR_HD inline void sort_cubes(Cube* cubes, unsigned size) {
-  for (unsigned i = 1; i < size; ++i) {
-    const Cube cube = cubes[i];
-    unsigned j = i;
-    while (j && cube < cubes[j - 1]) {
-      cubes[j] = cubes[j - 1];
-      --j;
+  // A single large, reversed cover can stall the rest of its warp.
+  // Use Knuth's gaps for long covers and insertion sort alone for short ones.
+  unsigned gap = 1;
+  while (3 * gap + 1 <= size / 2) gap = 3 * gap + 1;
+  for (; gap; gap /= 3) {
+    for (unsigned i = gap; i < size; ++i) {
+      const Cube cube = cubes[i];
+      unsigned j = i;
+      while (j >= gap && cube < cubes[j - gap]) {
+        cubes[j] = cubes[j - gap];
+        j -= gap;
+      }
+      cubes[j] = cube;
     }
-    cubes[j] = cube;
   }
 }
 

@@ -285,6 +285,27 @@ void check_inner_factors() {
   CHECK(pairs == 2 && factors[0] == 8 && factors[1] == 4);
 }
 
+// Check every partial batch, including a full list of input indices.
+// A factor must cover bit zero of both words in the same polarity.
+void check_screen_factors() {
+  using namespace resub_detail;
+  using D = Divisors<FrameStore, kScreenWords, 1, true>;
+  D divs(FrameStore{});
+  Window<FrameStore> w(FrameStore{});
+  std::vector<std::uint16_t> expected;
+  for (unsigned i = 0; i < kMaxDivisors; ++i) {
+    const auto index = kMaxWindowNodes - i;
+    w.inner_index(i) = static_cast<std::uint8_t>(index);
+    const bool inverted = i % 2;
+    const bool rejected = i % 5 == 3;
+    divs.set_truth(index, D::Table{{1u - inverted, (1u - inverted) ^ rejected}});
+    if (!rejected) expected.push_back(static_cast<std::uint16_t>(2 * index + inverted));
+    const auto n = divs.find_factors(D::Table{{1, 1}}, D::Table{{2, 2}}, w, i + 1, divs.factors());
+    CHECK(n == (i == 0 ? 0 : expected.size()));
+    for (unsigned j = 0; j < n && j < expected.size(); ++j) CHECK(divs.factors()[j] == expected[j]);
+  }
+}
+
 // The sampled screen of wide windows reads its witness rows: each forces the root value it
 // claims, and a root the exact search accepts always passes the screen.
 void check_screen_witnesses() {
@@ -352,6 +373,7 @@ int main() {
   check_zero_mask();
   check_divisor_classification();
   check_inner_factors();
+  check_screen_factors();
   check_screen_witnesses();
   return aig::test::finish("test_resub");
 }

@@ -208,9 +208,22 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
   constexpr auto own_capacity = std::extent_v<decltype(Candidate::own)>;
   constexpr auto prot_capacity = std::extent_v<decltype(Candidate::prot)>;
-  const std::uint64_t roots = list ? listed : graph.num_nodes - graph.first_and;
-  for (std::uint64_t index = thread; index < roots; index += threads) {
-    const auto root = list ? list[index] : graph.first_and + static_cast<NodeId>(index);
+  const auto roots = list ? listed : graph.num_nodes - graph.first_and;
+  // Each warp starts with its own roots and takes another batch as soon as
+  // it finishes, so a few expensive covers cannot hold up a whole stride.
+  // When roots need multiple batches the scratch cap is a block multiple.
+  constexpr unsigned width = 32;
+  static_assert(detail::kBlockSize % width == 0);
+  const auto lane = thread % width;
+  const auto next_batch = [&]() {
+    if (threads >= roots) return roots;
+    const auto first = lane == 0 ? atomicAdd(count + 2, width) : 0u;
+    return threads + __shfl_sync(0xffffffffu, first, 0);
+  };
+  for (auto first = thread - lane; first < roots; first = next_batch()) {
+    const auto index = first + lane;
+    if (index >= roots) continue;
+    const auto root = list ? list[index] : graph.first_and + index;
     if (active && !active[root]) continue;
     if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, Evaluation::kCapacity,
                                         Words, Dc>(graph, root, max_leaves, max_depth, zero_gain,
@@ -329,9 +342,30 @@ Status partition_roots(const View& view, const AigView& graph, unsigned max_leav
                                cudaMemcpyDeviceToHost, stream);
 }
 
-// A separate launch makes reallocations countable in CUDA traces.
-__global__ void set_refactor_count_for_growth(std::uint32_t* count, std::uint32_t value) {
-  *count = value;
+// Only the counted prefixes are initialized. Copy them when growing the
+// buffer and restart the warp cursor for the remaining roots.
+template <class Candidate>
+__global__ void grow_refactor_candidates(const Candidate* from, Candidate* to,
+                                         std::uint32_t capacity, std::uint32_t* count) {
+  const auto i = detail::thread_index();
+  if (i == 0) {
+    count[0] = capacity;
+    count[2] = 0;
+  }
+  if (i >= capacity) return;
+  const auto& src = from[i];
+  auto& dst = to[i];
+  dst.replacement.match = src.replacement.match;
+  if constexpr (!Candidate::kDeferRecords) {
+    dst.replacement.output = src.replacement.output;
+    dst.replacement.and_count = src.replacement.and_count;
+    for (unsigned j = 0; j < 2 * src.replacement.and_count; ++j)
+      dst.replacement.ands[j] = src.replacement.ands[j];
+  }
+  dst.own_count = src.own_count;
+  dst.prot_count = src.prot_count;
+  for (unsigned j = 0; j < src.own_count; ++j) dst.own[j] = src.own[j];
+  for (unsigned j = 0; j < src.prot_count; ++j) dst.prot[j] = src.prot[j];
 }
 
 // Collects candidate records into `results` without knowing their number in advance. The
@@ -373,16 +407,11 @@ Status collect_candidates(detail::WordBuffer& results, std::uint32_t roots, std:
   detail::WordBuffer grown;
   if (auto status = grown.reserve(std::size_t{size} * candidate_words); !status) return status;
   const auto record_words = std::size_t{capacity} * candidate_words;
-  if (record_words) {
-    if (auto status = detail::check(
-            cudaMemcpyAsync(grown.data(), results.data(), record_words * sizeof(std::uint32_t),
-                            cudaMemcpyDeviceToDevice, stream),
-            "copy GPU refactor candidates");
-        !status) return status;
-  }
-  set_refactor_count_for_growth<<<1, 1, 0, stream>>>(count, capacity);
-  if (auto status = detail::check(cudaGetLastError(), "set GPU refactor candidate count");
-      !status) return status;
+  grow_refactor_candidates<<<detail::blocks(std::max(1u, capacity)), detail::kBlockSize, 0, stream>>>(
+      reinterpret_cast<const Candidate*>(results.data()), reinterpret_cast<Candidate*>(grown.data()),
+      capacity, count);
+  if (auto status = detail::check(cudaGetLastError(), "grow GPU refactor candidates"); !status)
+    return status;
   if (auto status = evaluate(reinterpret_cast<Candidate*>(grown.data()), size,
                              results.data() + record_words, size - capacity, nullptr);
       !status) return status;
@@ -417,10 +446,10 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   }
 
   const auto stack = reserved_stack();
-  if (auto status = matches_.reserve(2); !status) return status;
+  if (auto status = matches_.reserve(3); !status) return status;
   auto* count = matches_.data();
   auto* selected = count + 1;
-  if (auto status = detail::check(cudaMemsetAsync(count, 0, 2 * sizeof(*count), stream),
+  if (auto status = detail::check(cudaMemsetAsync(count, 0, 3 * sizeof(*count), stream),
                                   "initialize GPU refactor candidate and winner counts");
       !status) return status;
   if (!ands) {
@@ -604,10 +633,10 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
   const auto g = in.graph;
   const auto a = in.analysis;
   const auto n = in.count;
-  if (auto status = matches_.reserve(2); !status) return status;
+  if (auto status = matches_.reserve(3); !status) return status;
   auto* count = matches_.data();
   auto* selected = count + 1;
-  if (auto status = detail::check(cudaMemsetAsync(count, 0, 2 * sizeof(*count)),
+  if (auto status = detail::check(cudaMemsetAsync(count, 0, 3 * sizeof(*count)),
                                   "initialize GPU refactor candidate and winner counts");
       !status) return status;
   // Every listed root is evaluated with the cut of the full scan, on every graph.
