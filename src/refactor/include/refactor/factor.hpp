@@ -129,9 +129,11 @@ AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube
       const Word dc_lo = allowed & mask, dc_hi = (allowed >> shift) & mask;
       const Word on0 = on_lo | (on_lo << shift), on1 = on_hi | (on_hi << shift);
       const Word dc0 = dc_lo | (dc_lo << shift), dc1 = dc_hi | (dc_hi << shift);
-      if (on0 == on1 && dc0 == dc1) {
-        on = on0;
-        allowed = dc0;
+      // Both private cofactors are empty. Only their common request
+      // can add cubes and its result is also the complete result.
+      if (((on0 & ~dc1) | (on1 & ~dc0)) == 0) {
+        on = on0 | on1;
+        allowed = dc0 & dc1;
         continue;
       }
       frames[pending++] = {on0, on1, dc0, dc1, 0, 0, prefix, var, 0};
@@ -160,7 +162,8 @@ AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube
         prefix = frame.prefix | (Cube{2} << (2 * frame.var));
         on = frame.on1 & ~frame.dc0;
         allowed = frame.dc1;
-        break;
+        if (on) break;
+        result = 0;
       }
       if (frame.next == 1) {
         frame.r1 = result;
@@ -169,7 +172,8 @@ AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube
         prefix = frame.prefix;
         on = (frame.on0 & ~frame.r0) | (frame.on1 & ~frame.r1);
         allowed = frame.dc0 & frame.dc1;
-        break;
+        if (on) break;
+        result = 0;
       }
       const Word mask = low_mask(frame.var);
       result |= (frame.r0 & mask) | (frame.r1 & ~mask);

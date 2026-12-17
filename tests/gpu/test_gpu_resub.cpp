@@ -314,6 +314,33 @@ void leaf_window(std::uint32_t leaves) {
   check_snapshot(engine, input, bound, leaves - 2);
 }
 
+// The pivot's AND-user row is either the last scanned row or the
+// first omitted row. A separate PO reference is not an AND edge.
+void fanout_scan_boundary() {
+  gpu::RewriteEngine engine;
+  for (unsigned users : {32u, 33u}) {
+    Aig input = Aig::with_inputs(8);
+    const auto pivot = input.add_and(input.pi_lit(0), input.pi_lit(1));
+    input.add_po(pivot);
+    for (unsigned i = 0; i < users; ++i) {
+      Lit other = input.pi_lit(2);
+      for (unsigned j = 0; j < 5; ++j)
+        other = input.add_and(other, lit_not_cond(input.pi_lit(3 + j), (i >> j) & 1u));
+      input.add_po(input.add_and(lit_not_cond(pivot, i == 32), other));
+    }
+    auto graph = canonicalize(input);
+    CHECK_OK(graph);
+    if (!graph) return;
+    const auto bound = depth(*graph);
+    for (unsigned levels : {0u, 2u}) {
+      const auto result = engine.resub(&*graph, bound,
+          {.max_leaves = 12, .max_new_nodes = 2, .odc_levels = levels});
+      CHECK_OK(result);
+      if (result) check_snapshot(engine, *graph, bound, result->ands);
+    }
+  }
+}
+
 void sparse_wide_truth() {
   // This minterm is true in just one row. A sampled constant must not
   // eliminate a literal from its full twelve-input support.
@@ -409,6 +436,7 @@ int main() {
     leaf_window(leaves);
     two_new_ands(leaves);
   }
+  fanout_scan_boundary();
   sparse_wide_truth();
   odc_root_fanouts();
   odc_random();

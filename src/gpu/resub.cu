@@ -32,9 +32,16 @@ __global__ void fanout_index(AigView graph, std::uint32_t* cursor, const std::ui
   const auto a = graph.fanin0[node], b = graph.fanin1[node];
   const auto put = [&](Lit input, Lit sibling) {
     const auto id = lit_id(input);
-    const auto index = atomicAdd(cursor + id, 1u);
-    if constexpr (Scatter)
-      fanouts[begin[id] + index] = FanoutEdge::make(node, input, sibling);
+    if constexpr (Scatter) {
+      // Preserve the row length. All consumers skip rows over the scan
+      // limit, so no edge data or scatter atomics are needed for them.
+      const auto first = begin[id];
+      if (begin[id + 1] - first > resub_detail::kMaxFanoutScan) return;
+      const auto index = atomicAdd(cursor + id, 1u);
+      fanouts[first + index] = FanoutEdge::make(node, input, sibling);
+    } else {
+      detail::count_fanin_use(cursor, id);
+    }
   };
   put(a, b);
   put(b, a);
@@ -62,13 +69,12 @@ __global__ void sort_resub_fanouts(resub_detail::GraphView graph, FanoutEdge* fa
 // runtime reserves the largest kernel frame for every thread the device can hold, while
 // register pressure limits how many threads can actually be resident.
 //
-// Window and truth arrays interleave lanes at each index. Each thread
-// also has contiguous literal lists after the rows.
+// Window, truth and literal arrays interleave logical lanes at each index.
 struct WarpRows {
   static constexpr std::uint32_t kLanes = 32;
   std::uint8_t* rows;
   std::uint32_t lane;
-  // The unate and factor lists of this thread, contiguous.
+  // This lane's first element in the warp's unate and factor lists.
   std::uint16_t* lists;
 
   template <class T>
@@ -138,7 +144,7 @@ struct WarpStore : WarpRows {
   template <std::uint32_t Words>
   struct MatchArrays {
     static_assert(Words <= kTruthWords);
-    using List = std::uint16_t*;
+    using List = WarpRows::Strided<std::uint16_t>;
     WarpRows store;
     __device__ explicit MatchArrays(WarpRows s) : store(s) {}
     __device__ std::uint64_t& truth(std::uint32_t i, std::uint32_t word) const {
@@ -154,9 +160,9 @@ struct WarpStore : WarpRows {
       return store.list<std::uint32_t>(kSample)[i];
     }
     __device__ List unates(std::uint32_t phase) const {
-      return store.lists + phase * resub_detail::kMaxDivisors;
+      return {store.lists + phase * resub_detail::kMaxDivisors * kLanes};
     }
-    __device__ List factors() const { return store.lists + 2 * resub_detail::kMaxDivisors; }
+    __device__ List factors() const { return unates(2); }
   };
 };
 static_assert(WarpStore::kSlot % 8 == 0 && WarpStore::kId % 4 == 0);
@@ -248,13 +254,14 @@ __global__ void evaluate_resub_roots(resub_detail::GraphView graph, std::uint32_
   if ((thread << shift) != tid) return;
   constexpr auto width = WarpStore::kLanes;
   auto* const lists = reinterpret_cast<std::uint16_t*>(
-      scratch.lists + std::size_t{thread} * scratch.list_words);
+      scratch.lists + std::size_t{thread / width} * width * scratch.list_words);
+  const auto lane = thread % width;
   auto* const rows = scratch.rows + std::size_t{thread / width} * scratch.warp_words;
-  const WarpStore store{{reinterpret_cast<std::uint8_t*>(rows), thread % width, lists}};
+  const WarpStore store{{reinterpret_cast<std::uint8_t*>(rows), lane,
+                         scratch.list_words ? lists + lane : nullptr}};
   const auto roots = list.roots ? list.count : graph.node_count - graph.first_and;
   const auto end = Lanes > 1 ? pending_size : roots;
   constexpr auto batch = width / Lanes;
-  const auto lane = thread % width;
   for (;;) {
     auto index = thread;
     if (!shift) {
@@ -413,7 +420,7 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
   if (slots == 0) return std::unexpected("GPU resub kernels do not fit the device");
   const auto warp_words = WarpStore::warp_words(options.max_leaves, options.max_new_nodes);
   const auto slot_words = (kBlockSize / WarpStore::kLanes) * warp_words;
-  // Each thread keeps its lists after the window rows.
+  // Each logical warp keeps its lists after the window rows.
   // N=0 never enumerates pairs, N=1 reuses one list across phases, and
   // N=2 needs both unate lists plus the inner factors.
   constexpr std::uint32_t words_per_list =

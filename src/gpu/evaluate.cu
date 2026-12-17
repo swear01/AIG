@@ -141,14 +141,15 @@ __device__ std::uint32_t compute_mffc(AigView g, AnalysisView a, NodeId root,
   for (std::uint32_t i = 0; i < count; ++i) {
     const NodeId node = own[i];
     const NodeId fanins[] = {g.fanin0[node] >> 1, g.fanin1[node] >> 1};
-    for (const NodeId f : fanins) {
+    const std::uint32_t fanouts[] = {a.fanout[fanins[0]], a.fanout[fanins[1]]};
+#pragma unroll
+    for (unsigned k = 0; k < 2; ++k) {
+      const auto f = fanins[k];
       if (f < g.first_and) continue;
-      const auto refs = a.fanout[f];
-      if (refs > 2 * kMffcCap ||
-          (cut.size >= 1 && cut.leaves[0] == f) ||
-          (cut.size >= 2 && cut.leaves[1] == f) ||
-          (cut.size >= 3 && cut.leaves[2] == f) ||
-          (cut.size >= 4 && cut.leaves[3] == f)) continue;
+      const auto refs = fanouts[k];
+      // An AND cannot match the zero padding in a short cut.
+      if ((refs > 2 * kMffcCap) | (cut.leaves[0] == f) | (cut.leaves[1] == f) |
+          (cut.leaves[2] == f) | (cut.leaves[3] == f)) continue;
       if (refs != 1) {
         std::uint32_t at = 0;
         while (at < pending_count && pending[at].id != f) ++at;
@@ -417,17 +418,19 @@ __device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView 
   const auto root = Recycle ? (nodes ? nodes[i] : root_base + i) : g.first_and + i;
   if ((active && !active[root]) || a.fanout[root] == 0) return;
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
+  const auto root_level = a.level[root];
+  const auto root_above = Follow ? 0u : a.rev_level[root];
   const auto physical = !Recycle ? root : place ? place[root] : i;
   const std::uint32_t ncuts = cuts.count[physical];
   // Whether a replacement of this level fits the depth rule of the round.
   const auto fits = [&](std::uint32_t level) {
-    if constexpr (Follow) return level <= a.level[root];
-    return std::uint64_t{level} + a.rev_level[root] <= limit;
+    if constexpr (Follow) return level <= root_level;
+    return std::uint64_t{level} + root_above <= limit;
   };
   const auto shortens = [&](std::uint32_t level) {
     if constexpr (Follow) return true;
-    return level <= a.level[root] ||
-           std::uint64_t{level} + a.rev_level[root] <= std::uint64_t{depth} + 1;
+    return level <= root_level ||
+           std::uint64_t{level} + root_above <= std::uint64_t{depth} + 1;
   };
 
   std::uint32_t trials = 0;
@@ -516,7 +519,7 @@ __device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView 
               kFactoredSlotBit | factor.common, factor.alternatives};
     }
   }
-  if (a.level[root] >= 2 * kMinMuxStages &&
+  if (root_level >= 2 * kMinMuxStages &&
       best.gain <= 2 * static_cast<std::int32_t>(kMaxMuxStages - 1)) {
     Cascade cascade;
     if (find_cascade(g, a, root, cascade) && cascade.own_count >= cascade.count + 2) {

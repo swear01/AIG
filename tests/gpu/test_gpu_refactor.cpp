@@ -28,6 +28,18 @@ void check_isop_base() {
     for (unsigned i = used; i < direct.size && i < reference.size && i < kMaxCubes; ++i)
       CHECK(direct.cubes[i] == reference.cubes[i]);
   };
+  // The two branches require different rows, but each permits both.
+  // The shared cube drops the split variable and keeps the incoming prefix.
+  constexpr Word repeat_byte = 0x0101010101010101ULL;
+  Cover shared;
+  CHECK(isop_word(0x21 * repeat_byte, 0xb7 * repeat_byte, 3, 128, shared) ==
+        0x33 * repeat_byte);
+  CHECK(shared.size == 1 && shared.cubes[0] == (128u | 4u));
+  // Only the low branch has work. Both empty returns must contribute zero.
+  Cover low;
+  CHECK(isop_word(0x0f * repeat_byte, 0x0f * repeat_byte, 3, 0, low) ==
+        0x0f * repeat_byte);
+  CHECK(low.size == 1 && low.cubes[0] == 16u);
   // XOR needs two cubes. Overflow on the second or first insertion.
   constexpr Word parity = 0x6666666666666666ULL;
   for (unsigned used : {kMaxCubes - 2, kMaxCubes - 1, kMaxCubes})

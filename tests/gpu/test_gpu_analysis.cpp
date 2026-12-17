@@ -141,6 +141,23 @@ void validate_cuts(const Aig& g, const Analysis& analysis, const CutSet& cuts,
   }
 }
 
+// Repeated destinations in both fanin positions, followed by a partial warp.
+// Grouping contributions must preserve each edge and the deepest output.
+Aig shared_inputs() {
+  Aig g = Aig::with_inputs(4);
+  const auto a = g.pi_lit(0), b = g.pi_lit(1);
+  const auto inner = g.add_and(a, b);
+  for (unsigned i = 0; i < 67; ++i) {
+    const auto other = i % 3 ? a : g.pi_lit(2);
+    g.add_po(g.add_and(inner, other));
+  }
+  g.add_po(g.add_and(inner, inner));
+  g.add_po(g.add_and(g.pos.back(), g.pi_lit(3)));
+  g.add_po(inner);
+  g.add_po(inner);
+  return g;
+}
+
 Aig tree8() {
   Aig g = Aig::with_inputs(8);
   std::array<Lit, 4> level{};
@@ -351,6 +368,7 @@ int main() {
                             read_once_tree, CutPath::resident);
     };
     check_resident(tree, true);
+    check_resident(shared_inputs());
     check_resident(deep);
     check_snapshot(deep, graph, analysis, cuts, host_analysis, host_cuts, stream,
                    false, CutPath::seeded);
