@@ -141,6 +141,23 @@ void validate_cuts(const Aig& g, const Analysis& analysis, const CutSet& cuts,
   }
 }
 
+// Repeated destinations in both fanin positions, followed by a partial warp.
+// Grouping contributions must preserve each edge and the deepest output.
+Aig shared_inputs() {
+  Aig g = Aig::with_inputs(4);
+  const auto a = g.pi_lit(0), b = g.pi_lit(1);
+  const auto inner = g.add_and(a, b);
+  for (unsigned i = 0; i < 67; ++i) {
+    const auto other = i % 3 ? a : g.pi_lit(2);
+    g.add_po(g.add_and(inner, other));
+  }
+  g.add_po(g.add_and(inner, inner));
+  g.add_po(g.add_and(g.pos.back(), g.pi_lit(3)));
+  g.add_po(inner);
+  g.add_po(inner);
+  return g;
+}
+
 Aig tree8() {
   Aig g = Aig::with_inputs(8);
   std::array<Lit, 4> level{};
@@ -191,9 +208,10 @@ Aig wide_cuts() {
   return g;
 }
 
-// One level wide enough for the two-nodes-per-warp enumeration, with varied fanin cut pairs.
+// Four nodes share a warp. Include a partial last warp and interleave
+// reconvergent pairs, constants and cancellations with four-leaf cuts.
 Aig very_wide_level() {
-  constexpr unsigned kInputs = 12, kWidth = 9000;  // simulate() cost is 2^kInputs rows
+  constexpr unsigned kInputs = 12, kWidth = 9001;  // simulate() cost is 2^kInputs rows
   Aig g = Aig::with_inputs(kInputs);
   std::vector<Lit> low;
   for (unsigned i = 0; i < kInputs; ++i)
@@ -202,7 +220,11 @@ Aig very_wide_level() {
   const std::size_t low_count = low.size();
   for (unsigned i = 0; i < kWidth; ++i) {
     const Lit x = low[i % low_count];
-    const Lit y = low[(i / low_count + i % low_count * 5 + 1) % low_count];
+    if (i % 8 == 0) {
+      g.add_po(g.add_and(x, lit_not(x)));
+      continue;
+    }
+    const Lit y = i % 8 == 1 ? kLitTrue : low[(i / low_count + i % low_count * 5 + 1) % low_count];
     g.add_po(g.add_and(lit_not_cond(x, i & 1u), lit_not_cond(y, (i >> 1) & 1u)));
   }
   return g;
@@ -346,6 +368,7 @@ int main() {
                             read_once_tree, CutPath::resident);
     };
     check_resident(tree, true);
+    check_resident(shared_inputs());
     check_resident(deep);
     check_snapshot(deep, graph, analysis, cuts, host_analysis, host_cuts, stream,
                    false, CutPath::seeded);

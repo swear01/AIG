@@ -116,7 +116,9 @@ __global__ void count_outputs(AigView g, std::uint32_t* data) {
   if (i >= g.po_count) return;
   const NodeId node = g.pos[i] >> 1;
   atomicAdd(&data[node], 1u);
-  atomicMax(data + std::size_t{3} * g.node_count, data[std::size_t{g.node_count} + node]);
+  const unsigned lanes = __activemask();
+  const auto high = __reduce_max_sync(lanes, data[std::size_t{g.node_count} + node]);
+  if ((threadIdx.x & 31u) == __ffs(lanes) - 1) atomicMax(data + std::size_t{3} * g.node_count, high);
 }
 
 __global__ void init_resident_analysis(AigView g, std::uint32_t* data) {
@@ -137,8 +139,8 @@ __global__ void init_resident_analysis(AigView g, std::uint32_t* data) {
 __global__ void count_and_uses(AigView g, std::uint32_t* fanout) {
   const auto node = detail::thread_index() + g.first_and;
   if (node >= g.node_count) return;
-  atomicAdd(fanout + (g.fanin0[node] >> 1), 1u);
-  atomicAdd(fanout + (g.fanin1[node] >> 1), 1u);
+  detail::count_fanin_use(fanout, g.fanin0[node] >> 1);
+  detail::count_fanin_use(fanout, g.fanin1[node] >> 1);
 }
 
 struct ForwardLevel {
@@ -156,6 +158,7 @@ struct ForwardLevel {
   }
 };
 
+template <bool GroupInputs>
 struct ReverseLevel {
   AigView g;
   std::uint32_t* levels;
@@ -165,10 +168,26 @@ struct ReverseLevel {
     if (detail::DeviceAtomic(pending[node]).load(cuda::memory_order_acquire) != 0) return false;
     const auto level = levels[node] + 1;
     const NodeId left = g.fanin0[node] >> 1, right = g.fanin1[node] >> 1;
-    atomicMax(levels + left, level);
-    atomicMax(levels + right, level);
-    detail::DeviceAtomic(pending[left]).fetch_sub(1u, cuda::memory_order_release);
-    detail::DeviceAtomic(pending[right]).fetch_sub(1u, cuda::memory_order_release);
+    const auto send = [&](NodeId id) {
+      if (!GroupInputs || id >= g.first_and) {
+        atomicMax(levels + id, level);
+        return;
+      }
+      // All AND uses of an input contribute to its reverse level, but
+      // the walk never waits for it. Reduce equal destinations in a warp.
+      const unsigned peers = __match_any_sync(__activemask(), id);
+      const auto high = __reduce_max_sync(peers, level);
+      if ((threadIdx.x & 31u) == __ffs(peers) - 1) atomicMax(levels + id, high);
+    };
+    send(left);
+    send(right);
+    // Publish both maxima with one release fence. Each AND counter's
+    // RMW chain carries it to the acquire load that observes zero.
+    cuda::atomic_thread_fence(cuda::memory_order_release, cuda::thread_scope_device);
+    if (!GroupInputs || left >= g.first_and)
+      detail::DeviceAtomic(pending[left]).fetch_sub(1u, cuda::memory_order_relaxed);
+    if (!GroupInputs || right >= g.first_and)
+      detail::DeviceAtomic(pending[right]).fetch_sub(1u, cuda::memory_order_relaxed);
     return true;
   }
 };
@@ -179,10 +198,11 @@ __global__ void forward_levels(AigView g, std::uint32_t* level, std::uint32_t* n
                                    ForwardLevel{g, level}, fallback);
 }
 
+template <bool GroupInputs>
 __global__ void reverse_levels(AigView g, std::uint32_t* level, std::uint32_t* pending,
                                std::uint32_t* next_tile, std::uint32_t* fallback) {
   detail::tile_traverse<true, 512>(g.node_count, g.first_and, next_tile,
-                                  ReverseLevel{g, level, pending}, fallback);
+                                  ReverseLevel<GroupInputs>{g, level, pending}, fallback);
 }
 
 __global__ void check_order_range(AigView g, NodeId begin, std::uint32_t nodes,
@@ -508,8 +528,13 @@ Status finish_walk(AigView graph, std::uint32_t* data, detail::WordBuffer& scrat
   if (reverse) {
     auto* pending = data + 3 * n + 3;
     const auto ands = graph.node_count - graph.first_and;
-    reverse_levels<<<detail::scaled_tile_blocks(ands), kBlockSize, 0, stream>>>(
-        graph, data + 2 * n, pending, data + 3 * n + 2, data + 4 * n + 3);
+    const auto workers = std::max(detail::tile_blocks(ands), detail::blocks(ands) / 2);
+    const auto launch = [&]<bool GroupInputs>() {
+      reverse_levels<GroupInputs><<<std::min(workers, 1024u), kBlockSize, 0, stream>>>(
+          graph, data + 2 * n, pending, data + 3 * n + 2, data + 4 * n + 3);
+    };
+    if (ands >= (1u << 21)) launch.template operator()<true>();
+    else launch.template operator()<false>();
     if (auto status = detail::check(cudaGetLastError(), "reverse_levels"); !status) return status;
   }
   // A stall means the frontier is too narrow to keep the tile workers busy.
@@ -565,8 +590,12 @@ Status DeviceAnalysis::start_resident(AigView graph, cudaStream_t stream, Reside
     if (auto status = detail::check(cudaMemcpyAsync(pending, data, n * sizeof(*data),
                                     cudaMemcpyDeviceToDevice, stream), "copy GPU AND uses");
         !status) return status;
-    const auto tiles = detail::tile_blocks(ands);
-    forward_levels<<<tiles, kBlockSize, 0, stream>>>(graph, data + n, data + 3 * n + 1, data + 4 * n + 3);
+    // Grow beyond the small grid only when there are two tiles per worker.
+    // Claiming every tile up front disables stall detection on narrow graphs.
+    // The reverse walk tolerates more workers while its atomics are in flight.
+    const auto workers = std::max(detail::tile_blocks(ands), blocks(ands) / 2);
+    forward_levels<<<std::min(workers, 256u), kBlockSize, 0, stream>>>(
+        graph, data + n, data + 3 * n + 1, data + 4 * n + 3);
     if (auto status = detail::check(cudaGetLastError(), "forward_levels"); !status) return status;
     if (auto status = finish_walk(graph, data, rank_scratch_, !followup, stream, ranked);
         !status) return status;

@@ -113,6 +113,13 @@ __host__ __device__ constexpr std::uint32_t blocks(std::uint32_t count) {
 }
 
 #ifdef __CUDACC__
+// Combine edges with the same destination in the active lanes. A warp
+// may arrive in several groups; each group contributes its own edge count.
+__device__ inline void count_fanin_use(std::uint32_t* counts, NodeId id) {
+  const unsigned peers = __match_any_sync(__activemask(), id);
+  if ((threadIdx.x & 31u) == __ffs(peers) - 1) atomicAdd(counts + id, __popc(peers));
+}
+
 __device__ inline std::uint32_t thread_index() {
   return blockIdx.x * blockDim.x + threadIdx.x;
 }

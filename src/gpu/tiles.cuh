@@ -27,6 +27,30 @@ inline std::uint32_t scaled_tile_blocks(std::uint32_t count) {
   return 1024u;
 }
 
+// Each resident warp claims a consecutive group independently. Dependencies
+// in earlier groups already have a running warp, and a slow tree only holds
+// up its own warp. All lanes stay in the vote, even in the partial last group.
+template <bool Reverse, class Step>
+__device__ void warp_traverse(NodeId node_count, NodeId first_and,
+                              std::uint32_t* next_tile, Step step) {
+  constexpr unsigned width = 32;
+  static_assert(kBlockSize % width == 0);
+  const auto count = node_count - first_and;
+  const auto tiles = count / width + (count % width != 0);
+  const auto lane = threadIdx.x % width;
+  for (;;) {
+    unsigned tile = 0;
+    if (lane == 0) tile = atomicAdd(next_tile, 1u);
+    tile = __shfl_sync(0xffffffffu, tile, 0);
+    if (tile >= tiles) return;
+    const auto offset = tile * width + lane;
+    bool done = offset >= count;
+    do {
+      if (!done) done = step(Reverse ? node_count - 1 - offset : first_and + offset);
+    } while (__any_sync(0xffffffffu, !done));
+  }
+}
+
 // A block claims its tile only once it is running. A dependency in an older
 // tile therefore cannot wait on a block that has yet to be scheduled.
 template <bool Reverse, unsigned SweepWindow = 0, class Step>

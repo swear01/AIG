@@ -42,6 +42,7 @@ struct Ready {
   NodeId* users;
   std::uint32_t* links;
   std::uint32_t ands;
+  std::uint32_t record_edges;
   std::uint32_t* cycle_offsets;
 };
 
@@ -92,10 +93,12 @@ __global__ void initialize(Build b, bool parallel, std::uint32_t old_depth) {
   if (!*b.selected.count) return;
   if (i < b.graph.node_count) {
     b.mapping[i] = kWaiting;
-    b.parked_at[i] = 0;
-    b.next_edge[i] = kWaiting;
-    b.parent[i] = i;
-    b.component_head[i] = 0;
+    if (b.parked_at) {
+      b.parked_at[i] = 0;
+      b.next_edge[i] = kWaiting;
+      b.parent[i] = i;
+      b.component_head[i] = 0;
+    }
   }
   if (i < b.capacity) {
     b.pending[i] = 0;
@@ -246,6 +249,9 @@ __device__ Lit intern(Build b, Lit x, Lit y) {
   }
 }
 
+// Keep the insertion-sort path local. Longer trees use two global arrays.
+constexpr std::uint32_t kLocalBalanceLeaves = 64;
+
 // `spare` holds `count` more words and is used when the tree has many terms.
 __device__ Lit balance_resolved(Build b, Lit* work, Lit* spare, std::uint32_t count,
                                 bool prefer_sharing) {
@@ -266,7 +272,7 @@ __device__ Lit balance_resolved(Build b, Lit* work, Lit* spare, std::uint32_t co
     if (!unique) work[unique++] = kLitTrue;
     return unique;
   };
-  if (count > 64) {
+  if (count > kLocalBalanceLeaves) {
     // One thread builds the tree, so its cost stays linear in the terms: a radix sort by
     // (level, literal), then a merge of two queues. Both queues stay ordered by level,
     // because joining the two earliest terms never gives an earlier one than the last.
@@ -390,13 +396,21 @@ __device__ Lit balance_resolved(Build b, Lit* work, Lit* spare, std::uint32_t co
 struct RebuildBalance {
   Build b;
   BalanceView trees;
+  NodeId blocked = 0;
 
-  __device__ bool operator()(NodeId root) const {
+  __device__ bool operator()(NodeId root) {
+    // Retry only the missing dependency until it is ready. The full scan
+    // below still acquires each mapping before using its node and level.
+    if (blocked) {
+      if (Atomic(b.mapping[blocked]).load(cuda::memory_order_relaxed) == kWaiting) return false;
+      blocked = 0;
+    }
     if (const auto parent = trees.parents[root]; parent && parent != kLitInvalid) return true;
     const auto resolve = [&](Lit lit) {
       const auto id = lit >> 1;
       if (id < b.graph.first_and) return lit;
       const auto mapped = Atomic(b.mapping[id]).load(cuda::memory_order_acquire);
+      if (mapped == kWaiting) blocked = id;
       return mapped == kWaiting ? kWaiting : mapped ^ (lit & 1u);
     };
     const auto begin = trees.offsets[root];
@@ -407,9 +421,8 @@ struct RebuildBalance {
       if (left == kWaiting || right == kWaiting) return false;
       output = intern(b, left, right);
     } else {
-      constexpr std::uint32_t kLocalLeaves = 17;
-      Lit short_tree[kLocalLeaves];
-      auto* work = count <= kLocalLeaves ? short_tree : trees.work + begin;
+      Lit short_tree[kLocalBalanceLeaves];
+      auto* work = count <= kLocalBalanceLeaves ? short_tree : trees.work + begin;
       for (std::uint32_t i = 0; i < count; ++i) {
         work[i] = resolve(trees.leaves[begin + i]);
         if (work[i] == kWaiting) return false;
@@ -423,7 +436,7 @@ struct RebuildBalance {
 };
 
 __global__ void rebuild_balance(Build b, BalanceView trees) {
-  tile_traverse<false>(b.graph.node_count, b.graph.first_and, b.state->next_tile,
+  warp_traverse<false>(b.graph.node_count, b.graph.first_and, b.state->next_tile,
                        RebuildBalance{b, trees});
 }
 
@@ -439,6 +452,9 @@ struct Rebuild {
     if constexpr (Ready) return b.mapping[id] ^ (lit & 1u);
     const auto value = Atomic(b.mapping[id]).load(cuda::memory_order_acquire);
     if (value != kWaiting) return value ^ (lit & 1u);
+    // Only a forward reference or an already parked dependency can start a
+    // parked chain. An SOP cover has only older cut leaves, so by induction
+    // no root parks and prepare_ready never allocates edges for those records.
     if (id >= root || Atomic(b.parked_at[id]).load(cuda::memory_order_acquire) == pass + 1)
       return kParked;
     return kWaiting;
@@ -542,6 +558,7 @@ __device__ void enqueue(State& state, Ready ready, NodeId node) {
 }
 
 // Build fanout lists only for edges that the ordered passes could not resolve.
+// The parked check excludes ancestor-only covers even when they duplicate logic.
 __global__ void prepare_ready(Build b, Ready ready, DepthRetry retry) {
   const auto i = thread_index();
   const auto root = b.graph.first_and + i;
@@ -559,7 +576,7 @@ __global__ void prepare_ready(Build b, Ready ready, DepthRetry retry) {
     const auto width = 2 * rep->and_count + 1;
     const auto begin = atomicAdd(&b.state->edge_tail, width);
     // Disjoint selected MFFCs bound the total number of local ANDs by ands.
-    if (begin + width > 3 * ready.ands) {
+    if (begin + width > ready.record_edges) {
       atomicExch(&b.state->result.overflow, 1u);
       return;
     }
@@ -1044,13 +1061,19 @@ Status compact_graph(Build b, WordBuffer& scan, WordBuffer& output, AigView& vie
 
 #include "deep_commit.cuh"
 
-// The ANDs the selected winners add together.
-__global__ void count_new_ands(SelectedView selected, std::uint64_t* total) {
+// Return both bounds in the same transfer. Each winner needs two edges
+// per inserted AND and one for the output, even if it inserts no ANDs.
+struct InsertionCount {
+  unsigned long long ands;
+  std::uint32_t winners;
+};
+__global__ void count_new_ands(SelectedView selected, InsertionCount* total) {
   std::uint64_t sum = 0;
   const auto winners = *selected.count;
   for (std::uint32_t i = thread_index(); i < winners; i += gridDim.x * blockDim.x)
     sum += selected.records[i].and_count;
-  if (sum) atomicAdd(reinterpret_cast<unsigned long long*>(total), static_cast<unsigned long long>(sum));
+  if (thread_index() == 0) total->winners = winners;
+  if (sum) atomicAdd(&total->ands, static_cast<unsigned long long>(sum));
 }
 
 }  // namespace
@@ -1078,43 +1101,54 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     return std::unexpected("GPU commit exceeds dependency index capacity");
   }
   if (!balance && selected.added_ands != ~0u &&
-      std::uint64_t{g.node_count} + ands + selected.added_ands >= kLitInvalid / 2) {
+      std::uint64_t{g.node_count} + selected.added_ands >= kLitInvalid / 2) {
     return std::unexpected("GPU commit exceeds node capacity");
   }
   // Every old AND is rebuilt at most once and every winner adds its own ANDs, so the
   // winners' total bounds what a rebuild inserts on top of the old ANDs.
   auto max_new_ands = selected.max_new_ands;
+  auto max_winners = ands;
   if (!balance && selected.added_ands == ~0u && max_new_ands == ~0u) {
     if (!selected.records) {
       max_new_ands = 0;
     } else {
-      if (auto status = scan.reserve(sizeof(std::uint64_t) / sizeof(std::uint32_t)); !status)
+      if (auto status = scan.reserve(sizeof(InsertionCount) / sizeof(std::uint32_t)); !status)
         return status;
-      auto* total = reinterpret_cast<std::uint64_t*>(scan.data());
+      auto* total = reinterpret_cast<InsertionCount*>(scan.data());
       if (auto status = check(cudaMemsetAsync(total, 0, sizeof(*total)), "clear GPU commit insertions");
           !status) return status;
       count_new_ands<<<std::min(blocks(ands), 1024u), kBlockSize>>>(selected, total);
       if (auto status = check(cudaGetLastError(), "count GPU commit insertions"); !status)
         return status;
-      std::uint64_t inserted = 0;
+      InsertionCount inserted{};
       if (auto status = copy_and_wait(&inserted, total, sizeof(inserted), cudaMemcpyDeviceToHost, nullptr);
           !status) return status;
-      max_new_ands = static_cast<std::uint32_t>(std::min<std::uint64_t>(inserted, ands));
+      max_new_ands = static_cast<std::uint32_t>(std::min<std::uint64_t>(inserted.ands, ands));
+      max_winners = std::min(ands, inserted.winners);
     }
   }
   const NodeId capacity = balance ? g.node_count
-      : selected.added_ands != ~0u ? g.node_count + ands + selected.added_ands
+      : selected.added_ands != ~0u ? g.node_count + selected.added_ands
                                    : g.node_count + std::min(ands, max_new_ands);
   const auto hash_size = std::bit_ceil(2 * std::size_t{capacity - g.first_and} + 1);
   constexpr std::size_t state_words = sizeof(State) / sizeof(std::uint32_t);
   static_assert(sizeof(State) % sizeof(std::uint32_t) == 0);
+  // An ordered balance tree needs only the old-to-new mapping. The other
+  // six arrays handle replacement dependencies, cycles and depth retries.
+  const auto old_words = (balance ? 1 : 7) * std::size_t{g.node_count};
   // One spare word lets the raw fanin slots hold aligned 64-bit links.
-  const auto build_words = state_words + 7 * std::size_t{g.node_count} +
+  const auto build_words = state_words + old_words +
                            (followup.storage ? 7 : 6) * std::size_t{capacity} + hash_size + 1;
-  const auto ready_words = !balance
-      ? 2 * std::size_t{g.node_count} + 9 * std::size_t{ands} : 0;
+  // Original fanins use two links per AND. Only record edges need both
+  // a user and a link. Each drain sees a subset of the winners. Programs
+  // duplicating more than the original ANDs (SOP covers) only reference
+  // ancestors, so the ordered build resolves them before this queue.
+  const auto record_edges = 2 * std::min(ands, capacity - g.node_count) + max_winners;
+  const auto ready_words = balance ? 0 : 2 * (std::size_t{ands} + record_edges);
   // A graph whose levels had to be ranked would stall the tile rebuild too.
-  const bool use_parallel = !balance && ranked && ranked->enabled && a.level && a.rev_level;
+  // The parallel level guesses starting at parent must stop before next_edge.
+  const bool use_parallel = !balance && ranked && ranked->enabled && a.level && a.rev_level &&
+                            capacity <= 3 * std::size_t{g.node_count};
   // The parallel commit does not use the ready queue. It is added to the scratch only when
   // the commit falls back to the ordered rebuild.
   bool with_ready = ready_words && !use_parallel;
@@ -1132,21 +1166,17 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   const auto bind = [&] {
     auto* state = reinterpret_cast<State*>(scratch.data());
     auto* mapping = scratch.data() + state_words;
-    auto* required = mapping + g.node_count;
-    auto* parked_at = required + g.node_count;
-    auto* parent = parked_at + g.node_count;
-    auto* component_head = parent + g.node_count;
-    auto* next_member = component_head + g.node_count;
-    auto* next_edge = next_member + g.node_count;
-    auto* first = next_edge + g.node_count;
+    const auto side = [&](unsigned i) {
+      return balance ? nullptr : mapping + std::size_t{i} * g.node_count;
+    };
+    auto* first = mapping + old_words;
     auto* second = first + capacity;
     auto* level = second + capacity;
     auto* pending = level + capacity;
     auto* live = pending + capacity;
     auto* dense = live + capacity;
     auto* hash = dense + capacity;
-    b = Build{g, a, selected, state, mapping, required, parked_at, parent,
-              component_head, next_member, next_edge,
+    b = Build{g, a, selected, state, mapping, side(1), side(2), side(3), side(4), side(5), side(6),
               first, second, level, pending, live, dense,
               hash, hash_size - 1, capacity, max_depth,
               followup.storage ? hash + hash_size + 1 : nullptr, followup.found};
@@ -1158,9 +1188,10 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
   const auto prepare = [&](bool parallel) -> Status {
     if (auto status = check(cudaMemsetAsync(b.hash, 0, hash_size * sizeof(*b.hash)),
                             "clear commit hash"); !status) return status;
-    // The legacy scan is unconditional, even when no winners were selected.
-    if (auto status = check(cudaMemsetAsync(b.live, 0, capacity * sizeof(*b.live)),
-                            "clear live flags"); !status) return status;
+    if (parallel) {
+      if (auto status = check(cudaMemsetAsync(b.live, 0, capacity * sizeof(*b.live)),
+                              "clear live flags"); !status) return status;
+    }
     // The host reads the record after this kernel. Zero it here so a field
     // with no device reader is still defined when it is copied back.
     if (auto status = check(cudaMemsetAsync(b.state, 0, sizeof(State)),
@@ -1210,7 +1241,11 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     }
     if (auto status = prepare(false); !status) return status;
   }
-  const auto finalize = [&] {
+  const auto finalize = [&]() -> Status {
+    // The ordered rebuild is done using live for dependency counts. The scan
+    // reads every flag, including the unused tail and the no-winner case.
+    if (auto status = check(cudaMemsetAsync(b.live, 0, capacity * sizeof(*b.live)),
+                            "clear live flags"); !status) return status;
     prepare_compact<<<1, 1>>>(b);
     if (g.po_count) mark_outputs<<<blocks(g.po_count), kBlockSize>>>(b);
     if (capacity > g.first_and) {
@@ -1226,7 +1261,12 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     return Status{};
   };
   if (balance) {
-    rebuild_balance<<<scaled_tile_blocks(g.node_count - g.first_and), kBlockSize>>>(b, *balance);
+    // Extra tree builders help small, deep graphs. On shallow graphs
+    // they tend to wait for mappings of earlier tiles.
+    const auto grid = ands < (1u << 18) && old_depth > 32
+                          ? std::clamp(blocks(ands), 1u, 512u)
+                          : scaled_tile_blocks(ands);
+    rebuild_balance<<<grid, kBlockSize>>>(b, *balance);
     return finalize();
   }
   for (unsigned pass = 0; pass < kBuildPasses; ++pass) {
@@ -1244,16 +1284,18 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     }
   };
   if (with_ready && ands) {
-    auto* heads = scratch.data() + build_words;
+    // Until compaction the output's two fanin arrays are free. Each holds
+    // capacity >= g.node_count words, and live is just as large.
+    auto* heads = output.data();
     auto* tasks = heads + g.node_count;
-    auto* dependencies = tasks + ands;
-    auto* users = dependencies + g.node_count;
-    auto* links = users + 3 * std::size_t{ands};
+    auto* dependencies = b.live;
+    auto* users = scratch.data() + build_words;
+    auto* links = users + record_edges;
     if (auto status = check(cudaMemsetAsync(heads, 0, (std::size_t{g.node_count} + ands) *
                                                     sizeof(*heads)), "clear GPU ready queue");
         !status) return status;
     // Depth assignment has already finished using required.
-    ready = {heads, dependencies, tasks, users, links, ands, b.required};
+    ready = {heads, dependencies, tasks, users, links, ands, record_edges, b.required};
     drain_ready();
   }
   if (ands) {
