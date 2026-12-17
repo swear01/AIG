@@ -141,6 +141,31 @@ void check_early_cut_order() {
   CHECK(w.find(lit_id(g.pi_lit(4))) == 0);
 }
 
+// After opening the right branch, the only unpaired leaf is deepest.
+// It must win the last expansion and the untouched pair must stay in order.
+void check_odd_cut_order() {
+  using namespace resub_detail;
+  Aig g = Aig::with_inputs(7);
+  const auto p = g.add_and(g.pi_lit(0), g.pi_lit(1));
+  const auto q = g.add_and(g.pi_lit(2), g.pi_lit(3));
+  const auto r = g.add_and(g.pi_lit(4), g.pi_lit(5));
+  const auto deep = g.add_and(r, g.pi_lit(6));
+  const auto root = g.add_and(p, g.add_and(q, deep));
+  g.add_po(root);
+  const IndexedGraph indexed(g);
+  for (bool preserve : {false, true}) {
+    Window<FrameStore> w(FrameStore{});
+    w.build(indexed.view(), lit_id(root), 4, preserve);
+    CHECK(w.nl == 4);
+    if (w.nl != 4) continue;
+    unsigned i = 0;
+    for (auto lit : {p, q, r, g.pi_lit(6)}) {
+      CHECK(w.id(w.leaf(i)) == lit_id(lit));
+      ++i;
+    }
+  }
+}
+
 // All three IDs hash to the same initial slot. A set bit alone must
 // neither admit a missing node nor hide a displaced one.
 void check_window_collisions() {
@@ -435,6 +460,7 @@ int main() {
   check_fanout_edges();
   check_side_indices();
   check_early_cut_order();
+  check_odd_cut_order();
   check_window_collisions();
   check_deep_cut_order();
   check_odc_candidate();

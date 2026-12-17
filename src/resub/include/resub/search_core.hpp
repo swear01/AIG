@@ -215,31 +215,49 @@ struct Window : Store::WindowArrays {
     while (ni < kMaxWindowAnds) {
       std::uint32_t chosen = 0, cost = 3, best_rank = 0, best_level = 0;
       std::uint64_t seen = 0;
-      for (auto todo = expandable; todo; todo &= todo - 1) {
-        const auto i = first(todo);
-        const auto n = id(i);
-        const auto a = lit_id(g.fanin0[n]), b = lit_id(g.fanin1[n]);
-        const auto next = std::uint32_t{a != 0 && find(a) == 0} +
-                          std::uint32_t{b != 0 && b != a && find(b) == 0};
-        if (nl - 1 + next > max_leaves) continue;
-        // Break ties by level until four leaves are exposed, so a single
-        // user near the root cannot pull the cut down one branch too soon.
-        // Sharing an input can let the other branch expand for free. A
-        // single-user node is easier to reclaim. Hash collisions only affect
-        // priority. Keep level priority under -l and for wide cuts.
-        std::uint32_t rank = 0;
-        if (!preserve_levels && max_leaves <= 8 && nl >= 4 && next == 2) {
-          const auto inputs = bit(a) | bit(b);
-          rank = ((seen & inputs) ? 2u : 0u) + (g.fanout[n] == 1);
-          seen |= inputs;
-        }
-        if (next < cost ||
-            (next == cost && (rank > best_rank ||
-                              (rank == best_rank && g.level[n] > best_level)))) {
-          best_rank = rank;
-          best_level = g.level[n];
-          chosen = i;
-          cost = next;
+      // Fetch two leaves together, then rank them in insertion order.
+      // Reuse the first address for a missing partner and ignore its copy.
+      for (auto todo = expandable; todo;) {
+        const auto ix = first(todo);
+        todo &= todo - 1;
+        const bool pair = todo != 0;
+        const auto iy = pair ? first(todo) : ix;
+        todo &= todo - 1;
+        const auto x = id(ix), y = id(iy);
+        const auto ax = lit_id(g.fanin0[x]), bx = lit_id(g.fanin1[x]);
+        const auto ay = lit_id(g.fanin0[y]), by = lit_id(g.fanin1[y]);
+        const auto lx = g.level[x], ly = g.level[y];
+        const auto fx = g.fanout[x], fy = g.fanout[y];
+#if defined(__CUDACC__)
+#pragma unroll
+#endif
+        for (unsigned side = 0; side < 2; ++side) {
+          if (side && !pair) break;
+          const auto i = side ? iy : ix;
+          const auto a = side ? ay : ax, b = side ? by : bx;
+          const auto level = side ? ly : lx, refs = side ? fy : fx;
+          const auto next = std::uint32_t{a != 0 && find(a) == 0} +
+                            std::uint32_t{b != 0 && b != a && find(b) == 0};
+          if (nl - 1 + next > max_leaves) continue;
+          // Break ties by level until four leaves are exposed, so a single
+          // user near the root cannot pull the cut down one branch too soon.
+          // Sharing an input can let the other branch expand for free. A
+          // single-user node is easier to reclaim. Hash collisions only affect
+          // priority. Keep level priority under -l and for wide cuts.
+          std::uint32_t rank = 0;
+          if (!preserve_levels && max_leaves <= 8 && nl >= 4 && next == 2) {
+            const auto inputs = bit(a) | bit(b);
+            rank = ((seen & inputs) ? 2u : 0u) + (refs == 1);
+            seen |= inputs;
+          }
+          if (next < cost ||
+              (next == cost && (rank > best_rank ||
+                                (rank == best_rank && level > best_level)))) {
+            best_rank = rank;
+            best_level = level;
+            chosen = i;
+            cost = next;
+          }
         }
       }
       if (!chosen) break;
@@ -802,11 +820,15 @@ struct Divisors : Store::template MatchArrays<Words> {
     if (g.fanout_begin == nullptr) return;
     constexpr auto capacity = kMaxDivisors;
     const auto fanout_limit = g.fanout_limit();
+    // Each original divisor feeds at least one AND in the cone. A row
+    // with only that edge cannot add a side divisor. New divisors may
+    // lead to another new node even with just one edge.
+    const auto cone_count = count;
     for (std::uint32_t i = 0; i < count && count < capacity; ++i) {
       const std::uint32_t index = divisor(i);
       const auto n = w.id(index);
       const auto begin = g.fanout_begin[n], end = g.fanout_begin[n + 1];
-      if (end - begin > fanout_limit) continue;
+      if (end - begin > fanout_limit || (i < cone_count && end - begin < 2)) continue;
       for (auto j = begin; j < end && count < capacity; ++j) {
         const auto edge = g.fanout_edges[j];
         const auto next = edge.user, side = edge.sibling();
