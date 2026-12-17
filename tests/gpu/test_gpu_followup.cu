@@ -105,6 +105,26 @@ Aig download(gpu::AigView view, std::uint32_t pis) {
   return graph;
 }
 
+// The reverse walk waits only for AND users, even at nodes that also drive POs.
+Aig finish_and_check(Followup& rounds, const Aig& graph, WordBuffer* carried) {
+  WordBuffer scratch, output;
+  gpu::AigView view;
+  const std::uint32_t* and_uses = nullptr;
+  CHECK(rounds.finish(scratch, output, view, carried, and_uses).has_value());
+  const auto compact = download(view, graph.num_pis);
+  CHECK_OK(check_topological(compact));
+  CHECK(test::truth_tables(compact) == test::truth_tables(graph));
+  std::vector<std::uint32_t> expected(view.node_count), actual(view.node_count);
+  for (NodeId id = compact.first_and(); id < compact.num_nodes(); ++id) {
+    ++expected[lit_id(compact.fanin0[id])];
+    ++expected[lit_id(compact.fanin1[id])];
+  }
+  CHECK(cudaMemcpy(actual.data(), and_uses, actual.size() * sizeof(std::uint32_t),
+                   cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(actual == expected);
+  return compact;
+}
+
 // A chain of eight ANDs. The third has four users, the others one.
 struct Chain {
   Aig graph = Aig::with_inputs(4);
@@ -154,13 +174,8 @@ void listed_roots() {
 }
 
 void check_output(Rounds& rounds, const Aig& graph, std::uint32_t ands) {
-  WordBuffer scratch, output;
-  gpu::AigView view;
-  CHECK(rounds.rounds.finish(scratch, output, view, nullptr).has_value());
-  const auto compact = download(view, graph.num_pis);
-  CHECK_OK(check_topological(compact));
+  const auto compact = finish_and_check(rounds.rounds, graph, nullptr);
   CHECK(compact.num_ands() == ands);
-  CHECK(test::truth_tables(compact) == test::truth_tables(graph));
 }
 
 // One sweep can move both an inverted PO and an AND without an index.
@@ -290,13 +305,9 @@ void commit_in_place(unsigned extra_pos) {
   const auto carry = std::ssize(next);
 
   // The carried roots survive the renumbering that makes room for more rounds.
-  WordBuffer scratch, output, carried;
-  gpu::AigView view;
-  CHECK(rounds.rounds.finish(scratch, output, view, &carried).has_value());
-  const auto compact = download(view, graph.num_pis);
+  WordBuffer carried;
+  const auto compact = finish_and_check(rounds.rounds, graph, &carried);
   CHECK(compact.num_ands() == 6);
-  CHECK_OK(check_topological(compact));
-  CHECK(test::truth_tables(compact) == test::truth_tables(graph));
   std::vector<std::uint32_t> words(compact.num_nodes());
   CHECK(cudaMemcpy(words.data(), carried.data(), words.size() * sizeof(std::uint32_t),
                    cudaMemcpyDeviceToHost) == cudaSuccess);
@@ -305,6 +316,24 @@ void commit_in_place(unsigned extra_pos) {
   Rounds again;
   CHECK(again.begin(compact, words));
   CHECK(std::ssize(again.listed()) == carry);
+}
+
+void remove_all_ands() {
+  auto graph = Aig::with_inputs(2);
+  const auto a = graph.pi_lit(0), b = graph.pi_lit(1);
+  const auto inner = graph.add_and(lit_not(a), b);
+  const auto root = graph.add_and(a, lit_not(inner));  // equal to a
+  for (const auto po : {root, lit_not(root), a, kLitFalse, kLitTrue}) graph.add_po(po);
+  const std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
+  Rounds rounds;
+  CHECK(rounds.begin(graph, info));
+  CHECK(rounds.listed().empty());
+  const gpu::ReplacementRecord records[] = {{{lit_id(root), 2, 0, 0, 0}, a, 0, {}}};
+  bool shrank = false;
+  CHECK(rounds.commit(records, graph.num_nodes(), shrank));
+  CHECK(shrank && rounds.rounds.ands() == 0);
+  const auto compact = finish_and_check(rounds.rounds, graph, nullptr);
+  CHECK(compact.num_ands() == 0);
 }
 
 // Independent (a & b) | (a & !b) roots exercise a short list, partial
@@ -372,5 +401,6 @@ int main() {
   // Two full warps and one lane of a partial warp reference r. Redirecting
   // these outputs also exhausts the link pool and rebuilds the index.
   commit_in_place(65);
+  remove_all_ands();
   return test::finish("test_gpu_followup");
 }

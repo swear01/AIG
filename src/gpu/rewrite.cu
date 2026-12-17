@@ -229,16 +229,17 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       if (!timing.rev_level) {
         if (auto status = analysis_.finish_reverse(g, nullptr, ranked); !status) return status;
       }
-      analysis_.revision_ = graph.revision_;
-      if (ranked) analysis_.ranked_revision_ = graph.revision_;
+      analysis_.publish(graph.revision_, ranked);
       break;
     }
     int slot = 0;
     while (slot == published_ || slot == current) ++slot;
     auto& spare = graphs_[slot];
     AigView view;
+    const std::uint32_t* and_uses = nullptr;
     if (auto status = rounds.finish(scan_scratch_, spare.storage_, view,
-                                    again ? &followup_info_ : nullptr); !status) return status;
+                                    again ? &followup_info_ : nullptr, and_uses); !status)
+      return status;
     // The renumbered graph takes the place of the batch output. Every other pass
     // alternates between two slots, so the third one does not stay allocated.
     const auto bound = graph.depth();
@@ -247,7 +248,9 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     auto& next = graph;
     // Levels only fell, so the old depth bounds the new one until it is measured.
     next.set_resident(view, bound);
-    if (auto status = analyze_resident(next, analysis_, nullptr, levels); !status) return status;
+    if (auto status = analysis_.start_resident(view, nullptr, levels, nullptr, nullptr, ranked,
+                                               and_uses); !status) return status;
+    analysis_.publish(next.revision_, ranked);
     if (auto status = detail::copy_and_wait(&next.depth_, analysis_.view().depth,
                                             sizeof(next.depth_), cudaMemcpyDeviceToHost, nullptr);
         !status) return status;

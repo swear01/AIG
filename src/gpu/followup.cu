@@ -1,4 +1,5 @@
 #include "followup.cuh"
+#include "fanout.cuh"
 
 #include <algorithm>
 #include <bit>
@@ -406,16 +407,6 @@ __global__ void fu_begin(View p, AnalysisView a, const std::uint32_t* info, std:
   }
 }
 
-// Recount live uses when rebuilding an index after in-place edits.
-__global__ void fu_count_users(View p, std::uint32_t count, std::uint32_t* counts) {
-  const auto i = thread_index();
-  if (i < p.po_count) atomicAdd(counts + (p.pos[i] >> 1), 1u);
-  const NodeId node = p.first_and + i;
-  if (node >= count || !p.live(node)) return;
-  atomicAdd(counts + (p.fanin0[node] >> 1), 1u);
-  atomicAdd(counts + (p.fanin1[node] >> 1), 1u);
-}
-
 __global__ void fu_fill_users(View p, std::uint32_t count, std::uint32_t* cursor,
                               std::uint32_t* users) {
   const auto i = thread_index();
@@ -808,14 +799,16 @@ __global__ void fu_level_keys(View p, std::uint32_t count, std::uint32_t dead_ke
 }
 
 __global__ void fu_place(const NodeId* sorted, NodeId* order, NodeId first_and,
-                         std::uint32_t live) {
+                         std::uint32_t nodes, const std::uint32_t* fan, std::uint32_t* uses) {
   const auto i = thread_index();
-  if (i < first_and) order[i] = i;
-  if (i < live) order[sorted[i]] = first_and + i;
+  if (i >= nodes) return;
+  const auto from = i < first_and ? i : sorted[i - first_and];
+  order[from] = i;
+  uses[i] = fan[from];
 }
 
 __global__ void fu_renumber(View p, const NodeId* sorted, const NodeId* order, std::uint32_t live,
-                            Lit* first, Lit* second, Lit* pos) {
+                            Lit* first, Lit* second, Lit* pos, std::uint32_t* uses) {
   const auto i = thread_index();
   const auto translate = [&](Lit lit) { return (order[lit >> 1] << 1) | (lit & 1u); };
   if (i < p.first_and) {
@@ -827,7 +820,12 @@ __global__ void fu_renumber(View p, const NodeId* sorted, const NodeId* order, s
     first[i] = min(a, b);
     second[i] = max(a, b);
   }
-  if (i < p.po_count) pos[i] = translate(p.pos[i]);
+  if (i < p.po_count) {
+    const auto lit = translate(p.pos[i]);
+    pos[i] = lit;
+    // Only ANDs signal readiness in the reverse walk. Drop each PO reference.
+    remove_output(uses, lit >> 1);
+  }
 }
 
 __global__ void fu_unchanged(std::uint32_t nodes, std::uint32_t* info) {
@@ -922,14 +920,13 @@ Status Followup::build_users(cudaStream_t stream, const std::uint32_t* initial_f
   auto* cursor = p.pool_head;
   auto* begin = index_base() + index_offset_;
   const auto threads = std::max(count_ - first_and_, po_count_);
-  // The first index uses the snapshot counts, including PO references. After
-  // edits, recount into the cursor array so dead slots contribute zero.
+  // A deferred index can be built mid-sweep. Redirected nodes still own
+  // their fanin slots until removal. Exclude only holes, just as fill does.
   const auto* counts = initial_fanout;
   if (!counts) {
-    if (auto status = check(cudaMemsetAsync(cursor, 0, indexed_ * sizeof(*cursor), stream),
-                            "count follow-up users"); !status) return status;
-    if (threads) fu_count_users<<<blocks(threads), kBlockSize, 0, stream>>>(p, count_, cursor);
-    if (auto status = check(cudaGetLastError(), "count follow-up users"); !status) return status;
+    copy_live_fanout<<<blocks(indexed_), kBlockSize, 0, stream>>>(
+        p.fanin0, p.fan, first_and_, indexed_, cursor);
+    if (auto status = check(cudaGetLastError(), "copy follow-up users"); !status) return status;
     counts = cursor;
   }
   // There are exactly indexed_ counts. Write the leading zero separately.
@@ -1162,7 +1159,7 @@ Status Followup::finish_commit(cudaStream_t stream) {
 }
 
 Status Followup::finish(WordBuffer& scratch, WordBuffer& output, AigView& view_out,
-                        WordBuffer* info) {
+                        WordBuffer* info, const std::uint32_t*& and_uses) {
   const auto p = view();
   const auto ands = count_ - first_and_;
   const NodeId nodes = first_and_ + live_ands_;
@@ -1176,10 +1173,11 @@ Status Followup::finish(WordBuffer& scratch, WordBuffer& output, AigView& view_o
   auto* first = output.data();
   auto* second = first + capacity;
   auto* pos = second + capacity;
-  // The per-node arrays of the rounds are free now.
-  auto* keys = p.walk;
+  // Each AND overwrites its own level with its sort key. Keep fanout and
+  // the list of roots intact until renumbering and restart carry are done.
+  auto* keys = p.lvl + first_and_;
   auto* keys_out = p.redir;
-  auto* ids = p.fan;
+  auto* ids = p.walk;
   auto* sorted = p.changed;
   auto* order = p.lvl;
   if (info) {
@@ -1203,15 +1201,17 @@ Status Followup::finish(WordBuffer& scratch, WordBuffer& output, AigView& view_o
                                                            ids, sorted, ands, 0, bits),
                             "sort follow-up nodes"); !status) return status;
   }
-  fu_place<<<blocks(std::max(first_and_, live_ands_)), kBlockSize>>>(sorted, order, first_and_,
-                                                                   live_ands_);
+  // The unsorted IDs are free. Reuse them for counts in compact node order.
+  auto* uses = ids;
+  fu_place<<<blocks(nodes), kBlockSize>>>(sorted, order, first_and_, nodes, p.fan, uses);
   fu_renumber<<<blocks(std::max(nodes, po_count_)), kBlockSize>>>(p, sorted, order, live_ands_,
-                                                                first, second, pos);
+                                                                first, second, pos, uses);
   if (info) {
     fu_unchanged<<<blocks(nodes), kBlockSize>>>(nodes, info->data());
     if (active_) fu_carry<<<blocks(active_), kBlockSize>>>(p, order, active_, info->data());
   }
   if (auto status = check(cudaGetLastError(), "renumber follow-up graph"); !status) return status;
+  and_uses = uses;
   view_out = {first, second, pos, nodes, first_and_, po_count_};
   return check(cudaStreamSynchronize(nullptr), "renumber follow-up graph");
 }
