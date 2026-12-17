@@ -452,6 +452,9 @@ struct Rebuild {
     if constexpr (Ready) return b.mapping[id] ^ (lit & 1u);
     const auto value = Atomic(b.mapping[id]).load(cuda::memory_order_acquire);
     if (value != kWaiting) return value ^ (lit & 1u);
+    // Only a forward reference or an already parked dependency can start a
+    // parked chain. An SOP cover has only older cut leaves, so by induction
+    // no root parks and prepare_ready never allocates edges for those records.
     if (id >= root || Atomic(b.parked_at[id]).load(cuda::memory_order_acquire) == pass + 1)
       return kParked;
     return kWaiting;
@@ -555,6 +558,7 @@ __device__ void enqueue(State& state, Ready ready, NodeId node) {
 }
 
 // Build fanout lists only for edges that the ordered passes could not resolve.
+// The parked check excludes ancestor-only covers even when they duplicate logic.
 __global__ void prepare_ready(Build b, Ready ready, DepthRetry retry) {
   const auto i = thread_index();
   const auto root = b.graph.first_and + i;
