@@ -72,7 +72,7 @@ struct Followup::View {
   std::uint8_t* low;     // fanout was at most kFanoutCompared at the last listing
   Lit* redir;            // where the users of a removed node go; a stack link once it is dead
   std::uint32_t* gone;   // one bit per node with a redirection
-  NodeId* list;          // active roots, then the nodes the commit redirects
+  NodeId* list;          // active roots, overwritten from slot zero by redirects
   NodeId* changed;       // nodes whose marks the commit set
   NodeId* walk;          // the frontier walk, then the winner outputs and the gathered users
   std::uint32_t* noted;  // one bit per node in `changed`
@@ -179,6 +179,7 @@ struct Followup::View {
     __threadfence();
     atomicOr(gone + (id >> 5), 1u << (id & 31u));
     atomicAdd(&c->moved, 1u);
+    // Active roots have been consumed. The first redirect reuses list[0].
     list[atomicAdd(&c->replaced, 1u)] = id;
   }
   // Redirections lead to distinct nodes, so a chain visits each slot at most once.

@@ -1049,7 +1049,8 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
         if (auto status = detail::check(cudaGetLastError(), "gather_winner_cuts"); !status)
           return status;
       }
-      // discard waits for the gather before releasing the cuts and winner slots.
+      // WordBuffer::discard calls cudaDeviceSynchronize before cudaFree,
+      // so the gather finishes before either input can be freed or reused.
       if (auto status = claims_.discard(); !status) return status;
       cuts.view_ = {};
       cuts.revision_ = 0;
@@ -1070,8 +1071,10 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
         if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status)
           return status;
         view.records = records;
-        view.winner_by_root = selected_.data();
       }
+      // With zero winners, choose_candidates already cleared this map.
+      // Otherwise refresh the pointer after the possible reallocation.
+      view.winner_by_root = selected_.data();
     }
     if (resident) selected_view_ = view;
     if (selection) {
