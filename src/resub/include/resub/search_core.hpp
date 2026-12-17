@@ -173,15 +173,25 @@ struct Window : Store::WindowArrays {
     return fanin(i / 2, i % 2);
   }
 
+  // An empty hash bucket rules out a node. A hit still needs the full ID
+  // check in probe, including any collisions with other window entries.
+  std::uint64_t occupied = 0;
+  AIG_RESUB_HD static std::uint64_t bit(NodeId n) {
+    return std::uint64_t{1} << ((n * 0x9e3779b9u) >> 26);
+  }
+
   AIG_RESUB_HD std::uint32_t probe(NodeId n) const {
     auto s = (n * 0x9e3779b9u) >> 24;
     while (slot(s) != 0 && id(slot(s)) != n) s = (s + 1) & (kSlots - 1);
     return s;
   }
-  AIG_RESUB_HD std::uint8_t find(NodeId n) const { return n == 0 ? 0 : slot(probe(n)); }
+  AIG_RESUB_HD std::uint8_t find(NodeId n) const {
+    return n && (occupied & bit(n)) ? slot(probe(n)) : 0;
+  }
   AIG_RESUB_HD std::uint8_t add(NodeId n) {
     const auto s = probe(n);
     if (slot(s) == 0) {
+      occupied |= bit(n);
       id(++nodes) = n;
       slot(s) = static_cast<std::uint8_t>(nodes);
     }
@@ -190,13 +200,24 @@ struct Window : Store::WindowArrays {
 
   AIG_RESUB_HD void build(GraphView g, NodeId root, std::uint32_t max_leaves,
                           bool preserve_levels = false) {
-    leaf(nl++) = add(root);
+    // A new leaf always gets a larger index than every earlier leaf.
+    // Visit set bits in order to preserve tie breaks and truth variables.
+    std::uint64_t leaves = 1ULL << add(root);
+    auto expandable = leaves;
+    nl = 1;
+    const auto first = [](std::uint64_t mask) {
+#ifdef __CUDA_ARCH__
+      return static_cast<std::uint8_t>(__ffsll(mask) - 1);
+#else
+      return static_cast<std::uint8_t>(__builtin_ctzll(mask));
+#endif
+    };
     while (ni < kMaxWindowAnds) {
-      std::uint32_t chosen = nl, cost = 3, best_rank = 0, best_level = 0;
+      std::uint32_t chosen = 0, cost = 3, best_rank = 0, best_level = 0;
       std::uint64_t seen = 0;
-      for (std::uint32_t i = 0; i < nl; ++i) {
-        const auto n = id(leaf(i));
-        if (n < g.first_and) continue;
+      for (auto todo = expandable; todo; todo &= todo - 1) {
+        const auto i = first(todo);
+        const auto n = id(i);
         const auto a = lit_id(g.fanin0[n]), b = lit_id(g.fanin1[n]);
         const auto next = std::uint32_t{a != 0 && find(a) == 0} +
                           std::uint32_t{b != 0 && b != a && find(b) == 0};
@@ -208,7 +229,6 @@ struct Window : Store::WindowArrays {
         // priority. Keep level priority under -l and for wide cuts.
         std::uint32_t rank = 0;
         if (!preserve_levels && max_leaves <= 8 && nl >= 4 && next == 2) {
-          const auto bit = [](NodeId v) { return 1ULL << ((v * 0x9e3779b9u) >> 26); };
           const auto inputs = bit(a) | bit(b);
           rank = ((seen & inputs) ? 2u : 0u) + (g.fanout[n] == 1);
           seen |= inputs;
@@ -222,18 +242,21 @@ struct Window : Store::WindowArrays {
           cost = next;
         }
       }
-      if (chosen == nl) break;
-      const auto index = leaf(chosen);
+      if (!chosen) break;
+      const auto index = static_cast<std::uint8_t>(chosen);
       const auto n = id(index);
-      for (auto i = chosen + 1; i < nl; ++i) leaf(i - 1) = leaf(i);
+      leaves ^= 1ULL << index;
+      expandable ^= 1ULL << index;
       --nl;
       for (std::uint32_t i = 0; i < 2; ++i) {
         const auto lit = i == 0 ? g.fanin0[n] : g.fanin1[n];
-        auto fi = find(lit_id(lit));
-        if (fi == 0 && lit_id(lit) != 0) {
-          fi = add(lit_id(lit));
+        const auto before = nodes;
+        const auto fi = lit_id(lit) == 0 ? std::uint8_t{0} : add(lit_id(lit));
+        if (nodes != before) {
           remaining(fi) = kManyRefs;
-          leaf(nl++) = fi;
+          leaves |= 1ULL << fi;
+          if (lit_id(lit) >= g.first_and) expandable |= 1ULL << fi;
+          ++nl;
         }
         fanin(index, i) = static_cast<std::uint8_t>((fi << 1) | (lit & 1u));
       }
@@ -247,6 +270,7 @@ struct Window : Store::WindowArrays {
       }
       inside(i) = index;
     }
+    for (std::uint32_t i = 0; leaves; ++i, leaves &= leaves - 1) leaf(i) = first(leaves);
   }
 
   // Internal entries with no remaining references belong to the MFFC.

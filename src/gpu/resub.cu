@@ -434,8 +434,10 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
     return status;
   auto* const lists = kernel_scratch_.data() + slots * slot_words;
   unsigned shift = 0;
-  if (follow_up && slots < block_cap) {
-    while (shift < 5 && (slots << shift) <= block_cap) ++shift;
+  // For a short first pass or follow-up, expose more than two waves of
+  // blocks so long searches do not hold up an entire warp of roots.
+  if (slots < block_cap) {
+    while (shift < 5 && (slots << shift) <= 2 * block_cap) ++shift;
   }
   const ScratchSlots scratch{kernel_scratch_.data(), pending_count + 1, lists, warp_words,
                              per_thread, shift};

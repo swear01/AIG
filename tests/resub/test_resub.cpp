@@ -141,6 +141,42 @@ void check_early_cut_order() {
   CHECK(w.find(lit_id(g.pi_lit(4))) == 0);
 }
 
+// All three IDs hash to the same initial slot. A set bit alone must
+// neither admit a missing node nor hide a displaced one.
+void check_window_collisions() {
+  using namespace resub_detail;
+  Window<FrameStore> w(FrameStore{});
+  CHECK(w.add(1) == 1);
+  CHECK(w.find(234) == 0);
+  CHECK(w.add(234) == 2);
+  CHECK(w.find(1) == 1);
+  CHECK(w.find(234) == 2);
+  CHECK(w.find(611) == 0);
+  CHECK(w.add(234) == 2);
+  CHECK(w.nodes == 2);
+}
+
+// Reach all 60 cone indices, keeping the first 11 exposed PIs on the
+// cut as the chain expands past bit 31. The last expansion adds PI 0.
+void check_deep_cut_order() {
+  using namespace resub_detail;
+  Aig g = Aig::with_inputs(kMaxLeaves);
+  auto root = g.pi_lit(0);
+  for (unsigned i = kMaxWindowAnds; i > 0; --i)
+    root = g.add_and(root, g.pi_lit(1 + (i - 1) % (kMaxLeaves - 1)));
+  g.add_po(root);
+  const IndexedGraph indexed(g);
+  Window<FrameStore> w(FrameStore{});
+  w.build(indexed.view(), lit_id(root), kMaxLeaves);
+  CHECK(w.ni == kMaxWindowAnds);
+  CHECK(w.nodes == kMaxConeNodes);
+  CHECK(w.nl == kMaxLeaves);
+  if (w.nl != kMaxLeaves) return;
+  for (unsigned i = 0; i < w.nl; ++i)
+    CHECK(w.id(w.leaf(i)) == lit_id(g.pi_lit((i + 1) % kMaxLeaves)));
+  CHECK(w.mffc() == kMaxWindowAnds);
+}
+
 // n = a | b is one on every row where its only reader n & (a & c) can see it.
 void check_odc_candidate() {
   Aig raw = Aig::with_inputs(3);
@@ -399,6 +435,8 @@ int main() {
   check_fanout_edges();
   check_side_indices();
   check_early_cut_order();
+  check_window_collisions();
+  check_deep_cut_order();
   check_odc_candidate();
   check_pair_pruning();
   check_zero_mask();
