@@ -1002,6 +1002,11 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   // Resub has only one frontier. Its first sweeps can scan fanins, so
   // the index is needed only when a cascade continues on the host.
   deferred_index_ = deferred_index;
+  // Every restart begins without an index. A zero pool also tells sync()
+  // that a deferred sweep still needs its first build.
+  indexed_ = 0;
+  index_edges_ = 0;
+  pool_ = 0;
   const auto arrays = kCounterWords + 6 * n + 3 * mask_words + (5 * n + 3) / 4;
   index_offset_ = deferred_index_ ? 0 : arrays;
   const std::size_t max_edges = 2 * (n - first_and_) + po_count_;
@@ -1015,10 +1020,6 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   scan_offset_ = (index_offset_ + index_words_ + 63) / 64 * 64;
   const auto words = deferred_index_ ? arrays : scan_offset_ + (scan_bytes_ + 3) / 4;
   if (auto status = words_.reserve_released(words); !status) return status;
-  // The index is placed by view(), which needs its sizes before the first build.
-  indexed_ = 0;
-  index_edges_ = 0;
-  pool_ = 0;
   const auto p = view();
   if (auto status = check(cudaMemsetAsync(p.gone, 0, 3 * mask_words * sizeof(*p.gone)),
                           "clear follow-up masks"); !status) return status;
@@ -1110,9 +1111,8 @@ Status Followup::sync(cudaStream_t stream) {
     // live separately, so the claims can now hold the sweep index.
     if (auto status = deferred_index_->reserve_released(scan_offset_ + (scan_bytes_ + 3) / 4);
         !status) return status;
-    return build_users(stream, nullptr);
-  }
-  if (!deferred_index_ && c.relink && (stop_ & kStopHost) && !sweeping_) {
+    if (auto status = build_users(stream, nullptr); !status) return status;
+  } else if (!deferred_index_ && c.relink && (stop_ & kStopHost) && !sweeping_) {
     // The pool ran out. Index the graph as it is now and go on.
     if (auto status = build_users(stream, nullptr); !status) return status;
   }
