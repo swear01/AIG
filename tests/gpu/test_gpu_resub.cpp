@@ -201,6 +201,38 @@ void empty_search_reuse() {
   search(bound + 1, {.max_leaves = 12});
 }
 
+void idle_followup_depth() {
+  Aig input = Aig::with_inputs(5);
+  const Lit a = input.pi_lit(0), b = input.pi_lit(1), c = input.pi_lit(2);
+  const Lit d = input.pi_lit(3), e = input.pi_lit(4);
+  const Lit ab = input.add_and(a, b), cd = input.add_and(c, d);
+  const Lit x = input.add_and(ab, cd), y = input.add_and(lit_not(x), e);
+  const Lit bc = input.add_and(b, c), bcd = input.add_and(bc, d);
+  input.add_po(y);
+  input.add_po(input.add_and(y, e));
+  input.add_po(bcd);
+  input.add_po(bc);
+  auto graph = canonicalize(input);
+  CHECK_OK(graph);
+  if (!graph) return;
+
+  // The first batch reduces y & e to y. The follow-up leaves the graph intact.
+  gpu::RewriteEngine engine;
+  gpu::RoundStats stats;
+  const auto first = engine.resub(&*graph, 4, {.max_leaves = 4, .max_new_nodes = 0}, &stats);
+  CHECK(first && first->ands == 6 && first->depth == 3);
+  CHECK(stats.commit.committed == 1 && stats.followup_committed == 0);
+
+  // Reusing bcd to replace x by a & bcd would put y at level four.
+  // Check before depth repair can hide missing reverse levels in the snapshot.
+  const ResubSearchOptions options{.max_leaves = 9};
+  CHECK_OK(engine.resub(nullptr, 3, options, &stats));
+  CHECK(stats.candidates == 0);
+  CHECK_OK(engine.resub(nullptr, 4, options, &stats));
+  CHECK(stats.candidates == 1);
+  check_snapshot(engine, input, 4, 4);
+}
+
 void followup_round() {
   // A chain whose stages share their carry: replacing one stage exposes the next
   // one only to a search that sees the committed graph.
@@ -364,6 +396,7 @@ int main() {
   many_cones();
   resident_snapshot();
   empty_search_reuse();
+  idle_followup_depth();
   followup_round();
   two_new_ands(4);
   for (std::uint32_t leaves = 8; leaves <= 12; ++leaves) {

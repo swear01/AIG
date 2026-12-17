@@ -152,7 +152,7 @@ void listed_roots() {
   CHECK(list(a, kInfoSame | (2u << kInfoFanoutShift)).empty());
 }
 
-void commit_in_place() {
+void commit_in_place(unsigned extra_pos) {
   auto graph = Aig::with_inputs(4);
   const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2), d = graph.pi_lit(3);
   const Lit p = graph.add_and(a, b), q = graph.add_and(p, c);
@@ -160,6 +160,7 @@ void commit_in_place() {
   const Lit s = graph.add_and(r, d), t = graph.add_and(lit_not(r), c);
   const Lit u = graph.add_and(d, b), v = graph.add_and(d, c);
   const Lit x = graph.add_and(u, lit_not(v));
+  for (unsigned i = 0; i < extra_pos; ++i) graph.add_po(lit_not_cond(r, i % 2 != 0));
   for (const auto po : {s, t, x}) graph.add_po(po);
   const std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
 
@@ -208,6 +209,9 @@ void commit_in_place() {
 
 int main() {
   listed_roots();
-  commit_in_place();
+  commit_in_place(0);
+  // Two full warps and one lane of a partial warp reference r. Redirecting
+  // these outputs also exhausts the link pool and rebuilds the index.
+  commit_in_place(65);
   return test::finish("test_gpu_followup");
 }

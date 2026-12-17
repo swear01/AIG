@@ -397,7 +397,7 @@ __global__ void fu_begin(View p, AnalysisView a, const std::uint32_t* info, std:
   }
 }
 
-// The users index: count, scan, then fill.
+// Recount live uses when rebuilding an index after in-place edits.
 __global__ void fu_count_users(View p, std::uint32_t count, std::uint32_t* counts) {
   const auto i = thread_index();
   if (i < p.po_count) atomicAdd(counts + (p.pos[i] >> 1), 1u);
@@ -411,7 +411,13 @@ __global__ void fu_fill_users(View p, std::uint32_t count, std::uint32_t* cursor
                               std::uint32_t* users) {
   const auto i = thread_index();
   const auto put = [&](NodeId node, std::uint32_t user) {
-    users[p.index_begin[node] + atomicAdd(cursor + node, 1u)] = user;
+    // Reserve consecutive slots with a single atomic for lanes sharing a fanin.
+    const auto peers = __match_any_sync(__activemask(), node);
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned leader = __ffs(peers) - 1;
+    const auto base = lane == leader ? atomicAdd(cursor + node, __popc(peers)) : 0u;
+    const auto rank = __popc(peers & ((1u << lane) - 1));
+    users[p.index_begin[node] + __shfl_sync(peers, base, leader) + rank] = user;
   };
   if (i < p.po_count) put(p.pos[i] >> 1, kPoUser | i);
   const NodeId node = p.first_and + i;
@@ -853,7 +859,7 @@ Status Followup::discard() {
   return words_.discard();
 }
 
-Status Followup::build_users(cudaStream_t stream) {
+Status Followup::build_users(cudaStream_t stream, const std::uint32_t* initial_fanout) {
   // Users of the live ANDs and the POs; the pool takes a quarter more before the index is
   // built again, which keeps the rebuilds a fixed share of the edits.
   const std::size_t edges = 2 * std::size_t{live_ands_} + po_count_;
@@ -865,26 +871,34 @@ Status Followup::build_users(cudaStream_t stream) {
   if (indexed_ + 1 + edges + n + 2 * std::size_t{pool_} > index_words_)
     return std::unexpected("GPU follow-up users index exceeds its reservation");
   const auto p = view();
-  // The pool heads count, then place, the users of each node before they become heads.
-  auto* counts = p.pool_head;
+  auto* cursor = p.pool_head;
   auto* begin = words_.data() + index_offset_;
-  if (auto status = check(cudaMemsetAsync(counts, 0, (indexed_ + 1) * sizeof(*counts), stream),
-                          "count follow-up users"); !status) return status;
   const auto threads = std::max(count_ - first_and_, po_count_);
-  if (threads) fu_count_users<<<blocks(threads), kBlockSize, 0, stream>>>(p, count_, counts);
-  if (auto status = check(cudaGetLastError(), "count follow-up users"); !status) return status;
+  // The first index uses the snapshot counts, including PO references. After
+  // edits, recount into the cursor array so dead slots contribute zero.
+  const auto* counts = initial_fanout;
+  if (!counts) {
+    if (auto status = check(cudaMemsetAsync(cursor, 0, indexed_ * sizeof(*cursor), stream),
+                            "count follow-up users"); !status) return status;
+    if (threads) fu_count_users<<<blocks(threads), kBlockSize, 0, stream>>>(p, count_, cursor);
+    if (auto status = check(cudaGetLastError(), "count follow-up users"); !status) return status;
+    counts = cursor;
+  }
+  // There are exactly indexed_ counts. Write the leading zero separately.
+  if (auto status = check(cudaMemsetAsync(begin, 0, sizeof(*begin), stream),
+                          "start follow-up user offsets"); !status) return status;
   std::size_t bytes = 0;
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, counts, begin,
-                                                        indexed_ + 1, stream),
+  if (auto status = check(cub::DeviceScan::InclusiveSum(nullptr, bytes, counts, begin + 1,
+                                                       indexed_, stream),
                           "size follow-up user scan"); !status) return status;
   if (bytes > scan_bytes_) return std::unexpected("GPU follow-up user scan exceeds its reservation");
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(words_.data() + scan_offset_, bytes, counts, begin,
-                                                        indexed_ + 1, stream),
+  if (auto status = check(cub::DeviceScan::InclusiveSum(words_.data() + scan_offset_, bytes, counts,
+                                                       begin + 1, indexed_, stream),
                           "scan follow-up users"); !status) return status;
-  if (auto status = check(cudaMemsetAsync(counts, 0, (indexed_ + 1) * sizeof(*counts), stream),
+  if (auto status = check(cudaMemsetAsync(cursor, 0, indexed_ * sizeof(*cursor), stream),
                           "place follow-up users"); !status) return status;
   if (threads)
-    fu_fill_users<<<blocks(threads), kBlockSize, 0, stream>>>(p, count_, counts,
+    fu_fill_users<<<blocks(threads), kBlockSize, 0, stream>>>(p, count_, cursor,
                                                               begin + indexed_ + 1);
   if (auto status = check(cudaGetLastError(), "place follow-up users"); !status) return status;
   if (auto status = check(cudaMemsetAsync(p.pool_head, 0xff, n * sizeof(*p.pool_head), stream),
@@ -942,9 +956,9 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   const std::size_t max_edges = 2 * (n - first_and_) + po_count_;
   index_words_ = (n + 1) + max_edges + n + 2 * (max_edges / 4 + 1);
   scan_bytes_ = 0;
-  if (auto status = check(cub::DeviceScan::ExclusiveSum(
-                              nullptr, scan_bytes_, static_cast<std::uint32_t*>(nullptr),
-                              static_cast<std::uint32_t*>(nullptr), n + 1),
+  if (auto status = check(cub::DeviceScan::InclusiveSum(
+                              nullptr, scan_bytes_, static_cast<const std::uint32_t*>(nullptr),
+                              static_cast<std::uint32_t*>(nullptr), capacity_),
                           "size follow-up user scan"); !status) return status;
   // CUB wants its workspace on a 256-byte boundary.
   scan_offset_ = (index_offset_ + index_words_ + 63) / 64 * 64;
@@ -961,7 +975,7 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
     return status;
   fu_begin<<<blocks(count_), kBlockSize>>>(p, analysis, info, count_);
   if (auto status = check(cudaGetLastError(), "start follow-up rounds"); !status) return status;
-  return build_users(nullptr);
+  return build_users(nullptr, analysis.fanout);
 }
 
 Status Followup::enqueue_frontier(std::uint32_t device_roots, cudaStream_t stream) {
@@ -1040,7 +1054,7 @@ Status Followup::sync(cudaStream_t stream) {
   counts_ = {c.rounds, c.committed, c.dropped, c.created, c.killed};
   if (c.relink && (stop_ & kStopHost) && !sweeping_) {
     // The pool ran out. Index the graph as it is now and go on.
-    if (auto status = build_users(stream); !status) return status;
+    if (auto status = build_users(stream, nullptr); !status) return status;
   }
   return {};
 }
