@@ -1033,8 +1033,9 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
 Status Followup::enqueue_frontier(std::uint32_t device_roots, cudaStream_t stream) {
   const auto p = view();
   fu_round_begin<<<1, 1, 0, stream>>>(p);
-  if (first_) {
-    // The first round starts from marks on the whole graph.
+  if (first_ || deferred_index_) {
+    // A deferred sweep sets marks without maintaining a changed-node list.
+    // A repeat listing must scan the marks even if the index was built mid-sweep.
     first_ = false;
     fu_seed<<<blocks(count_), kBlockSize, 0, stream>>>(p, count_);
     if (const auto ands = count_ - first_and_; ands) {

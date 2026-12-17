@@ -169,7 +169,8 @@ void single_sweep() {
   const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2);
   const Lit x = graph.add_and(a, b), redundant = graph.add_and(a, x);
   graph.add_po(lit_not(redundant));
-  graph.add_po(graph.add_and(c, redundant));
+  const Lit user = graph.add_and(c, redundant);
+  graph.add_po(user);
   WordBuffer index;
   Rounds rounds;
   std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
@@ -181,6 +182,10 @@ void single_sweep() {
   bool shrank = false;
   CHECK(rounds.commit(records, graph.num_nodes(), shrank));
   CHECK(shrank && index.bytes() == 0);
+  // A second listing without an index must still find the changed cone.
+  const std::vector<NodeId> expected{lit_id(x), lit_id(user)};
+  CHECK(rounds.listed() == expected);
+  CHECK(index.bytes() == 0);
   check_output(rounds, graph, 2);
 }
 

@@ -552,6 +552,8 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
     return true;
   }
   if (trace) {
+    if (meta.allocated < b.graph.first_and || meta.allocated > b.capacity)
+      return std::unexpected("GPU trace has an invalid allocated node count");
     // materialize writes AND fanins only. Keep the constant and PI slots
     // zero in the trace without reading unwritten device scratch.
     const auto read_raw = [&](std::vector<Lit>& out, const Lit* from) {
