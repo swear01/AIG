@@ -11,6 +11,8 @@ struct ResubSearchOptions {
   bool preserve_levels = false;
   // Fanout levels of observability don't-cares (ABC resub -F). Zero matches exactly.
   std::uint32_t odc_levels = 0;
+
+  bool operator==(const ResubSearchOptions&) const = default;
 };
 
 }  // namespace aig

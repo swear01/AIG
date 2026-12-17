@@ -167,6 +167,40 @@ void resident_snapshot() {
   check_snapshot(engine, input, bound, 2);
 }
 
+void empty_search_reuse() {
+  auto graph = canonicalize(add_two_ands());
+  CHECK_OK(graph);
+  if (!graph) return;
+  gpu::RewriteEngine engine;
+  CHECK_OK(engine.adopt(*graph));
+  const auto bound = depth(*graph);
+  gpu::RoundStats stats;
+  const auto search = [&](std::uint32_t limit, ResubSearchOptions options) {
+    CHECK_OK(engine.resub(nullptr, limit, options, &stats));
+    CHECK(stats.candidates == 0);
+    CHECK(stats.eval_ns != 0);
+  };
+
+  // Narrow windows rebuild unordered fanout rows on every call.
+  search(bound, {.max_leaves = 8});
+  search(bound, {.max_leaves = 8});
+  search(bound, {.max_leaves = 9, .preserve_levels = true});
+  search(bound, {.max_leaves = 12, .preserve_levels = true});
+  search(bound, {.max_leaves = 12});
+  search(bound + 1, {.max_leaves = 12});
+  CHECK_OK(engine.resub(nullptr, bound + 1, {.max_leaves = 12}, &stats));
+  CHECK(stats.eval_ns == 0 && stats.candidates == 0 && stats.device_bytes != 0);
+  check_snapshot(engine, *graph, bound, 4);
+
+  // Changing just the insertion budget exposes a two-AND replacement.
+  CHECK_OK(engine.resub(nullptr, bound + 1, {.max_leaves = 12, .max_new_nodes = 2}, &stats));
+  CHECK(stats.candidates > 0);
+  check_snapshot(engine, *graph, bound, 2);
+
+  // The previous empty search cannot apply to the new snapshot.
+  search(bound + 1, {.max_leaves = 12});
+}
+
 void followup_round() {
   // A chain whose stages share their carry: replacing one stage exposes the next
   // one only to a search that sees the committed graph.
@@ -329,6 +363,7 @@ int main() {
   zero_gain();
   many_cones();
   resident_snapshot();
+  empty_search_reuse();
   followup_round();
   two_new_ands(4);
   for (std::uint32_t leaves = 8; leaves <= 12; ++leaves) {

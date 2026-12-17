@@ -157,12 +157,11 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
         if (auto status = rounds.sync(nullptr); !status) return status;
         continue;
       }
-      // A frontier is listed. The commit edits the graph in place, so nothing derived
-      // from it stays valid.
-      analysis_.revision_ = 0;
-      evaluator_.hash_revision_ = 0;
       const auto in = rounds.input();
       if (device_rounds && !stop && device.roots && device.candidates) {
+        // The device may commit without reporting the winners to the host.
+        analysis_.revision_ = 0;
+        evaluator_.hash_revision_ = 0;
         if (auto status = evaluator_.prepare_followup_device(in, device); !status) return status;
         // Each round that goes on commits a winner and removes more ANDs than it adds, so
         // the live ANDs bound the rounds. The host enqueues until it sees a stop; the
@@ -190,7 +189,10 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       if (auto status = evaluator_.run_followup(rounds.input(), hash, max_depth, refactor_leaves,
                                                 candidates, winners, resub_options);
           !status) return status;
+      // A search without winners leaves both tables valid for the next pass.
       if (!winners) break;
+      analysis_.revision_ = 0;
+      evaluator_.hash_revision_ = 0;
       if (device_rounds) device = evaluator_.followup_capacity();
       const auto selected = evaluator_.selected_view();
       if (auto status = rounds.enqueue_carry_found(nullptr); !status) return status;
@@ -431,6 +433,15 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.upload_ns = ns_since(start);
     }
     auto& graph = graphs_[current];
+    if (resub_options && !fresh && graph.revision_ == empty_resub_.revision &&
+        max_depth == empty_resub_.max_depth && *resub_options == empty_resub_.options) {
+      if (profile) {
+        stats.device_bytes = device_bytes();
+        stats.total_ns = ns_since(start);
+        profile->push_back(stats);
+      }
+      break;
+    }
     auto phase = Clock::now();
     if (auto status = analyze_current(graph); !status) {
       if (fresh) drop_input(current);
@@ -511,6 +522,10 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     };
     const auto selected = evaluator_.selected_view();
     if (previous.ands && selected.count && !selected.records) {
+      // Only wide resub sorts the fanout rows. With unordered rows, rebuilding a
+      // bounded divisor list on the same graph can expose a different candidate.
+      if (resub_options && resub_options->max_leaves > 8 && !selected.waves)
+        empty_resub_ = {graph.revision_, max_depth, *resub_options};
       if (profile) {
         record_batch();
         profile->push_back(total);

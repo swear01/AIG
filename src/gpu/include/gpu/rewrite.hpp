@@ -364,6 +364,12 @@ class RewriteEngine {
   struct AlapDeleter { void operator()(detail::AlapCuts*) const; };
   std::unique_ptr<detail::AlapCuts, AlapDeleter> alap_;
   CandidateEvaluator evaluator_;
+  // A complete search with no candidates. A new graph always gets a new revision.
+  struct EmptyResub {
+    std::uint64_t revision = 0;
+    std::uint32_t max_depth = 0;
+    ResubSearchOptions options;
+  } empty_resub_;
   // One word per node from the commit and one byte per root from the evaluation, for
   // the first follow-up round.
   detail::WordBuffer followup_info_, found_device_;
