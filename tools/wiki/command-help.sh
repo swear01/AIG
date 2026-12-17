@@ -162,7 +162,7 @@ page=$(
   echo
   echo "## 別名"
   echo
-  echo "別名只代表另一個指令，或一串固定的指令。"
+  echo "別名可代表另一個指令，或依序執行多個指令。"
   if [[ ${#short_rows[@]} -gt 0 ]]; then
     echo
     echo "| 別名 | 等於 |"
@@ -173,7 +173,7 @@ page=$(
     echo
     echo "### $main"
     echo
-    echo "依序執行一串固定的指令，展開後的順序見 [指令總覽](Command-Reference#別名)。"
+    echo "指令順序與選項見 [指令總覽](Command-Reference#別名)。"
     echo
     echo '```text'
     help_of "$main"

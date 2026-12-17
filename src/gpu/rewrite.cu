@@ -91,10 +91,19 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     auto& graph = graphs_[current];
     const auto g = graph.view();
     if (g.node_count == g.first_and) break;
-    if (auto status = analyze_current(graph); !status) return status;
-    // The renumbered graph keeps the kind of level analysis this one needed.
-    const auto levels = analysis_.ranked_revision_ == graph.revision_ ? ResidentLevels::ranked
-                                                                      : ResidentLevels::measured;
+    // A restart just completed both directions on the compacted graph.
+    // A ranked commit already supplied a seed for analyze_current.
+    AnalysisView timing;
+    bool ranked = false;
+    if (restarted || ranked_commit_.seed_revision == graph.revision_) {
+      if (auto status = analyze_current(graph); !status) return status;
+      timing = analysis_.view();
+      ranked = analysis_.ranked();
+    } else if (auto status = analysis_.start_resident(g, nullptr, ResidentLevels::measured,
+                                                       nullptr, &timing, ranked); !status) {
+      return status;
+    }
+    const auto levels = ranked ? ResidentLevels::ranked : ResidentLevels::measured;
     detail::HashView hash;
     const bool reuse_hash = evaluator_.hash_revision_ == graph.revision_;
     evaluator_.hash_revision_ = 0;
@@ -110,7 +119,7 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       capacity = g.node_count + std::min(followup_spare_, capacity - g.node_count);
     }
     if (auto status = rounds.begin(const_cast<Lit*>(g.fanin0), const_cast<Lit*>(g.fanin1),
-                                   const_cast<Lit*>(g.pos), g, capacity, analysis_.view(),
+                                   const_cast<Lit*>(g.pos), g, capacity, timing,
                                    followup_info_.data(), hash,
                                    resub_options ? &evaluator_.claims_ : nullptr); !status) return status;
     // Rewrite rounds whose roots and candidates fit the buffers of earlier rounds are
@@ -156,12 +165,11 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
         if (auto status = rounds.sync(nullptr); !status) return status;
         continue;
       }
-      // A frontier is listed. The commit edits the graph in place, so nothing derived
-      // from it stays valid.
-      analysis_.revision_ = 0;
-      evaluator_.hash_revision_ = 0;
       const auto in = rounds.input();
       if (device_rounds && !stop && device.roots && device.candidates) {
+        // The device may commit without reporting the winners to the host.
+        analysis_.revision_ = 0;
+        evaluator_.hash_revision_ = 0;
         if (auto status = evaluator_.prepare_followup_device(in, device); !status) return status;
         // Each round that goes on commits a winner and removes more ANDs than it adds, so
         // the live ANDs bound the rounds. The host enqueues until it sees a stop; the
@@ -189,7 +197,10 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       if (auto status = evaluator_.run_followup(rounds.input(), hash, max_depth, refactor_leaves,
                                                 candidates, winners, resub_options);
           !status) return status;
+      // A search without winners leaves both tables valid for the next pass.
       if (!winners) break;
+      analysis_.revision_ = 0;
+      evaluator_.hash_revision_ = 0;
       if (device_rounds) device = evaluator_.followup_capacity();
       const auto selected = evaluator_.selected_view();
       if (auto status = rounds.enqueue_carry_found(nullptr); !status) return status;
@@ -214,7 +225,14 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     const auto& counts = rounds.counts();
     stats.followup_removed += counts.removed > counts.created ? counts.removed - counts.created : 0;
     stats.followup_restarts += again;
-    if (!rounds.edited() && !again) break;
+    if (!rounds.edited() && !again) {
+      if (!timing.rev_level) {
+        if (auto status = analysis_.finish_reverse(g, nullptr, ranked); !status) return status;
+      }
+      analysis_.revision_ = graph.revision_;
+      if (ranked) analysis_.ranked_revision_ = graph.revision_;
+      break;
+    }
     int slot = 0;
     while (slot == published_ || slot == current) ++slot;
     auto& spare = graphs_[slot];
@@ -428,6 +446,15 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
       stats.upload_ns = ns_since(start);
     }
     auto& graph = graphs_[current];
+    if (resub_options && !fresh && graph.revision_ == empty_resub_.revision &&
+        max_depth == empty_resub_.max_depth && *resub_options == empty_resub_.options) {
+      if (profile) {
+        stats.device_bytes = device_bytes();
+        stats.total_ns = ns_since(start);
+        profile->push_back(stats);
+      }
+      break;
+    }
     auto phase = Clock::now();
     if (auto status = analyze_current(graph); !status) {
       if (fresh) drop_input(current);
@@ -508,6 +535,10 @@ Result<Snapshot> RewriteEngine::rewrite_impl(const Aig* input, std::uint32_t max
     };
     const auto selected = evaluator_.selected_view();
     if (previous.ands && selected.count && !selected.records) {
+      // Only wide resub sorts the fanout rows. With unordered rows, rebuilding a
+      // bounded divisor list on the same graph can expose a different candidate.
+      if (resub_options && resub_options->max_leaves > 8 && !selected.waves)
+        empty_resub_ = {graph.revision_, max_depth, *resub_options};
       if (profile) {
         record_batch();
         profile->push_back(total);

@@ -104,7 +104,7 @@ class Followup {
  private:
   View view() const;
   std::size_t index_edges() const { return index_edges_; }
-  Status build_users(cudaStream_t stream);
+  Status build_users(cudaStream_t stream, const std::uint32_t* initial_fanout);
   Status enqueue_sweep(unsigned wave, cudaStream_t stream);
   Status enqueue_remove(const std::uint32_t* winners, cudaStream_t stream);
 
