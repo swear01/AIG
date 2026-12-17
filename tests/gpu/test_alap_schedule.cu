@@ -54,6 +54,13 @@ void same_cut_order_after_reuse(unsigned width, unsigned layers) {
     return cudaMemcpy(dst.data(), src, dst.size() * sizeof(dst[0]), cudaMemcpyDeviceToHost) ==
            cudaSuccess;
   };
+  // The test downloads whole planes. Poison unused slots and future
+  // locations without overwriting the PI mapping or the free-slot ring.
+  CHECK(cudaMemset(plan.place + graph.first_and(), 0xff,
+                   graph.num_ands() * sizeof(NodeId)) == cudaSuccess);
+  CHECK(cudaMemset(plan.pool.data(), 0xff, cuts.size() * sizeof(cuts[0])) == cudaSuccess);
+  CHECK(cudaMemset(plan.pool.data() + cuts.size() * sizeof(cuts[0]) / sizeof(unsigned) + 1,
+                   0xff, plan.capacity * sizeof(unsigned)) == cudaSuccess);
   CHECK(copy(order, plan.order));
   for (std::size_t batch = 1; batch < plan.batches.size(); ++batch) {
     const auto first = plan.batches[batch - 1], next = plan.batches[batch];
@@ -155,6 +162,8 @@ void independent_cuts_in_chunks() {
   const std::size_t root_bytes = ((kMaxCutsPerNode - 1) * sizeof(gpu::detail::PackedCut) +
                                   sizeof(std::uint32_t));
   CHECK(plan.pool.bytes() == root_bytes * plan.capacity);
+  // The last batch may leave some slots unused, but the test reads them all.
+  CHECK(cudaMemset(plan.pool.data(), 0xff, plan.pool.bytes()) == cudaSuccess);
   CHECK(plan.capacity <= fill.resident_threads);
   CHECK(plan.pool.bytes() * 2 < full.bytes());
   const auto stride = plan.capacity;
@@ -190,10 +199,10 @@ int main() {
   gpu::detail::DeviceFill fill;
   CHECK(gpu::detail::device_fill(fill));
   const auto layers = [&](unsigned width) { return 3 * fill.evaluator_roots() / width + 2; };
-  // Narrow levels fused into one batch, then one warp per node, then the paired-lane kernel.
+  // Narrow levels fused into one batch, then one warp per node, then four nodes per warp.
   same_cut_order_after_reuse(8, layers(8));
   same_cut_order_after_reuse(1024, layers(1024));
-  same_cut_order_after_reuse(8192, layers(8192));
+  same_cut_order_after_reuse(8193, layers(8193));
   uncovered_schedule_is_rejected();
   rewrite_with_recycled_cuts();
   independent_cuts_in_chunks();

@@ -249,6 +249,9 @@ __device__ Lit intern(Build b, Lit x, Lit y) {
   }
 }
 
+// Keep the insertion-sort path local. Longer trees use two global arrays.
+constexpr std::uint32_t kLocalBalanceLeaves = 64;
+
 // `spare` holds `count` more words and is used when the tree has many terms.
 __device__ Lit balance_resolved(Build b, Lit* work, Lit* spare, std::uint32_t count,
                                 bool prefer_sharing) {
@@ -269,7 +272,7 @@ __device__ Lit balance_resolved(Build b, Lit* work, Lit* spare, std::uint32_t co
     if (!unique) work[unique++] = kLitTrue;
     return unique;
   };
-  if (count > 64) {
+  if (count > kLocalBalanceLeaves) {
     // One thread builds the tree, so its cost stays linear in the terms: a radix sort by
     // (level, literal), then a merge of two queues. Both queues stay ordered by level,
     // because joining the two earliest terms never gives an earlier one than the last.
@@ -418,9 +421,8 @@ struct RebuildBalance {
       if (left == kWaiting || right == kWaiting) return false;
       output = intern(b, left, right);
     } else {
-      constexpr std::uint32_t kLocalLeaves = 17;
-      Lit short_tree[kLocalLeaves];
-      auto* work = count <= kLocalLeaves ? short_tree : trees.work + begin;
+      Lit short_tree[kLocalBalanceLeaves];
+      auto* work = count <= kLocalBalanceLeaves ? short_tree : trees.work + begin;
       for (std::uint32_t i = 0; i < count; ++i) {
         work[i] = resolve(trees.leaves[begin + i]);
         if (work[i] == kWaiting) return false;
@@ -1255,7 +1257,12 @@ Status commit_device(AigView g, AnalysisView a, SelectedView selected, std::uint
     return Status{};
   };
   if (balance) {
-    rebuild_balance<<<scaled_tile_blocks(g.node_count - g.first_and), kBlockSize>>>(b, *balance);
+    // Extra tree builders help small, deep graphs. On shallow graphs
+    // they tend to wait for mappings of earlier tiles.
+    const auto grid = ands < (1u << 18) && old_depth > 32
+                          ? std::clamp(blocks(ands), 1u, 512u)
+                          : scaled_tile_blocks(ands);
+    rebuild_balance<<<grid, kBlockSize>>>(b, *balance);
     return finalize();
   }
   for (unsigned pass = 0; pass < kBuildPasses; ++pass) {

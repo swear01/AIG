@@ -557,13 +557,13 @@ void resident_snapshot() {
   CHECK(result && *result == empty);
 }
 
-void resident_balance() {
+void resident_balance(unsigned leaves, unsigned expected_depth) {
   gpu::RewriteEngine engine;
-  Aig graph = Aig::with_inputs(70);
+  Aig graph = Aig::with_inputs(leaves + 3);
   Lit long_tree = graph.pi_lit(0);
-  for (unsigned i = 1; i < 67; ++i) long_tree = graph.add_and(long_tree, graph.pi_lit(i));
-  const auto short_tree = graph.add_and(graph.add_and(graph.pi_lit(67), graph.pi_lit(68)),
-                                        graph.pi_lit(69));
+  for (unsigned i = 1; i < leaves; ++i) long_tree = graph.add_and(long_tree, graph.pi_lit(i));
+  const auto short_tree = graph.add_and(graph.add_and(graph.pi_lit(leaves), graph.pi_lit(leaves + 1)),
+                                        graph.pi_lit(leaves + 2));
   graph.add_po(lit_not(long_tree));
   graph.add_po(short_tree);
   graph.add_po(graph.add_and(long_tree, lit_not(short_tree)));
@@ -572,7 +572,7 @@ void resident_balance() {
   if (!input) return;
 
   const auto balanced = engine.balance(&*input, depth(*input), false);
-  CHECK(balanced && balanced->depth == 8 && balanced->ands == input->num_ands());
+  CHECK(balanced && balanced->depth == expected_depth && balanced->ands == input->num_ands());
   auto output = engine.download();
   CHECK_OK(output);
   if (!output) return;
@@ -1166,7 +1166,9 @@ int main() {
   small_graph_device();
   narrow_graph_rewrite();
   resident_snapshot();
-  resident_balance();
+  // Exercise the last local insertion sort and the first global radix sort.
+  resident_balance(64, 7);
+  resident_balance(65, 8);
   wide_balance_tree();
   wide_tree_after_sharing_retry();
   balance_without_ands();

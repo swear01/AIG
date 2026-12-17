@@ -191,9 +191,10 @@ Aig wide_cuts() {
   return g;
 }
 
-// One level wide enough for the two-nodes-per-warp enumeration, with varied fanin cut pairs.
+// Four nodes share a warp. Include a partial last warp and interleave
+// reconvergent pairs, constants and cancellations with four-leaf cuts.
 Aig very_wide_level() {
-  constexpr unsigned kInputs = 12, kWidth = 9000;  // simulate() cost is 2^kInputs rows
+  constexpr unsigned kInputs = 12, kWidth = 9001;  // simulate() cost is 2^kInputs rows
   Aig g = Aig::with_inputs(kInputs);
   std::vector<Lit> low;
   for (unsigned i = 0; i < kInputs; ++i)
@@ -202,7 +203,11 @@ Aig very_wide_level() {
   const std::size_t low_count = low.size();
   for (unsigned i = 0; i < kWidth; ++i) {
     const Lit x = low[i % low_count];
-    const Lit y = low[(i / low_count + i % low_count * 5 + 1) % low_count];
+    if (i % 8 == 0) {
+      g.add_po(g.add_and(x, lit_not(x)));
+      continue;
+    }
+    const Lit y = i % 8 == 1 ? kLitTrue : low[(i / low_count + i % low_count * 5 + 1) % low_count];
     g.add_po(g.add_and(lit_not_cond(x, i & 1u), lit_not_cond(y, (i >> 1) & 1u)));
   }
   return g;

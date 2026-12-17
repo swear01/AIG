@@ -16,6 +16,7 @@ namespace aig::gpu {
 namespace {
 
 constexpr std::uint32_t kMffcCap = 48;
+static_assert(kMaxCutLeaves == 4);
 // Most candidates fit the compact record. A batch with a longer list uses full records.
 constexpr std::uint32_t kStoredOwn = 6;
 constexpr std::uint32_t kStoredProt = 14;
@@ -27,8 +28,7 @@ constexpr NodeId kNone = 0xffffffffu;
 constexpr std::uint32_t kFactoredSlotBit = 1u << 31;
 constexpr std::uint32_t kCascadeSlotBit = 1u << 30;
 constexpr std::uint32_t kCascadeSlot = 254;
-constexpr std::size_t kPermOffset = rwr::kNumTruths;
-constexpr std::size_t kClassOffset = kPermOffset + rwr::kNumPerms;
+constexpr std::size_t kClassOffset = rwr::kNumTruths;
 constexpr std::size_t kGraphOffset = kClassOffset + rwr::kNumClasses + 1;
 constexpr std::uint32_t kXorClass = 180;  // 0x0ff0, canonical inputs 2 and 3.
 constexpr std::uint8_t kXorA = 2 * (rwr::kSubgraphFirstInput + 2);
@@ -67,12 +67,11 @@ Status upload_library(detail::WordBuffer& buffer, std::uint32_t& graph_count, cu
     const auto [cls, perm, phase] = rwr::npn_lookup(static_cast<std::uint16_t>(i));
     // Keep ABC's original class and the complementary class used by the expanded library.
     const auto expanded = cls ? cls : rwr::npn_lookup(static_cast<std::uint16_t>(i ^ 0xffffu)).cls;
-    table[i] = cls | (std::uint32_t{perm} << 8) | (std::uint32_t{phase} << 16) |
+    // Store four two-bit leaf selectors directly in the permutation byte.
+    const auto& p = rwr::permutation(perm);
+    const std::uint32_t packed = p[0] | (p[1] << 2) | (p[2] << 4) | (p[3] << 6);
+    table[i] = cls | (packed << 8) | (std::uint32_t{phase} << 16) |
                (std::uint32_t{expanded} << 24);
-  }
-  for (std::uint8_t i = 0; i < rwr::kNumPerms; ++i) {
-    const auto& p = rwr::permutation(i);
-    table[kPermOffset + i] = p[0] | (p[1] << 2) | (p[2] << 4) | (p[3] << 6);
   }
   for (std::uint32_t cls = 0; cls < rwr::kNumClasses; ++cls) {
     table[kClassOffset + cls] = table.size() - kGraphOffset;
@@ -133,7 +132,10 @@ __device__ std::uint32_t compute_mffc(AigView g, AnalysisView a, NodeId root,
     NodeId id;
     std::uint32_t refs;
   };
-  Pending pending[2 * kMffcCap];
+  // After processing i nodes, at least i - 1 incoming edges have been
+  // spent admitting those nodes to own. Every distinct pending target
+  // consumes another edge, even after its final reference is removed.
+  Pending pending[kMffcCap + 1];
   std::uint32_t count = 1, pending_count = 0;
   own[0] = root;
   for (std::uint32_t i = 0; i < count; ++i) {
@@ -142,7 +144,11 @@ __device__ std::uint32_t compute_mffc(AigView g, AnalysisView a, NodeId root,
     for (const NodeId f : fanins) {
       if (f < g.first_and) continue;
       const auto refs = a.fanout[f];
-      if (refs > 2 * kMffcCap || has_node(cut.leaves, cut.size, f)) continue;
+      if (refs > 2 * kMffcCap ||
+          (cut.size >= 1 && cut.leaves[0] == f) ||
+          (cut.size >= 2 && cut.leaves[1] == f) ||
+          (cut.size >= 3 && cut.leaves[2] == f) ||
+          (cut.size >= 4 && cut.leaves[3] == f)) continue;
       if (refs != 1) {
         std::uint32_t at = 0;
         while (at < pending_count && pending[at].id != f) ++at;
@@ -192,7 +198,7 @@ __device__ Trial instantiate(AigView g, AnalysisView a, HashView hash, LibraryVi
                              std::uint32_t own_count, std::uint32_t sub, std::int32_t budget,
                              Stored* out) {
   constexpr auto first = rwr::kSubgraphFirstNode;
-  const auto perm = lib.table[kPermOffset + ((cut.info >> 8) & 0xffu)];
+  const auto perm = (cut.info >> 8) & 0xffu;
   const auto phase = cut.info >> 16;
   const auto* classes = lib.class_offsets();
   const auto rec = classes[rwr::kNumClasses + 1 + classes[cut.info & 0xffu] + sub];
@@ -201,8 +207,12 @@ __device__ Trial instantiate(AigView g, AnalysisView a, HashView hash, LibraryVi
   Lit map[first + kMaxLocal];
   std::uint32_t levels[kMaxLocal];
   map[0] = 0;
+#pragma unroll
   for (std::uint32_t i = 0; i < 4; ++i) {
-    map[1 + i] = (cut.leaves[(perm >> (2 * i)) & 3u] << 1) ^ ((phase >> i) & 1u);
+    const auto s = (perm >> (2 * i)) & 3u;
+    const auto leaf = s < 2 ? (s == 0 ? cut.leaves[0] : cut.leaves[1])
+                            : (s == 2 ? cut.leaves[2] : cut.leaves[3]);
+    map[1 + i] = (leaf << 1) ^ ((phase >> i) & 1u);
   }
   std::uint32_t local_count = 0;
   std::int32_t cost = 0;
@@ -439,9 +449,10 @@ __device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView 
     bool skip = (cut.size >= 2 && subs == 0) ||
                 (cut.size == 0 && cut.truth != 0 && cut.truth != 0xffffu) ||
                 (cut.size == 1 && cut.truth != 0xaaaau && cut.truth != 0x5555u);
-    if (!skip) {
-      std::uint32_t ones = 0;
-      for (std::uint32_t leaf = 0; leaf < cut.size; ++leaf) ones += a.fanout[cut.leaves[leaf]] == 1;
+    if (!skip && cut.size > 2) {
+      const auto ones = (a.fanout[cut.leaves[0]] == 1) + (a.fanout[cut.leaves[1]] == 1) +
+                        (a.fanout[cut.leaves[2]] == 1) +
+                        (cut.size == 4 && a.fanout[cut.leaves[3]] == 1);
       skip = ones > 2;
     }
     if (!skip) {
