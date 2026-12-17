@@ -499,17 +499,53 @@ Status rank_analysis(AigView graph, std::uint32_t* data, detail::WordBuffer& scr
   return {};
 }
 
+// Check both walks with one readback when reverse levels are needed right away.
+// A follow-up checks the forward walk first and may never need the reverse walk.
+Status finish_walk(AigView graph, std::uint32_t* data, detail::WordBuffer& scratch,
+                   bool reverse, cudaStream_t stream, bool& ranked) {
+  using detail::kBlockSize;
+  const std::size_t n = graph.node_count;
+  if (reverse) {
+    auto* pending = data + 3 * n + 3;
+    const auto ands = graph.node_count - graph.first_and;
+    reverse_levels<<<detail::scaled_tile_blocks(ands), kBlockSize, 0, stream>>>(
+        graph, data + 2 * n, pending, data + 3 * n + 2, data + 4 * n + 3);
+    if (auto status = detail::check(cudaGetLastError(), "reverse_levels"); !status) return status;
+  }
+  // A stall means the frontier is too narrow to keep the tile workers busy.
+  // Ranking does not depend on the frontier width.
+  std::uint32_t stalled;
+  if (auto status = detail::copy_and_wait(&stalled, data + 4 * n + 3, sizeof(stalled),
+                                          cudaMemcpyDeviceToHost, stream); !status) return status;
+  if (stalled) {
+    ranked = true;
+    if (auto status = rank_analysis(graph, data, scratch, false, nullptr, stream);
+        !status) return status;
+  }
+  return {};
+}
+
 }  // namespace
 
 Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream,
                         ResidentLevels levels, const RankSeed* seed) {
-  const auto graph = g.view();
+  bool ranked = false;
+  if (auto status = out.start_resident(g.view(), stream, levels, seed, nullptr, ranked); !status)
+    return status;
+  out.revision_ = g.revision_;
+  if (ranked) out.ranked_revision_ = g.revision_;
+  return {};
+}
+
+Status DeviceAnalysis::start_resident(AigView graph, cudaStream_t stream, ResidentLevels levels,
+                                      const RankSeed* seed, AnalysisView* followup, bool& ranked) {
   const std::size_t n = graph.node_count;
   if (!n) return std::unexpected("GPU graph is unavailable");
-  out.view_ = {};
-  out.ranked_revision_ = 0;
-  if (auto status = out.storage_.reserve(4 * n + 4); !status) return status;
-  auto* data = out.storage_.data();
+  view_ = {};
+  revision_ = 0;
+  ranked_revision_ = 0;
+  if (auto status = storage_.reserve(4 * n + 4); !status) return status;
+  auto* data = storage_.data();
   using detail::blocks;
   using detail::kBlockSize;
   init_resident_analysis<<<blocks(graph.node_count), kBlockSize, 0, stream>>>(graph, data);
@@ -518,9 +554,9 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
   const auto ands = graph.node_count - graph.first_and;
   // A seed means the graph was built from one whose walk stalled, and one
   // batch of replacements does not widen it. Ranking is exact either way.
-  bool ranked = seed || levels == ResidentLevels::ranked;
+  ranked = seed || levels == ResidentLevels::ranked;
   if (ranked) {
-    if (auto status = rank_analysis(graph, data, out.rank_scratch_, true, seed, stream); !status)
+    if (auto status = rank_analysis(graph, data, rank_scratch_, true, seed, stream); !status)
       return status;
   } else if (ands) {
     count_and_uses<<<blocks(ands), kBlockSize, 0, stream>>>(graph, data);
@@ -532,27 +568,30 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
     const auto tiles = detail::tile_blocks(ands);
     forward_levels<<<tiles, kBlockSize, 0, stream>>>(graph, data + n, data + 3 * n + 1, data + 4 * n + 3);
     if (auto status = detail::check(cudaGetLastError(), "forward_levels"); !status) return status;
-    reverse_levels<<<detail::scaled_tile_blocks(ands), kBlockSize, 0, stream>>>(
-        graph, data + 2 * n, pending, data + 3 * n + 2, data + 4 * n + 3);
-    if (auto status = detail::check(cudaGetLastError(), "reverse_levels"); !status) return status;
-    // A stall means the frontier is too narrow to keep the tile workers busy.
-    // Ranking does not depend on the frontier width.
-    std::uint32_t stalled;
-    if (auto status = detail::copy_and_wait(&stalled, data + 4 * n + 3, sizeof(stalled),
-                                            cudaMemcpyDeviceToHost, stream); !status) return status;
-    if (stalled) {
-      ranked = true;
-      if (auto status = rank_analysis(graph, data, out.rank_scratch_, false, nullptr, stream);
-          !status) return status;
-    }
+    if (auto status = finish_walk(graph, data, rank_scratch_, !followup, stream, ranked);
+        !status) return status;
   }
   if (graph.po_count) {
     count_outputs<<<blocks(graph.po_count), kBlockSize, 0, stream>>>(graph, data);
     if (auto status = detail::check(cudaGetLastError(), "count_outputs"); !status) return status;
   }
-  out.view_ = {data, data + n, data + 2 * n, data + 3 * n, graph.node_count};
-  out.revision_ = g.revision_;
-  if (ranked) out.ranked_revision_ = g.revision_;
+  if (followup && !ranked) {
+    *followup = {data, data + n, nullptr, data + 3 * n, graph.node_count};
+  } else {
+    view_ = {data, data + n, data + 2 * n, data + 3 * n, graph.node_count};
+    if (followup) *followup = view_;
+  }
+  return {};
+}
+
+// Called only when the follow-up did not edit the graph. The saved pending
+// counts precede the PO increments, so only AND fanouts need to signal.
+Status DeviceAnalysis::finish_reverse(AigView graph, cudaStream_t stream, bool& ranked) {
+  const std::size_t n = graph.node_count;
+  auto* data = storage_.data();
+  if (auto status = finish_walk(graph, data, rank_scratch_, true, stream, ranked); !status)
+    return status;
+  view_ = {data, data + n, data + 2 * n, data + 3 * n, graph.node_count};
   return {};
 }
 

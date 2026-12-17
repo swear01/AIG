@@ -91,10 +91,19 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     auto& graph = graphs_[current];
     const auto g = graph.view();
     if (g.node_count == g.first_and) break;
-    if (auto status = analyze_current(graph); !status) return status;
-    // The renumbered graph keeps the kind of level analysis this one needed.
-    const auto levels = analysis_.ranked_revision_ == graph.revision_ ? ResidentLevels::ranked
-                                                                      : ResidentLevels::measured;
+    // A restart just completed both directions on the compacted graph.
+    // A ranked commit already supplied a seed for analyze_current.
+    AnalysisView timing;
+    bool ranked = false;
+    if (restarted || ranked_commit_.seed_revision == graph.revision_) {
+      if (auto status = analyze_current(graph); !status) return status;
+      timing = analysis_.view();
+      ranked = analysis_.ranked();
+    } else if (auto status = analysis_.start_resident(g, nullptr, ResidentLevels::measured,
+                                                       nullptr, &timing, ranked); !status) {
+      return status;
+    }
+    const auto levels = ranked ? ResidentLevels::ranked : ResidentLevels::measured;
     detail::HashView hash;
     const bool reuse_hash = evaluator_.hash_revision_ == graph.revision_;
     evaluator_.hash_revision_ = 0;
@@ -110,7 +119,7 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       capacity = g.node_count + std::min(followup_spare_, capacity - g.node_count);
     }
     if (auto status = rounds.begin(const_cast<Lit*>(g.fanin0), const_cast<Lit*>(g.fanin1),
-                                   const_cast<Lit*>(g.pos), g, capacity, analysis_.view(),
+                                   const_cast<Lit*>(g.pos), g, capacity, timing,
                                    followup_info_.data(), hash); !status) return status;
     // Rewrite rounds whose roots and candidates fit the buffers of earlier rounds are
     // enqueued in batches that read nothing back; each round stops the batch where the
@@ -218,7 +227,14 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     const auto& counts = rounds.counts();
     stats.followup_removed += counts.removed > counts.created ? counts.removed - counts.created : 0;
     stats.followup_restarts += again;
-    if (!rounds.edited() && !again) break;
+    if (!rounds.edited() && !again) {
+      if (!timing.rev_level) {
+        if (auto status = analysis_.finish_reverse(g, nullptr, ranked); !status) return status;
+      }
+      analysis_.revision_ = graph.revision_;
+      if (ranked) analysis_.ranked_revision_ = graph.revision_;
+      break;
+    }
     int slot = 0;
     while (slot == published_ || slot == current) ++slot;
     auto& spare = graphs_[slot];

@@ -160,6 +160,12 @@ class DeviceAnalysis {
   friend class RewriteEngine;
 
   detail::WordBuffer storage_;
+  // A follow-up needs only fanout, level and depth. Keep the partial view
+  // local to that pass. Only a complete analysis gets a snapshot revision.
+  Status start_resident(AigView graph, cudaStream_t stream, ResidentLevels levels,
+                        const RankSeed* seed, AnalysisView* followup, bool& ranked);
+  Status finish_reverse(AigView graph, cudaStream_t stream, bool& ranked);
+
   // Links for ranking, allocated the first time levels are ranked.
   detail::WordBuffer rank_scratch_;
   AnalysisView view_;
