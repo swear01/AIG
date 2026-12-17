@@ -552,9 +552,16 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
     return true;
   }
   if (trace) {
-    if (auto status = read_device(trace->raw0, b.first, meta.allocated); !status) return fail(status);
-    if (auto status = read_device(trace->raw1, b.second, meta.allocated); !status)
-      return fail(status);
+    // materialize writes AND fanins only. Keep the constant and PI slots
+    // zero in the trace without reading unwritten device scratch.
+    const auto read_raw = [&](std::vector<Lit>& out, const Lit* from) {
+      const auto start = b.graph.first_and;
+      out.resize(meta.allocated);
+      return copy_and_wait(out.data() + start, from + start,
+                           (meta.allocated - start) * sizeof(Lit), cudaMemcpyDeviceToHost, nullptr);
+    };
+    if (auto status = read_raw(trace->raw0, b.first); !status) return fail(status);
+    if (auto status = read_raw(trace->raw1, b.second); !status) return fail(status);
     if (drop_uphill_winners) {
       if (auto status = read_device(trace->dropped, b.parked_at, b.graph.node_count); !status)
         return fail(status);

@@ -380,6 +380,11 @@ void device_commit_policy() {
   CHECK(parallel_repaired.num_ands() > 1030);
   CHECK(cycle_trace.size() == 2 && !cycle_trace[0].finished && cycle_trace[0].uphill == 2 &&
         cycle_trace[1].finished);
+  for (const auto& attempt : cycle_trace) {
+    CHECK(attempt.raw0.size() == graph.num_nodes() && attempt.raw1.size() == graph.num_nodes());
+    for (NodeId i = 0; i < graph.first_and(); ++i)
+      CHECK(attempt.raw0.at(i) == 0 && attempt.raw1.at(i) == 0);
+  }
   CHECK_OK(check_canonical(parallel_repaired));
 
   // Forward alias chains delay both operands of a join and share one fanin.
