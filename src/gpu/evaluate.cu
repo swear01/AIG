@@ -16,6 +16,7 @@ namespace aig::gpu {
 namespace {
 
 constexpr std::uint32_t kMffcCap = 48;
+static_assert(kMaxCutLeaves == 4);
 // Most candidates fit the compact record. A batch with a longer list uses full records.
 constexpr std::uint32_t kStoredOwn = 6;
 constexpr std::uint32_t kStoredProt = 14;
@@ -27,8 +28,7 @@ constexpr NodeId kNone = 0xffffffffu;
 constexpr std::uint32_t kFactoredSlotBit = 1u << 31;
 constexpr std::uint32_t kCascadeSlotBit = 1u << 30;
 constexpr std::uint32_t kCascadeSlot = 254;
-constexpr std::size_t kPermOffset = rwr::kNumTruths;
-constexpr std::size_t kClassOffset = kPermOffset + rwr::kNumPerms;
+constexpr std::size_t kClassOffset = rwr::kNumTruths;
 constexpr std::size_t kGraphOffset = kClassOffset + rwr::kNumClasses + 1;
 constexpr std::uint32_t kXorClass = 180;  // 0x0ff0, canonical inputs 2 and 3.
 constexpr std::uint8_t kXorA = 2 * (rwr::kSubgraphFirstInput + 2);
@@ -67,12 +67,11 @@ Status upload_library(detail::WordBuffer& buffer, std::uint32_t& graph_count, cu
     const auto [cls, perm, phase] = rwr::npn_lookup(static_cast<std::uint16_t>(i));
     // Keep ABC's original class and the complementary class used by the expanded library.
     const auto expanded = cls ? cls : rwr::npn_lookup(static_cast<std::uint16_t>(i ^ 0xffffu)).cls;
-    table[i] = cls | (std::uint32_t{perm} << 8) | (std::uint32_t{phase} << 16) |
+    // Store four two-bit leaf selectors directly in the permutation byte.
+    const auto& p = rwr::permutation(perm);
+    const std::uint32_t packed = p[0] | (p[1] << 2) | (p[2] << 4) | (p[3] << 6);
+    table[i] = cls | (packed << 8) | (std::uint32_t{phase} << 16) |
                (std::uint32_t{expanded} << 24);
-  }
-  for (std::uint8_t i = 0; i < rwr::kNumPerms; ++i) {
-    const auto& p = rwr::permutation(i);
-    table[kPermOffset + i] = p[0] | (p[1] << 2) | (p[2] << 4) | (p[3] << 6);
   }
   for (std::uint32_t cls = 0; cls < rwr::kNumClasses; ++cls) {
     table[kClassOffset + cls] = table.size() - kGraphOffset;
@@ -133,16 +132,24 @@ __device__ std::uint32_t compute_mffc(AigView g, AnalysisView a, NodeId root,
     NodeId id;
     std::uint32_t refs;
   };
-  Pending pending[2 * kMffcCap];
+  // After processing i nodes, at least i - 1 incoming edges have been
+  // spent admitting those nodes to own. Every distinct pending target
+  // consumes another edge, even after its final reference is removed.
+  Pending pending[kMffcCap + 1];
   std::uint32_t count = 1, pending_count = 0;
   own[0] = root;
   for (std::uint32_t i = 0; i < count; ++i) {
     const NodeId node = own[i];
     const NodeId fanins[] = {g.fanin0[node] >> 1, g.fanin1[node] >> 1};
-    for (const NodeId f : fanins) {
+    const std::uint32_t fanouts[] = {a.fanout[fanins[0]], a.fanout[fanins[1]]};
+#pragma unroll
+    for (unsigned k = 0; k < 2; ++k) {
+      const auto f = fanins[k];
       if (f < g.first_and) continue;
-      const auto refs = a.fanout[f];
-      if (refs > 2 * kMffcCap || has_node(cut.leaves, cut.size, f)) continue;
+      const auto refs = fanouts[k];
+      // An AND cannot match the zero padding in a short cut.
+      if ((refs > 2 * kMffcCap) | (cut.leaves[0] == f) | (cut.leaves[1] == f) |
+          (cut.leaves[2] == f) | (cut.leaves[3] == f)) continue;
       if (refs != 1) {
         std::uint32_t at = 0;
         while (at < pending_count && pending[at].id != f) ++at;
@@ -192,7 +199,7 @@ __device__ Trial instantiate(AigView g, AnalysisView a, HashView hash, LibraryVi
                              std::uint32_t own_count, std::uint32_t sub, std::int32_t budget,
                              Stored* out) {
   constexpr auto first = rwr::kSubgraphFirstNode;
-  const auto perm = lib.table[kPermOffset + ((cut.info >> 8) & 0xffu)];
+  const auto perm = (cut.info >> 8) & 0xffu;
   const auto phase = cut.info >> 16;
   const auto* classes = lib.class_offsets();
   const auto rec = classes[rwr::kNumClasses + 1 + classes[cut.info & 0xffu] + sub];
@@ -201,8 +208,12 @@ __device__ Trial instantiate(AigView g, AnalysisView a, HashView hash, LibraryVi
   Lit map[first + kMaxLocal];
   std::uint32_t levels[kMaxLocal];
   map[0] = 0;
+#pragma unroll
   for (std::uint32_t i = 0; i < 4; ++i) {
-    map[1 + i] = (cut.leaves[(perm >> (2 * i)) & 3u] << 1) ^ ((phase >> i) & 1u);
+    const auto s = (perm >> (2 * i)) & 3u;
+    const auto leaf = s < 2 ? (s == 0 ? cut.leaves[0] : cut.leaves[1])
+                            : (s == 2 ? cut.leaves[2] : cut.leaves[3]);
+    map[1 + i] = (leaf << 1) ^ ((phase >> i) & 1u);
   }
   std::uint32_t local_count = 0;
   std::int32_t cost = 0;
@@ -407,17 +418,19 @@ __device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView 
   const auto root = Recycle ? (nodes ? nodes[i] : root_base + i) : g.first_and + i;
   if ((active && !active[root]) || a.fanout[root] == 0) return;
   const std::uint64_t limit = std::uint64_t{max_depth} + 1;
+  const auto root_level = a.level[root];
+  const auto root_above = Follow ? 0u : a.rev_level[root];
   const auto physical = !Recycle ? root : place ? place[root] : i;
   const std::uint32_t ncuts = cuts.count[physical];
   // Whether a replacement of this level fits the depth rule of the round.
   const auto fits = [&](std::uint32_t level) {
-    if constexpr (Follow) return level <= a.level[root];
-    return std::uint64_t{level} + a.rev_level[root] <= limit;
+    if constexpr (Follow) return level <= root_level;
+    return std::uint64_t{level} + root_above <= limit;
   };
   const auto shortens = [&](std::uint32_t level) {
     if constexpr (Follow) return true;
-    return level <= a.level[root] ||
-           std::uint64_t{level} + a.rev_level[root] <= std::uint64_t{depth} + 1;
+    return level <= root_level ||
+           std::uint64_t{level} + root_above <= std::uint64_t{depth} + 1;
   };
 
   std::uint32_t trials = 0;
@@ -439,9 +452,10 @@ __device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView 
     bool skip = (cut.size >= 2 && subs == 0) ||
                 (cut.size == 0 && cut.truth != 0 && cut.truth != 0xffffu) ||
                 (cut.size == 1 && cut.truth != 0xaaaau && cut.truth != 0x5555u);
-    if (!skip) {
-      std::uint32_t ones = 0;
-      for (std::uint32_t leaf = 0; leaf < cut.size; ++leaf) ones += a.fanout[cut.leaves[leaf]] == 1;
+    if (!skip && cut.size > 2) {
+      const auto ones = (a.fanout[cut.leaves[0]] == 1) + (a.fanout[cut.leaves[1]] == 1) +
+                        (a.fanout[cut.leaves[2]] == 1) +
+                        (cut.size == 4 && a.fanout[cut.leaves[3]] == 1);
       skip = ones > 2;
     }
     if (!skip) {
@@ -483,18 +497,18 @@ __device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView 
     }
     warp_gain = __reduce_max_sync(kAll, mine.gain);
   }
-  // Every lane ends with the overall winner.
-  for (unsigned d = 16; d; d >>= 1) {
-    Best other;
-    other.gain = __shfl_xor_sync(kAll, mine.gain, d);
-    other.level = __shfl_xor_sync(kAll, mine.level, d);
-    other.slot = __shfl_xor_sync(kAll, mine.slot, d);
-    other.sub = __shfl_xor_sync(kAll, mine.sub, d);
-    other.index = __shfl_xor_sync(kAll, mine.index, d);
-    if (better(other, mine, prefer_later_ties)) mine = other;
-  }
+  // warp_gain already holds the maximum. Reduce the remaining tie keys in
+  // order. Trial t belongs to lane t % 32, so only its slot and sub need
+  // shuffling. With no valid trial all lanes keep the initial level and index.
+  const auto best_level = __reduce_min_sync(kAll, mine.gain == warp_gain ? mine.level : ~0u);
+  const bool tied = mine.gain == warp_gain && mine.level == best_level;
+  const auto key = prefer_later_ties ? ~mine.index : mine.index;
+  const auto best_key = __reduce_min_sync(kAll, tied ? key : ~0u);
+  const auto from = (prefer_later_ties ? ~best_key : best_key) & 31u;
+  const auto slot = __shfl_sync(kAll, mine.slot, from);
+  const auto sub = __shfl_sync(kAll, mine.sub, from);
   if (lane != 0) return;
-  Match best{root, mine.gain, mine.level, mine.slot, mine.sub};
+  Match best{root, warp_gain, best_level, slot, sub};
   ProductFactoring factor;
   if (min_gain == 0 && best.gain <= kProductFactoringGain &&
       find_product_factoring(g.fanin0, g.fanin1, a.fanout, g.first_and, root,
@@ -505,7 +519,7 @@ __device__ void evaluate_root(AigView g, AnalysisView a, CutView cuts, HashView 
               kFactoredSlotBit | factor.common, factor.alternatives};
     }
   }
-  if (a.level[root] >= 2 * kMinMuxStages &&
+  if (root_level >= 2 * kMinMuxStages &&
       best.gain <= 2 * static_cast<std::int32_t>(kMaxMuxStages - 1)) {
     Cascade cascade;
     if (find_cascade(g, a, root, cascade) && cascade.own_count >= cascade.count + 2) {
@@ -713,19 +727,25 @@ __global__ void materialize_sparse(AigView g, AnalysisView a, CutView cuts, Hash
   for (std::uint32_t k = 0; k < local.prot_count; ++k) dst.prot[k] = local.prot[k];
 }
 
-__global__ void gather_winner_cuts(CutView cuts, LibraryView<true> lib, const SparseClaim* claims,
+// After selection, reuse the claims for a dense list of winners. The original
+// matches and cuts are separate from the claims and still indexed by candidate.
+struct WinnerInput {
+  Match match;
+  WinnerCut cut;
+};
+static_assert(sizeof(WinnerInput) <= sizeof(SparseClaim));
+
+__global__ void gather_winner_cuts(CutView cuts, LibraryView<true> lib, const StoredMatch* matches,
                                    const std::uint32_t* slots, std::uint32_t winners,
-                                   WinnerCut* packed, const WinnerCut* saved_cuts) {
+                                   WinnerInput* packed, const WinnerCut* saved_cuts) {
   const auto i = detail::thread_index();
   if (i >= winners) return;
   const auto index = slots[i];
-  const auto match = claims[index].replacement.match;
-  if ((match.slot & kFactoredSlotBit) || match.slot == kCascadeSlot) {
-    packed[i] = {};
-    return;
-  }
+  const auto match = matches[index].unpack();
+  packed[i].match = match;
+  if ((match.slot & kFactoredSlotBit) || match.slot == kCascadeSlot) return;
   if (saved_cuts) {
-    packed[i] = saved_cuts[index];
+    packed[i].cut = saved_cuts[index];
     return;
   }
   const auto cut = load_cut(cuts, lib, match.root, match.slot);
@@ -734,19 +754,19 @@ __global__ void gather_winner_cuts(CutView cuts, LibraryView<true> lib, const Sp
   WinnerCut dst{};
   for (std::uint32_t k = 0; k < leaves; ++k) dst.leaves[k] = cut.leaves[k];
   dst.meta = cut.truth | (leaves << 16);
-  packed[i] = dst;
+  packed[i].cut = dst;
 }
 
 __global__ void rebuild_winners(AigView g, AnalysisView a, HashView hash, LibraryView<true> lib,
-                                const SparseClaim* claims, const std::uint32_t* slots,
-                                const WinnerCut* packed, std::uint32_t winners,
-                                ReplacementRecord* records) {
+                                const WinnerInput* packed, std::uint32_t winners,
+                                ReplacementRecord* records, std::uint32_t* winner_by_root) {
   const auto i = detail::thread_index();
   if (i >= winners) return;
-  const auto match = claims[slots[i]].replacement.match;
+  const auto match = packed[i].match;
   SlimCandidate local{};
-  materialize_match(g, a, {}, hash, lib, match, local, packed, i);
+  materialize_match(g, a, {}, hash, lib, match, local, &packed[i].cut, 0);
   records[i] = local.replacement;
+  winner_by_root[match.root] = i + 1;
 }
 
 RepRef ref(Lit lit, std::uint32_t node_count) {
@@ -1022,95 +1042,34 @@ Status CandidateEvaluator::run_impl(const DeviceAig& graph, const DeviceAnalysis
                                               cudaMemcpyDeviceToHost, stream);
           !status) return status;
       const auto nodes = g.node_count;
-      const auto saved_words = nodes + winners;
-      auto* saved = static_cast<std::uint32_t*>(nullptr);
-      if (saved_words != 0) {
-        if (auto status = detail::check(cudaMalloc(&saved, saved_words * sizeof(*saved)),
-                                        "cudaMalloc");
-            !status) return status;
-        if (auto status = detail::copy_and_wait(saved, selected_.data(),
-                                                saved_words * sizeof(*saved),
-                                                cudaMemcpyDeviceToDevice, stream);
-            !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(saved);
-          return status;
-        }
-      }
-      const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
-      if (auto status = claims_.discard(); !status) {
-        cudaStreamSynchronize(stream);
-        cudaFree(saved);
-        return status;
-      }
-      WinnerCut* packed = nullptr;
+      auto* packed = reinterpret_cast<WinnerInput*>(result);
       if (winners != 0) {
-        if (auto status = detail::check(cudaMalloc(&packed, std::size_t{winners} * sizeof(WinnerCut)),
-                                        "cudaMalloc");
-            !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(saved);
-          return status;
-        }
         gather_winner_cuts<<<blocks(winners), kBlockSize, 0, stream>>>(cuts.view(), expanded_lib,
-            reinterpret_cast<SparseClaim*>(result), saved + nodes, winners, packed, saved_cuts);
-        if (auto status = detail::check(cudaGetLastError(), "gather_winner_cuts"); !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(packed);
-          cudaFree(saved);
+            matches, selected_.data() + nodes, winners, packed, saved_cuts);
+        if (auto status = detail::check(cudaGetLastError(), "gather_winner_cuts"); !status)
           return status;
-        }
       }
-      // Gather has read the table. cudaFree of an ordinary allocation is only
-      // documented to possibly synchronize, so wait before releasing it.
-      if (auto status = detail::check(cudaStreamSynchronize(stream), "GPU winner cuts");
-          !status) {
-        cudaStreamSynchronize(stream);
-        cudaFree(packed);
-        cudaFree(saved);
-        return status;
-      }
+      // discard waits for the gather before releasing the cuts and winner slots.
+      if (auto status = claims_.discard(); !status) return status;
       cuts.view_ = {};
       cuts.revision_ = 0;
-      const auto released = plan ? plan->winners.discard() : cuts.storage_.discard();
-      if (!released) {
-        cudaStreamSynchronize(stream);
-        cudaFree(packed);
-        cudaFree(saved);
-        return released;
-      }
-      if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words);
-          !status) {
-        cudaStreamSynchronize(stream);
-        cudaFree(packed);
-        cudaFree(saved);
+      if (auto status = plan ? plan->winners.discard() : cuts.storage_.discard(); !status)
         return status;
-      }
-      if (saved != nullptr) {
-        if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
-                                                cudaMemcpyDeviceToDevice, stream);
-            !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(packed);
-          cudaFree(saved);
+      if (winners != 0) {
+        // Reconstruct the root map in winner order instead of saving and restoring
+        // the entire table across a possible reallocation of selected_.
+        constexpr auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
+        if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words);
+            !status) return status;
+        if (auto status = detail::check(cudaMemsetAsync(selected_.data(), 0,
+                nodes * sizeof(std::uint32_t), stream), "clear GPU winner indices"); !status)
           return status;
-        }
         auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
-        if (winners != 0)
-          rebuild_winners<<<blocks(winners), kBlockSize, 0, stream>>>(g, analysis.view(), hash, expanded_lib,
-              reinterpret_cast<SparseClaim*>(result), saved + nodes, packed, winners, records);
-        if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status) {
-          cudaStreamSynchronize(stream);
-          cudaFree(packed);
-          cudaFree(saved);
+        rebuild_winners<<<blocks(winners), kBlockSize, 0, stream>>>(g, analysis.view(), hash,
+            expanded_lib, packed, winners, records, selected_.data());
+        if (auto status = detail::check(cudaGetLastError(), "rebuild_winners"); !status)
           return status;
-        }
-        // The index copy and the packed cuts are ordinary allocations.
-        const auto packed_status = detail::check(cudaFree(packed), "cudaFree");
-        const auto saved_status = detail::check(cudaFree(saved), "cudaFree");
-        if (!packed_status) return packed_status;
-        if (!saved_status) return saved_status;
-        view.records = winners == 0 ? nullptr : records;
+        view.records = records;
         view.winner_by_root = selected_.data();
       }
     }
@@ -1143,6 +1102,7 @@ Status CandidateEvaluator::run_followup(const FollowupInput& in, const detail::H
   selected_view_ = {};
   candidates = winners = 0;
   if (!in.count) return {};
+  if (!in.roots) return std::unexpected("GPU follow-up requires a root list");
   if (in.graph.node_count > (kMaxNodeId >> 1))
     return std::unexpected("GPU candidate old node IDs exceed the replacement reference limit");
   // The selection tables are indexed by node ID and sized by the capacity.
@@ -1228,8 +1188,7 @@ Status CandidateEvaluator::prepare_followup_device(const FollowupInput& in,
   // candidates, so the enqueued rounds allocate nothing.
   const auto nodes = in.capacity;
   const auto size = capacity.candidates;
-  const auto rank_words = 3 * std::size_t{nodes} * sizeof(detail::Rank) / sizeof(std::uint32_t);
-  if (auto status = claims_.reserve(rank_words + nodes + size + 2); !status) return status;
+  if (auto status = claims_.reserve(detail::claim_words(nodes, size)); !status) return status;
   const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
   return selected_.reserve(size + std::size_t{size} * record_words);
 }
@@ -1256,11 +1215,14 @@ Status CandidateEvaluator::rewrite_followup_device(const FollowupInput& in,
   begin_followup_device<<<1, 1, 0, stream>>>(in.halt, in.listed, count);
   const LibraryView<true> lib{library_.data(), library_.data() + kGraphOffset + library_graphs_};
   CutView cuts;
+  // Each warp evaluates one root. Give variable-cost work a wider grid than
+  // the one-thread-per-node follow-up kernels, bounded by the root capacity.
+  const auto search_grid = std::min(grid * 16u, 1 + (roots - 1) / kEvalWarps);
   if (auto status = enumerate_listed_device(g, a.fanout, in.roots, listed, roots,
-                                            kernel_scratch_.data(), cuts, grid, stream);
+                                            kernel_scratch_.data(), cuts, search_grid, stream);
       !status) return status;
   using detail::kBlockSize;
-  evaluate_roots<true, true, true><<<grid, kBlockSize, 0, stream>>>(
+  evaluate_roots<true, true, true><<<search_grid, kBlockSize, 0, stream>>>(
       g, a, cuts, hash, lib, max_depth, 1, false, capacity.candidates, count, matches, nullptr,
       in.roots, nullptr, roots, saved_cuts, in.found, listed);
   check_followup_device<<<1, 1, 0, stream>>>(count, capacity.candidates, in.stop,

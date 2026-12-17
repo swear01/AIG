@@ -24,6 +24,15 @@ struct SelectionCandidate {
 
 using Rank = unsigned long long;
 
+// Three priorities per node, then taken, closed and two wave counters.
+constexpr std::size_t rank_words(std::size_t nodes) {
+  return 3 * nodes * sizeof(Rank) / sizeof(std::uint32_t);
+}
+
+constexpr std::size_t claim_words(std::size_t nodes, std::size_t candidates) {
+  return rank_words(nodes) + nodes + candidates + 2;
+}
+
 // The root other winners may still protect, or kNoSharedRoot.
 constexpr NodeId kNoSharedRoot = ~NodeId{0};
 template <class Candidate>
@@ -325,12 +334,11 @@ Status choose_candidates(std::uint32_t nodes, std::uint32_t size, const Candidat
   const auto reserve_table = [&](WordBuffer& buffer, std::size_t words) {
     return release_growth ? buffer.reserve_released(words) : buffer.reserve(words);
   };
-  const auto rank_bytes = 3 * nodes * sizeof(Rank);
-  const auto rank_words = rank_bytes / sizeof(std::uint32_t);
-  if (auto status = reserve_table(claims_buffer, rank_words + nodes + size + 2); !status)
+  const auto rank_bytes = rank_words(nodes) * sizeof(std::uint32_t);
+  if (auto status = reserve_table(claims_buffer, claim_words(nodes, size)); !status)
     return status;
   auto* ranks = reinterpret_cast<Rank*>(claims_buffer.data());
-  auto* taken = claims_buffer.data() + rank_words;
+  auto* taken = claims_buffer.data() + rank_words(nodes);
   const Claims claims{ranks, ranks + nodes, ranks + 2 * nodes, taken, taken + nodes};
   auto* open_count = taken + nodes + size;
   auto* last_winning = open_count + 1;

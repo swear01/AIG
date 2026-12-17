@@ -7,6 +7,8 @@
 
 #include "followup.cuh"
 #include "gpu/analysis.hpp"
+#include "resub/search_core.hpp"
+#include "root_order.cuh"
 #include "test_util.hpp"
 
 namespace {
@@ -25,7 +27,8 @@ struct Rounds {
   Followup rounds;
   std::uint32_t capacity = 0;
 
-  bool begin(const Aig& graph, std::span<const std::uint32_t> info) {
+  bool begin(const Aig& graph, std::span<const std::uint32_t> info,
+             WordBuffer* deferred_index = nullptr) {
     const auto nodes = graph.num_nodes();
     capacity = nodes + graph.num_ands();
     if (!gpu::upload_resident(graph, source) || !gpu::analyze_resident(source, analysis) ||
@@ -46,7 +49,7 @@ struct Rounds {
       return false;
     const gpu::AigView view{first, second, pos, nodes, graph.first_and(), graph.num_pos()};
     return rounds.begin(first, second, pos, view, capacity, analysis.view(), info_words.data(),
-                        hash).has_value();
+                        hash, deferred_index).has_value();
   }
 
   std::vector<NodeId> listed() {
@@ -82,7 +85,7 @@ struct Rounds {
     if (!rounds.resume(nullptr) || !rounds.enqueue_carry_found(nullptr) ||
         !rounds.enqueue_commit(device, winners, local_base, 1, nullptr) || !rounds.sync(nullptr))
       return false;
-    if (rounds.sweeping() && !rounds.finish_commit(device, nullptr)) return false;
+    if (rounds.sweeping() && !rounds.finish_commit(nullptr)) return false;
     if (rounds.stopped() & (kStopRestart | kStopBroken)) return false;
     shrank = !(rounds.stopped() & kStopDone);
     return true;
@@ -152,6 +155,112 @@ void listed_roots() {
   CHECK(list(a, kInfoSame | (2u << kInfoFanoutShift)).empty());
 }
 
+void check_output(Rounds& rounds, const Aig& graph, std::uint32_t ands) {
+  WordBuffer scratch, output;
+  gpu::AigView view;
+  CHECK(rounds.rounds.finish(scratch, output, view, nullptr).has_value());
+  const auto compact = download(view, graph.num_pis);
+  CHECK_OK(check_topological(compact));
+  CHECK(compact.num_ands() == ands);
+  CHECK(test::truth_tables(compact) == test::truth_tables(graph));
+}
+
+// One sweep can move both an inverted PO and an AND without an index.
+void single_sweep() {
+  auto graph = Aig::with_inputs(3);
+  const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2);
+  const Lit x = graph.add_and(a, b), redundant = graph.add_and(a, x);
+  graph.add_po(lit_not(redundant));
+  const Lit user = graph.add_and(c, redundant);
+  graph.add_po(user);
+  WordBuffer index;
+  Rounds rounds;
+  std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
+  info[lit_id(redundant)] |= kInfoCarry;
+  CHECK(rounds.begin(graph, info, &index));
+  CHECK(rounds.listed() == std::vector<NodeId>{lit_id(redundant)});
+  CHECK(index.bytes() == 0);
+  const gpu::ReplacementRecord records[] = {{{lit_id(redundant), 1, 1, 0, 0}, x, 0, {}}};
+  bool shrank = false;
+  CHECK(rounds.commit(records, graph.num_nodes(), shrank));
+  CHECK(shrank && index.bytes() == 0);
+  // A second listing without an index must still find the changed cone.
+  const std::vector<NodeId> expected{lit_id(x), lit_id(user)};
+  CHECK(rounds.listed() == expected);
+  CHECK(index.bytes() == 0);
+  check_output(rounds, graph, 2);
+}
+
+// Removing a redundant root merges its user, then the next user. The
+// second sweep must also find the newly appended AND that reads left.
+void merged_users(bool deferred) {
+  auto graph = Aig::with_inputs(5);
+  const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2), d = graph.pi_lit(3);
+  const Lit e = graph.pi_lit(4);
+  const Lit x = graph.add_and(a, b), redundant = graph.add_and(a, x);
+  const Lit left = graph.add_and(c, redundant), right = graph.add_and(c, x);
+  graph.add_po(graph.add_and(d, left));
+  graph.add_po(graph.add_and(d, right));
+  const Lit side = graph.add_and(graph.add_and(c, left), e);
+  graph.add_po(side);
+  WordBuffer index;
+  Rounds rounds;
+  const std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
+  CHECK(rounds.begin(graph, info, deferred ? &index : nullptr));
+  CHECK(rounds.listed().empty());
+  CHECK(index.bytes() == 0);
+  const Lit local = make_lit(graph.num_nodes());
+  const gpu::ReplacementRecord records[] = {
+      {{lit_id(redundant), 1, 1, 0, 0}, x, 0, {}},
+      {{lit_id(side), 1, 2, 0, 0}, local, 1, {left, e}},
+  };
+  bool shrank = false;
+  CHECK(rounds.commit(records, graph.num_nodes(), shrank));
+  CHECK((index.bytes() != 0) == deferred);
+  CHECK(rounds.rounds.counts().created == 1);
+  CHECK(shrank && rounds.rounds.ands() == 4);
+  check_output(rounds, graph, 4);
+}
+
+// The second hop must include the narrow branch even when its sibling
+// switches the whole frontier to a scan of the live ANDs.
+void wide_frontier() {
+  constexpr unsigned width = 257;
+  auto graph = Aig::with_inputs(width + 8);
+  const auto pi = [&](unsigned i) { return graph.pi_lit(i); };
+  const Lit x = graph.add_and(pi(0), pi(1)), redundant = graph.add_and(x, pi(0));
+  const Lit seed = graph.add_and(redundant, pi(2));
+  const Lit wide = graph.add_and(seed, pi(3)), narrow = graph.add_and(seed, pi(4));
+  const Lit side = graph.add_and(pi(5), narrow);
+  Lit last = 0;
+  for (unsigned i = 0; i < width; ++i) {
+    last = graph.add_and(lit_not(wide), pi(i + 8));
+    graph.add_po(last);
+  }
+  const Lit joined = graph.add_and(side, last);
+  const Lit boundary = graph.add_and(joined, pi(6));
+  graph.add_po(graph.add_and(boundary, pi(7)));  // hop five
+  graph.add_po(graph.add_and(pi(6), pi(7)));     // unrelated
+
+  // A carried root already has a list slot when the third hop reaches
+  // it. It must still expand to the boundary, without being listed twice.
+  Rounds rounds;
+  std::vector<std::uint32_t> info(graph.num_nodes(), kUnchanged);
+  info[lit_id(joined)] |= kInfoCarry;
+  CHECK(rounds.begin(graph, info));
+  CHECK(rounds.listed() == std::vector<NodeId>{lit_id(joined)});
+  CHECK(cudaMemset(rounds.rounds.input().found + lit_id(joined), 1, 1) == cudaSuccess);
+  const gpu::ReplacementRecord records[] = {{{lit_id(redundant), 1, 1, 0, 0}, x, 0, {}}};
+  bool shrank = false;
+  CHECK(rounds.commit(records, graph.num_nodes(), shrank));
+  CHECK(shrank);
+  // x changed users and seed changed fanins. The remaining reachable
+  // roots through hop four occupy consecutive IDs, in construction order.
+  std::vector<NodeId> expected{lit_id(x)};
+  for (auto id = lit_id(seed); id <= lit_id(boundary); ++id) expected.push_back(id);
+  CHECK(rounds.listed() == expected);
+}
+
 void commit_in_place(unsigned extra_pos) {
   auto graph = Aig::with_inputs(4);
   const Lit a = graph.pi_lit(0), b = graph.pi_lit(1), c = graph.pi_lit(2), d = graph.pi_lit(3);
@@ -205,10 +314,106 @@ void commit_in_place(unsigned extra_pos) {
   CHECK(std::ssize(again.listed()) == carry);
 }
 
+// All live roots have PI fanins and level one, so the only two scheduling
+// keys here are unused and live. Each bin must break ties by input position.
+void check_root_order() {
+  constexpr unsigned count = kBinRoots + kBinThreads + 3;
+  auto graph = Aig::with_inputs(count + 1);
+  std::vector<NodeId> roots;
+  for (unsigned i = 0; i < count; ++i) {
+    const auto node = graph.add_and(graph.pi_lit(0), graph.pi_lit(i + 1));
+    roots.push_back(lit_id(node));
+    if (i % 3) graph.add_po(node);
+  }
+  Rounds rounds;
+  CHECK(rounds.begin(graph, std::vector<std::uint32_t>(graph.num_nodes(), kUnchanged)));
+  const auto input = rounds.rounds.input();
+  const resub_detail::GraphView view{input.graph.fanin0, input.graph.fanin1,
+                                    input.analysis.fanout, input.analysis.level,
+                                    nullptr, nullptr, nullptr,
+                                    input.graph.first_and, graph.num_nodes()};
+  WordBuffer list, output;
+  CHECK(list.reserve(count).has_value());
+  CHECK(output.reserve(count).has_value());
+  for (bool listed : {false, true}) {
+    if (listed) std::ranges::reverse(roots);
+    CHECK(cudaMemcpy(list.data(), roots.data(), count * sizeof(NodeId),
+                     cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(group_roots(view, listed ? list.data() : nullptr, count, output.data(), nullptr));
+    auto expected = roots;
+    for (unsigned start = 0; start < count; start += kBinRoots)
+      std::stable_partition(expected.begin() + start,
+                            expected.begin() + std::min(start + kBinRoots, count),
+                            [&](NodeId id) { return (id - graph.first_and()) % 3 == 0; });
+    std::vector<NodeId> actual(count);
+    CHECK(cudaMemcpy(actual.data(), output.data(), count * sizeof(NodeId),
+                     cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(actual == expected);
+  }
+}
+
+// Independent (a & b) | (a & !b) roots exercise a short list, partial
+// warps and a replay when the follow-up candidate buffer overflows.
+void search_list_sizes() {
+  constexpr unsigned copies = 174763;  // 524,289 ANDs, a partial group for both searches.
+  auto graph = Aig::with_inputs(copies + 1);
+  const auto a = graph.pi_lit(0);
+  std::vector<NodeId> roots;
+  for (unsigned i = 1; i <= copies; ++i) {
+    const auto b = graph.pi_lit(i);
+    const auto lo = graph.add_and(a, b);
+    const auto hi = graph.add_and(a, lit_not(b));
+    const auto root = graph.add_and(lit_not(lo), lit_not(hi));
+    graph.add_po(lit_not(root));
+    roots.push_back(lit_id(root));
+  }
+
+  Rounds rounds;
+  CHECK(rounds.begin(graph, std::vector<std::uint32_t>(graph.num_nodes(), kUnchanged)));
+  WordBuffer list;
+  CHECK(list.reserve(copies).has_value());
+  CHECK(cudaMemcpy(list.data(), roots.data(), roots.size() * sizeof(NodeId),
+                   cudaMemcpyHostToDevice) == cudaSuccess);
+  gpu::CandidateEvaluator evaluator;
+  const unsigned leaves = 10;
+  gpu::FollowupInput input{rounds.source.view(), rounds.analysis.view(), nullptr,
+                           1, nullptr, graph.num_nodes()};
+  std::uint32_t candidates = 0, winners = 0;
+  CHECK(!evaluator.run_followup(input, rounds.hash, 2, &leaves, candidates, winners));
+  input.roots = list.data();
+  for (unsigned n : {1u, 31u, 32u, 33u, 2049u, 4097u, 16385u, 131073u}) {
+    input.count = n;
+    CHECK(evaluator.run_followup(input, rounds.hash, 2, &leaves, candidates, winners).has_value());
+    CHECK(candidates == n && winners == n);
+  }
+
+  // A fresh evaluator has to replay the grouped scan to store all winners.
+  gpu::CandidateEvaluator resub;
+  CHECK(resub.run_resub_device(rounds.source, rounds.analysis, 2, {.max_leaves = 12}).has_value());
+  CHECK(cudaMemcpy(&winners, resub.selected_view().count, sizeof(winners),
+                   cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(winners == copies);
+  for (const unsigned k : {6u, 12u}) {
+    const ResubSearchOptions options{.max_leaves = k, .max_new_nodes = 2};
+    for (unsigned n : {1u, 31u, 32u, 33u, 2049u}) {
+      input.count = n;
+      CHECK(resub.run_followup(input, rounds.hash, 2, nullptr, candidates, winners,
+                                &options).has_value());
+      CHECK(candidates == n && winners == n);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
+  check_root_order();
+  search_list_sizes();
   listed_roots();
+  single_sweep();
+  merged_users(false);
+  merged_users(true);
+  wide_frontier();
   commit_in_place(0);
   // Two full warps and one lane of a partial warp reference r. Redirecting
   // these outputs also exhausts the link pool and rebuilds the index.

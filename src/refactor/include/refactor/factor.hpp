@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "aig/aig.hpp"
 #include "refactor/options.hpp"
@@ -73,6 +74,33 @@ AIG_REFACTOR_HD inline Word low_mask(unsigned var) {
   }
 }
 
+// With one variable left, a nonempty interval either allows the whole
+// space or fixes one literal. Each cofactor repeats through the word.
+AIG_REFACTOR_HD inline Word isop_one(Word on, Word allowed, Cube prefix, Cover& cover) {
+  if (!on || cover.overflow()) return 0;
+  if (allowed == ~Word{0}) {
+    cover.push(prefix);
+    return ~Word{0};
+  }
+  cover.push(prefix | ((on & 1u) ? 1u : 2u));
+  return on;
+}
+
+// Solve the last two variables directly, in the same low, high, common
+// order as the stack below. With fewer variables the cofactors coincide.
+AIG_REFACTOR_HD inline Word isop_two(Word on, Word allowed, Cube prefix, Cover& cover) {
+  const auto split = [](Word bits) {
+    bits &= low_mask(1);
+    return bits | (bits << 2);
+  };
+  const Word on0 = split(on), on1 = split(on >> 2);
+  const Word dc0 = split(allowed), dc1 = split(allowed >> 2);
+  const auto r0 = isop_one(on0 & ~dc1, dc0, prefix | 4u, cover);
+  const auto r1 = isop_one(on1 & ~dc0, dc1, prefix | 8u, cover);
+  const auto common = isop_one((on0 & ~r0) | (on1 & ~r1), dc0 & dc1, prefix, cover);
+  return common | (r0 & low_mask(1)) | (r1 & ~low_mask(1));
+}
+
 // Morreale ISOP recurrence. Solve the two private cofactors before sharing
 // the uncovered remainder. Each saved frame decreases the support bound.
 // `Cubes` is Cover or any type with the same push() and overflow(): push() keeps counting
@@ -87,11 +115,13 @@ AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube
     unsigned var;
     unsigned next;
   };
-  Frame frames[6];
+  // The small bounded cover used by SOP balancing keeps its own push policy.
+  constexpr unsigned direct = std::is_same_v<Cubes, Cover> ? 2 : 0;
+  Frame frames[6 - direct];
   unsigned pending = 0;
   while (true) {
     if (cover.overflow()) return 0;
-    while (on && allowed != ~Word{0} && vars > 0) {
+    while (on && allowed != ~Word{0} && vars > direct) {
       const unsigned var = --vars;
       const unsigned shift = 1u << var;
       const Word mask = low_mask(var);
@@ -99,9 +129,11 @@ AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube
       const Word dc_lo = allowed & mask, dc_hi = (allowed >> shift) & mask;
       const Word on0 = on_lo | (on_lo << shift), on1 = on_hi | (on_hi << shift);
       const Word dc0 = dc_lo | (dc_lo << shift), dc1 = dc_hi | (dc_hi << shift);
-      if (on0 == on1 && dc0 == dc1) {
-        on = on0;
-        allowed = dc0;
+      // Both private cofactors are empty. Only their common request
+      // can add cubes and its result is also the complete result.
+      if (((on0 & ~dc1) | (on1 & ~dc0)) == 0) {
+        on = on0 | on1;
+        allowed = dc0 & dc1;
         continue;
       }
       frames[pending++] = {on0, on1, dc0, dc1, 0, 0, prefix, var, 0};
@@ -112,8 +144,12 @@ AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube
 
     Word result = 0;
     if (on) {
-      cover.push(prefix);
-      result = ~Word{0};
+      if constexpr (direct) {
+        result = isop_two(on, allowed, prefix, cover);
+      } else {
+        cover.push(prefix);
+        result = ~Word{0};
+      }
     }
     if (cover.overflow()) return 0;
 
@@ -126,7 +162,8 @@ AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube
         prefix = frame.prefix | (Cube{2} << (2 * frame.var));
         on = frame.on1 & ~frame.dc0;
         allowed = frame.dc1;
-        break;
+        if (on) break;
+        result = 0;
       }
       if (frame.next == 1) {
         frame.r1 = result;
@@ -135,7 +172,8 @@ AIG_REFACTOR_HD inline Word isop_word(Word on, Word allowed, unsigned vars, Cube
         prefix = frame.prefix;
         on = (frame.on0 & ~frame.r0) | (frame.on1 & ~frame.r1);
         allowed = frame.dc0 & frame.dc1;
-        break;
+        if (on) break;
+        result = 0;
       }
       const Word mask = low_mask(frame.var);
       result |= (frame.r0 & mask) | (frame.r1 & ~mask);
@@ -252,14 +290,20 @@ AIG_REFACTOR_HD inline void isop(const Word* truth, unsigned vars, bool compleme
 }
 
 AIG_REFACTOR_HD inline void sort_cubes(Cube* cubes, unsigned size) {
-  for (unsigned i = 1; i < size; ++i) {
-    const Cube cube = cubes[i];
-    unsigned j = i;
-    while (j && cube < cubes[j - 1]) {
-      cubes[j] = cubes[j - 1];
-      --j;
+  // A single large, reversed cover can stall the rest of its warp.
+  // Use Knuth's gaps for long covers and insertion sort alone for short ones.
+  unsigned gap = 1;
+  while (3 * gap + 1 <= size / 2) gap = 3 * gap + 1;
+  for (; gap; gap /= 3) {
+    for (unsigned i = gap; i < size; ++i) {
+      const Cube cube = cubes[i];
+      unsigned j = i;
+      while (j >= gap && cube < cubes[j - gap]) {
+        cubes[j] = cubes[j - gap];
+        j -= gap;
+      }
+      cubes[j] = cube;
     }
-    cubes[j] = cube;
   }
 }
 
@@ -322,8 +366,8 @@ class Factor {
       return {product, size, 0};
     }
 
-    Cube repeated = 0;
-    const Cube divisor = pick_divisor(cubes, size, repeated);
+    const Cube repeated = most_frequent_literals(cubes, size);
+    const Cube divisor = repeated & (Cube{0} - repeated);
     if (!divisor) return {0, 0, 0};
 
     // Literals with the same quotient form one OR divisor. Comparing the
@@ -443,20 +487,29 @@ class Factor {
     return result;
   }
 
-  AIG_REFACTOR_HD static Cube pick_divisor(const Cube* cubes, unsigned size, Cube& repeated) {
-    unsigned frequencies[2 * kMaxLeaves]{};
+  AIG_REFACTOR_HD static Cube most_frequent_literals(const Cube* cubes, unsigned size) {
+    // Count all literal polarities in parallel. Plane j holds bit j
+    // of the frequency of each signed literal, including count 256.
+    constexpr unsigned width = 9;
+    static_assert(kMaxCubes < (1u << width));
+    Cube planes[width]{};
     for (unsigned i = 0; i < size; ++i) {
-      for (Cube bits = cubes[i]; bits; bits &= bits - 1) ++frequencies[first_bit(bits)];
-    }
-    unsigned best = 1;
-    for (unsigned i = 0; i < 2 * kMaxLeaves; ++i) {
-      if (frequencies[i] > best) {
-        best = frequencies[i];
-        repeated = 0;
+      Cube carry = cubes[i];
+      for (auto& plane : planes) {
+        const auto next = plane & carry;
+        plane ^= carry;
+        carry = next;
       }
-      if (best > 1 && frequencies[i] == best) repeated |= Cube{1} << i;
     }
-    return repeated & (Cube{0} - repeated);
+
+    // Discard counts below two, then keep only the maximum, MSB first.
+    Cube repeated = 0;
+    for (unsigned j = 1; j < width; ++j) repeated |= planes[j];
+    for (unsigned j = width; j-- > 0;) {
+      const auto higher = repeated & planes[j];
+      if (higher) repeated = higher;
+    }
+    return repeated;
   }
 
   AIG_REFACTOR_HD static bool same_quotient(const Cube* cubes, unsigned size, Cube a, Cube b) {

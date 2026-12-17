@@ -149,86 +149,76 @@ __device__ unsigned signature(const LocalCut& cut) {
 
 __device__ bool merge(const LocalCut& left, const LocalCut& right, unsigned inv0,
                       unsigned inv1, const std::uint32_t* fanout, LocalCut& out) {
-  const int left_size = size_of(left.meta), right_size = size_of(right.meta);
   unsigned pos0 = 0, pos1 = 0;
   int size = 0;
-  if (left_size == 4 || right_size == 4) {
-    const bool left_full = left_size == 4;
-    const auto& full = left_full ? left : right;
-    const auto& other = left_full ? right : left;
-    const int other_size = left_full ? right_size : left_size;
-    unsigned matched = 0;
-    if (other_size == 4) {
-      if (full.leaves[0] != other.leaves[0] || full.leaves[1] != other.leaves[1] ||
-          full.leaves[2] != other.leaves[2] || full.leaves[3] != other.leaves[3]) return false;
-      matched = 15;
-    } else {
-      int index = 0;
-      for (int i = 0; i < 4 && index < other_size; ++i) {
-        if (full.leaves[i] == other.leaves[index]) {
-          ++index;
-          matched |= 1u << i;
-        }
-      }
-      if (index != other_size) return false;
+  // Zero pads each sorted list. Shift the chosen heads out so all
+  // leaf indices are constants and equal leaves advance both lists.
+  LocalCut a = left, b = right;
+  constexpr NodeId end = ~NodeId{0};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const auto x = a.leaves[0] ? a.leaves[0] : end;
+    const auto y = b.leaves[0] ? b.leaves[0] : end;
+    const auto leaf = min(x, y);
+    out.leaves[i] = leaf == end ? 0 : leaf;
+    size += leaf != end;
+    if (x <= y && x != end) pos0 |= 1u << i;
+    if (y <= x && y != end) pos1 |= 1u << i;
+#pragma unroll
+    for (unsigned k = 0; k < 3; ++k) {
+      if (x <= y) a.leaves[k] = a.leaves[k + 1];
+      if (y <= x) b.leaves[k] = b.leaves[k + 1];
     }
-    for (int i = 0; i < 4; ++i) out.leaves[i] = full.leaves[i];
-    size = 4;
-    pos0 = left_full ? 15 : matched;
-    pos1 = left_full ? matched : 15;
-  } else {
-    int p = 0, q = 0;
-    while (p < left_size || q < right_size) {
-      if (size == kMaxCutLeaves) return false;
-      const NodeId x = p < left_size ? left.leaves[p] : kMaxNodeId;
-      const NodeId y = q < right_size ? right.leaves[q] : kMaxNodeId;
-      if (x <= y) {
-        pos0 |= 1u << size;
-        ++p;
-      }
-      if (y <= x) {
-        pos1 |= 1u << size;
-        ++q;
-      }
-      out.leaves[size++] = min(x, y);
-    }
+    if (x <= y) a.leaves[3] = 0;
+    if (y <= x) b.leaves[3] = 0;
   }
+  if (a.leaves[0] || b.leaves[0]) return false;
   unsigned truth = stretch(truth_of(left.meta) ^ inv0, pos0) &
                    stretch(truth_of(right.meta) ^ inv1, pos1);
 
-  unsigned kept = 0;
-  for (int i = 0; i < size; ++i) {
-    const unsigned mask = variable_mask(i);
-    if ((truth & mask) != ((truth >> (1 << i)) & mask)) kept |= 1u << i;
-  }
-
-  int support = 0;
+  // Packing the retained variables through position i only swaps lower
+  // positions. Higher variables can still be tested on the updated truth.
   unsigned value = 0, ones = 0;
-  for (int i = 0; i < size; ++i) {
-    if ((kept >> i) & 1u) {
-      for (int j = i - 1; j >= support; --j) truth = swap_adjacent(truth, j);
-      const NodeId leaf = out.leaves[i];
-      out.leaves[support++] = leaf;
-      const unsigned f = fanout[leaf];
+  int support = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const auto leaf = out.leaves[i];
+    const unsigned mask = variable_mask(i);
+    const bool keep = i < size && ((truth & mask) != ((truth >> (1 << i)) & mask));
+    if (keep) {
+      const auto f = fanout[leaf];
       value += min(f, 1000u);
       ones += f == 1;
+#pragma unroll
+      for (int j = i - 1; j >= 0; --j) {
+        if (support <= j) truth = swap_adjacent(truth, j);
+      }
+#pragma unroll
+      for (int j = 0; j <= i; ++j) {
+        if (support == j) out.leaves[j] = leaf;
+      }
+      ++support;
     }
   }
-  for (unsigned i = support; i < kMaxCutLeaves; ++i) out.leaves[i] = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    if (i >= support) out.leaves[i] = 0;
   value = support < 2 ? 1001 : ones == 4 ? 1 : min(value, 1000u);
   out.meta = pack(support, value, truth);
   return true;
 }
 
+// All cuts are zero-padded, and zero is never a leaf. Use fixed-index
+// comparisons so adjacent lanes can test different sizes without a merge walk.
 __device__ bool subset(const LocalCut& a, const LocalCut& b) {
-  unsigned j = 0;
-  const unsigned size = size_of(b.meta);
-  for (unsigned i = 0; i < size_of(a.meta); ++i) {
-    while (j < size && b.leaves[j] < a.leaves[i]) ++j;
-    if (j == size || b.leaves[j] != a.leaves[i]) return false;
-    ++j;
+  bool found = true;
+#pragma unroll
+  for (unsigned i = 0; i < kMaxCutLeaves; ++i) {
+    const auto x = a.leaves[i];
+    found &= (x == 0) | (x == b.leaves[0]) | (x == b.leaves[1]) |
+             (x == b.leaves[2]) | (x == b.leaves[3]);
   }
-  return true;
+  return found;
 }
 
 __device__ unsigned eviction_priority(std::uint32_t meta) {
@@ -260,35 +250,19 @@ __device__ void save_cut(LocalCut* cuts, unsigned& count, const LocalCut& candid
   cuts[victim] = candidate;
 }
 
-// Same deletions as save_cut. Subset tests run one slot per lane, then lane 0
-// replays the swap-with-last walk so the stored order does not change.
-__device__ void save_cut_warp(LocalCut* cuts, unsigned& count, const LocalCut& candidate,
-                              unsigned lane) {
-  constexpr unsigned mask = 0xffffffffu;
-  const unsigned new_size = size_of(candidate.meta);
-  const bool mine = lane < count;
-  const LocalCut slot = cuts[mine ? lane : 0];
-  const unsigned stored_size = mine ? size_of(slot.meta) : 0;
-  const bool drop = mine && stored_size <= new_size && subset(slot, candidate);
-  const bool replace = mine && new_size < stored_size && subset(candidate, slot);
-  unsigned drop_m = __ballot_sync(mask, drop);
-  unsigned repl_m = __ballot_sync(mask, replace);
-  // Every lane has read its slot before lane 0 starts rewriting the array.
-  __syncwarp(mask);
-  if (lane != 0) return;
-  unsigned i = 0;
-  while (i < count) {
-    const unsigned bit_i = 1u << i;
-    if (drop_m & bit_i) return;
-    if (repl_m & bit_i) {
-      const unsigned last = --count;
-      cuts[i] = cuts[last];
-      const unsigned bit_last = 1u << last;
-      drop_m = (drop_m & ~bit_i & ~bit_last) | ((drop_m & bit_last) ? bit_i : 0);
-      repl_m = (repl_m & ~bit_i & ~bit_last) | ((repl_m & bit_last) ? bit_i : 0);
-    } else {
-      ++i;
-    }
+// The stored cuts are pairwise incomparable. If one dominates the new
+// cut, the new cut cannot dominate any of the others. Otherwise perform
+// the same swap-with-last deletions as save_cut, skipping untouched slots.
+__device__ void apply_cut_masks(LocalCut* cuts, unsigned& count, const LocalCut& candidate,
+                                unsigned drop, unsigned replace) {
+  if (drop) return;
+  while (replace) {
+    const unsigned i = __ffs(replace) - 1;
+    const unsigned last = --count;
+    cuts[i] = cuts[last];
+    // Keep bit i set if the moved slot must also be deleted.
+    if (!(replace & (1u << last))) replace &= replace - 1;
+    replace &= ~(1u << last);
   }
   if (count < kMaxCutsPerNode - 1) {
     cuts[count++] = candidate;
@@ -298,6 +272,22 @@ __device__ void save_cut_warp(LocalCut* cuts, unsigned& count, const LocalCut& c
   for (unsigned j = 1; j < count; ++j)
     if (eviction_priority(cuts[j].meta) < eviction_priority(cuts[victim].meta)) victim = j;
   cuts[victim] = candidate;
+}
+
+__device__ void save_cut_warp(LocalCut* cuts, unsigned& count, const LocalCut& candidate,
+                              unsigned lane) {
+  constexpr unsigned mask = 0xffffffffu;
+  const unsigned new_size = size_of(candidate.meta);
+  const bool mine = lane < count;
+  const LocalCut slot = mine ? cuts[lane] : LocalCut{};
+  const unsigned stored_size = mine ? size_of(slot.meta) : 0;
+  const bool drop = mine && stored_size <= new_size && subset(slot, candidate);
+  const bool replace = mine && new_size < stored_size && subset(candidate, slot);
+  const unsigned drop_m = __ballot_sync(mask, drop);
+  const unsigned repl_m = __ballot_sync(mask, replace);
+  // Every lane has read its slot before lane 0 starts rewriting the array.
+  __syncwarp(mask);
+  if (lane == 0) apply_cut_masks(cuts, count, candidate, drop_m, repl_m);
 }
 
 #include "top_down.cuh"
@@ -405,12 +395,11 @@ __device__ void enumerate_warp(AigView g, const std::uint32_t* fanout, CutArrays
   __syncwarp(mask);
 }
 
-// Two nodes per warp, one per half. Each half merges two rows of fanin cut pairs at a time and
-// replays the same dominance rules in pair order, so the serial replays of both nodes share one
-// instruction stream.
-constexpr unsigned kPairedLanes = 16;
+// On wide levels each group handles one row of fanin pairs at a time.
+// Four groups share a warp, preserving the pair order within each node.
+constexpr unsigned kGroupedLanes = 8;
 // Levels narrower than this keep one node per warp so that enough blocks still fill the GPU.
-constexpr std::uint32_t kPairedMinWidth = 8192;
+constexpr std::uint32_t kGroupedMinWidth = 8192;
 
 struct CutSlots {
   NodeId* place;
@@ -419,27 +408,27 @@ struct CutSlots {
   unsigned capacity;
 };
 
-template <unsigned kHalfLanes, bool kRemap = false>
+template <unsigned kGroupLanes, bool kRemap = false>
 __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays cuts,
                                const NodeId* nodes, std::uint32_t node_count,
                                CutSlots slots = {}) {
   constexpr unsigned mask = 0xffffffffu;
-  constexpr unsigned kHalfRows = kHalfLanes / kMaxCutsPerNode;
-  constexpr unsigned kNodesPerWarp = 32 / kHalfLanes;
-  constexpr unsigned half_mask = kHalfLanes == 32 ? 0xffffffffu : (1u << kHalfLanes) - 1;
-  static_assert(kHalfLanes % kMaxCutsPerNode == 0 && kMaxCutsPerNode <= 8);
+  constexpr unsigned kGroupRows = kGroupLanes / kMaxCutsPerNode;
+  constexpr unsigned kNodesPerWarp = 32 / kGroupLanes;
+  constexpr unsigned group_mask = kGroupLanes == 32 ? 0xffffffffu : (1u << kGroupLanes) - 1;
+  static_assert(kGroupLanes % kMaxCutsPerNode == 0 && kMaxCutsPerNode <= 8);
   __shared__ LocalCut scratch[detail::kBlockSize];
   __shared__ LocalCut warp_cuts[detail::kBlockSize / 32][kNodesPerWarp][kMaxCutsPerNode - 1];
   const unsigned lane = threadIdx.x & 31u;
-  const unsigned half = lane / kHalfLanes;
-  const unsigned half_lane = lane % kHalfLanes;
-  const unsigned half_base = threadIdx.x & ~(kHalfLanes - 1);
-  const unsigned pair_col = half_lane % kMaxCutsPerNode;
-  const unsigned pair_row = half_lane / kMaxCutsPerNode;
-  const auto index = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * kNodesPerWarp + half;
+  const unsigned group = lane / kGroupLanes;
+  const unsigned group_lane = lane % kGroupLanes;
+  const unsigned group_base = threadIdx.x & ~(kGroupLanes - 1);
+  const unsigned pair_col = group_lane % kMaxCutsPerNode;
+  const unsigned pair_row = group_lane / kMaxCutsPerNode;
+  const auto index = (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32) * kNodesPerWarp + group;
   const bool has_node = index < node_count;
   const NodeId node = has_node ? nodes[index] : 0;
-  LocalCut* stored = warp_cuts[threadIdx.x / 32][half];
+  LocalCut* stored = warp_cuts[threadIdx.x / 32][group];
   const Lit l0 = has_node ? g.fanin0[node] : 0, l1 = has_node ? g.fanin1[node] : 0;
   const NodeId left = l0 >> 1, right = l1 >> 1;
   const unsigned inv0 = l0 & 1u ? 0xFFFFu : 0;
@@ -459,7 +448,7 @@ __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays
   unsigned count = 0;
   bool constant = false;
   const unsigned rounds = __reduce_max_sync(mask, left_count);
-  for (unsigned p = 0; p < rounds; p += kHalfRows) {
+  for (unsigned p = 0; p < rounds; p += kGroupRows) {
     LocalCut candidate;
     const bool in_range = !constant && pair_col < right_count && p + pair_row < left_count;
     const LocalCut a = in_range ? cuts.load_at<kRemap>(left, p + pair_row, left_slot) : LocalCut{};
@@ -468,71 +457,41 @@ __global__ void enumerate_wide(AigView g, const std::uint32_t* fanout, CutArrays
     if (valid) scratch[threadIdx.x] = candidate;
     const unsigned valid_all = __ballot_sync(mask, valid);
     __syncwarp(mask);
-    unsigned pairs = (valid_all >> (half * kHalfLanes)) & half_mask;
+    unsigned pairs = (valid_all >> (group * kGroupLanes)) & group_mask;
     const unsigned steps = __reduce_max_sync(mask, static_cast<unsigned>(__popc(pairs)));
     for (unsigned step = 0; step < steps; ++step) {
       const bool go = pairs != 0 && !constant;
       LocalCut c{};
       if (go) {
         const unsigned at = __ffs(static_cast<int>(pairs)) - 1;
-        c = scratch[half_base + at];
+        c = scratch[group_base + at];
         pairs &= pairs - 1;
       }
       const bool is_constant = go && size_of(c.meta) == 0;
       if (is_constant) constant = true;
-      // Subset tests run one slot per lane, then the first lane of each half replays the
+      // Subset tests run one slot per lane, then the first lane of each group replays the
       // swap-with-last walk so the stored order does not change.
       const bool test = go && !constant;
       const unsigned new_size = size_of(c.meta);
-      const bool mine = test && half_lane < count;
-      const LocalCut slot = stored[mine ? half_lane : 0];
+      const bool mine = test && group_lane < count;
+      const LocalCut slot = mine ? stored[group_lane] : LocalCut{};
       const unsigned stored_size = mine ? size_of(slot.meta) : 0;
       const bool drop = mine && stored_size <= new_size && subset(slot, c);
       const bool replace = mine && new_size < stored_size && subset(c, slot);
-      unsigned drop_m = (__ballot_sync(mask, drop) >> (half * kHalfLanes)) & 0xffu;
-      unsigned repl_m = (__ballot_sync(mask, replace) >> (half * kHalfLanes)) & 0xffu;
+      const unsigned drop_m = (__ballot_sync(mask, drop) >> (group * kGroupLanes)) & 0xffu;
+      const unsigned repl_m = (__ballot_sync(mask, replace) >> (group * kGroupLanes)) & 0xffu;
       __syncwarp(mask);
-      if (half_lane == 0 && is_constant) {
+      if (group_lane == 0 && is_constant) {
         stored[0] = c;
         count = 1;
       }
-      if (half_lane == 0 && test) {
-        unsigned i = 0;
-        bool dropped = false;
-        while (i < count) {
-          const unsigned bit_i = 1u << i;
-          if (drop_m & bit_i) {
-            dropped = true;
-            break;
-          }
-          if (repl_m & bit_i) {
-            const unsigned last = --count;
-            stored[i] = stored[last];
-            const unsigned bit_last = 1u << last;
-            drop_m = (drop_m & ~bit_i & ~bit_last) | ((drop_m & bit_last) ? bit_i : 0);
-            repl_m = (repl_m & ~bit_i & ~bit_last) | ((repl_m & bit_last) ? bit_i : 0);
-          } else {
-            ++i;
-          }
-        }
-        if (!dropped) {
-          if (count < kMaxCutsPerNode - 1) {
-            stored[count++] = c;
-          } else {
-            unsigned victim = 0;
-            for (unsigned j = 1; j < count; ++j)
-              if (eviction_priority(stored[j].meta) < eviction_priority(stored[victim].meta))
-                victim = j;
-            stored[victim] = c;
-          }
-        }
-      }
+      if (group_lane == 0 && test) apply_cut_masks(stored, count, c, drop_m, repl_m);
       __syncwarp(mask);
-      count = __shfl_sync(mask, count, half * kHalfLanes);
+      count = __shfl_sync(mask, count, group * kGroupLanes);
     }
     __syncwarp(mask);
   }
-  if (half_lane == 0 && has_node) {
+  if (group_lane == 0 && has_node) {
     NodeId physical = node;
     if constexpr (kRemap) {
       const auto at = slots.begin + index;
@@ -706,6 +665,15 @@ __global__ void recycle_layer(NodeId* free_slots, unsigned capacity, unsigned of
   free_slots[at < capacity ? at : at - capacity] = place[expired[i]];
 }
 
+// download() copies all planes, including unused slots. Initialize new
+// full-table allocations once. The batched rewrite pools stay sparse.
+Status reserve_cut_table(detail::WordBuffer& table, std::size_t words, cudaStream_t stream) {
+  if (words <= table.bytes() / sizeof(std::uint32_t)) return {};
+  if (auto status = table.reserve_released(words); !status) return status;
+  return detail::check(cudaMemsetAsync(table.data(), 0, table.bytes(), stream),
+                       "initialize GPU cut table");
+}
+
 }  // namespace
 
 std::expected<bool, std::string> detail::AlapCuts::prepare(AigView g, AnalysisView a,
@@ -853,9 +821,9 @@ Status detail::AlapCuts::enumerate(AigView g, AnalysisView a, unsigned first, un
       }
       layer = stop;
     } else {
-      if (count >= kPairedMinWidth) {
-        constexpr auto per_block = kBlockSize / kPairedLanes;
-        enumerate_wide<kPairedLanes, true><<<(count + per_block - 1) / per_block, kBlockSize, 0, stream>>>(
+      if (count >= kGroupedMinWidth) {
+        constexpr auto per_block = kBlockSize / kGroupedLanes;
+        enumerate_wide<kGroupedLanes, true><<<(count + per_block - 1) / per_block, kBlockSize, 0, stream>>>(
             g, a.fanout, arrays, nodes(layer), count, slots);
       } else {
         constexpr auto per_block = kBlockSize / 32;
@@ -899,7 +867,7 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
   const std::size_t n = graph.node_count;
   out.view_ = {};
   const auto words = kCutPlanes * n;
-  if (auto status = out.storage_.reserve_released(words); !status) return status;
+  if (auto status = reserve_cut_table(out.storage_, words, stream); !status) return status;
   auto* data = out.storage_.data();
   const CutArrays cuts{data, data + kLeafPlanes * n, data + (kCutPlanes - 1) * n,
                        graph.node_count};
@@ -918,9 +886,9 @@ Status enumerate_cuts(const DeviceAig& g, const DeviceAnalysis& a, DeviceCutSet&
     }
     if (count >= detail::kCutWarpWidth) {
       const auto* nodes = g.and_by_level_ + begin[first];
-      if (count >= kPairedMinWidth) {
-        constexpr auto per_block = kBlockSize / 32 * (32 / kPairedLanes);
-        enumerate_wide<kPairedLanes><<<(count + per_block - 1) / per_block, kBlockSize, 0, stream>>>(
+      if (count >= kGroupedMinWidth) {
+        constexpr auto per_block = kBlockSize / kGroupedLanes;
+        enumerate_wide<kGroupedLanes><<<(count + per_block - 1) / per_block, kBlockSize, 0, stream>>>(
             graph, a.view().fanout, cuts, nodes, count);
       } else {
         constexpr auto per_block = kBlockSize / 32;
@@ -954,7 +922,7 @@ Status enumerate_resident(const DeviceAig& g, const DeviceAnalysis& a, DeviceCut
     return std::unexpected("GPU cut masks require independent or four-layer seeded cuts");
   out.view_ = {};
   const auto words = kCutPlanes * n + 1;
-  if (auto status = out.storage_.reserve_released(words); !status) return status;
+  if (auto status = reserve_cut_table(out.storage_, words, stream); !status) return status;
   auto* data = out.storage_.data();
   auto* next_tile = data + kCutPlanes * n;
   const CutArrays cuts{data, data + kLeafPlanes * n, data + (kCutPlanes - 1) * n,
