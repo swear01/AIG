@@ -2083,6 +2083,10 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   const std::uint32_t window_threads =
       static_cast<std::uint32_t>(processors * window_blocks) * window_block_threads;
   const auto justify_layout = JustifyLayout::make(layout.justify_capacity);
+  const auto large_threads = threads / kLargeJustifyScale / kBlockSize * kBlockSize;
+  const auto large_layout = JustifyLayout::make(layout.justify_capacity * kLargeJustifyScale);
+  const auto justify_bytes = std::max(std::size_t{threads} * justify_layout.bytes,
+                                      std::size_t{large_threads} * large_layout.bytes);
   // Each kernel's threads take rows of their own layout from one arena, sized by the threads
   // the work at hand launches. The window kernels keep only their truth tables there when the
   // windows fit in shared memory.
@@ -2096,7 +2100,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     scratch = reinterpret_cast<std::uint8_t*>(evaluator_.kernel_scratch_.data());
     return {};
   };
-  if (auto status = reserve_scratch(std::size_t{threads} * justify_layout.bytes); !status)
+  if (auto status = reserve_scratch(justify_bytes); !status)
     return status;
   if (auto status = work.status.reserve_released((std::size_t{candidates} + 3) / 4); !status)
     return status;
@@ -2153,7 +2157,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   if (auto status = lap(stats.pre_ns, "GPU refutation"); !status) return status;
   const auto proof_blocks = std::max(1u, std::min(window_threads / window_block_threads,
                                                    (pre.open + window_warps - 1) / window_warps));
-  if (auto status = reserve_scratch(std::max(std::size_t{threads} * justify_layout.bytes,
+  if (auto status = reserve_scratch(std::max(justify_bytes,
                                              std::size_t{proof_blocks} * window_block_threads *
                                                  proof_layout.bytes));
       !status) return status;
@@ -2177,7 +2181,7 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     // in runs of at most `window_threads`.
     const auto run_threads = std::min(
         window_threads, (owned + window_block_threads - 1) / window_block_threads * window_block_threads);
-    if (auto status = reserve_scratch(std::max({std::size_t{threads} * justify_layout.bytes,
+    if (auto status = reserve_scratch(std::max({justify_bytes,
                                                 std::size_t{proof_blocks} * window_block_threads *
                                                     proof_layout.bytes,
                                                 std::size_t{run_threads} * proof_layout.bytes}));
@@ -2340,7 +2344,6 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
     }
     // The cones too large for the working arrays of one thread: again with the arrays of
     // eight threads, on an eighth of the threads, for a few attempts.
-    const auto large_threads = threads / kLargeJustifyScale / kBlockSize * kBlockSize;
     if (large_threads) {
       if (auto status = clear_counts(); !status) return status;
       take_too_large<<<blocks(listed), kBlockSize>>>(list, listed, proof_status, lists[0],
@@ -2348,7 +2351,6 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
       if (auto status = read_counts(counts_now); !status) return status;
       const auto large = counts_now.open;
       if (large) {
-        const auto large_layout = JustifyLayout::make(layout.justify_capacity * kLargeJustifyScale);
         const auto batch = std::clamp(large_threads / large, 1u, std::min(attempts, 4u));
         justify_open<<<blocks(static_cast<std::uint32_t>(std::min<std::size_t>(
                            std::size_t{large} * batch, large_threads))), kBlockSize>>>(
