@@ -1088,6 +1088,7 @@ Status CandidateEvaluator::run_followup(const FollowupInput& in, const detail::H
   selected_view_ = {};
   candidates = winners = 0;
   if (!in.count) return {};
+  if (!in.roots) return std::unexpected("GPU follow-up requires a root list");
   if (in.graph.node_count > (kMaxNodeId >> 1))
     return std::unexpected("GPU candidate old node IDs exceed the replacement reference limit");
   // The selection tables are indexed by node ID and sized by the capacity.

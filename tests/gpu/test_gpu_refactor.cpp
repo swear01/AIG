@@ -118,11 +118,8 @@ void check_cube_order() {
   }
 }
 
-// Independent copies of (a & b) | (a & !b) each reduce to a. The first
-// scan and the overflow replay both end in partial warps. The quarter-sized
-// buffer leaves 65,537 roots for replay, enough to reuse warps on a 128-SM GPU.
-void refactor_batches(gpu::RewriteEngine& engine) {
-  constexpr unsigned copies = 262149;
+// Independent copies of (a & b) | (a & !b) must each reduce to a.
+void refactor_batches(gpu::RewriteEngine& engine, unsigned copies) {
   Aig g = Aig::with_inputs(copies + 1);
   const auto a = g.pi_lit(0);
   for (unsigned i = 1; i <= copies; ++i) {
@@ -332,7 +329,11 @@ int main() {
   check_divisor_order();
   check_window_growth();
   aig::gpu::RewriteEngine device;
-  refactor_batches(device);
+  // The quarter-sized buffer leaves 65,537 roots for replay in the big
+  // case. Also straddle the binning threshold with 65,535 and 65,538 ANDs.
+  refactor_batches(device, 262149);
+  refactor_batches(device, 21845);
+  refactor_batches(device, 21846);
   refactor_snapshot(device);
   wide_cut(device);
   equal_area_shorter_mux(device);

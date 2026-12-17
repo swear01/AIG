@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cub/block/block_radix_sort.cuh>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -191,6 +192,57 @@ __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsi
   }
 }
 
+// Keep adjacent roots with similar two-level cuts in the same warp.
+// This is only a scheduling key; the full evaluator still visits every root.
+__device__ unsigned refactor_key(View g, NodeId root) {
+  const auto kind = [&](NodeId n) {
+    if (n < g.first_and) return 0u;
+    return g.fanout[n] == 1 ? 3u : g.fanout[n] == 2 ? 2u : 1u;
+  };
+  const auto branch = [&](NodeId n) {
+    if (n < g.first_and) return 0u;
+    const auto a = kind(g.fanin0[n] >> 1), b = kind(g.fanin1[n] >> 1);
+    return (kind(n) << 4) | (max(a, b) << 2) | min(a, b);
+  };
+  const auto a = branch(g.fanin0[root] >> 1), b = branch(g.fanin1[root] >> 1);
+  return (max(a, b) << 12) | (min(a, b) << 6) | min(g.level[root], 63u);
+}
+
+constexpr unsigned kBinThreads = 256;
+constexpr unsigned kBinItems = 16;
+constexpr unsigned kBinRoots = kBinThreads * kBinItems;
+
+__global__ void order_refactor_roots(View g, NodeId* order) {
+  // The key uses 18 bits. Low bits break ties by node ID and padding sorts last.
+  static_assert(kBinRoots < (1u << (32 - 18)));
+  using Sort = cub::BlockRadixSort<unsigned, kBinThreads, kBinItems>;
+  __shared__ typename Sort::TempStorage temp;
+  unsigned keys[kBinItems];
+  const unsigned start = blockIdx.x * kBinRoots;
+  const NodeId first = g.first_and + start;
+#pragma unroll
+  for (unsigned k = 0; k < kBinItems; ++k) {
+    const unsigned i = k * kBinThreads + threadIdx.x;
+    keys[k] = first + i < g.num_nodes ? refactor_key(g, first + i) * kBinRoots + i : ~0u;
+  }
+  Sort(temp).SortBlockedToStriped(keys);
+#pragma unroll
+  for (unsigned k = 0; k < kBinItems; ++k) {
+    const unsigned i = k * kBinThreads + threadIdx.x;
+    if (first + i < g.num_nodes) order[start + i] = first + (keys[k] % kBinRoots);
+  }
+}
+
+// Spread short follow-up lists over more warps, up to one warp per root.
+// Limit the launch to four times the scratch thread cap. At or above the
+// cap keep all lanes for the full-warp shuffle in next_batch().
+unsigned followup_shift(unsigned roots, unsigned cap) {
+  if (roots >= cap) return 0;
+  unsigned shift = 0;
+  while (shift < 5 && (roots << shift) <= 2 * cap) ++shift;
+  return shift;
+}
+
 template <unsigned Words, class Evaluation, bool InFrame, bool Dc, class Candidate>
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
                                        std::uint32_t max_depth, bool zero_gain,
@@ -200,9 +252,12 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
                                        RootScratch<Evaluation, Words, Dc>* scratch,
                                        std::uint32_t threads, std::uint8_t* found = nullptr,
                                        const NodeId* list = nullptr, std::uint32_t listed = 0,
-                                       NodeId* overflow = nullptr) {
-  const auto thread = detail::thread_index();
-  if (thread >= threads) return;
+                                       NodeId* overflow = nullptr, unsigned shift = 0) {
+  // Only one lane per group evaluates a root. The dense thread index
+  // keeps scratch per root, regardless of how many physical lanes launch.
+  const auto tid = detail::thread_index();
+  const auto thread = tid >> shift;
+  if ((thread << shift) != tid || thread >= threads) return;
   ScratchSlot<RootScratch<Evaluation, Words, Dc>, InFrame> slot;
   auto& [packed, workspace] = slot.get(scratch, thread);
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
@@ -503,6 +558,17 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     scratch = reinterpret_cast<Scratch*>(kernel_scratch_.data());
     return {};
   };
+  // Group only full scans with enough work to amortize the extra launch.
+  // Selection reuses this buffer after the last candidate has been evaluated.
+  NodeId* order = nullptr;
+  if (ands >= 65536 && ands < detail::kSparseCandidateAnds) {
+    if (auto status = claims_.reserve_released(ands); !status) return status;
+    order = claims_.data();
+    const auto groups = (ands + kBinRoots - 1) / kBinRoots;
+    order_refactor_roots<<<groups, kBinThreads, 0, stream>>>(view, order);
+    if (auto status = detail::check(cudaGetLastError(), "order GPU refactor roots"); !status)
+      return status;
+  }
   const auto collect = [&]<class Candidate, bool Sparse>() -> Status {
     using Evaluation = std::conditional_t<Sparse, PackedReplacement<kLocalAndCapacity>, Packed>;
     const auto evaluate = [&](Candidate* records, std::uint32_t capacity, const NodeId* list,
@@ -516,8 +582,8 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
           evaluate_refactor_roots<Words, Evaluation, InFrame, Dc>
               <<<detail::blocks(threads), detail::kBlockSize, 0, stream>>>(
                   view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, mffc_cut,
-                  capacity, count, records, active, scratch, threads, found, list, listed,
-                  overflow);
+                  capacity, count, records, active, scratch, threads, found,
+                  list ? list : order, list ? listed : ands, overflow);
         };
         if (scratch) run.template operator()<false>();
         else run.template operator()<true>();
@@ -552,7 +618,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     }
     const auto* candidates = reinterpret_cast<const Candidate*>(results_.data());
     return detail::choose_candidates(g.node_count, size, candidates, count, selected, claims_,
-                                     selected_, true, selected_view_, stream, Sparse);
+                                     selected_, true, selected_view_, stream, Sparse || order != nullptr);
   };
   if (ands < detail::kSparseCandidateAnds)
     return collect.template operator()<RefactorCandidate, false>();
@@ -659,12 +725,13 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
             !status) return status;
         scratch = reinterpret_cast<Scratch*>(kernel_scratch_.data());
       }
+      const auto shift = followup_shift(work, scratch_threads_);
       const auto run = [&]<bool InFrame>() {
         evaluate_refactor_roots<Words, Packed, InFrame, Dc>
-            <<<detail::blocks(threads), detail::kBlockSize>>>(
+            <<<detail::blocks(threads << shift), detail::kBlockSize>>>(
                 view, hash, max_leaves, max_depth, false, kRefactorFirstCutLeaves, false,
                 capacity, count, records, nullptr, scratch, threads, in.found, roots, work,
-                overflow);
+                overflow, shift);
       };
       if (scratch) run.template operator()<false>();
       else run.template operator()<true>();

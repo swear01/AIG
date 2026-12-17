@@ -306,9 +306,46 @@ void commit_in_place() {
   CHECK(std::ssize(again.listed()) == carry);
 }
 
+// Independent (a & b) | (a & !b) roots exercise a short list, partial
+// warps and a replay when the follow-up candidate buffer overflows.
+void refactor_short_lists() {
+  constexpr unsigned copies = 16385;
+  auto graph = Aig::with_inputs(copies + 1);
+  const auto a = graph.pi_lit(0);
+  std::vector<NodeId> roots;
+  for (unsigned i = 1; i <= copies; ++i) {
+    const auto b = graph.pi_lit(i);
+    const auto lo = graph.add_and(a, b);
+    const auto hi = graph.add_and(a, lit_not(b));
+    const auto root = graph.add_and(lit_not(lo), lit_not(hi));
+    graph.add_po(lit_not(root));
+    roots.push_back(lit_id(root));
+  }
+
+  Rounds rounds;
+  CHECK(rounds.begin(graph, std::vector<std::uint32_t>(graph.num_nodes(), kUnchanged)));
+  WordBuffer list;
+  CHECK(list.reserve(copies).has_value());
+  CHECK(cudaMemcpy(list.data(), roots.data(), roots.size() * sizeof(NodeId),
+                   cudaMemcpyHostToDevice) == cudaSuccess);
+  gpu::CandidateEvaluator evaluator;
+  const unsigned leaves = 10;
+  gpu::FollowupInput input{rounds.source.view(), rounds.analysis.view(), nullptr,
+                           1, nullptr, graph.num_nodes()};
+  std::uint32_t candidates = 0, winners = 0;
+  CHECK(!evaluator.run_followup(input, rounds.hash, 2, &leaves, candidates, winners));
+  input.roots = list.data();
+  for (unsigned n : {1u, 31u, 32u, 33u, 2049u, 4097u, copies}) {
+    input.count = n;
+    CHECK(evaluator.run_followup(input, rounds.hash, 2, &leaves, candidates, winners).has_value());
+    CHECK(candidates == n && winners == n);
+  }
+}
+
 }  // namespace
 
 int main() {
+  refactor_short_lists();
   listed_roots();
   single_sweep();
   merged_users(false);
