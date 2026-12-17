@@ -9,6 +9,7 @@
 #include "choose.cuh"
 #include "hash.cuh"
 #include "refactor/window.hpp"
+#include "root_order.cuh"
 
 namespace aig::gpu {
 namespace {
@@ -73,7 +74,10 @@ __global__ void partition_level(View g, unsigned max_leaves, const std::uint32_t
     const auto count = g.fanout[id] - 1;
     return static_cast<std::uint16_t>(count < kManyRefs ? count : kManyRefs);
   };
-  NodeId cut[refactor_detail::kMaxLeaves];
+  // A leaf already has an entry in ids and refs. Keep its index so looking
+  // up a reference count does not scan the cone on every expansion.
+  static_assert(kPartitionStack <= 256);
+  std::uint8_t cut[refactor_detail::kMaxLeaves];
   unsigned size = 0, leaves = 0, cone = 1;
   const auto visit = [&](NodeId id) -> int {
     for (unsigned j = 0; j < size; ++j) if (ids[j] == id) return int(j);
@@ -84,13 +88,13 @@ __global__ void partition_level(View g, unsigned max_leaves, const std::uint32_t
     const int at = visit(id);
     if (at >= 0) { --refs[at]; continue; }
     ids[size] = id; refs[size++] = other_refs(id);
-    cut[leaves++] = id;
+    cut[leaves++] = static_cast<std::uint8_t>(size - 1);
   }
   for (;;) {
     unsigned best = leaves, cost = 3; NodeId best_id = 0;
     for (unsigned i = 0; i < leaves; ++i) {
-      const NodeId id = cut[i];
-      if (id < g.first_and || refs[visit(id)] != 0) continue;
+      const NodeId id = ids[cut[i]];
+      if (id < g.first_and || refs[cut[i]] != 0) continue;
       unsigned extra = 0;
       for (const NodeId f : {g.fanin0[id] >> 1, g.fanin1[id] >> 1}) extra += visit(f) < 0;
       if (extra < cost || (extra == cost && g.level[id] > g.level[best_id])) {
@@ -104,13 +108,13 @@ __global__ void partition_level(View g, unsigned max_leaves, const std::uint32_t
       const int at = visit(f);
       if (at >= 0) { --refs[at]; continue; }
       ids[size] = f; refs[size++] = other_refs(f);
-      cut[leaves++] = f;
+      cut[leaves++] = static_cast<std::uint8_t>(size - 1);
     }
     ++cone;
   }
   mask[root] = cone >= 2 && (!active || active[root]);
   for (unsigned i = 0; i < leaves; ++i) {
-    const NodeId id = cut[i];
+    const NodeId id = ids[cut[i]];
     if (id < g.first_and || !claim_root(claimed, id)) continue;
     const auto slot = atomicAdd(next_count, 1u);
     if (slot < next_capacity) next[slot] = id;  // overflow is detected from the count
@@ -188,6 +192,16 @@ __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsi
   }
 }
 
+// Spread short follow-up lists over more warps, up to one warp per root.
+// Limit the launch to four times the scratch thread cap. At or above the
+// cap keep all lanes for the full-warp shuffle in next_batch().
+unsigned followup_shift(unsigned roots, unsigned cap) {
+  if (roots >= cap) return 0;
+  unsigned shift = 0;
+  while (shift < 5 && (roots << shift) <= 2 * cap) ++shift;
+  return shift;
+}
+
 template <unsigned Words, class Evaluation, bool InFrame, bool Dc, class Candidate>
 __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsigned max_leaves,
                                        std::uint32_t max_depth, bool zero_gain,
@@ -197,17 +211,33 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
                                        RootScratch<Evaluation, Words, Dc>* scratch,
                                        std::uint32_t threads, std::uint8_t* found = nullptr,
                                        const NodeId* list = nullptr, std::uint32_t listed = 0,
-                                       NodeId* overflow = nullptr) {
-  const auto thread = detail::thread_index();
-  if (thread >= threads) return;
+                                       NodeId* overflow = nullptr, unsigned shift = 0) {
+  // Only one lane per group evaluates a root. The dense thread index
+  // keeps scratch per root, regardless of how many physical lanes launch.
+  const auto tid = detail::thread_index();
+  const auto thread = tid >> shift;
+  if ((thread << shift) != tid || thread >= threads) return;
   ScratchSlot<RootScratch<Evaluation, Words, Dc>, InFrame> slot;
   auto& [packed, workspace] = slot.get(scratch, thread);
   const auto lookup = [&](Lit a, Lit b) { return hash.find(a, b); };
   constexpr auto own_capacity = std::extent_v<decltype(Candidate::own)>;
   constexpr auto prot_capacity = std::extent_v<decltype(Candidate::prot)>;
-  const std::uint64_t roots = list ? listed : graph.num_nodes - graph.first_and;
-  for (std::uint64_t index = thread; index < roots; index += threads) {
-    const auto root = list ? list[index] : graph.first_and + static_cast<NodeId>(index);
+  const auto roots = list ? listed : graph.num_nodes - graph.first_and;
+  // Each warp starts with its own roots and takes another batch as soon as
+  // it finishes, so a few expensive covers cannot hold up a whole stride.
+  // When roots need multiple batches the scratch cap is a block multiple.
+  constexpr unsigned width = 32;
+  static_assert(detail::kBlockSize % width == 0);
+  const auto lane = thread % width;
+  const auto next_batch = [&]() {
+    if (threads >= roots) return roots;
+    const auto first = lane == 0 ? atomicAdd(count + 2, width) : 0u;
+    return threads + __shfl_sync(0xffffffffu, first, 0);
+  };
+  for (auto first = thread - lane; first < roots; first = next_batch()) {
+    const auto index = first + lane;
+    if (index >= roots) continue;
+    const auto root = list ? list[index] : graph.first_and + index;
     if (active && !active[root]) continue;
     if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, Evaluation::kCapacity,
                                         Words, Dc>(graph, root, max_leaves, max_depth, zero_gain,
@@ -283,35 +313,37 @@ __global__ void count_partition_roots(const std::uint8_t* mask, NodeId nodes,
 }
 
 // Mark the roots to evaluate: every node whose MFFC cut is not inside another root's cut,
-// starting from the primary outputs. A node joins a frontier once, so each list holds them all.
+// starting from the primary outputs. Each AND can be claimed once, so all frontiers
+// fit consecutively in one queue with one entry per AND.
 Status partition_roots(const View& view, const AigView& graph, unsigned max_leaves,
-                       const std::uint8_t* active, std::uint8_t* mask, DeviceBuffers& buffers,
+                       const std::uint8_t* active, std::uint8_t* mask,
                        cudaStream_t stream, std::uint32_t* mask_roots) {
+  // Only the root mask survives into evaluation and selection.
+  DeviceBuffers buffers{stream};
   const auto nodes = view.num_nodes;
   const std::uint32_t capacity = nodes - view.first_and;
   auto* claimed = buffers.alloc<std::uint32_t>(nodes / 32 + 1);
-  auto* lists = buffers.alloc<std::uint32_t>(2 * std::size_t{capacity});
+  auto* queue = buffers.alloc<std::uint32_t>(capacity);
   auto* counts = buffers.alloc<std::uint32_t>(2);
   if (!counts) return detail::check(buffers.allocation_error, "allocate GPU refactor partition");
   cudaMemsetAsync(claimed, 0, (nodes / 32 + 1) * sizeof(std::uint32_t), stream);
   cudaMemsetAsync(mask, 0, nodes, stream);
   cudaMemsetAsync(counts, 0, 2 * sizeof(std::uint32_t), stream);
-  auto* current = lists;
-  auto* next = lists + capacity;
   seed_po_frontier<<<detail::blocks(graph.po_count), detail::kBlockSize, 0, stream>>>(
-      view, graph.pos, graph.po_count, claimed, current, counts, capacity);
+      view, graph.pos, graph.po_count, claimed, queue, counts, capacity);
   if (auto status = detail::check(cudaGetLastError(), "seed_po_frontier"); !status) return status;
-  std::uint32_t n = 0;
+  std::uint32_t n = 0, head = 0;
   for (;;) {
     if (auto status = detail::copy_and_wait(&n, counts, sizeof(n), cudaMemcpyDeviceToHost, stream);
         !status) return status;
-    if (n > capacity) return std::unexpected("GPU refactor partition claimed a root twice");
+    if (n > capacity - head) return std::unexpected("GPU refactor partition claimed a root twice");
     if (n == 0) break;
     cudaMemsetAsync(counts, 0, sizeof(std::uint32_t), stream);
     partition_level<<<detail::blocks(n), detail::kBlockSize, 0, stream>>>(
-        view, max_leaves, current, n, claimed, mask, active, next, counts, capacity);
+        view, max_leaves, queue + head, n, claimed, mask, active, queue + head + n, counts,
+        capacity - head - n);
     if (auto status = detail::check(cudaGetLastError(), "partition_level"); !status) return status;
-    std::swap(current, next);
+    head += n;
   }
 
   // Learned capacity needs no mask count. The second counter was zeroed at seed time.
@@ -324,9 +356,30 @@ Status partition_roots(const View& view, const AigView& graph, unsigned max_leav
                                cudaMemcpyDeviceToHost, stream);
 }
 
-// A separate launch makes reallocations countable in CUDA traces.
-__global__ void set_refactor_count_for_growth(std::uint32_t* count, std::uint32_t value) {
-  *count = value;
+// Only the counted prefixes are initialized. Copy them when growing the
+// buffer and restart the warp cursor for the remaining roots.
+template <class Candidate>
+__global__ void grow_refactor_candidates(const Candidate* from, Candidate* to,
+                                         std::uint32_t capacity, std::uint32_t* count) {
+  const auto i = detail::thread_index();
+  if (i == 0) {
+    count[0] = capacity;
+    count[2] = 0;
+  }
+  if (i >= capacity) return;
+  const auto& src = from[i];
+  auto& dst = to[i];
+  dst.replacement.match = src.replacement.match;
+  if constexpr (!Candidate::kDeferRecords) {
+    dst.replacement.output = src.replacement.output;
+    dst.replacement.and_count = src.replacement.and_count;
+    for (unsigned j = 0; j < 2 * src.replacement.and_count; ++j)
+      dst.replacement.ands[j] = src.replacement.ands[j];
+  }
+  dst.own_count = src.own_count;
+  dst.prot_count = src.prot_count;
+  for (unsigned j = 0; j < src.own_count; ++j) dst.own[j] = src.own[j];
+  for (unsigned j = 0; j < src.prot_count; ++j) dst.prot[j] = src.prot[j];
 }
 
 // Collects candidate records into `results` without knowing their number in advance. The
@@ -368,16 +421,11 @@ Status collect_candidates(detail::WordBuffer& results, std::uint32_t roots, std:
   detail::WordBuffer grown;
   if (auto status = grown.reserve(std::size_t{size} * candidate_words); !status) return status;
   const auto record_words = std::size_t{capacity} * candidate_words;
-  if (record_words) {
-    if (auto status = detail::check(
-            cudaMemcpyAsync(grown.data(), results.data(), record_words * sizeof(std::uint32_t),
-                            cudaMemcpyDeviceToDevice, stream),
-            "copy GPU refactor candidates");
-        !status) return status;
-  }
-  set_refactor_count_for_growth<<<1, 1, 0, stream>>>(count, capacity);
-  if (auto status = detail::check(cudaGetLastError(), "set GPU refactor candidate count");
-      !status) return status;
+  grow_refactor_candidates<<<detail::blocks(std::max(1u, capacity)), detail::kBlockSize, 0, stream>>>(
+      reinterpret_cast<const Candidate*>(results.data()), reinterpret_cast<Candidate*>(grown.data()),
+      capacity, count);
+  if (auto status = detail::check(cudaGetLastError(), "grow GPU refactor candidates"); !status)
+    return status;
   if (auto status = evaluate(reinterpret_cast<Candidate*>(grown.data()), size,
                              results.data() + record_words, size - capacity, nullptr);
       !status) return status;
@@ -412,10 +460,10 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   }
 
   const auto stack = reserved_stack();
-  if (auto status = matches_.reserve(2); !status) return status;
+  if (auto status = matches_.reserve(3); !status) return status;
   auto* count = matches_.data();
   auto* selected = count + 1;
-  if (auto status = detail::check(cudaMemsetAsync(count, 0, 2 * sizeof(*count), stream),
+  if (auto status = detail::check(cudaMemsetAsync(count, 0, 3 * sizeof(*count), stream),
                                   "initialize GPU refactor candidate and winner counts");
       !status) return status;
   if (!ands) {
@@ -446,7 +494,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   if (ands >= kPartitionMinAnds) {
     auto* mask = partition_buffers.alloc<std::uint8_t>(g.node_count);
     if (!mask) return detail::check(partition_buffers.allocation_error, "allocate GPU refactor root mask");
-    if (auto status = partition_roots(view, g, max_leaves, active, mask, partition_buffers, stream,
+    if (auto status = partition_roots(view, g, max_leaves, active, mask, stream,
                                       similar ? nullptr : &mask_roots);
         !status) return status;
     mffc_cut = true;
@@ -469,6 +517,15 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     scratch = reinterpret_cast<Scratch*>(kernel_scratch_.data());
     return {};
   };
+  // Group only full scans with enough work to amortize the extra launch.
+  // Selection reuses this buffer after the last candidate has been evaluated.
+  NodeId* order = nullptr;
+  if (ands >= 65536 && ands < detail::kSparseCandidateAnds) {
+    if (auto status = claims_.reserve_released(ands); !status) return status;
+    order = claims_.data();
+    if (auto status = detail::group_roots(view, nullptr, ands, order, stream); !status)
+      return status;
+  }
   const auto collect = [&]<class Candidate, bool Sparse>() -> Status {
     using Evaluation = std::conditional_t<Sparse, PackedReplacement<kLocalAndCapacity>, Packed>;
     const auto evaluate = [&](Candidate* records, std::uint32_t capacity, const NodeId* list,
@@ -482,8 +539,8 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
           evaluate_refactor_roots<Words, Evaluation, InFrame, Dc>
               <<<detail::blocks(threads), detail::kBlockSize, 0, stream>>>(
                   view, hash, max_leaves, max_depth, zero_gain, first_cut_leaves, mffc_cut,
-                  capacity, count, records, active, scratch, threads, found, list, listed,
-                  overflow);
+                  capacity, count, records, active, scratch, threads, found,
+                  list ? list : order, list ? listed : ands, overflow);
         };
         if (scratch) run.template operator()<false>();
         else run.template operator()<true>();
@@ -518,7 +575,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
     }
     const auto* candidates = reinterpret_cast<const Candidate*>(results_.data());
     return detail::choose_candidates(g.node_count, size, candidates, count, selected, claims_,
-                                     selected_, true, selected_view_, stream, Sparse);
+                                     selected_, true, selected_view_, stream, Sparse || order != nullptr);
   };
   if (ands < detail::kSparseCandidateAnds)
     return collect.template operator()<RefactorCandidate, false>();
@@ -599,23 +656,32 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
   const auto g = in.graph;
   const auto a = in.analysis;
   const auto n = in.count;
-  if (auto status = matches_.reserve(2); !status) return status;
+  if (auto status = matches_.reserve(3); !status) return status;
   auto* count = matches_.data();
   auto* selected = count + 1;
-  if (auto status = detail::check(cudaMemsetAsync(count, 0, 2 * sizeof(*count)),
+  if (auto status = detail::check(cudaMemsetAsync(count, 0, 3 * sizeof(*count)),
                                   "initialize GPU refactor candidate and winner counts");
       !status) return status;
   // Every listed root is evaluated with the cut of the full scan, on every graph.
   View view{g.fanin0, g.fanin1, a.fanout, a.level, nullptr, g.first_and, g.node_count};
   view.follow_up = true;
   view.dc_support = refactor_dc_support_;
+  // Long follow-up lists also benefit from grouping roots. Keep the input
+  // list intact for the caller and use the overflow list as-is on replay.
+  const auto* ordered = in.roots;
+  if (n >= 131072 && n < detail::kSparseCandidateAnds) {
+    if (auto status = claims_.reserve_released(n); !status) return status;
+    if (auto status = detail::group_roots(view, in.roots, n, claims_.data(), nullptr); !status)
+      return status;
+    ordered = claims_.data();
+  }
   const auto stack = reserved_stack();
   const auto evaluate = [&](RefactorCandidate* records, std::uint32_t capacity,
                             const NodeId* list, std::uint32_t listed, NodeId* overflow) -> Status {
     const auto launch = [&]<unsigned Words, bool Dc>() -> Status {
       using Scratch = RootScratch<Packed, Words, Dc>;
       if (auto status = detail::scratch_thread_cap(scratch_threads_); !status) return status;
-      const auto roots = list ? list : in.roots;
+      const auto roots = list ? list : ordered;
       const auto work = list ? listed : n;
       const auto threads = std::min(work, scratch_threads_);
       Scratch* scratch = nullptr;
@@ -625,12 +691,13 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
             !status) return status;
         scratch = reinterpret_cast<Scratch*>(kernel_scratch_.data());
       }
+      const auto shift = followup_shift(work, scratch_threads_);
       const auto run = [&]<bool InFrame>() {
         evaluate_refactor_roots<Words, Packed, InFrame, Dc>
-            <<<detail::blocks(threads), detail::kBlockSize>>>(
+            <<<detail::blocks(threads << shift), detail::kBlockSize>>>(
                 view, hash, max_leaves, max_depth, false, kRefactorFirstCutLeaves, false,
                 capacity, count, records, nullptr, scratch, threads, in.found, roots, work,
-                overflow);
+                overflow, shift);
       };
       if (scratch) run.template operator()<false>();
       else run.template operator()<true>();
@@ -649,7 +716,8 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
   const auto* records = reinterpret_cast<const RefactorCandidate*>(results_.data());
   if (!candidates) return {};
   return detail::choose_candidates(in.capacity, candidates, records, count, selected, claims_,
-                                   selected_, false, selected_view_, nullptr, false, true);
+                                   selected_, false, selected_view_, nullptr, ordered != in.roots,
+                                   true);
 }
 
 }  // namespace aig::gpu
