@@ -45,6 +45,8 @@ __global__ void order_roots(View g, const NodeId* list, unsigned count, NodeId* 
     const unsigned i = k * kBinThreads + threadIdx.x;
     keys[k] = start + i < count ? root_key(g, root_at(i)) * kBinRoots + i : ~0u;
   }
+  // Each real key includes its input position, so the order CUB sees before
+  // sorting is immaterial. Load across lanes and store by striped output rank.
   Sort(temp).SortBlockedToStriped(keys);
 #pragma unroll
   for (unsigned k = 0; k < kBinItems; ++k) {

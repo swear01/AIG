@@ -7,6 +7,8 @@
 
 #include "followup.cuh"
 #include "gpu/analysis.hpp"
+#include "resub/search_core.hpp"
+#include "root_order.cuh"
 #include "test_util.hpp"
 
 namespace {
@@ -312,6 +314,44 @@ void commit_in_place(unsigned extra_pos) {
   CHECK(std::ssize(again.listed()) == carry);
 }
 
+// All live roots have PI fanins and level one, so the only two scheduling
+// keys here are unused and live. Each bin must break ties by input position.
+void check_root_order() {
+  constexpr unsigned count = kBinRoots + kBinThreads + 3;
+  auto graph = Aig::with_inputs(count + 1);
+  std::vector<NodeId> roots;
+  for (unsigned i = 0; i < count; ++i) {
+    const auto node = graph.add_and(graph.pi_lit(0), graph.pi_lit(i + 1));
+    roots.push_back(lit_id(node));
+    if (i % 3) graph.add_po(node);
+  }
+  Rounds rounds;
+  CHECK(rounds.begin(graph, std::vector<std::uint32_t>(graph.num_nodes(), kUnchanged)));
+  const auto input = rounds.rounds.input();
+  const resub_detail::GraphView view{input.graph.fanin0, input.graph.fanin1,
+                                    input.analysis.fanout, input.analysis.level,
+                                    nullptr, nullptr, nullptr,
+                                    input.graph.first_and, graph.num_nodes()};
+  WordBuffer list, output;
+  CHECK(list.reserve(count).has_value());
+  CHECK(output.reserve(count).has_value());
+  for (bool listed : {false, true}) {
+    if (listed) std::ranges::reverse(roots);
+    CHECK(cudaMemcpy(list.data(), roots.data(), count * sizeof(NodeId),
+                     cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(group_roots(view, listed ? list.data() : nullptr, count, output.data(), nullptr));
+    auto expected = roots;
+    for (unsigned start = 0; start < count; start += kBinRoots)
+      std::stable_partition(expected.begin() + start,
+                            expected.begin() + std::min(start + kBinRoots, count),
+                            [&](NodeId id) { return (id - graph.first_and()) % 3 == 0; });
+    std::vector<NodeId> actual(count);
+    CHECK(cudaMemcpy(actual.data(), output.data(), count * sizeof(NodeId),
+                     cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(actual == expected);
+  }
+}
+
 // Independent (a & b) | (a & !b) roots exercise a short list, partial
 // warps and a replay when the follow-up candidate buffer overflows.
 void search_list_sizes() {
@@ -367,6 +407,7 @@ void search_list_sizes() {
 }  // namespace
 
 int main() {
+  check_root_order();
   search_list_sizes();
   listed_roots();
   single_sweep();
