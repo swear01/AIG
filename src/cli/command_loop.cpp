@@ -266,10 +266,12 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
 
   enum class Pass { balance, rewrite, rewrite_zero, refactor, refactor_zero, resub };
   using enum Pass;
+  enum class Measure { none, before_resub, before_rewrite, after_rewrite };
   struct Step {
     Pass pass;
     std::uint32_t leaves = 0;
     std::uint32_t new_nodes = 1;
+    Measure measure = Measure::none;
   };
   constexpr Step steps[] = {
       {balance}, {resub, 6}, {rewrite}, {resub, 6, 2}, {refactor}, {resub, 8},
@@ -277,7 +279,10 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
       {balance}, {resub, 12}, {refactor_zero}, {resub, 12, 2}, {rewrite_zero}, {balance},
   };
   constexpr Step compact_steps[] = {
-      {balance}, {resub, 6, 2}, {rewrite}, {refactor}, {balance}, {resub, 8, 2},
+      {balance}, {resub, 6, 2, Measure::before_resub},
+      {.pass = rewrite, .measure = Measure::before_rewrite},
+      {.pass = refactor, .measure = Measure::after_rewrite},
+      {balance}, {resub, 8, 2},
       {rewrite_zero}, {resub, 10, 2}, {balance}, {refactor_zero}, {resub, 12, 2},
       {rewrite_zero}, {balance},
   };
@@ -301,17 +306,21 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
     auto bound = max_depth;
     // Read just the three boundaries of the first resub/rewrite pair. With
     // per-step depth limits these stats are already needed for the next pass.
-    const bool measure = adaptive && ((step.pass == resub && step.leaves == 6) ||
-                                      step.pass == rewrite || step.pass == refactor);
+    const bool measure = adaptive && step.measure != Measure::none;
     if (!bound || measure) {
       auto now = engine.stats();
       if (!now) return fail(now.error());
       if (!bound) bound = static_cast<std::uint32_t>(now->depth);
       if (measure) {
         const auto ands = static_cast<std::int64_t>(now->ands);
-        if (step.pass == resub) before_resub = ands;
-        else if (step.pass == rewrite) before_rewrite = ands;
-        else if (before_resub - before_rewrite > before_rewrite - ands) odc_levels = 3;
+        switch (step.measure) {
+          case Measure::before_resub: before_resub = ands; break;
+          case Measure::before_rewrite: before_rewrite = ands; break;
+          case Measure::after_rewrite:
+            if (before_resub - before_rewrite > before_rewrite - ands) odc_levels = 3;
+            break;
+          case Measure::none: break;
+        }
       }
     }
     switch (step.pass) {

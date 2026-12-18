@@ -73,7 +73,7 @@ struct Followup::View {
   std::uint8_t* low;     // fanout was at most kFanoutCompared at the last listing
   Lit* redir;            // where the users of a removed node go; a stack link once it is dead
   std::uint32_t* gone;   // one bit per node with a redirection
-  NodeId* list;          // active roots, then the nodes the commit redirects
+  NodeId* list;          // active roots, overwritten from slot zero by redirects
   NodeId* changed;       // nodes whose marks the commit set
   NodeId* walk;          // the frontier walk, then the winner outputs and the gathered users
   std::uint32_t* noted;  // one bit per node in `changed`
@@ -180,6 +180,7 @@ struct Followup::View {
     __threadfence();
     atomicOr(gone + (id >> 5), 1u << (id & 31u));
     atomicAdd(&c->moved, 1u);
+    // Active roots have been consumed. The first redirect reuses list[0].
     list[atomicAdd(&c->replaced, 1u)] = id;
   }
   // Redirections lead to distinct nodes, so a chain visits each slot at most once.
@@ -999,6 +1000,11 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   // Resub has only one frontier. Its first sweeps can scan fanins, so
   // the index is needed only when a cascade continues on the host.
   deferred_index_ = deferred_index;
+  // Every restart begins without an index. A zero pool also tells sync()
+  // that a deferred sweep still needs its first build.
+  indexed_ = 0;
+  index_edges_ = 0;
+  pool_ = 0;
   const auto arrays = kCounterWords + 6 * n + 3 * mask_words + (5 * n + 3) / 4;
   index_offset_ = deferred_index_ ? 0 : arrays;
   const std::size_t max_edges = 2 * (n - first_and_) + po_count_;
@@ -1012,10 +1018,6 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
   scan_offset_ = (index_offset_ + index_words_ + 63) / 64 * 64;
   const auto words = deferred_index_ ? arrays : scan_offset_ + (scan_bytes_ + 3) / 4;
   if (auto status = words_.reserve_released(words); !status) return status;
-  // The index is placed by view(), which needs its sizes before the first build.
-  indexed_ = 0;
-  index_edges_ = 0;
-  pool_ = 0;
   const auto p = view();
   if (auto status = check(cudaMemsetAsync(p.gone, 0, 3 * mask_words * sizeof(*p.gone)),
                           "clear follow-up masks"); !status) return status;
@@ -1030,8 +1032,9 @@ Status Followup::begin(Lit* fanin0, Lit* fanin1, Lit* pos, AigView graph, std::u
 Status Followup::enqueue_frontier(std::uint32_t device_roots, cudaStream_t stream) {
   const auto p = view();
   fu_round_begin<<<1, 1, 0, stream>>>(p);
-  if (first_) {
-    // The first round starts from marks on the whole graph.
+  if (first_ || deferred_index_) {
+    // A deferred sweep sets marks without maintaining a changed-node list.
+    // A repeat listing must scan the marks even if the index was built mid-sweep.
     first_ = false;
     fu_seed<<<blocks(count_), kBlockSize, 0, stream>>>(p, count_);
     if (const auto ands = count_ - first_and_; ands) {
@@ -1106,9 +1109,8 @@ Status Followup::sync(cudaStream_t stream) {
     // live separately, so the claims can now hold the sweep index.
     if (auto status = deferred_index_->reserve_released(scan_offset_ + (scan_bytes_ + 3) / 4);
         !status) return status;
-    return build_users(stream, nullptr);
-  }
-  if (!deferred_index_ && c.relink && (stop_ & kStopHost) && !sweeping_) {
+    if (auto status = build_users(stream, nullptr); !status) return status;
+  } else if (!deferred_index_ && c.relink && (stop_ & kStopHost) && !sweeping_) {
     // The pool ran out. Index the graph as it is now and go on.
     if (auto status = build_users(stream, nullptr); !status) return status;
   }
