@@ -29,6 +29,12 @@ Status detail::WordBuffer::reserve(std::size_t words) {
   if (auto status = check(cudaMallocAsync(&next, words * sizeof(*next), nullptr), "cudaMalloc");
       !status)
     return status;
+  // Callers use the buffer on their own (often non-blocking) streams, which are not ordered
+  // after the legacy default stream, so wait for the allocation before handing it out.
+  if (auto status = check(cudaStreamSynchronize(nullptr), "cudaMalloc"); !status) {
+    cudaFreeAsync(next, nullptr);
+    return status;
+  }
   if (data_) {
     if (auto status = check(cudaDeviceSynchronize(), "retire GPU buffer"); !status) {
       cudaFreeAsync(next, nullptr);
@@ -51,6 +57,12 @@ Status detail::WordBuffer::reserve_released(std::size_t words) {
   if (auto status = check(cudaMallocAsync(&next, words * sizeof(*next), nullptr), "cudaMalloc");
       !status)
     return status;
+  // Callers use the buffer on their own (often non-blocking) streams, which are not ordered
+  // after the legacy default stream, so wait for the allocation before handing it out.
+  if (auto status = check(cudaStreamSynchronize(nullptr), "cudaMalloc"); !status) {
+    cudaFreeAsync(next, nullptr);
+    return status;
+  }
   data_ = next;
   capacity_ = words;
   return {};
