@@ -5,6 +5,7 @@
 #include <type_traits>
 
 #include "choose.cuh"
+#include "fanout.cuh"
 #include "resub/search_core.hpp"
 #include "root_order.cuh"
 
@@ -21,10 +22,12 @@ using ResubCandidate = detail::SelectionCandidate<std::extent_v<decltype(RootCan
 static_assert(sizeof(ResubCandidate) % sizeof(std::uint32_t) == 0);
 static_assert(sizeof(RootCandidate::ands) <= sizeof(ReplacementRecord::ands));
 
-// Only ANDs occur in the fanout index. PO references stay in the analysis
-// counts used by MFFC extraction.
-// Removed nodes of a follow-up round (an invalid fanin) stay out of the index.
-template <bool Scatter>
+// The analysis includes POs for MFFC extraction. The search index only lists ANDs.
+__global__ void remove_outputs(AigView g, std::uint32_t* uses) {
+  const auto i = detail::thread_index();
+  if (i < g.po_count) detail::remove_output(uses, g.pos[i] >> 1);
+}
+
 __global__ void fanout_index(AigView graph, std::uint32_t* cursor, const std::uint32_t* begin,
                              FanoutEdge* fanouts) {
   const auto node = graph.first_and + detail::thread_index();
@@ -32,16 +35,12 @@ __global__ void fanout_index(AigView graph, std::uint32_t* cursor, const std::ui
   const auto a = graph.fanin0[node], b = graph.fanin1[node];
   const auto put = [&](Lit input, Lit sibling) {
     const auto id = lit_id(input);
-    if constexpr (Scatter) {
-      // Preserve the row length. All consumers skip rows over the scan
-      // limit, so no edge data or scatter atomics are needed for them.
-      const auto first = begin[id];
-      if (begin[id + 1] - first > resub_detail::kMaxFanoutScan) return;
-      const auto index = atomicAdd(cursor + id, 1u);
-      fanouts[first + index] = FanoutEdge::make(node, input, sibling);
-    } else {
-      detail::count_fanin_use(cursor, id);
-    }
+    // Preserve the row length. All consumers skip rows over the scan
+    // limit, so no edge data or scatter atomics are needed for them.
+    const auto first = begin[id];
+    if (begin[id + 1] - first > resub_detail::kMaxFanoutScan) return;
+    const auto index = atomicAdd(cursor + id, 1u);
+    fanouts[first + index] = FanoutEdge::make(node, input, sibling);
   };
   put(a, b);
   put(b, a);
@@ -354,25 +353,26 @@ Status CandidateEvaluator::resub_core(AigView g, AnalysisView a, std::uint32_t m
   auto* cursor = claims_.data();
   auto* begin = cursor + offsets;
   auto* fanouts = reinterpret_cast<FanoutEdge*>(begin + offsets);
-  const auto clear_cursor = [&] {
-    return detail::check(cudaMemsetAsync(cursor, 0, offsets * sizeof(*cursor), stream),
-                         "initialize GPU fanout cursors");
-  };
-  if (auto status = clear_cursor(); !status) return status;
-  fanout_index<false><<<blocks(ands), kBlockSize, 0, stream>>>(g, cursor, nullptr, nullptr);
-  if (auto status = detail::check(cudaGetLastError(), "count resub fanouts"); !status) return status;
+  detail::copy_live_fanout<<<blocks(g.node_count), kBlockSize, 0, stream>>>(
+      g.fanin0, a.fanout, g.first_and, g.node_count, cursor);
+  if (g.po_count) remove_outputs<<<blocks(g.po_count), kBlockSize, 0, stream>>>(g, cursor);
+  if (auto status = detail::check(cudaGetLastError(), "prepare resub fanouts"); !status)
+    return status;
+  if (auto status = detail::check(cudaMemsetAsync(begin, 0, sizeof(*begin), stream),
+                                  "start resub fanout offsets"); !status) return status;
   std::size_t scan_bytes = 0;
   const auto scan = [&](void* scratch) {
-    return detail::check(cub::DeviceScan::ExclusiveSum(scratch, scan_bytes, cursor, begin, offsets,
-                                                       stream), "scan resub fanouts");
+    return detail::check(cub::DeviceScan::InclusiveSum(scratch, scan_bytes, cursor, begin + 1,
+                                                       g.node_count, stream), "scan resub fanouts");
   };
   if (auto status = scan(nullptr); !status) return status;
   constexpr auto word_bytes = sizeof(std::uint32_t);
   const auto scan_words = (scan_bytes + word_bytes - 1) / word_bytes;
   if (auto status = resub_scan_.reserve(scan_words); !status) return status;
   if (auto status = scan(resub_scan_.data()); !status) return status;
-  if (auto status = clear_cursor(); !status) return status;
-  fanout_index<true><<<blocks(ands), kBlockSize, 0, stream>>>(g, cursor, begin, fanouts);
+  if (auto status = detail::check(cudaMemsetAsync(cursor, 0, offsets * sizeof(*cursor), stream),
+                                  "initialize GPU fanout cursors"); !status) return status;
+  fanout_index<<<blocks(ands), kBlockSize, 0, stream>>>(g, cursor, begin, fanouts);
   if (auto status = detail::check(cudaGetLastError(), "scatter resub fanouts"); !status) return status;
 
   // Scatter is the last user of the CSR cursors. The screen can queue at most

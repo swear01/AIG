@@ -121,11 +121,14 @@ __global__ void count_outputs(AigView g, std::uint32_t* data) {
   if ((threadIdx.x & 31u) == __ffs(lanes) - 1) atomicMax(data + std::size_t{3} * g.node_count, high);
 }
 
-__global__ void init_resident_analysis(AigView g, std::uint32_t* data) {
+__global__ void init_resident_analysis(AigView g, std::uint32_t* data,
+                                       const std::uint32_t* and_uses) {
   const auto node = detail::thread_index();
   const std::size_t n = g.node_count;
   if (node >= n) return;
-  data[node] = 0;
+  const auto uses = and_uses ? and_uses[node] : 0;
+  data[node] = uses;
+  if (and_uses) data[3 * n + 3 + node] = uses;  // pending for the reverse walk
   data[n + node] = node < g.first_and ? 0u : kLitInvalid;
   data[2 * n + node] = 1;
   if (node == 0) {
@@ -490,21 +493,15 @@ Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
 
 namespace {
 
-// Counts AND fanout, then ranks both level directions into the analysis arrays.
+// Rank both level directions into the analysis arrays.
 Status rank_analysis(AigView graph, std::uint32_t* data, detail::WordBuffer& scratch,
-                     bool count_uses, const RankSeed* seed, cudaStream_t stream) {
-  using detail::blocks;
-  using detail::kBlockSize;
+                     const RankSeed* seed, cudaStream_t stream) {
   const std::size_t n = graph.node_count;
   if (auto status = scratch.reserve(detail::rank_scratch_words(n, true) + 1); !status)
     return status;
   auto* links = detail::align_words(scratch.data());
   detail::RankView rank{graph, data + n, data + 2 * n, links, links + n,
                         reinterpret_cast<std::uint32_t*>(links + 2 * n)};
-  if (const auto ands = graph.node_count - graph.first_and; count_uses && ands) {
-    count_and_uses<<<blocks(ands), kBlockSize, 0, stream>>>(graph, data);
-    if (auto status = detail::check(cudaGetLastError(), "count_and_uses"); !status) return status;
-  }
   if (seed) {
     if (auto status = detail::check(cudaMemcpyAsync(data + n, seed->level, n * sizeof(*data),
                                                     cudaMemcpyDeviceToDevice, stream),
@@ -544,7 +541,7 @@ Status finish_walk(AigView graph, std::uint32_t* data, detail::WordBuffer& scrat
                                           cudaMemcpyDeviceToHost, stream); !status) return status;
   if (stalled) {
     ranked = true;
-    if (auto status = rank_analysis(graph, data, scratch, false, nullptr, stream);
+    if (auto status = rank_analysis(graph, data, scratch, nullptr, stream);
         !status) return status;
   }
   return {};
@@ -557,13 +554,13 @@ Status analyze_resident(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t st
   bool ranked = false;
   if (auto status = out.start_resident(g.view(), stream, levels, seed, nullptr, ranked); !status)
     return status;
-  out.revision_ = g.revision_;
-  if (ranked) out.ranked_revision_ = g.revision_;
+  out.publish(g.revision_, ranked);
   return {};
 }
 
 Status DeviceAnalysis::start_resident(AigView graph, cudaStream_t stream, ResidentLevels levels,
-                                      const RankSeed* seed, AnalysisView* followup, bool& ranked) {
+                                      const RankSeed* seed, AnalysisView* followup, bool& ranked,
+                                      const std::uint32_t* and_uses) {
   const std::size_t n = graph.node_count;
   if (!n) return std::unexpected("GPU graph is unavailable");
   view_ = {};
@@ -573,23 +570,27 @@ Status DeviceAnalysis::start_resident(AigView graph, cudaStream_t stream, Reside
   auto* data = storage_.data();
   using detail::blocks;
   using detail::kBlockSize;
-  init_resident_analysis<<<blocks(graph.node_count), kBlockSize, 0, stream>>>(graph, data);
+  init_resident_analysis<<<blocks(graph.node_count), kBlockSize, 0, stream>>>(graph, data, and_uses);
   if (auto status = detail::check(cudaGetLastError(), "init_resident_analysis"); !status)
     return status;
   const auto ands = graph.node_count - graph.first_and;
   // A seed means the graph was built from one whose walk stalled, and one
   // batch of replacements does not widen it. Ranking is exact either way.
   ranked = seed || levels == ResidentLevels::ranked;
-  if (ranked) {
-    if (auto status = rank_analysis(graph, data, rank_scratch_, true, seed, stream); !status)
-      return status;
-  } else if (ands) {
+  if (ands && !and_uses) {
     count_and_uses<<<blocks(ands), kBlockSize, 0, stream>>>(graph, data);
     if (auto status = detail::check(cudaGetLastError(), "count_and_uses"); !status) return status;
-    auto* pending = data + 3 * n + 3;
-    if (auto status = detail::check(cudaMemcpyAsync(pending, data, n * sizeof(*data),
-                                    cudaMemcpyDeviceToDevice, stream), "copy GPU AND uses");
-        !status) return status;
+    if (!ranked) {
+      auto* pending = data + 3 * n + 3;
+      if (auto status = detail::check(cudaMemcpyAsync(pending, data, n * sizeof(*data),
+                                      cudaMemcpyDeviceToDevice, stream), "copy GPU AND uses");
+          !status) return status;
+    }
+  }
+  if (ranked) {
+    if (auto status = rank_analysis(graph, data, rank_scratch_, seed, stream); !status)
+      return status;
+  } else if (ands) {
     // Grow beyond the small grid only when there are two tiles per worker.
     // Claiming every tile up front disables stall detection on narrow graphs.
     // The reverse walk tolerates more workers while its atomics are in flight.

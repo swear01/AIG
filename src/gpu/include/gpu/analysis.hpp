@@ -162,9 +162,16 @@ class DeviceAnalysis {
   detail::WordBuffer storage_;
   // A follow-up needs only fanout, level and depth. Keep the partial view
   // local to that pass. Only a complete analysis gets a snapshot revision.
+  // Compaction supplies the exact counts of AND references in the new ID order.
   Status start_resident(AigView graph, cudaStream_t stream, ResidentLevels levels,
-                        const RankSeed* seed, AnalysisView* followup, bool& ranked);
+                        const RankSeed* seed, AnalysisView* followup, bool& ranked,
+                        const std::uint32_t* and_uses = nullptr);
   Status finish_reverse(AigView graph, cudaStream_t stream, bool& ranked);
+
+  void publish(std::uint64_t revision, bool ranked) {
+    revision_ = revision;
+    ranked_revision_ = ranked ? revision : 0;
+  }
 
   // Links for ranking, allocated the first time levels are ranked.
   detail::WordBuffer rank_scratch_;
