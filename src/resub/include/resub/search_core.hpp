@@ -856,8 +856,8 @@ struct Divisors : Store::template MatchArrays<Words> {
   // Each simulated node keeps two rows: known and value. A known row is the same constant
   // for both root values; an unknown row with value one may differ between them.
   // Runs before collect_sides and keeps its rows above the cone. Clears the don't-care
-  // rows from both `on` and `off` and returns whether there were any. Writes the window
-  // and the expanded side nodes to zone.
+  // rows from both `on` and `off` and returns whether there were any. If so, writes the
+  // window and then the expanded side nodes to zone, each in topological order.
   AIG_RESUB_HD bool observability(GraphView g, Window<Store>& w, NodeId root,
                                   std::uint32_t levels, std::uint32_t capacity, NodeId* zone,
                                   std::uint32_t& zone_count, std::uint32_t& read_count, Table& on,
@@ -876,12 +876,23 @@ struct Divisors : Store::template MatchArrays<Words> {
     for (auto i = g.fanout_begin[root]; i < g.fanout_begin[root + 1]; ++i) {
       if (g.level[g.fanout_edges[i].user] > limit) return false;
     }
+    // Window nodes follow the cone in the ID list and join its hash table, so one probe
+    // tells a cone node, a window node (index base or above) and any other node apart.
+    // Every insertion only fills an empty slot, so clearing the window slots in reverse
+    // order restores the table of the cone for the side divisors.
     const auto base = w.nodes + 1;
+    const auto cone_bits = w.occupied;
     std::uint32_t count = 0;
-    const auto find = [&](NodeId v, std::uint32_t end) {
-      for (std::uint32_t j = 0; j < end; ++j)
-        if (w.id(base + j) == v) return j;
-      return end;
+    const auto append = [&](NodeId v) {
+      w.id(base + count) = v;
+      w.slot(w.probe(v)) = static_cast<std::uint8_t>(base + count);
+      w.occupied |= Window<Store>::bit(v);
+      ++count;
+    };
+    const auto in_window = [&](NodeId v) { return w.find(v) >= base; };
+    const auto restore = [&]() {
+      for (auto j = count; j != 0; --j) w.slot(w.probe(w.id(base + j - 1))) = 0;
+      w.occupied = cone_bits;
     };
     bool complete = true;
     for (std::uint32_t q = 0; q <= count; ++q) {
@@ -895,25 +906,27 @@ struct Divisors : Store::template MatchArrays<Words> {
       }
       for (auto i = begin; i < end; ++i) {
         const auto u = g.fanout_edges[i].user;
-        if (g.level[u] > limit || find(u, count) != count) continue;
+        if (g.level[u] > limit || in_window(u)) continue;
         if (count == capacity) {
           // The root is not a window output, so every direct fanout must fit.
-          if (q == 0) return false;
+          if (q == 0) {
+            restore();
+            return false;
+          }
           complete = false;
           continue;
         }
-        w.id(base + count++) = u;
+        append(u);
       }
     }
     // Outputs of the window, by position.
     std::uint64_t outputs = 0;
     const auto window = count;
-    auto inside = window == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << window) - 1;
     for (std::uint32_t j = 0; j < window; ++j) {
       const auto v = w.id(base + j);
       bool inner = g.level[v] < limit && listed(v);
       for (auto i = g.fanout_begin[v]; inner && i < g.fanout_begin[v + 1]; ++i)
-        inner = find(g.fanout_edges[i].user, window) != window;
+        inner = in_window(g.fanout_edges[i].user);
       if (!inner) outputs |= std::uint64_t{1} << j;
     }
     // A node at or below the lowest leaf cannot depend on the cone.
@@ -922,119 +935,163 @@ struct Divisors : Store::template MatchArrays<Words> {
       const auto level = g.level[w.id(w.leaf(i))];
       if (level < floor) floor = level;
     }
-    const auto known = [&](NodeId x) {
-      return x == root || x == 0 || w.find(x) != 0 || find(x, count) != count;
-    };
-    for (std::uint32_t q = 0; q < count && count < capacity; ++q) {
-      const auto v = w.id(base + q);
-      const Lit fanins[] = {g.fanin0[v], g.fanin1[v]};
-      for (const auto lit : fanins) {
-        const auto x = lit_id(lit);
-        if (count == capacity || known(x) || g.level[x] <= floor) continue;
-        w.id(base + count++) = x;
-      }
-    }
-    // Sort the window topologically.
-    const auto move = [](std::uint64_t& bits, std::uint32_t from, std::uint32_t to) {
-      bits = (bits & ~(std::uint64_t{1} << to)) | (((bits >> from) & 1u) << to);
-    };
-    for (std::uint32_t i = 1; i < count; ++i) {
-      const auto v = w.id(base + i);
-      const auto output = (outputs >> i) & 1u, in = (inside >> i) & 1u;
-      auto j = i;
-      while (j != 0 && g.before(v, w.id(base + j - 1))) {
-        w.id(base + j) = w.id(base + j - 1);
-        move(outputs, j - 1, j);
-        move(inside, j - 1, j);
-        --j;
-      }
-      w.id(base + j) = v;
-      outputs = (outputs & ~(std::uint64_t{1} << j)) | (output << j);
-      inside = (inside & ~(std::uint64_t{1} << j)) | (in << j);
-    }
-    // Simulate a word at a time so the frame holds scalars rather than whole tables.
-    enum Kind : std::uint8_t { kSimulated, kCone, kConstant, kRoot, kFixed, kUnknown };
-    struct Source {
-      std::uint32_t index;
-      Kind kind;
-      bool complement;
-    };
-    const auto source = [&](Lit lit) {
+    // Each fanin of a window node becomes a byte the simulation reads: the complement in
+    // the high bit over a window position (kOdc + j), the root or an unknown input that
+    // may flip with it, the constant, a cone index, or zero for a fixed unknown value.
+    // The cone fanin bytes are free once the cone tables are built.
+    constexpr std::uint8_t kFixed = 0, kConstant = 62, kFlips = 63, kOdc = 64;
+    static_assert(kMaxConeNodes < kConstant && kOdc + kMaxOdcNodes <= 128);
+    static_assert(kMaxOdcNodes <= kMaxConeNodes + 1, "window fanin bytes reuse the cone's");
+    const auto encode = [&](Lit lit, bool expand) {
       const auto x = lit_id(lit);
-      Source s{0, kFixed, lit_is_complement(lit)};
+      std::uint8_t code = kFixed;
       if (x == root) {
-        s.kind = kRoot;
-      } else if (const auto j = find(x, count); j != count) {
-        s = {base + 2 * j, kSimulated, s.complement};
+        code = kFlips;
       } else if (x == 0) {
-        s.kind = kConstant;
+        code = kConstant;
       } else if (const auto index = w.find(x); index != 0) {
-        s = {index, kCone, s.complement};
-      } else if (!complete && g.level[x] > g.level[root]) {
-        s.kind = kUnknown;
+        code = static_cast<std::uint8_t>(index >= base ? kOdc + index - base : index);
+      } else {
+        const auto level = g.level[x];
+        if (expand && count < capacity && level > floor) {
+          code = static_cast<std::uint8_t>(kOdc + count);
+          append(x);
+        } else if (!complete && level > g.level[root]) {
+          code = kFlips;
+        }
       }
-      return s;
+      return static_cast<std::uint8_t>(code | (lit_is_complement(lit) << 7));
     };
+    // Expand side inputs toward the cone while room is left. An input that is not added
+    // here never is, so its code is final.
+    std::uint32_t q = 0;
+    for (; q < count && count < capacity; ++q) {
+      const auto v = w.id(base + q);
+      const auto a = g.fanin0[v], b = g.fanin1[v];
+      w.fanin(q, 0) = encode(a, true);
+      w.fanin(q, 1) = encode(b, true);
+    }
+    for (; q < count; ++q) {
+      const auto v = w.id(base + q);
+      w.fanin(q, 0) = encode(g.fanin0[v], false);
+      w.fanin(q, 1) = encode(g.fanin1[v], false);
+    }
     // Surely zero, surely one and possibly flipped rows of one word.
     struct Word {
       std::uint64_t zero, one, flip;
     };
-    const auto load = [&](const Source& s, std::uint32_t word) {
+    constexpr auto kAll = ~std::uint64_t{0};
+    // Window positions with rows, and the words of the others, the same on every row.
+    // Most of the window never reaches the cone and simulates without any table.
+    std::uint64_t tables = 0, uniform_zero = 0, uniform_one = 0, uniform_flip = 0;
+    const auto load = [&](std::uint8_t code, std::uint32_t word) {
+      const auto c = code & 127u;
       Word r{0, 0, 0};
-      switch (s.kind) {
-        case kSimulated: {
-          const auto sure = Arrays::truth(s.index, word), value = Arrays::truth(s.index + 1, word);
+      if (c >= kOdc) {
+        const auto j = c - kOdc;
+        if ((tables >> j) & 1u) {
+          const auto sure = Arrays::truth(base + 2 * j, word);
+          const auto value = Arrays::truth(base + 2 * j + 1, word);
           r = {sure & ~value, sure & value, ~sure & value};
-          break;
+        } else {
+          r = {0 - ((uniform_zero >> j) & 1u), 0 - ((uniform_one >> j) & 1u),
+               0 - ((uniform_flip >> j) & 1u)};
         }
-        case kCone: {
-          const auto t = Arrays::truth(s.index, word);
-          r = {~t, t, 0};
-          break;
-        }
-        case kConstant: r.zero = ~std::uint64_t{0}; break;
-        case kRoot:
-        case kUnknown: r.flip = ~std::uint64_t{0}; break;
-        case kFixed: break;
+      } else if (c == kFlips) {
+        r.flip = kAll;
+      } else if (c == kConstant) {
+        r.zero = kAll;
+      } else if (c != kFixed) {
+        const auto t = Arrays::truth(c, word);
+        r = {~t, t, 0};
       }
-      if (s.complement) {
+      if (code >> 7) {
         const auto one = r.one;
         r.one = r.zero;
         r.zero = one;
       }
       return r;
     };
-    for (std::uint32_t j = 0; j < count; ++j) {
-      const auto v = w.id(base + j);
-      const auto left = source(g.fanin0[v]), right = source(g.fanin1[v]);
-      for (std::uint32_t word = 0; word < Words; ++word) {
-        const auto a = load(left, word), b = load(right, word);
-        // A surely constant AND never flips, so the three cases stay disjoint.
-        const auto sure_one = a.one & b.one;
-        const auto flip = (a.flip & ~b.zero) | (b.flip & ~a.zero);
-        Arrays::truth(base + 2 * j, word) = a.zero | b.zero | sure_one;
-        Arrays::truth(base + 2 * j + 1, word) = sure_one | flip;
+    const auto has_rows = [&](std::uint8_t code) {
+      const auto c = code & 127u;
+      return c >= kOdc ? ((tables >> (c - kOdc)) & 1u) != 0 : c != kFixed && c < kConstant;
+    };
+    const auto odc_bit = [&](std::uint8_t code) {
+      const auto c = code & 127u;
+      return c >= kOdc ? std::uint64_t{1} << (c - kOdc) : 0;
+    };
+    // A surely constant AND never flips, so the three cases stay disjoint.
+    const auto gate = [](const Word& a, const Word& b, std::uint64_t& sure, std::uint64_t& value) {
+      const auto sure_one = a.one & b.one;
+      const auto flip = (a.flip & ~b.zero) | (b.flip & ~a.zero);
+      sure = a.zero | b.zero | sure_one;
+      value = sure_one | flip;
+    };
+    const auto simulate = [&](std::uint32_t j, std::uint8_t left, std::uint8_t right) {
+      if (!has_rows(left) && !has_rows(right)) {
+        std::uint64_t sure, value;
+        gate(load(left, 0), load(right, 0), sure, value);
+        const auto bit = std::uint64_t{1} << j;
+        if (sure & ~value) uniform_zero |= bit;
+        if (sure & value) uniform_one |= bit;
+        if (~sure & value) uniform_flip |= bit;
+        return;
       }
+      tables |= std::uint64_t{1} << j;
+      for (std::uint32_t word = 0; word < Words; ++word) {
+        gate(load(left, word), load(right, word), Arrays::truth(base + 2 * j, word),
+             Arrays::truth(base + 2 * j + 1, word));
+      }
+    };
+    // Simulate each node once its window inputs are done. Side inputs were added after the
+    // nodes reading them and the fanout window after the nodes it was reached from, so one
+    // pass over the side inputs backward and the fanout window forward does most of them.
+    const auto all = count == 64 ? kAll : (std::uint64_t{1} << count) - 1;
+    std::uint64_t done = 0;
+    const auto visit = [&](std::uint32_t j) {
+      if ((done >> j) & 1u) return;
+      const auto left = w.fanin(j, 0), right = w.fanin(j, 1);
+      if ((odc_bit(left) | odc_bit(right)) & ~done) return;
+      simulate(j, left, right);
+      done |= std::uint64_t{1} << j;
+    };
+    while (done != all) {
+      for (auto j = count; j != window; --j) visit(j - 1);
+      for (std::uint32_t j = 0; j < window; ++j) visit(j);
     }
+    restore();
     // The care rows are those where some output may flip.
     bool all_care = true;
+    const bool flips = (outputs & ~tables & uniform_flip) != 0;
     for (std::uint32_t word = 0; word < Words; ++word) {
-      std::uint64_t care = 0;
-      for (std::uint32_t j = 0; j < count; ++j) {
-        if ((outputs >> j) & 1u)
-          care |= ~Arrays::truth(base + 2 * j, word) & Arrays::truth(base + 2 * j + 1, word);
+      std::uint64_t care = flips ? kAll : 0;
+      for (auto rows = flips ? 0 : outputs & tables; rows; rows &= rows - 1) {
+#ifdef __CUDA_ARCH__
+        const auto j = static_cast<std::uint32_t>(__ffsll(static_cast<long long>(rows)) - 1);
+#else
+        const auto j = static_cast<std::uint32_t>(__builtin_ctzll(rows));
+#endif
+        care |= ~Arrays::truth(base + 2 * j, word) & Arrays::truth(base + 2 * j + 1, word);
       }
       on.word[word] &= care;
       off.word[word] &= care;
-      all_care &= care == ~std::uint64_t{0};
+      all_care &= care == kAll;
     }
-    for (std::uint32_t j = 0; j < count; ++j) {
-      if ((inside >> j) & 1u) zone[zone_count++] = w.id(base + j);
-    }
-    for (std::uint32_t j = 0; j < count; ++j) {
-      if (!((inside >> j) & 1u)) zone[zone_count + read_count++] = w.id(base + j);
-    }
-    return !all_rows<Lanes>(all_care);
+    const bool dc = !all_rows<Lanes>(all_care);
+    if (!dc) return false;
+    // The fanout window, then the side nodes the simulation read, each in topological order.
+    const auto insert = [&](NodeId* list, std::uint32_t n, NodeId v) {
+      auto k = n;
+      while (k != 0 && g.before(v, list[k - 1])) {
+        list[k] = list[k - 1];
+        --k;
+      }
+      list[k] = v;
+    };
+    for (std::uint32_t j = 0; j < window; ++j) insert(zone, zone_count++, w.id(base + j));
+    for (auto j = window; j < count; ++j)
+      insert(zone + zone_count, read_count++, w.id(base + j));
+    return true;
   }
 };
 
