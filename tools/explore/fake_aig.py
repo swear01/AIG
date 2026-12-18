@@ -15,6 +15,7 @@ FAKE_AIG_RESYN2RS_FAIL_AFTER=N makes `resyn2rs` commit its first N steps (each p
 double-quoted token loses its quotes, with no escapes.  Checkpoint names are [A-Za-z0-9_.-]+, not starting with "-".
 """
 
+from itertools import islice
 import json
 import os
 import re
@@ -27,7 +28,6 @@ g = None
 cps = {}
 LAST_MS = 1.5
 FAIL_AFTER = os.environ.get("FAKE_AIG_RESYN2RS_FAIL_AFTER")
-RESYN2RS_STEPS = ["balance", "resub -K 6 -N 2 -F 1", "refactor -z", "rewrite -z"]
 
 
 def out(s):
@@ -43,6 +43,26 @@ def step(c):
     g["ands"] -= g["ands"] // 10
     if c in ("balance", "b"):
         g["depth"] = max(1, g["depth"] - 1)
+
+
+def resyn2rs_steps(fixed):
+    # The caller advances the fake graph between steps.
+    yield "balance"
+    before = g["ands"]
+    yield f"resub -K 6 -N 2 -F {fixed if fixed is not None else 2}"
+    after = g["ands"]
+    yield "rewrite"
+    levels = fixed if fixed is not None else (3 if before - after > after - g["ands"] else 2)
+    yield "refactor"
+    yield "balance"
+    yield f"resub -K 8 -N 2 -F {levels}"
+    yield "rewrite -z"
+    yield f"resub -K 10 -N 2 -F {levels}"
+    yield "balance"
+    yield "refactor -z"
+    yield f"resub -K 12 -N 2 -F {levels}"
+    yield "rewrite -z"
+    yield "balance"
 
 
 for line in sys.stdin:
@@ -103,8 +123,15 @@ for line in sys.stdin:
             out(f"error: --max-depth {t[t.index('--max-depth') + 1]} is below the current depth {g['depth']}")
             continue
         if c == "resyn2rs" and FAIL_AFTER is not None:
-            md = t[t.index("--max-depth") + 1] if "--max-depth" in t else str(g["depth"])
-            for sc in RESYN2RS_STEPS[:int(FAIL_AFTER)]:
+            fixed = None
+            if "-F" in t:
+                i = t.index("-F") + 1
+                if i >= len(t) or not re.fullmatch(r"[0-9]", t[i]):
+                    out("error: expected -F 0 to 9")
+                    continue
+                fixed = int(t[i])
+            for sc in islice(resyn2rs_steps(fixed), int(FAIL_AFTER)):
+                md = t[t.index("--max-depth") + 1] if "--max-depth" in t else str(g["depth"])
                 step(sc.split()[0])
                 out(f"committed {sc} --max-depth {md}")
             out("error: resub failed")

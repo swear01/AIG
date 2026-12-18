@@ -202,12 +202,25 @@ class FakeSession(unittest.TestCase):
         finally:
             os.environ.pop("FAKE_AIG_RESYN2RS_FAIL_AFTER")
         self.assertFalse(r.ok)
-        self.assertEqual(r.committed, ["balance --max-depth 20", "resub -K 6 -N 2 -F 1 --max-depth 20",
-                                       "refactor -z --max-depth 20"])
+        self.assertEqual(r.committed, ["balance --max-depth 20", "resub -K 6 -N 2 -F 2 --max-depth 20",
+                                       "rewrite --max-depth 20"])
         self.assertEqual(s.flow, r.committed)
         self.assertEqual((st.ands, s.stats.ands, s.stats.depth), (729, 729, 19))  # cache follows the engine
         self.assertEqual(s.checkpoint("after").flow, r.committed)
         s.close()
+
+    def test_failed_resyn2rs_records_selected_levels(self):
+        os.environ["FAKE_AIG_RESYN2RS_FAIL_AFTER"] = "6"
+        try:
+            with self.session() as s:
+                s.checkpoint("input")
+                for cmd, levels in (("resyn2rs", 3), ("resyn2rs -F 0", 0)):
+                    s.restore("input")
+                    r, _ = s.run(cmd)
+                    self.assertFalse(r.ok)
+                    self.assertEqual(r.committed[-1], f"resub -K 8 -N 2 -F {levels} --max-depth 20")
+        finally:
+            os.environ.pop("FAKE_AIG_RESYN2RS_FAIL_AFTER")
 
     def test_engine_without_checkpoints(self):
         os.environ["FAKE_AIG_NO_CHECKPOINTS"] = "1"
@@ -297,7 +310,7 @@ class Server(unittest.TestCase):
                 self.assertIn("graph CHANGED: ands=810", text)
                 self.assertNotIn("unchanged", text)
                 self.assertNotIn("rewrite ->", text)  # the batch stops at the failure
-                self.assertEqual(m.call("show_flow")[0], "balance --max-depth 20\nresub -K 6 -N 2 -F 1 --max-depth 20")
+                self.assertEqual(m.call("show_flow")[0], "balance --max-depth 20\nresub -K 6 -N 2 -F 2 --max-depth 20")
                 self.assertTrue(m.call("status")[0].startswith("current: ands=810 depth=19 flow=2 cmds"))
                 self.assertIn("best: ands=810", text)  # the committed state counted as a new best
             finally:
