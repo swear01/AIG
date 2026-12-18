@@ -293,12 +293,12 @@ struct DeviceBuffers {
   ~DeviceBuffers() {
     if (ptrs.empty()) return;
     cudaStreamSynchronize(stream);
-    for (auto* p : ptrs) cudaFree(p);
+    for (auto* p : ptrs) cudaFreeAsync(p, stream);
   }
   template <class T> T* alloc(std::size_t n) {
     void* p = nullptr;
     if (allocation_error != cudaSuccess) return nullptr;
-    allocation_error = cudaMalloc(&p, n * sizeof(T));
+    allocation_error = cudaMallocAsync(&p, n * sizeof(T), stream);
     if (allocation_error != cudaSuccess) return nullptr;
     ptrs.push_back(p);
     return static_cast<T*>(p);
@@ -587,33 +587,29 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   if (winners == 0) return {};
   const auto nodes = g.node_count;
   std::uint32_t* saved = nullptr;
-  if (auto status = detail::check(cudaMalloc(&saved, (nodes + winners) * sizeof(*saved)),
-                                  "cudaMalloc");
+  if (auto status = detail::check(
+          cudaMallocAsync(&saved, (nodes + winners) * sizeof(*saved), stream), "cudaMalloc");
       !status) return status;
   if (auto status = detail::copy_and_wait(saved, selected_.data(), (nodes + winners) * sizeof(*saved),
                                           cudaMemcpyDeviceToDevice, stream);
       !status) {
-    cudaStreamSynchronize(stream);
-    cudaFree(saved);
+    cudaFreeAsync(saved, stream);
     return status;
   }
   const auto record_words = sizeof(ReplacementRecord) / sizeof(std::uint32_t);
   if (auto status = claims_.discard(); !status) {
-    cudaStreamSynchronize(stream);
-    cudaFree(saved);
+    cudaFreeAsync(saved, stream);
     return status;
   }
   if (auto status = selected_.reserve_released(nodes + std::size_t{winners} * record_words);
       !status) {
-    cudaStreamSynchronize(stream);
-    cudaFree(saved);
+    cudaFreeAsync(saved, stream);
     return status;
   }
   if (auto status = detail::copy_and_wait(selected_.data(), saved, nodes * sizeof(*saved),
                                           cudaMemcpyDeviceToDevice, stream);
       !status) {
-    cudaStreamSynchronize(stream);
-    cudaFree(saved);
+    cudaFreeAsync(saved, stream);
     return status;
   }
   auto* records = reinterpret_cast<ReplacementRecord*>(selected_.data() + nodes);
@@ -639,11 +635,10 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
   if (auto status = view.dc_support ? rebuild_sized.template operator()<true>()
                                     : rebuild_sized.template operator()<false>();
       !status) {
-    cudaStreamSynchronize(stream);
-    cudaFree(saved);
+    cudaFreeAsync(saved, stream);
     return status;
   }
-  if (auto status = detail::check(cudaFree(saved), "cudaFree"); !status)
+  if (auto status = detail::check(cudaFreeAsync(saved, stream), "cudaFree"); !status)
     return status;
   selected_view_.records = records;
   selected_view_.winner_by_root = selected_.data();
