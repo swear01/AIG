@@ -318,18 +318,6 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
   return {};
 }
 
-Result<> cmd_rewrite_pair(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
-             [[maybe_unused]] const CommandContext& context) {
-  CLI::App app("One round of two-output joint rewriting", "rewrite_pair");
-  RewritePairOptions options;
-  app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
-  app.add_option("--max-candidates", options.max_candidates, "Total candidate budget");
-  auto parsed = parse(app, args, out);
-  if (!parsed) return std::unexpected(parsed.error());
-  if (*parsed == ParseOutcome::help) return {};
-  return engine.rewrite_pair(options);
-}
-
 Result<> cmd_run(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
              [[maybe_unused]] const CommandContext& context) {
   CLI::App app("Execute queued rewrites", "run");
@@ -432,7 +420,7 @@ Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::os
 }
 
 const Command kCommands[] = {
-    {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
+    {"read", cmd_read},       {"rewrite", cmd_rewrite},
     {"cover", cmd_cover},
     {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
     {"dcrefactor", cmd_dcrefactor},
@@ -535,6 +523,46 @@ Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::strin
   return {};
 }
 
+// `help` lists every command and flow with its one-line description; `help NAME` prints the
+// options of one command or the steps of one flow.
+Result<> cmd_help(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+                  const CommandContext& context) {
+  if (args.size() > 1) return std::unexpected("help: expected at most one command name");
+  if (args.size() == 1) {
+    if (args.front() == "help") {
+      out << "help [NAME]: list the commands and flows, or show the options of one\n";
+      return {};
+    }
+    auto known = std::ranges::find(kCommands, args.front(), &Command::name) != std::ranges::end(kCommands) ||
+                 std::ranges::find(kFlows, args.front(), &Flow::name) != std::ranges::end(kFlows);
+    if (!known) return std::unexpected("help: unknown command '" + args.front() + "'");
+    return execute(engine, {args.front(), "--help"}, out, context);
+  }
+  auto summary = [&](std::string_view name) -> Result<std::string> {
+    std::ostringstream text;
+    auto status = execute(engine, {std::string(name), "--help"}, text, context);
+    if (!status) return std::unexpected(status.error());
+    // The description comes first and may wrap; it ends at a blank or "Usage" line.
+    std::istringstream lines(text.str());
+    std::string line, joined;
+    while (std::getline(lines, line) && !line.empty() && !line.starts_with("Usage")) {
+      joined += (joined.empty() ? "" : " ") + line;
+    }
+    return joined;
+  };
+  out << "Commands:\n";
+  for (const auto& command : kCommands) {
+    auto line = summary(command.name);
+    if (!line) return std::unexpected(line.error());
+    out << std::format("  {:<12} {}\n", command.name, *line);
+  }
+  out << std::format("  {:<12} {}\n", "help", "List the commands and flows, or show the options of one");
+  out << "Flows:\n";
+  for (const auto& flow : kFlows) out << std::format("  {:<12} {}\n", flow.name, flow.description);
+  out << "Run 'help NAME' or 'NAME -h' for the options of one command or the steps of one flow.\n";
+  return {};
+}
+
 // The marker must stay on one line.
 std::string one_line(std::string message) {
   std::ranges::replace(message, '\n', ' ');
@@ -577,6 +605,9 @@ Result<std::vector<std::string>> tokenize(std::string_view line) {
 Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::ostream& out,
                  const CommandContext& context) {
   if (tokens.empty()) return std::unexpected("empty command");
+  if (tokens.front() == "help") {
+    return cmd_help(engine, std::vector<std::string>(tokens.begin() + 1, tokens.end()), out, context);
+  }
   auto it = std::ranges::find(kCommands, tokens.front(), &Command::name);
   if (it == std::ranges::end(kCommands)) {
     auto flow = std::ranges::find(kFlows, tokens.front(), &Flow::name);

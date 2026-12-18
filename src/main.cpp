@@ -7,6 +7,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unistd.h>
 #include <vector>
 
@@ -35,7 +36,14 @@ int main(int argc, char** argv) {
   app.add_option("-t,--threads", threads,
                  "Maximum CPU threads of the fraig SAT stage (default: all available)")
       ->check(CLI::PositiveNumber);
-  CLI11_PARSE(app, argc, argv);
+  app.footer("Run 'aig help' to list the commands and flows, or 'aig help NAME' for one of them.");
+  // `aig help [NAME]` runs the help command, the same as `help [NAME]` in a script.
+  std::vector<std::string> help;
+  if (argc > 1 && std::string_view(argv[1]) == "help") {
+    help.assign(argv + 1, argv + argc);
+  } else {
+    CLI11_PARSE(app, argc, argv);
+  }
 
   using aig::cli::GraphEngine;
   aig::gpu::RewriteEngine gpu;
@@ -220,6 +228,13 @@ int main(int argc, char** argv) {
       return list;
     },
   });
+  if (!help.empty()) {
+    std::string line;
+    for (const auto& word : help) line += word + ' ';
+    std::istringstream commands(line);
+    return aig::cli::run_command_loop(engine, commands, std::cout, std::cerr,
+                                      {.mode = aig::cli::Mode::batch, .prompt = false});
+  }
   if (file_option->count() > 0) {
     std::ifstream file(script);
     if (!file) {
