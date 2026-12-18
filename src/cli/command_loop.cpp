@@ -12,7 +12,6 @@
 #include <optional>
 #include <ostream>
 #include <ranges>
-#include <span>
 #include <sstream>
 
 namespace aig::cli {
@@ -248,17 +247,15 @@ Result<> cmd_fraig(Engine& engine, const std::vector<std::string>& args, std::os
 
 Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
              [[maybe_unused]] const CommandContext& context) {
-  CLI::App app("Run the balance, rewrite, refactor and resubstitution sequence", "resyn2rs");
+  CLI::App app("Run 13 passes of balance, resub -N 2, rewrite and refactor", "resyn2rs");
   std::optional<std::uint32_t> max_depth;
-  bool compact = false;
   std::optional<std::uint32_t> fixed_odc;
-  app.add_flag("--compact", compact,
-               "Run 13 passes with resub -N 2. Unless -F is given, start at -F 2 and switch to -F 3 "
-               "if the first resub removes more ANDs than the following rewrite");
   app.add_option("--max-depth", max_depth,
                  "Global logic depth limit for every pass (default: the depth each pass starts from)");
   app.add_option("-F", fixed_odc,
-                 "Fix observability don't-care levels for every resub (0 to 9, default 0 without --compact)")
+                 "Fix observability don't-care levels for all four resubs (0 to 9, 0 disables). "
+                 "By default start at 2 and switch to 3 if the first resub removes more ANDs "
+                 "than the following rewrite")
       ->check(CLI::Range(0, 9));
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
@@ -270,26 +267,17 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
   struct Step {
     Pass pass;
     std::uint32_t leaves = 0;
-    std::uint32_t new_nodes = 1;
     Measure measure = Measure::none;
   };
   constexpr Step steps[] = {
-      {balance}, {resub, 6}, {rewrite}, {resub, 6, 2}, {refactor}, {resub, 8},
-      {balance}, {resub, 8, 2}, {rewrite}, {resub, 10}, {rewrite_zero}, {resub, 10, 2},
-      {balance}, {resub, 12}, {refactor_zero}, {resub, 12, 2}, {rewrite_zero}, {balance},
-  };
-  constexpr Step compact_steps[] = {
-      {balance}, {resub, 6, 2, Measure::before_resub},
+      {balance}, {resub, 6, Measure::before_resub},
       {.pass = rewrite, .measure = Measure::before_rewrite},
       {.pass = refactor, .measure = Measure::after_rewrite},
-      {balance}, {resub, 8, 2},
-      {rewrite_zero}, {resub, 10, 2}, {balance}, {refactor_zero}, {resub, 12, 2},
-      {rewrite_zero}, {balance},
+      {balance}, {resub, 8}, {rewrite_zero}, {resub, 10},
+      {balance}, {refactor_zero}, {resub, 12}, {rewrite_zero}, {balance},
   };
-  const std::span<const Step> sequence = compact ? std::span<const Step>(compact_steps)
-                                                 : std::span<const Step>(steps);
-  auto odc_levels = fixed_odc.value_or(compact ? 2u : 0u);
-  const bool adaptive = compact && !fixed_odc;
+  constexpr std::uint32_t new_nodes = 2;
+  auto odc_levels = fixed_odc.value_or(2u);
   std::int64_t before_resub = 0, before_rewrite = 0;
   // A failed step leaves the graph as the steps before it made it. Those steps stay committed,
   // and are listed before the error, each as the command that repeats it.
@@ -298,7 +286,7 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
     for (const auto& line : committed) out << "committed " << line << '\n';
     return std::unexpected(error);
   };
-  for (const auto step : sequence) {
+  for (const auto step : steps) {
     Result<> status;
     std::string command;
     // Like ABC, each step keeps the depth it starts from unless D is given, so the levels a
@@ -306,7 +294,7 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
     auto bound = max_depth;
     // Read just the three boundaries of the first resub/rewrite pair. With
     // per-step depth limits these stats are already needed for the next pass.
-    const bool measure = adaptive && step.measure != Measure::none;
+    const bool measure = !fixed_odc && step.measure != Measure::none;
     if (!bound || measure) {
       auto now = engine.stats();
       if (!now) return fail(now.error());
@@ -342,9 +330,9 @@ Result<> cmd_resyn2rs(Engine& engine, const std::vector<std::string>& args, std:
         break;
       case resub:
         status = engine.resub({.max_depth = bound, .max_leaves = step.leaves,
-                               .max_new_nodes = step.new_nodes, .odc_levels = odc_levels});
+                               .max_new_nodes = new_nodes, .odc_levels = odc_levels});
         command = std::format("resub -K {} -N {} -F {} --max-depth {}", step.leaves,
-                              step.new_nodes, odc_levels, *bound);
+                              new_nodes, odc_levels, *bound);
         break;
     }
     if (!status) return fail(status.error());
@@ -493,7 +481,7 @@ struct Flow {
 constexpr std::string_view kResyn2rs = "resyn2rs";
 
 const Flow kFlows[] = {
-    {"kick3", "resyn2rs, then three rounds of depth kick, area recovery and fraig: fewest ANDs",
+    {"kick3", "resyn2rs -F 3, then three rounds of depth restructuring, area recovery and fraig",
      "resyn2rs -F 3; "
      "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
      "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
@@ -501,11 +489,11 @@ const Flow kFlows[] = {
      "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
      "rewrite -d --relax 2; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
      "resyn2rs -F 3"},
-    {"qualrs", "resyn2rs, fraig, a depth kick and two more resyn2rs: fewer ANDs and levels",
+    {"qualrs", "resyn2rs, fraig, depth restructuring and two more resyn2rs passes",
      "resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs"},
     {"depthrs", "resyn2rs, depth restructuring until the depth stops dropping, then resyn2rs",
      "resyn2rs; rewrite -d --rounds 0; resyn2rs"},
-    {"cleanrs", "resyn2rs followed by a cheap sharing cleanup",
+    {"cleanrs", "resyn2rs followed by refactor, rewrite -z and balance",
      "resyn2rs; refactor; rewrite -z; balance"},
     {"polish", "Area polish within the depth the flow starts from; rerun it until ANDs stop falling",
      "resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z",

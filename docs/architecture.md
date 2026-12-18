@@ -2,7 +2,7 @@
 
 ## 範圍與研究問題
 
-首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一階段已完成單輸出 `rewrite` 的 GPU 路徑。接著加入三個單輸出指令 `balance`、`refactor`、`resub`，用 `resyn2` 驗收 `balance`、`rewrite`、`refactor`。`resyn2rs` 在 GPU 上執行含 `resub` 的 18 步腳本，另記時間、AND 數、深度與顯存峰值。以 `resyn2` 檢驗在同一深度上限下能否達到 ABC 的 AND 品質、在 1,000 AND 以上的圖取得單執行緒 ABC 的 10× 暖跑加速（更小的圖只須不慢於 ABC），並快於 CULS-fast 的對應腳本。ABC 也提供全圖等價驗證。第二階段的 `rewrite_pair` 暫緩，研究目標仍是在相同時間與深度限制下，藉由聯合搜尋兩個輸出的接法減少更多 AND。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
+首版是獨立的組合 AIG → AIG 最佳化工具。執行檔讀入既有的 AIGER，最佳化後輸出等價的 AIGER，並保留 PI／PO 的順序與對應。第一階段已完成單輸出 `rewrite` 的 GPU 路徑。接著加入三個單輸出指令 `balance`、`refactor`、`resub`，用 `resyn2` 驗收 `balance`、`rewrite`、`refactor`。`resyn2rs` 在 GPU 上執行含四次 `resub` 的 13 步腳本，另記時間、AND 數、深度與顯存峰值。以 `resyn2` 檢驗在同一深度上限下能否達到 ABC 的 AND 品質、在 1,000 AND 以上的圖取得單執行緒 ABC 的 10× 暖跑加速（更小的圖只須不慢於 ABC），並快於 CULS-fast 的對應腳本。ABC 也提供全圖等價驗證。第二階段的 `rewrite_pair` 暫緩，研究目標仍是在相同時間與深度限制下，藉由聯合搜尋兩個輸出的接法減少更多 AND。 [AIGER](https://fmv.jku.at/aiger/) · [Berkeley ABC](https://github.com/berkeley-abc/abc)
 
 CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，作為效能 baseline。聯合重合成本身已有先例，本專案要驗證的是有界候選搜尋能否在 GPU 上以低成本擴展，且收益能留到完整電路。 [CULS-fast PR #79](https://github.com/swear01/CULS-fast/pull/79) · [Boolean Rewriting Strikes Back](https://people.eecs.berkeley.edu/~alanmi/publications/2022/aspdac22_rwr.pdf) · [eSLIM](https://doi.org/10.4230/LIPICS.SAT.2024.23)
 
@@ -25,8 +25,8 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `resub` | `[-K K] [-N N] [-F F] [-l] [-z] [--max-depth N]` | 一輪布林 resubstitution。以現有 divisor 合成替換，預設最多 8 個 cut 葉子、1 個新 AND。`-F` 加入往 fanout 看 F 層的 observability don't-care。 |
 | `fraig` | `[-K K] [-N N] [-W W] [-C N] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。 |
 | `rewire` | `[-K K] [-N N] [-F F] [-G G] [-L L] [-I I] [-M M] [-P P] [-C C] [-S S] [-T SEC] [--max-depth D] [-v]` | windowed 冗餘加入與移除（對應 ABC `rewire`）：在 window 的 care set 上為多輸入 AND 加入允許的 fanin，再移除不需要的。深度不會增加。 |
-| `resyn2rs` | `[--compact] [-F F] [--max-depth D]` | 預設依 ABC 順序立即執行 18 個 pass，`--compact` 改用 13 個 pass。指定的 D 用於每一步；省略時每一步以它開始時的深度為上限，同 ABC 各 pass 的保層，`balance` 降下的層數不會被後面的 pass 用掉。明訂 F 時每個 `resub` 都用該值。省略 F 時，標準流程用 0，`--compact` 依第一組 `resub` 和 `rewrite` 的結果決定。某一步失敗時，之前的步驟已經提交、不會撤銷：錯誤標記之前每個已提交的步驟各印一行 `committed <指令>`，該指令單獨執行就重現那一步（例如 `committed resub -K 6 -N 1 -F 0 --max-depth 7`），client 據此記錄目前的圖。 |
-| `kick3`、`qualrs`、`depthrs`、`cleanrs`、`polish` | `[--max-depth D]` | 具名流程：一串固定的指令當作一條執行，`-h` 列出展開後的步驟，任何一步失敗就停下，之前完成的步驟保留，並以 `committed` 行列出（同 `resyn2rs`）。指定的 D 加到每一步；省略時每一步以它開始時的深度為上限（`resyn2rs` 步驟照它自己的規則逐 pass 保層），`polish` 則以整條流程開始時的深度為每一步的上限，所以流程不會增加深度。`kick3` 是 `resyn2rs -F 3` 後接三輪 `rewrite -d --relax L`、`resyn2rs -F 3`、`refactor -z -N 6`、`resub -z -K 6`、`resyn2rs -F 3`、`fraig`、`resyn2rs -F 3`；前兩輪 L = 4 並以 `rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3` 收尾，第三輪 L = 2、不收尾。`qualrs` 是 `resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs`。`depthrs` 是 `resyn2rs; rewrite -d --rounds 0; resyn2rs`。`cleanrs` 是 `resyn2rs; refactor; rewrite -z; balance`。`polish` 是 `resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z`，給深度已定的圖重複執行。品質與時間見 wiki 的 Benchmarks。 |
+| `resyn2rs` | `[-F F] [--max-depth D]` | 依序執行 13 步。預設每一步以該步開始時的深度為上限，指定 D 時每一步都用 D。四次 `resub` 預設先看兩層扇出，再依第一次 `resub` 和 `rewrite` 的結果決定後三次的層數。明訂 F（0–9）時四次都用該值。失敗時保留已提交的步驟，並在錯誤標記前逐行印出可重播的指令，例如 `committed resub -K 6 -N 2 -F 2 --max-depth 7`。 |
+| `kick3`、`qualrs`、`depthrs`、`cleanrs`、`polish` | `[--max-depth D]` | 具名流程：一串固定的指令當作一條執行，`-h` 列出展開後的步驟，任何一步失敗就停下，之前完成的步驟保留，並以 `committed` 行列出（同 `resyn2rs`）。指定的 D 加到每一步；省略時每一步以它開始時的深度為上限（`resyn2rs` 步驟照它自己的規則逐 pass 保層），`polish` 則以整條流程開始時的深度為每一步的上限，所以流程不會增加深度。`kick3` 是 `resyn2rs -F 3` 後接三輪 `rewrite -d --relax L`、`resyn2rs -F 3`、`refactor -z -N 6`、`resub -z -K 6`、`resyn2rs -F 3`、`fraig`、`resyn2rs -F 3`；前兩輪 L = 4 並以 `rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3` 收尾，第三輪 L = 2、不收尾。`qualrs` 是 `resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs`。`depthrs` 是 `resyn2rs; rewrite -d --rounds 0; resyn2rs`。`cleanrs` 是 `resyn2rs; refactor; rewrite -z; balance`。`polish` 是 `resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z`，給深度已定的圖重複執行。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | **尚未實作**：目前解析參數後回報 `rewrite_pair is not implemented`。以下是第二階段的設計：聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 目前沒有佇列，`run` 直接回報成功；佇列是 `rewrite_pair` 的未來設計，見「指令排程與自動 kernel fusion」。 |
 | `stats` | 無 | 回報目前圖的 AND 數與深度，以及前一條指令的牆鐘時間。 |
@@ -258,9 +258,9 @@ CUDA 的每個 warp 先處理固定的一批根，每個執行緒負責一個根
 
 care 集合、區間與支援窗口的陣列放在 `dcrefactor` 的裝置工作區。`refactor` 使用獨立的 kernel 實例，省去這些陣列。兩種實例的每執行緒 stack 大小由編譯器決定，可用 `cuobjdump --dump-resource-usage` 分別檢查。窗口模擬每個 cut 最多 2^(S−6) 個 word，`dcrefactor` 單條指令的時間約為 `refactor -z` 的 1.5–4 倍。
 
-### `resyn2rs --compact`
+### `resyn2rs`
 
-這條流程把各種 cut 寬度的搜尋集中到 `-N 2`，仍可選常數、現有 literal 或只加一個 AND 的替換。省去四次獨立的 `-N 1` 搜尋和第二次普通 `rewrite`。K6 的雙閘搜尋移到第一次 `rewrite` 之前，讓它先評估平衡後的圖。以下列出省略 `-F` 時的步驟，F 代表依前段結果選出的層數。
+`resyn2rs` 依序執行下列 13 步。四次 `resub` 的 cut 葉數上限依次是 6、8、10、12。每次都用 `-N 2`，允許每個替換最多新增兩個 AND，也可選常數、現有 literal 或只加一個 AND 的替換。以下列出省略 `-F` 時的步驟，F 代表依前段結果選出的層數。
 
 ```text
 balance
@@ -278,9 +278,9 @@ rewrite -z
 balance
 ```
 
-省略 `-F` 時，第一個 `resub` 看兩層 fanout。從快照摘要讀取三個 AND 數，分別是該步開始前的 A、完成後的 B，以及緊接的 `rewrite` 完成後的 C。若 A−B 大於 B−C，後三次 `resub` 的 F 為 3，否則為 2。指定 `-F`（包括 0）則覆蓋全部四次搜尋，第一次搜尋的 `-F 2` 也會被取代。
+省略 `-F` 時，第一個 `resub` 看兩層 fanout。從快照摘要讀取三個 AND 數，分別是該步開始前的 A、完成後的 B，以及緊接的 `rewrite` 完成後的 C。若 A−B 大於 B−C，後三次 `resub` 的 F 為 3，否則為 2。指定 `-F F` 時，四次都採用指定的層數（0–9），跳過上述比較。`-F 0` 關閉可觀察性 don't-care 搜尋。
 
-兩種流程的深度與錯誤處理相同。未指定 D 時，每步沿用進入該步時的深度，決定 F 的三個摘要也沿用這些讀取。指定 D 時，摘要只用來決定 F，不改動 D。讀取摘要或執行步驟失敗時，`committed` 逐行列出已完成的步驟、實際 F 和當步深度上限。整條流程不另存圖，也不增加 GPU 工作區的種類。
+未指定 D 時，每步沿用進入該步時的深度，決定 F 的三個摘要也沿用這些讀取。指定 D 時，摘要只用來決定 F，不改動 D。讀取摘要或執行步驟失敗時，`committed` 逐行列出已完成的步驟、實際 F 和當步深度上限。整條流程不另存圖，也不增加 GPU 工作區的種類。
 
 ### `resub`
 
@@ -421,7 +421,7 @@ cut 確定後，求出其中可回收的 MFFC。Divisor 來自 cut 葉子、MFFC
 
 ### `cover`
 
-`cover [--max-depth N] [-v]` 把圖映射成 4 輸入 cut 的覆蓋，盡量減少 cut 數（啟發式）且深度不超過上限 D（同其他指令，省略時取最近一次 `read` 和當下深度的較大值），再把覆蓋裡的每個 cut 以它的函數重建。單獨執行時 AND 數會增加（八張 resyn2rs 後的量測圖增加 0.4%–19%）：它刻意重組大部分結構，讓接下來的 `resyn2rs` 從不同的起點出發。用法是 keep-best 迴圈：`cover; resyn2rs; fraig; resyn2rs`，AND 較少才採用。`-v` 在指令結束時印一行 `cover: …`，列出 AND 數、深度、上限、cut 數、重建的節點數與時間。整個 pass 在裝置上執行。
+`cover [--max-depth N] [-v]` 把圖映射成 4 輸入 cut 的覆蓋，盡量減少 cut 數（啟發式）且深度不超過上限 D（同其他指令，省略時取最近一次 `read` 和當下深度的較大值），再把覆蓋裡的每個 cut 以它的函數重建。`cover` 會重組大部分結構，讓接下來的 `resyn2rs` 從不同的起點出發，單獨執行時 AND 數可能增加。用法是 keep-best 迴圈：`cover; resyn2rs; fraig; resyn2rs`，AND 較少才採用。`-v` 在指令結束時印一行 `cover: …`，列出 AND 數、深度、上限、cut 數、重建的節點數與時間。整個 pass 在裝置上執行。
 
 cut 的列舉、合併、支配過濾與 priority cut 和 `rewrite -d` 共用（每節點 7 個 4 輸入 cut）。一個 cut 的結構從三種裡挑：節點原本的 AND（只限 2 葉的 plain cut）、`rewrite -d` 的平衡積之和（正反兩種極性），以及 4 輸入 NPN 子圖庫的結構。子圖庫每個類別只留在 AND 數與每個輸入深度上都沒有被別的結構全面勝過的結構，最多 4 個，AND 數少的優先，且一定保留最淺的一個；真值表照 NPN 置換對應到葉子，在主機上以真值表逐一驗證。給定葉子的到達時間與 cut 的需求時間，取符合需求時間、AND 最少的結構，同數時取較早到達者。
 
@@ -432,7 +432,7 @@ cut 的列舉、合併、支配過濾與 priority cut 和 `rewrite -d` 共用（
 3. **area flow（正向）兩趟。** cut 依 area flow（1 加上各葉子的 flow，除以預期使用次數）排序，超過需求時間的不保留；節點取 flow 最小、符合需求時間的候選。
 4. **exact area（正向）兩趟。** 候選的代價是選它之後覆蓋多出的 cut 數：先把節點目前的 cut 解除引用，再加上新 cut 的引用，跟著使用次數歸零或從零變一的節點往下走。這段模擬在每個 thread 的私有計數上做，所以同時評估的節點看不到彼此的試算；選定後才對共用計數先加新 cut、再減舊 cut，共有的葉子不會暫時看起來沒人用。一次最多追 64 個節點，超過的部分不計，覆蓋那一趟會重新計數。
 
-每一趟正向都保留節點上一趟的選擇當候選。它的葉子上一趟都在覆蓋裡、到達時間不晚於各自的需求時間，所以這個候選仍符合節點的需求時間，輸出的深度不會超過 D。每趟正向之後都重做第 2 步。cut 的代價是 1 而不是它的 AND 數：以 AND 數計算時，覆蓋幾乎處處保留原結構，在 resyn2rs 的結果上只少幾十個 AND，也不改變後續 resyn2rs 的結果；以 cut 數計算時大部分節點被重建，迴圈的收益來自這裡。只用 3 輸入的 cut 或少走 exact area，迴圈的結果較差。
+每一趟正向都保留節點上一趟的選擇當候選。它的葉子上一趟都在覆蓋裡、到達時間不晚於各自的需求時間，所以這個候選仍符合節點的需求時間，輸出的深度不會超過 D。每趟正向之後都重做第 2 步。cut 的代價是 1 而不是它的 AND 數：以 AND 數計算時，覆蓋幾乎處處保留原結構；以 cut 數計算時大部分節點被重建，迴圈的收益來自這裡。只用 3 輸入的 cut 或少走 exact area，迴圈的結果較差。
 
 覆蓋中有節點的結構趕不上需求時間、覆蓋深度超過 D，或沒有節點需要重建時，不產生替換，圖保持不變（`-v` 顯示 AND 數與深度不變）。否則最後的覆蓋中不保留 AND 的節點各產生一筆替換記錄（根、葉子、所選結構的 AND），交給和其他 pass 相同的裝置提交；提交後再檢查深度，高於 D 就回報錯誤、不發布結果。共用計數由多個 thread 同時更新，結果可能隨執行而略有不同。
 
@@ -519,13 +519,13 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 | 腳本 | 本專案 | ABC 單執行緒 | CULS-fast |
 | --- | --- | --- | --- |
 | `resyn2` | `balance → rewrite → refactor → balance → rewrite → rewrite -z → balance → refactor -z → rewrite -z → balance`。各指令照列出的順序執行一次。 | 先用 `source` 載入固定版本的 `abc.rc`，讀圖並 `strash`，再計時執行 `resyn2`。 | 預設版 `abcs compress2`，保層版 `abcs resyn2`。 |
-| `resyn2rs` | `b → resub -K 6 → rewrite → resub -K 6 -N 2 → refactor → resub -K 8 → b → resub -K 8 -N 2 → rewrite → resub -K 10 → rewrite -z → resub -K 10 -N 2 → b → resub -K 12 → refactor -z → resub -K 12 -N 2 → rewrite -z → b`。也可以用內建 `resyn2rs --max-depth D`。 | 同一份 `abc.rc` 的 `resyn2rs`。 | 預設版 `abcs compress2rs`，保層版 `abcs resyn2rs`。 |
+| `resyn2rs` | `resyn2rs --max-depth D`，共 13 步，依前段結果決定扇出層數。 | 同一份 `abc.rc` 的 `resyn2rs`。 | 預設版 `abcs compress2rs`，保層版 `abcs resyn2rs`。 |
 
-固定 CULS-fast 對照版本及其 heap 設定，記錄 `abcs` 展開後的各旗標。CULS-fast 原生的 `rw/rf/rs -l` 開啟根層數限制。`abcs` 解析 ABC 腳本時，對未寫 `-l` 的 `rw/rf/rs` 加上 CULS-fast 的 `-l`，對寫了 `-l` 的則移除。這些開關都無法設定共用的絕對 D。 [ABC `abc.rc`](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/abc.rc) · [CULS-fast `abcs` 旗標轉譯](https://github.com/swear01/CULS-fast/blob/6e858eb5eecbe941674be18f550aaa70ff0c01df/src/command_manager.cpp#L313-L337)
+各工具的 `resyn2rs` 展開步驟不同，表中比較的是各自的完整流程。固定 CULS-fast 對照版本及其 heap 設定，記錄 `abcs` 展開後的各旗標。CULS-fast 原生的 `rw/rf/rs -l` 開啟根層數限制。`abcs` 解析 ABC 腳本時，對未寫 `-l` 的 `rw/rf/rs` 加上 CULS-fast 的 `-l`，對寫了 `-l` 的則移除。這些開關都無法設定共用的絕對 D。 [ABC `abc.rc`](https://github.com/berkeley-abc/abc/blob/4669be7aff551411bb05fe724389300818625205/abc.rc) · [CULS-fast `abcs` 旗標轉譯](https://github.com/swear01/CULS-fast/blob/6e858eb5eecbe941674be18f550aaa70ff0c01df/src/command_manager.cpp#L313-L337)
 
 每張圖量 GPU 設定，記錄 GPU 型號；ABC 記錄 CPU affinity。GPU 欄包含常駐分析與提交。各工具同機、同樣本重新讀入起點，暖機後量整條最佳化序列的牆鐘時間，包含指令分派、同步、搬運與提交。讀圖、初始 `strash`、統計、寫檔及 CEC 另計。暖跑沿用同一程序，整批送入指令並等待完成。CULS-fast 可用 PTY，在腳本後下 `time`，只把它的輸出當作完成標記，牆鐘由外部計時。另記首次執行時間與 CUDA 初始化。至少取三個暖樣本，報最快值、中位數與範圍。用最快暖跑的輸出與時間配對判定，接近門檻或樣本波動大時交錯複測。保存各 pass 的 AND、深度及時間，記錄峰值顯存。
 
-逐圖計算達標數。AIG 每個 pass 都須守住 D，且輸出通過位置式 `cec -n`、無環及 `canon` 冪等。AIG 最終 AND 數須不高於最終深度 ≤ D 的 ABC 輸出，規範化輸入至少 1,000 AND 時速度須達 10× ABC，且快於 CULS-fast 預設與保層兩版的同序列腳本。基準以腳本的最終深度判定異限，另記各 pass 的深度。以 `hyp_x2` 的 ABC `resyn2` 為例，輸入 24,801 層，途中 `rewrite -z` 升至 24,803 層，最終為 24,794 層，可作為同上限的品質對照。基準的最終深度超過 D 時標為「異限」，保留深度與時間。ABC 異限格不計入同上限的品質達標數。另報兩版 CULS-fast 的速度比與各基準的最終深度差。規範化輸入小於 1,000 AND 時，速度門檻改為不慢於 ABC。小圖仍按同一個 ABC 品質門檻驗收，並須快於 CULS-fast 兩版。另報嚴格 10× ABC 的達標數。1,000 AND 指的是驗收分組。
+逐圖計算達標數。AIG 每個 pass 都須守住 D，且輸出通過位置式 `cec -n`、無環及 `canon` 冪等。AIG 最終 AND 數須不高於最終深度 ≤ D 的 ABC 輸出，規範化輸入至少 1,000 AND 時速度須達 10× ABC，且快於 CULS-fast 預設與保層兩版的對照腳本。基準以腳本的最終深度判定異限，另記各 pass 的深度。以 `hyp_x2` 的 ABC `resyn2` 為例，輸入 24,801 層，途中 `rewrite -z` 升至 24,803 層，最終為 24,794 層，可作為同上限的品質對照。基準的最終深度超過 D 時標為「異限」，保留深度與時間。ABC 異限格不計入同上限的品質達標數。另報兩版 CULS-fast 的速度比與各基準的最終深度差。規範化輸入小於 1,000 AND 時，速度門檻改為不慢於 ABC。小圖仍按同一個 ABC 品質門檻驗收，並須快於 CULS-fast 兩版。另報嚴格 10× ABC 的達標數。1,000 AND 指的是驗收分組。
 
 ### 實作與驗收順序
 
