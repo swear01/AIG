@@ -137,6 +137,15 @@ void scratch_tracks_leaf_limit() {
   CHECK(evaluator.bytes() - wide > one_list - no_lists);
 }
 
+void repeated_outputs() {
+  auto g = reuse_side_divisor();
+  // The PO references count toward fanout but must not occupy AND index slots.
+  // They span two full warps and part of the next one.
+  for (unsigned i = 0; i < 65; ++i) g.add_po(lit_not_cond(g.pi_lit(0), i % 2));
+  g.add_po(kLitTrue);
+  for (auto leaves : {8u, 12u}) check_round(g, 1, 2, leaves);
+}
+
 void zero_gain() {
   Aig raw = Aig::with_inputs(3);
   const Lit a = raw.pi_lit(0), b = raw.pi_lit(1), c = raw.pi_lit(2);
@@ -492,6 +501,7 @@ int main() {
   check_round(reconvergent_cut(), 0, 7, 5, true);
   check_round(wide_window(), 0, 10, 12);
   scratch_tracks_leaf_limit();
+  repeated_outputs();
   zero_gain();
   many_cones();
   resident_snapshot();
