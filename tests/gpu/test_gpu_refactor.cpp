@@ -13,13 +13,16 @@ namespace {
 
 using namespace aig;
 
+// Not a full cover, so ISOP takes the stack recurrence instead of the direct base case.
+struct ReferenceCover : refactor_detail::sop::Cover {
+  static constexpr bool kFull = false;
+};
+static_assert(!refactor_detail::sop::FullCover<ReferenceCover>);
+
 // A custom cover follows the full stack recurrence used by SOP balancing.
 // The direct base case must preserve its cube order, including don't-cares.
 void check_isop_base() {
   using namespace refactor_detail::sop;
-  struct ReferenceCover : Cover {
-    static constexpr bool kFull = false;  // takes the stack recurrence, not the direct base case
-  };
   const auto compare = [](Word on, Word allowed, unsigned vars, unsigned used = 0) {
     ReferenceCover reference;
     Cover direct;
