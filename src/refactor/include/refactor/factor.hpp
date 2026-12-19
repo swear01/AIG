@@ -26,7 +26,9 @@ struct Strided {
   AIG_REFACTOR_HD T& operator[](std::size_t i) const { return p[i * Stride]; }
   AIG_REFACTOR_HD T& operator*() const { return *p; }
   AIG_REFACTOR_HD Strided operator+(std::size_t i) const { return {p + i * Stride}; }
-  AIG_REFACTOR_HD operator Strided<const T, Stride>() const { return {p}; }
+  AIG_REFACTOR_HD operator Strided<const T, Stride>() const
+    requires(!std::is_const_v<T>)
+  { return {p}; }
 };
 
 // A pointer to an array whose consecutive elements lie Stride elements apart.
