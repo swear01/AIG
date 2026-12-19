@@ -17,7 +17,9 @@ using namespace aig;
 // The direct base case must preserve its cube order, including don't-cares.
 void check_isop_base() {
   using namespace refactor_detail::sop;
-  struct ReferenceCover : Cover {};
+  struct ReferenceCover : Cover {
+    static constexpr bool kFull = false;  // takes the stack recurrence, not the direct base case
+  };
   const auto compare = [](Word on, Word allowed, unsigned vars, unsigned used = 0) {
     ReferenceCover reference;
     Cover direct;
