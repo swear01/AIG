@@ -61,6 +61,24 @@ struct PackedReplacement {
 
 using Packed = PackedReplacement<kMaxWindow>;
 
+// A PackedReplacement whose arrays lie Stride elements apart; its counts stay in the frame.
+template <unsigned LocalCapacity, unsigned Stride>
+struct ReplacementView {
+  static constexpr unsigned kCapacity = LocalCapacity;
+
+  NodeId root;
+  std::uint32_t gain;
+  std::uint32_t new_level;
+  unsigned n_own;
+  unsigned n_prot;
+  unsigned n_local;
+  bool timing;
+  Ptr<NodeId, Stride> own;
+  Ptr<NodeId, Stride> prot;
+  Ptr<Lit[2], Stride> ands;
+  Lit output;
+};
+
 struct Window {
   NodeId nodes[kMaxWindow];
   // Each byte encodes a fanin index and its phase. Slot kMaxWindow holds zero.
@@ -189,8 +207,8 @@ struct Cone {
     }
   }
 
-  template <unsigned LocalCapacity>
-  AIG_RF_HD void own(const View& g, const Window& w, PackedReplacement<LocalCapacity>& out,
+  template <class Replacement>
+  AIG_RF_HD void own(const View& g, const Window& w, Replacement& out,
                      bool* covered = nullptr) const {
     std::uint8_t incoming[kMaxWindow];
     for (unsigned i = 0; i < w.n_nodes; ++i) incoming[i] = 0;
@@ -221,7 +239,8 @@ struct Cone {
   }
 
   // value holds kMaxWindow + 1 words of scratch.
-  AIG_RF_HD void truth(const Window& w, std::uint64_t* result, std::uint64_t* value) const {
+  template <class Result, class Value>
+  AIG_RF_HD void truth(const Window& w, Result result, Value value) const {
     constexpr std::uint64_t patterns[] = {
         0xaaaaaaaaaaaaaaaaULL, 0xccccccccccccccccULL, 0xf0f0f0f0f0f0f0f0ULL,
         0xff00ff00ff00ff00ULL, 0xffff0000ffff0000ULL, 0xffffffff00000000ULL,
@@ -261,6 +280,9 @@ struct DcWorkspace<Words, true> {
 
 template <unsigned LocalCapacity, unsigned Words = kMaxWords, bool Dc = false>
 struct Workspace : DcWorkspace<Words, Dc> {
+  static constexpr unsigned kCapacity = LocalCapacity;
+  static constexpr unsigned kWords = Words;
+  static constexpr bool kDc = Dc;
   PackedReplacement<LocalCapacity> trial;
   std::uint64_t value[kMaxWindow + 1];
   sop::Word truth[Words], base[Words];
@@ -269,13 +291,26 @@ struct Workspace : DcWorkspace<Words, Dc> {
   unsigned remap[LocalCapacity];
 };
 
-template <class Lookup, unsigned LocalCapacity>
+// A Workspace without don't-cares whose arrays lie Stride elements apart.
+template <unsigned LocalCapacity, unsigned Words, unsigned Stride>
+struct WorkspaceView {
+  static constexpr unsigned kCapacity = LocalCapacity;
+  static constexpr unsigned kWords = Words;
+  static constexpr bool kDc = false;
+  ReplacementView<LocalCapacity, Stride> trial;
+  Ptr<std::uint64_t, Stride> value;
+  Ptr<sop::Word, Stride> truth, base;
+  sop::FactorView<Stride> factor;
+  Ptr<std::uint32_t, Stride> levels;
+  Ptr<unsigned, Stride> remap;
+};
+
+template <class Lookup, class Replacement, class Levels, class Remap>
 class Builder {
  public:
-  // levels and remap each hold LocalCapacity entries.
-  AIG_RF_HD Builder(const View& g, const Window& w, Lookup lookup,
-                    PackedReplacement<LocalCapacity>& packed, unsigned budget,
-                    std::uint32_t* levels, unsigned* remap)
+  // levels and remap each hold Replacement::kCapacity entries.
+  AIG_RF_HD Builder(const View& g, const Window& w, Lookup lookup, Replacement& packed,
+                    unsigned budget, Levels levels, Remap remap)
       : g_(g), w_(w), lookup_(lookup), packed_(packed), budget_(budget), levels_(levels),
         remap_(remap) {
     packed_.n_local = 0;
@@ -354,7 +389,7 @@ class Builder {
         mark(packed_.ands[i][1], live);
       }
     }
-    unsigned* remap = remap_;
+    const Remap remap = remap_;
     unsigned size = 0;
     for (unsigned i = 0; i < packed_.n_local; ++i) {
       if (((live >> i) & 1u) == 0) continue;
@@ -374,7 +409,7 @@ class Builder {
     else if (id >= g_.first_and) protect(id);
   }
 
-  AIG_RF_HD Lit translate(Lit lit, const unsigned* remap) const {
+  AIG_RF_HD Lit translate(Lit lit, Remap remap) const {
     const NodeId id = lit >> 1;
     return id < g_.num_nodes ? lit : ((g_.num_nodes + remap[id - g_.num_nodes]) << 1) | (lit & 1u);
   }
@@ -403,19 +438,23 @@ class Builder {
   const View& g_;
   const Window& w_;
   Lookup lookup_;
-  PackedReplacement<LocalCapacity>& packed_;
+  Replacement& packed_;
   unsigned budget_;
   std::uint32_t local_pairs_ = 0;
-  std::uint32_t* levels_;
-  unsigned* remap_;
+  Levels levels_;
+  Remap remap_;
 };
 
-template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords, bool Dc = false>
-AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
-                               Workspace<LocalCapacity, Words, Dc>& ws, NodeId root,
+// ws is a Workspace or a WorkspaceView, and out a PackedReplacement or ReplacementView, of the
+// same capacity.
+template <class Lookup, class Out, class Ws>
+AIG_RF_HD bool evaluate_window(const View& g, const Window& window, Ws& ws, NodeId root,
                                std::uint32_t max_depth, bool zero_gain, unsigned max_local,
-                               Lookup lookup, PackedReplacement<LocalCapacity>& out, bool found,
-                               bool* covered = nullptr) {
+                               Lookup lookup, Out& out, bool found, bool* covered = nullptr) {
+  constexpr unsigned LocalCapacity = Ws::kCapacity;
+  constexpr unsigned Words = Ws::kWords;
+  constexpr bool Dc = Ws::kDc;
+  static_assert(Out::kCapacity == LocalCapacity);
   // A cone of one AND has no smaller exact form, but don't-cares can make it a literal.
   if (window.n_nodes <= 1 + window.n_leaves && !Dc) return found;
   const Cone cone(g, window);
@@ -437,10 +476,10 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
   static_assert(Words <= kMaxWords);
   // Callers bound the window by max_leaves; keep release builds from overrunning truth[].
   if (window.n_leaves > 6 && (1u << (window.n_leaves - 6)) > Words) return found;
-  auto* truth = ws.truth;
+  const auto truth = ws.truth;
   cone.truth(window, truth, ws.value);
   const unsigned affine = window.n_leaves > 3 ? sop::affine_support(truth, window.n_leaves) : 0;
-  const auto* reduced = affine_base(truth, window.n_leaves, affine, ws.base);
+  const auto reduced = affine_base(truth, window.n_leaves, affine, ws.base);
   bool dc = false;
   if constexpr (Dc) {
     static_assert(kMaxLeaves <= dc_detail::kMaxCut);
@@ -463,13 +502,12 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
         ws.on[i] = exact ? f : f & ws.care[i];
         ws.allowed[i] = exact ? f : f | ~ws.care[i];
       }
-      output = factor_interval<Words>(ws.on, ws.allowed, window.n_leaves, builder, ws.factor);
+      output = factor_interval(ws.on, ws.allowed, window.n_leaves, builder, ws.factor);
       if (output != kLitInvalid) {
         output = sop::combine_affine(builder, output ^ polarity, exact ? affine : 0u);
       }
     } else {
-      output = factor_truth<Words>(reduced, window.n_leaves, affine, polarity != 0, builder,
-                                   ws.factor);
+      output = factor_truth(reduced, window.n_leaves, affine, polarity != 0, builder, ws.factor);
     }
     if (output == kLitInvalid) continue;
     const auto level = builder.level(output);
@@ -507,11 +545,10 @@ AIG_RF_HD bool evaluate_window(const View& g, const Window& window,
 
 // Words bounds the truth-table storage: callers with max_leaves <= 10 use 16 to keep
 // the GPU stack frame small.
-template <class Lookup, unsigned LocalCapacity, unsigned Words = kMaxWords, bool Dc = false>
+template <class Lookup, class Out, class Ws>
 AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
                              std::uint32_t max_depth, bool zero_gain, unsigned max_local,
-                             Lookup lookup, PackedReplacement<LocalCapacity>& out,
-                             Workspace<LocalCapacity, Words, Dc>& ws,
+                             Lookup lookup, Out& out, Ws& ws,
                              unsigned first_cut_leaves = kRefactorFirstCutLeaves,
                              bool mffc_cut = false) {
   if (g.fanout[root] == 0) return false;
@@ -520,13 +557,13 @@ AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
     window.mffc = true;
     window.start(g, root);
     window.grow_mffc(g, max_leaves);
-    return evaluate_window<Lookup, LocalCapacity, Words, Dc>(g, window, ws, root, max_depth, zero_gain,
+    return evaluate_window(g, window, ws, root, max_depth, zero_gain,
                                                          max_local, lookup, out, false);
   }
   window.start(g, root);
   window.grow(g, max_leaves < first_cut_leaves ? max_leaves : first_cut_leaves);
   bool covered = false;
-  const bool found = evaluate_window<Lookup, LocalCapacity, Words, Dc>(g, window, ws, root, max_depth, zero_gain,
+  const bool found = evaluate_window(g, window, ws, root, max_depth, zero_gain,
                                      max_local, lookup, out, false, &covered);
   if (max_leaves <= first_cut_leaves) return found;
   // The first window already holds the whole MFFC, so a wider cut cannot own more nodes.
@@ -534,7 +571,7 @@ AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
   const unsigned size = window.n_nodes - window.n_leaves;
   window.grow(g, max_leaves);
   if (window.n_nodes - window.n_leaves == size) return found;
-  return evaluate_window<Lookup, LocalCapacity, Words, Dc>(g, window, ws, root, max_depth, zero_gain,
+  return evaluate_window(g, window, ws, root, max_depth, zero_gain,
                                                        max_local, lookup, out, found);
 }
 

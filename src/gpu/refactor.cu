@@ -16,6 +16,7 @@ namespace {
 
 using refactor_detail::Packed;
 using refactor_detail::PackedReplacement;
+using refactor_detail::Strided;
 using refactor_detail::View;
 
 constexpr unsigned kLocalAndCapacity = std::extent_v<decltype(ReplacementRecord::ands)> / 2;
@@ -140,13 +141,70 @@ struct RootScratch {
   refactor_detail::Workspace<Evaluation::kCapacity, Words, Dc> workspace;
 };
 
+// The device buffer holds one RootScratch per thread, but interleaves the scratch of the
+// lanes of a warp the way the frame (local memory) does: element i of an array of T at byte
+// offset `offset` of a RootScratch lies at offset * 32 + (i * 32 + lane) * sizeof(T) of its
+// warp's block. The lanes' accesses to the same element then share cache lines, where one
+// RootScratch per thread would give each lane its own line. Buffers hold whole warps.
+constexpr unsigned kLanes = 32;
+std::size_t scratch_slots(std::uint32_t threads) {
+  return (std::size_t{threads} + kLanes - 1) / kLanes * kLanes;
+}
+
+template <class Evaluation, unsigned Words>
+struct InterleavedScratch {
+  using Scratch = RootScratch<Evaluation, Words, false>;
+  refactor_detail::ReplacementView<Evaluation::kCapacity, kLanes> packed;
+  refactor_detail::WorkspaceView<Evaluation::kCapacity, Words, kLanes> workspace;
+
+  __device__ void bind(Scratch* buffer, std::uint32_t thread) {
+    auto* const warp = reinterpret_cast<char*>(buffer + thread / kLanes * kLanes);
+    const unsigned lane = thread % kLanes;
+    // Only the addresses of the fields of the first RootScratch are used, as their offsets.
+    auto& first = *reinterpret_cast<Scratch*>(warp);
+    const auto at = [&]<class T>(T* field) {
+      const auto offset = static_cast<std::size_t>(reinterpret_cast<char*>(field) - warp);
+      return Strided<T, kLanes>{
+          reinterpret_cast<T*>(warp + offset * kLanes + lane * sizeof(T))};
+    };
+    packed.own = at(first.packed.own);
+    packed.prot = at(first.packed.prot);
+    packed.ands = at(first.packed.ands);
+    auto& ws = first.workspace;
+    auto& view = workspace;
+    view.trial.own = at(ws.trial.own);
+    view.trial.prot = at(ws.trial.prot);
+    view.trial.ands = at(ws.trial.ands);
+    view.value = at(ws.value);
+    view.truth = at(ws.truth);
+    view.base = at(ws.base);
+    view.factor.cover.cubes = at(ws.factor.cover.cubes);
+    view.factor.cubes = at(ws.factor.cubes);
+    view.factor.joins = at(ws.factor.joins);
+    view.factor.inverse = at(ws.factor.inverse);
+    view.factor.result = at(ws.factor.result);
+    view.factor.words = at(ws.factor.words);
+    view.levels = at(ws.levels);
+    view.remap = at(ws.remap);
+  }
+};
+
 // Where a thread's scratch lives. The CUDA runtime reserves the largest kernel frame for every
-// thread the device can hold, so a kernel normally takes entry `thread` of a device buffer,
+// thread the device can hold, so a kernel normally takes slot `thread` of a device buffer,
 // which follows the threads launched. When an earlier kernel (resub) already made the runtime
 // reserve enough stack, the frame costs nothing more and the buffer would only add to it.
+// The don't-care scratch keeps one RootScratch per thread.
 template <class Scratch, bool InFrame>
 struct ScratchSlot {
   __device__ Scratch& get(Scratch* buffer, std::uint32_t thread) { return buffer[thread]; }
+};
+template <class Evaluation, unsigned Words>
+struct ScratchSlot<RootScratch<Evaluation, Words, false>, false> {
+  InterleavedScratch<Evaluation, Words> view;
+  __device__ auto& get(RootScratch<Evaluation, Words, false>* buffer, std::uint32_t thread) {
+    view.bind(buffer, thread);
+    return view;
+  }
 };
 template <class Scratch>
 struct ScratchSlot<Scratch, true> {
@@ -173,7 +231,7 @@ __global__ void rebuild_refactor_winners(View graph, detail::HashView hash, unsi
   for (std::uint64_t i = thread; i < winners; i += threads) {
     const auto& claim = claims[slots[i]];
     auto& replacement = records[i];
-    if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, kLocalAndCapacity, Words, Dc>(
+    if (!refactor_detail::evaluate_root(
             graph, claim.replacement.match.root, max_leaves, max_depth, zero_gain, kLocalAndCapacity,
             lookup, packed, workspace, first_cut_leaves, mffc_cut)) {
       replacement = {};
@@ -239,10 +297,9 @@ __global__ void evaluate_refactor_roots(View graph, detail::HashView hash, unsig
     if (index >= roots) continue;
     const auto root = list ? list[index] : graph.first_and + index;
     if (active && !active[root]) continue;
-    if (!refactor_detail::evaluate_root<std::remove_cv_t<decltype(lookup)>, Evaluation::kCapacity,
-                                        Words, Dc>(graph, root, max_leaves, max_depth, zero_gain,
-                                               kLocalAndCapacity, lookup, packed, workspace,
-                                               first_cut_leaves, mffc_cut)) continue;
+    if (!refactor_detail::evaluate_root(graph, root, max_leaves, max_depth, zero_gain,
+                                        kLocalAndCapacity, lookup, packed, workspace,
+                                        first_cut_leaves, mffc_cut)) continue;
     if (packed.n_local > kLocalAndCapacity) continue;
     if (packed.n_own > own_capacity || packed.n_prot > prot_capacity) continue;
 
@@ -512,7 +569,7 @@ Status CandidateEvaluator::run_refactor_device(const DeviceAig& graph, const Dev
       return kernel_scratch_.discard();
     }
     if (auto status = kernel_scratch_.reserve_released(
-            std::size_t{threads} * (sizeof(Scratch) / sizeof(std::uint32_t)));
+            scratch_slots(threads) * (sizeof(Scratch) / sizeof(std::uint32_t)));
         !status) return status;
     scratch = reinterpret_cast<Scratch*>(kernel_scratch_.data());
     return {};
@@ -682,7 +739,7 @@ Status CandidateEvaluator::refactor_followup(const FollowupInput& in, const deta
       Scratch* scratch = nullptr;
       if (stack < sizeof(Scratch) + kRootFrameBytes) {
         if (auto status = kernel_scratch_.reserve_released(
-                std::size_t{threads} * (sizeof(Scratch) / sizeof(std::uint32_t)));
+                scratch_slots(threads) * (sizeof(Scratch) / sizeof(std::uint32_t)));
             !status) return status;
         scratch = reinterpret_cast<Scratch*>(kernel_scratch_.data());
       }

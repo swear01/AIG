@@ -198,7 +198,7 @@ CUDA 常駐路徑在單輪 `rewrite`、`refactor` 與 `resub`（含 `-z`）的�
 
 `refactor` 的候選記錄（較小的圖是完整候選，每筆 596 bytes；大圖是 compact claim）和追加回合的候選記錄都不按 AND 數預留，而是先配置一個猜值：有相近的上一次 pass（AND 數相差兩倍以內、同樣的葉數上限）時按它的候選密度加 25%，否則完整候選取根數的四分之一（`-z` 取一半；實測正增益有 4% 到 37% 的根有候選，零增益 42% 到 47%），compact claim 沿用原本的 1/32 與全部根，追加回合取清單的 1/16 加 1,024。評估時超出容量的候選不寫入，只把根記在記錄之後的清單（每個 AND 4 bytes）。讀回候選數超出容量時，新配置剛好容納全部候選的空間，複製已寫入的記錄，把計數設回容量，只重新評估清單上的根。評估是確定性的，所以得到的候選集合和一次放得下時相同，選擇與結果不變；猜小的代價只是清單上的根多評估一次。
 
-裝置 `refactor` 的評估與勝者重算 kernel 把每個執行緒的大型工作區（候選、試算的替換、ISOP cover、真值表和因式分解暫存）放在一塊裝置緩衝區，window 和 cone 留在 kernel 的 stack。CUDA 會替裝置能容納的每個執行緒保留最大的 kernel frame，工作區放在 frame 裡時，任何圖都要多佔約 1 GiB。kernel 最多啟動每個 multiprocessor 三個 block 的執行緒，每個執行緒依序處理分到的根，緩衝區大小等於啟動的執行緒數乘上每筆工作區。這塊緩衝區留到該 pass 的提交結束，和候選緩衝依同一個大小條件釋放或保留。MFFC 分區 kernel 的 frame 不超過 `rewrite` kernel 已保留的大小，`refactor` 不調整 stack 上限。若進入 `refactor` 時裝置已保留足夠的 stack，工作區改放在 frame 裡，不另外配置緩衝區。`resub` 的 kernel frame 仍受暫存器溢出及 `-F` 的影響。
+裝置 `refactor` 的評估與勝者重算 kernel 把每個執行緒的大型工作區（候選、試算的替換、ISOP cover、真值表和因式分解暫存）放在一塊裝置緩衝區，window 和 cone 留在 kernel 的 stack。CUDA 會替裝置能容納的每個執行緒保留最大的 kernel frame，工作區放在 frame 裡時，任何圖都要多佔約 1 GiB。kernel 最多啟動每個 multiprocessor 三個 block 的執行緒，每個執行緒依序處理分到的根，緩衝區大小等於啟動的執行緒數向上取到 32 的倍數，再乘上每筆工作區。同一個 warp 的 32 份工作區在緩衝區裡交錯存放，排法和 kernel stack（local memory）相同：每個陣列的第 i 個元素由 32 個 lane 依序相鄰排列，所以各 lane 存取同一個元素時落在同一批 cache line，不會各佔一條。每個執行緒只在 frame 裡保留各陣列的位址和計數。`dcrefactor` 的實例仍按執行緒連續存放整筆工作區。在 RTX 4090 上，交錯存放讓 `resyn2rs` 裡的 refactor 評估 kernel 時間少約三到四成。這塊緩衝區留到該 pass 的提交結束，和候選緩衝依同一個大小條件釋放或保留。MFFC 分區 kernel 的 frame 不超過 `rewrite` kernel 已保留的大小，`refactor` 不調整 stack 上限。若進入 `refactor` 時裝置已保留足夠的 stack，工作區改放在 frame 裡，不另外配置緩衝區。`resub` 的 kernel frame 仍受暫存器溢出及 `-F` 的影響。
 
 CUDA 配置失敗時，清除可重建的裝置工作區並重試同一個 pass。第二次配置仍失敗時回報 CUDA 錯誤，上一份已發布的快照維持可讀。
 
