@@ -13,8 +13,57 @@
 
 namespace aig::gpu {
 
-// Buffers come from the device's default stream-ordered pool, which returns freed
-// memory to the driver at the next synchronization, so a release never keeps VRAM.
+namespace {
+// Set by the first allocation, so an idle process that never used CUDA does not start it.
+std::atomic<bool> pool_used{false};
+
+cudaError_t default_pool(cudaMemPool_t& pool) {
+  int device = 0;
+  if (const auto status = cudaGetDevice(&device); status != cudaSuccess) return status;
+  return cudaDeviceGetDefaultMemPool(&pool, device);
+}
+}  // namespace
+
+cudaError_t detail::trim_pool() {
+  if (!pool_used.load(std::memory_order_relaxed)) return cudaSuccess;
+  cudaMemPool_t pool{};
+  if (const auto status = default_pool(pool); status != cudaSuccess) return status;
+  // Only blocks whose release has completed can go back to the driver.
+  if (const auto status = cudaDeviceSynchronize(); status != cudaSuccess) return status;
+  return cudaMemPoolTrimTo(pool, 0);
+}
+
+namespace {
+// Buffers come from the device's default stream-ordered pool. By default it hands freed
+// memory back to the driver at the next synchronization, and a pass on a large graph then
+// maps the same gigabytes again several times. The pool keeps them instead, until
+// trim_pool() returns what no buffer uses.
+Status allocate_words(std::uint32_t*& data, std::size_t words) {
+  cudaMemPool_t pool{};
+  if (auto status = detail::check(default_pool(pool), "GPU memory pool"); !status) return status;
+  auto threshold = std::numeric_limits<std::uint64_t>::max();
+  if (auto status = detail::check(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                                          &threshold), "GPU memory pool"); !status)
+    return status;
+  pool_used.store(true, std::memory_order_relaxed);
+  auto result = cudaMallocAsync(&data, words * sizeof(*data), nullptr);
+  if (result == cudaErrorMemoryAllocation) {
+    // Blocks kept for reuse may not fit this request. Return them and ask once more.
+    cudaGetLastError();
+    if (detail::trim_pool() == cudaSuccess)
+      result = cudaMallocAsync(&data, words * sizeof(*data), nullptr);
+  }
+  if (auto status = detail::check(result, "cudaMalloc"); !status) return status;
+  // Callers use the buffer on their own (often non-blocking) streams, which are not ordered
+  // after the legacy default stream, so wait for the allocation before handing it out.
+  if (auto status = detail::check(cudaStreamSynchronize(nullptr), "cudaMalloc"); !status) {
+    cudaFreeAsync(data, nullptr);
+    return status;
+  }
+  return {};
+}
+}  // namespace
+
 // Queued kernels on any stream can still read the buffer, so every release waits for
 // the whole device before freeing.
 detail::WordBuffer::~WordBuffer() {
@@ -26,15 +75,7 @@ detail::WordBuffer::~WordBuffer() {
 Status detail::WordBuffer::reserve(std::size_t words) {
   if (words <= capacity_) return {};
   std::uint32_t* next = nullptr;
-  if (auto status = check(cudaMallocAsync(&next, words * sizeof(*next), nullptr), "cudaMalloc");
-      !status)
-    return status;
-  // Callers use the buffer on their own (often non-blocking) streams, which are not ordered
-  // after the legacy default stream, so wait for the allocation before handing it out.
-  if (auto status = check(cudaStreamSynchronize(nullptr), "cudaMalloc"); !status) {
-    cudaFreeAsync(next, nullptr);
-    return status;
-  }
+  if (auto status = allocate_words(next, words); !status) return status;
   if (data_) {
     if (auto status = check(cudaDeviceSynchronize(), "retire GPU buffer"); !status) {
       cudaFreeAsync(next, nullptr);
@@ -54,15 +95,7 @@ Status detail::WordBuffer::reserve_released(std::size_t words) {
   if (words <= capacity_) return {};
   if (auto status = discard(); !status) return status;
   std::uint32_t* next = nullptr;
-  if (auto status = check(cudaMallocAsync(&next, words * sizeof(*next), nullptr), "cudaMalloc");
-      !status)
-    return status;
-  // Callers use the buffer on their own (often non-blocking) streams, which are not ordered
-  // after the legacy default stream, so wait for the allocation before handing it out.
-  if (auto status = check(cudaStreamSynchronize(nullptr), "cudaMalloc"); !status) {
-    cudaFreeAsync(next, nullptr);
-    return status;
-  }
+  if (auto status = allocate_words(next, words); !status) return status;
   data_ = next;
   capacity_ = words;
   return {};

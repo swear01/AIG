@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <iosfwd>
 #include <string>
 #include <string_view>
@@ -17,6 +18,7 @@ enum class Mode {
 struct LoopOptions {
   Mode mode = Mode::interactive;
   bool prompt = false;  // print a prompt to `err` before each line (stdin is a terminal)
+  std::function<void()> before_read{};  // called before each line is read
 };
 
 // Splits a command line on whitespace; "double quoted" text forms one token.

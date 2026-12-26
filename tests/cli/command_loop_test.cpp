@@ -165,6 +165,18 @@ std::string join(const std::vector<std::string>& v) {
 int main() {
   using aig::cli::Mode;
 
+  // The hook runs before every read, including the one that finds the end.
+  {
+    FakeEngine engine;
+    std::istringstream in("read in.aig\nstats\n");
+    std::ostringstream out, err;
+    std::vector<std::size_t> calls;
+    aig::cli::run_command_loop(engine, in, out, err,
+                               {.before_read = [&] { calls.push_back(engine.calls.size()); }});
+    expect_eq(calls.size(), std::size_t{3}, "hook runs before each read");
+    expect_eq(calls.front(), std::size_t{0}, "hook runs before the first command");
+  }
+
   // Comments and blank lines produce no marker; output precedes the marker.
   {
     auto r = run("# header\n\n   \n  # indented comment\nread in.aig\nstats\r\nrewrite --max-depth 5\nrewrite --rounds 0\nrewrite -z\n"

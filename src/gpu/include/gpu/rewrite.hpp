@@ -262,6 +262,9 @@ class RewriteEngine {
     const auto view = graphs_[published_].view();
     return Shape{view.node_count, view.po_count};
   }
+  // Returns device memory freed by earlier passes to the driver. The engine keeps it for the
+  // next pass otherwise; the graph, the checkpoints and the retained buffers stay.
+  void release_unused_memory();
   // Device memory of every stored version, named or not.
   std::size_t checkpoint_bytes() const;
   // Device memory held between calls: the snapshots and every retained buffer.
