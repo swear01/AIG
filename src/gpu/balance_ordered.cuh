@@ -131,7 +131,8 @@ __global__ void count_wide_leaves(AigView graph, const Lit* parents, const NodeI
                                   std::uint32_t* counts) {
   const auto i = thread_index();
   if (i >= graph.node_count - graph.first_and) return;
-  if (!(counts[tree[i]] & kWideCount)) return;
+  // The mark stays while other nodes add to the count.
+  if (!(DeviceAtomic(counts[tree[i]]).load(cuda::memory_order_relaxed) & kWideCount)) return;
   if (const auto leaves = boundary_fanins(graph, parents, graph.first_and + i))
     atomicAdd(counts + tree[i], leaves);
 }

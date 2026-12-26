@@ -14,6 +14,12 @@
 #include "rank_levels.cuh"
 #include "tiles.cuh"
 
+// The rebuild kernels let a thread wait for a node of its own warp, which needs the
+// independent thread scheduling of Volta and later.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#error "commit.cu needs compute capability 7.0 or later"
+#endif
+
 namespace aig::gpu::detail {
 namespace {
 
