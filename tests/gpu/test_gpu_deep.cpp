@@ -528,6 +528,13 @@ int check_balance_rewrite(const char* path, std::uint32_t bound, std::uint32_t m
     CHECK(output->num_ands() == rewritten->ands && depth(*output) == rewritten->depth);
     CHECK_OK(check_canonical(*output));
     CHECK(same_function(*graph, *output));
+    // A zero-gain batch frees few node slots. The spare ones must hold what the rounds
+    // add, or the pass evaluates every listed root again on a renumbered graph.
+    profile.clear();
+    const auto zero = engine.rewrite(nullptr, bound, 1, true, &profile);
+    CHECK_OK(zero);
+    CHECK(profile.size() == 1 && profile[0].followup_committed > 0 &&
+          profile[0].followup_restarts == 0);
   }
   return test::finish("test_gpu_deep");
 }
