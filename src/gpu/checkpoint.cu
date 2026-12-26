@@ -1162,6 +1162,7 @@ Result<void> RewriteEngine::reroot_child(int child) {
       return status;
     }
     if (!keep) return {};
+    // Without a match to reuse, a copy leaves the encoding to when it is needed.
     if (!next.reads_parent()) return detail::build_copy(old_view, old_root.depth, record);
     // The decode matched the old root's nodes to the copies in the new one, so the record of
     // the edge turned around needs no hashing. The new root is a version something names or
