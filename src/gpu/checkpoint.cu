@@ -6,8 +6,10 @@
 // fanins mapped back through the copied nodes) or given explicitly, plus the outputs the
 // mapping does not predict. The record is bit-packed by blocks of 32 values, so a run of
 // nodes copied from consecutive parent nodes costs one bit per node. Naming the live graph
-// costs nothing; a commit while versions exist stores the old live graph relative to the new
-// one, and a restore walks the path to the named version, turning every edge it crosses around.
+// costs nothing. A commit while versions exist keeps a plain copy of the old live graph, which
+// is encoded only once its parent is kept too: a flow publishes many graphs nobody names, and
+// a copy passes from one to the next as it is. A restore walks the path to the named version,
+// turning every edge it crosses around.
 #include "gpu/rewrite.hpp"
 
 #include <algorithm>
@@ -26,6 +28,7 @@ namespace detail {
 struct Version {
   int parent = -1;
   int children = 0;
+  bool copy = false;      // `data` is the graph itself, laid out by graph_in, and no record
   bool keyframe = false;  // the record copies nothing, so it does not read its parent
   bool sorted = false;    // every AND lists its smaller fanin first
   WordBuffer data;
@@ -38,9 +41,11 @@ struct Version {
   std::vector<std::string> names;
 
   std::size_t bytes() const { return data.bytes(); }
+  bool reads_parent() const { return !copy && !keyframe; }
   // Takes the stored record of `other`, built for the same graph.
   void take_record(Version& other) {
     data.swap(other.data);
+    copy = other.copy;
     keyframe = other.keyframe;
     sorted = other.sorted;
     std::copy_n(other.payload_words, 5, payload_words);
@@ -755,6 +760,31 @@ Status build_record(AigView a, std::uint32_t depth, AigView b, Version& out,
   return status;
 }
 
+// Lays out a copy of `g` in `out`.
+Status copy_graph(AigView g, WordBuffer& out) {
+  if (auto status = reserve_graph(out, g.node_count, g.po_count); !status) return status;
+  const auto to = graph_in(out, g.node_count, g.first_and, g.po_count);
+  const auto copy = [](const Lit* dst, const Lit* src, std::uint32_t words) {
+    return check(cudaMemcpyAsync(const_cast<Lit*>(dst), src, std::size_t{words} * sizeof(Lit),
+                                 cudaMemcpyDeviceToDevice), "copy checkpoint");
+  };
+  auto status = copy(to.fanin0, g.fanin0, g.node_count);
+  if (status) static_cast<void>(status = copy(to.fanin1, g.fanin1, g.node_count));
+  if (status) static_cast<void>(status = copy(to.pos, g.pos, g.po_count));
+  const auto synced = check(cudaStreamSynchronize(nullptr), "copy checkpoint");
+  return status ? synced : status;
+}
+
+// Fills `out` with a copy of `g`, and its shape.
+Status build_copy(AigView g, std::uint32_t depth, Version& out) {
+  out.copy = true;
+  out.nodes = g.node_count;
+  out.first_and = g.first_and;
+  out.pos = g.po_count;
+  out.depth = depth;
+  return copy_graph(g, out.data);
+}
+
 Status decode(const Version& v, AigView b, WordBuffer& out, AigView& view, WordBuffer& scratch) {
   if (auto status = reserve_graph(out, v.nodes, v.pos); !status) return status;
   view = graph_in(out, v.nodes, v.first_and, v.pos);
@@ -850,6 +880,12 @@ Status decode(const Version& v, AigView b, WordBuffer& out, AigView& view, WordB
 // it, kNone for none.
 Status decode_checked(const Version& v, AigView b, WordBuffer& out, AigView& view,
                       WordBuffer& scratch, WordBuffer* check_scratch = nullptr) {
+  if (v.copy) {
+    const auto from = graph_in(const_cast<WordBuffer&>(v.data), v.nodes, v.first_and, v.pos);
+    if (auto status = copy_graph(from, out); !status) return status;
+    view = graph_in(out, v.nodes, v.first_and, v.pos);
+    return {};
+  }
   if (auto status = decode(v, b, out, view, scratch); !status) {
     static_cast<void>(cudaStreamSynchronize(nullptr));
     return status;
@@ -994,7 +1030,7 @@ Status RewriteEngine::splice(int v) {
   const int child = vs.only_child(v);
   const int parent = vs.all[v]->parent;
   auto& next = *vs.all[child];
-  if (!next.keyframe) {
+  if (next.reads_parent()) {
     detail::WordBuffer parent_graph, middle, child_graph;
     AigView p = graphs_[published_].view(), m, c;
     if (parent != vs.root) {
@@ -1015,6 +1051,19 @@ Status RewriteEngine::splice(int v) {
   return {};
 }
 
+// Turns the copies among the children of `v`, which is about to be stored, into records
+// relative to it. `graph` is the graph of `v`. A copy that cannot be encoded stays one.
+void RewriteEngine::encode_children(int v, const AigView& graph, int except) {
+  auto& vs = *versions_;
+  for (int c = 0; c < static_cast<int>(vs.all.size()); ++c) {
+    if (c == except || !vs.all[c] || vs.all[c]->parent != v || !vs.all[c]->copy) continue;
+    auto& child = *vs.all[c];
+    const auto view = detail::graph_in(child.data, child.nodes, child.first_and, child.pos);
+    Version record;
+    if (detail::build_record(view, child.depth, graph, record, vs.scratch)) child.take_record(record);
+  }
+}
+
 Result<void> RewriteEngine::track_commit(int slot, std::uint64_t revision) {
   if (!versions_ || versions_->root < 0) return {};
   if (published_ == slot && graphs_[slot].revision_ == revision) return {};
@@ -1030,22 +1079,25 @@ Result<void> RewriteEngine::track_commit(int slot, std::uint64_t revision) {
   const auto live_view = live.view();
   const int root = vs.root;
   auto& old_root = *vs.all[root];
-  // What the old root turns into: a record relative to the new live graph, or nothing.
+  // What the old root turns into: a copy, or nothing. Its only child then moves to the new
+  // live graph, for which a record relative to the old root turns into a copy too.
   const bool keep = !old_root.names.empty() || old_root.children >= 2;
   const int child = !keep && old_root.children == 1 ? vs.only_child(root) : -1;
-  Version record;
+  Version stored;
   const auto build = [&]() -> Status {
-    if (keep) return detail::build_record(old_view, old_root.depth, live_view, record, vs.scratch);
-    if (child < 0 || vs.all[child]->keyframe) return {};
-    detail::WordBuffer graph;
+    if (keep) return detail::build_copy(old_view, old_root.depth, stored);
+    if (child < 0 || !vs.all[child]->reads_parent()) return {};
+    const auto& moved = *vs.all[child];
     AigView view;
-    if (auto status = detail::decode_checked(*vs.all[child], old_view, graph, view, vs.scratch);
+    if (auto status = detail::decode_checked(moved, old_view, stored.data, view, vs.scratch);
         !status) return status;
-    return detail::build_record(view, vs.all[child]->depth, live_view, record, vs.scratch);
+    stored.copy = true;
+    return {};
   };
   auto built = build();
   if (!built && recover_device_memory(Error{ErrorCode::kUnsupported, built.error()}, slot))
     static_cast<void>(built = build());
+  if (built && keep) encode_children(root, old_view);
   static_cast<void>(vs.scratch.discard());
   if (!built) {
     // The pass is undone so that every checkpoint stays reachable.
@@ -1062,12 +1114,12 @@ Result<void> RewriteEngine::track_commit(int slot, std::uint64_t revision) {
   next.pos = live_view.po_count;
   next.depth = live.depth();
   if (keep) {
-    old_root.take_record(record);
+    old_root.take_record(stored);
     old_root.parent = next_root;
     next.children = 1;
   } else if (child >= 0) {
     auto& moved = *vs.all[child];
-    if (!moved.keyframe) moved.take_record(record);
+    if (moved.reads_parent()) moved.take_record(stored);
     moved.parent = next_root;
     next.children = 1;
     vs.destroy(root);
@@ -1081,8 +1133,7 @@ Result<void> RewriteEngine::track_commit(int slot, std::uint64_t revision) {
   return {};
 }
 
-// Publishes `child`, a child of the root, and stores the old root relative to it if anything
-// still needs the old root.
+// Publishes `child`, a child of the root, and stores the old root if anything still needs it.
 Result<void> RewriteEngine::reroot_child(int child) {
   auto& vs = *versions_;
   const int root = vs.root;
@@ -1103,15 +1154,21 @@ Result<void> RewriteEngine::reroot_child(int child) {
   AigView view;
   const auto build = [&]() -> Status {
     graph.set_resident({}, 0);
-    if (auto status = detail::decode_checked(next, old_view, graph.storage_, view,
-                                             vs.decode_scratch, &vs.scratch);
-        !status) return status;
+    if (next.copy) {
+      view = detail::graph_in(next.data, next.nodes, next.first_and, next.pos);
+    } else if (auto status = detail::decode_checked(next, old_view, graph.storage_, view,
+                                                    vs.decode_scratch, &vs.scratch);
+               !status) {
+      return status;
+    }
     if (!keep) return {};
-    // The decode matched the old root's nodes to the copies in the new one: the record of
-    // the edge turned around needs no hashing.
-    const std::uint32_t* known = next.keyframe ? nullptr : vs.decode_scratch.data();
-    return detail::build_record(old_view, old_root.depth, view, record, vs.scratch, known,
-                                next.sorted);
+    // Without a match to reuse, a copy leaves the encoding to when it is needed.
+    if (!next.reads_parent()) return detail::build_copy(old_view, old_root.depth, record);
+    // The decode matched the old root's nodes to the copies in the new one, so the record of
+    // the edge turned around needs no hashing. The new root is a version something names or
+    // hangs on, so it stays the parent and the record is built only once.
+    return detail::build_record(old_view, old_root.depth, view, record, vs.scratch,
+                                vs.decode_scratch.data(), next.sorted);
   };
   auto built = build();
   if (!built) {
@@ -1124,10 +1181,12 @@ Result<void> RewriteEngine::reroot_child(int child) {
     graph.set_resident({}, 0);
     return failed(built);
   }
+  if (keep) encode_children(root, old_view, child);
+  if (next.copy) graph.storage_.swap(next.data);
   graph.set_resident(view, next.depth);
   published_ = slot;
   static_cast<void>(next.data.discard());
-  next.keyframe = next.runs = false;
+  next.copy = next.keyframe = next.runs = false;
   next.explicit_nodes = next.po_exceptions = next.segments = 0;
   next.parent = -1;
   --old_root.children;
@@ -1197,7 +1256,7 @@ std::vector<CheckpointInfo> RewriteEngine::checkpoints() const {
                    .ands = version.nodes - version.first_and,
                    .depth = version.depth,
                    .bytes = version.bytes(),
-                   .storage = v == versions_->root ? live : version.keyframe ? full : delta});
+                   .storage = v == versions_->root ? live : version.reads_parent() ? delta : full});
   }
   return out;
 }

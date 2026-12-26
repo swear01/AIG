@@ -212,9 +212,11 @@ void failed_restore_rolls_back() {
   }
 }
 
-// A checkpoint costs nothing until the graph changes, and a pass that changes little stores
-// little: a resub on a large graph keeps most nodes in long runs.
+// A checkpoint costs nothing until the graph changes. It then stays one plain copy while
+// passes publish graphs nobody names, and becomes a record once the graph after it is named
+// and left: a resub on a large graph keeps most nodes in long runs, so the record is small.
 void small_records() {
+  using enum gpu::CheckpointInfo::Storage;
   const auto input = random_canonical(11, 64, 200000, 64);
   gpu::RewriteEngine engine;
   const auto bound = depth(input) + 2;
@@ -222,14 +224,42 @@ void small_records() {
   CHECK_OK(engine.rewrite(nullptr, bound, 1, false));
   CHECK_OK(engine.checkpoint("a"));
   CHECK(engine.checkpoint_bytes() == 0);
-  const auto before = published(engine);
+  const auto a = published(engine);
   CHECK_OK(engine.resub(nullptr, bound, {}));
+  const auto b = published(engine);
+  CHECK(a != b);
+  const auto copied = engine.checkpoints();
+  CHECK(copied.size() == 1 && copied[0].storage == full);
+  const std::size_t bytes = 4 * (2 * std::size_t{a.num_nodes()} + a.num_pos());
+  CHECK(copied[0].bytes >= bytes && copied[0].bytes < bytes + bytes / 8);
+  CHECK_OK(engine.checkpoint("b"));
+  CHECK_OK(engine.rewrite(nullptr, bound, 1, true));
+  CHECK_OK(engine.balance(nullptr, bound, false));
   const auto list = engine.checkpoints();
-  CHECK(list.size() == 1);
-  const std::size_t full = 4 * (2 * std::size_t{before.num_nodes()} + before.num_pos());
-  CHECK(list[0].bytes > 0 && list[0].bytes < full);
+  CHECK(list.size() == 2);
+  for (const auto& info : list) {
+    CHECK(info.storage == (info.name == "a" ? delta : full));
+    if (info.name == "a") CHECK(info.bytes > 0 && info.bytes < bytes / 2);
+  }
+  // Two hops, then one between a root and its copy, both ways.
   CHECK_OK(engine.restore("a"));
-  CHECK(published(engine) == before);
+  CHECK(published(engine) == a);
+  for (int round = 0; round < 2; ++round) {
+    CHECK_OK(engine.restore("b"));
+    CHECK(published(engine) == b);
+    CHECK_OK(engine.restore("a"));
+    CHECK(published(engine) == a);
+  }
+  // Discarding the graph between two versions leaves the other one intact.
+  CHECK_OK(engine.resub(nullptr, bound, {}));
+  CHECK_OK(engine.checkpoint("c"));
+  const auto c = published(engine);
+  CHECK_OK(engine.discard("a"));
+  CHECK_OK(engine.refactor(nullptr, bound, 10, false));
+  CHECK_OK(engine.restore("b"));
+  CHECK(published(engine) == b);
+  CHECK_OK(engine.restore("c"));
+  CHECK(published(engine) == c);
 }
 
 // test_gpu_checkpoint FILE MAX_DEPTH: every pass on a benchmark graph, each restore exact,
