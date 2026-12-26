@@ -29,7 +29,7 @@ ctest --test-dir build --output-on-failure
 
 ## 使用
 
-把指令寫成腳本，一行一條：
+把指令存成腳本 `flow.aigs`，一行一條：
 
 ```text
 read in.aig
@@ -42,7 +42,7 @@ write out.aig
 build/aig -f flow.aigs
 ```
 
-[`resyn2rs`](https://github.com/swear01/AIG/wiki/Command-Reference#別名) 是建議的起點，依序執行 13 個 pass，每一步都不增加深度。`stats` 印出 AND 數、深度和前一條指令的時間。
+[`resyn2rs`](https://github.com/swear01/AIG/wiki/Command-Reference#別名) 是建議的起點，依序執行 13 個 pass，預設每一步都不增加深度；用 `--max-depth D` 可以放寬到 D 層。`stats` 印出 AND 數、深度和前一條指令的時間。
 
 不帶 `-f` 時，`aig` 從 stdin 逐行讀指令，每條指令以一行 `ok` 或 `error: <訊息>` 結束。`checkpoint NAME` 和 `restore NAME` 可以記住並回到某個版本，方便從同一張圖比較不同流程。範例、深度上限和顯存設定見[使用方式](https://github.com/swear01/AIG/wiki/Usage)。
 
