@@ -20,8 +20,8 @@ constexpr std::string_view kUsage =
 Improves equivalent combinational circuits with at most 20 inputs and writes the smallest
 circuit found per depth as DIR/<depth>.aig. Prints "<depth> <ANDs> <file>" per circuit.
 
-  --cpu S         stop before the process has used S CPU seconds
-  --wall S        stop before S seconds have passed
+  --cpu S         stop once the process has used S CPU seconds; later finds do not count
+  --wall S        likewise for elapsed seconds
   --epochs N      stop after N exchanges between threads (reproduces a run exactly)
   --threads N     search threads (default 1)
   --seed N        random seed (default 1)

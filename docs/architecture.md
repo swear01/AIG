@@ -492,7 +492,9 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 **時間分配。** 各深度分到的工作量與深度的 `-depth_bias` 次方成正比，所以淺層較多。目標包含比目前最淺再淺一層的深度。
 
-**可重現。** 引擎用估計的工作量計時，不看實際時間。每個執行緒做完等量的工作就交換一次前緣，依執行緒順序合併。結果只由起點、選項、種子和交換次數決定。`--cpu` 與 `--wall` 只決定在哪一次交換後停止，用 `--epochs` 指定同樣的次數即可重現。交換次數印在 stderr。
+**可重現。** 引擎用估計的工作量計時，不看實際時間。每個執行緒做完等量的工作就交換一次前緣，依執行緒順序合併。結果只由起點、選項、種子和交換次數決定。`--cpu` 與 `--wall` 會跑到超過上限為止，跨過上限的那一段不算入結果。用 `--epochs` 指定 stderr 印出的交換次數即可重現；印出 0 表示第一次交換前就超過上限，輸出只有起點。
+
+**保留差異。** 回合結束時，同深度、同大小但結構不同的電路會取代自己原來的版本，下次從那裡繼續。交換前緣時，執行緒若已有一樣小的電路就保留自己的，各執行緒因此不會收斂到同一張圖。
 
 **驗證。** 每次加入前緣前比對所有輸出的完整真值表。寫檔前再從頭模擬一次，與第一個起點比較。
 
@@ -519,7 +521,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。所有 C++ 程式與 CUDA host code 都用 GCC 16.2，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。主機與 GPU 共用候選格式，kernel 介面使用定寬索引、長度及可直接搬運的資料。
 
-`aig` 只有 CUDA 建置（CPU 實作太慢，2026-12-10 移除）。必須有 nvcc，找不到時 CMake 設定階段即報錯，沒有 `AIG_ENABLE_CUDA` 選項。CaDiCaL 一律取得。`-DAIG_CPU_ONLY=ON` 只建 `aig-search` 與主機端測試，不需要 nvcc，也不取得任何依賴。
+`aig` 只有 CUDA 建置（CPU 實作太慢，2026-12-10 移除）。必須有 nvcc，找不到時 CMake 設定階段即報錯，沒有 `AIG_ENABLE_CUDA` 選項。這種建置一律取得 CaDiCaL。`-DAIG_CPU_ONLY=ON` 只建 `aig-search` 與主機端測試，不需要 nvcc，也不取得任何依賴。
 
 - **工具鏈**採用 GCC 16.2、C++23 + CUDA Toolkit 13.5。開發用 GPU 機器上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在主機和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/) · [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 

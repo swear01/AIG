@@ -17,11 +17,16 @@ struct Options {
   int max_depth = 64;        // no time goes to deeper circuits, unless all are deeper
   double epoch_ms = 500;     // estimated work of one thread between exchanges
   std::uint64_t epochs = 0;  // stop after this many exchanges; 0: no limit
-  double cpu_seconds = 0;    // stop before the process has used this much; 0: no limit
-  double wall_seconds = 0;   // likewise for elapsed time
+  // Stop once the process has used this much CPU, including the time before the search, or this
+  // much wall time has passed since the search began (0: no limit). What the threads
+  // found since the last exchange before that is dropped.
+  double cpu_seconds = 0;
+  double wall_seconds = 0;
 };
 
 struct Report {
+  // Exchanges that count: Options::epochs to repeat the run. 0: a limit passed before the first
+  // one, and the result holds only the starts.
   std::uint64_t epochs = 0;
   double cpu_seconds = 0;
   double wall_seconds = 0;

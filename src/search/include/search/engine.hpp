@@ -55,6 +55,7 @@ struct Settings {
   X(uphill_probability, 0.1) /* share of area steps that may add gates */                        \
   X(start_probability, 0.1)  /* episodes that restart from an input circuit */                   \
   X(dive_probability, 0.3)   /* episodes that reduce depth until stuck */                        \
+  X(drift_probability, 1)    /* episodes that leave an equally large circuit to the next */      \
   X(exchange_low, 0.3)       /* gates worth one late gate, drawn from this range */              \
   X(exchange_high, 5)                                                                            \
   X(growth, 1.8)             /* area limit of a depth reduction, relative to the front */        \
