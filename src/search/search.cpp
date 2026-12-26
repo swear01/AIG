@@ -53,7 +53,13 @@ struct Worker {
         next(0) {}
 
   void start_epoch() {
-    front = shared.front;
+    // An own circuit as good as the shared one stays, so that the threads remain different.
+    Front merged = shared.front;
+    for (auto& [depth, net] : merged)
+      if (const auto own = front.find(depth);
+          own != front.end() && own->second.num_ands() == net.num_ands())
+        net = std::move(own->second);
+    front = std::move(merged);
     spent = shared.spent;
     next = std::max(next, engine.clock()) + static_cast<std::uint64_t>(options.epoch_ms * 1e6);
   }
@@ -67,6 +73,14 @@ struct Worker {
     const Aig net = engine.save();
     add(front, depth, net);
     found.emplace_back(depth, net);
+  }
+  // Replaces the own circuit of this depth by an equally large one, to go on from there later.
+  void drift() {
+    const auto own = front.find(engine.depth());
+    if (own != front.end() && static_cast<int>(own->second.num_ands()) == engine.area()) {
+      if (!engine.correct()) throw std::logic_error("rewriting changed the function");
+      own->second = engine.save();
+    }
   }
   // Smallest known area at this depth, or that of the shallowest circuit.
   int area_near(int depth) const {
@@ -143,6 +157,7 @@ struct Worker {
           }
         }
         record();
+        if (engine.uniform() < cfg.drift_probability) drift();
       }
       const auto work = static_cast<double>(engine.clock() - began);
       spent[served_depth] += work;
@@ -177,13 +192,19 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
   }
   std::vector<std::optional<Worker>> workers(static_cast<std::size_t>(options.threads));
   std::uint64_t epochs = 0;
-  double cpu_last = cpu_start, wall_last = 0;
   std::exception_ptr error;
   // Runs alone, between epochs.
   const auto merge = [&]() noexcept {
     try {
-      for (auto& w : workers) {
+      for (auto& w : workers)
         if (w->error && !error) error = w->error;
+      // Work that ended after a limit does not count.
+      const auto over = [](double now, double limit) { return limit > 0 && now >= limit; };
+      if (error || over(process_cpu(), options.cpu_seconds) || over(wall(), options.wall_seconds)) {
+        shared.stop = true;
+        return;
+      }
+      for (auto& w : workers) {
         for (const auto& [depth, net] : w->found) add(shared.front, depth, net);
         for (const auto& [depth, work] : w->served) shared.spent[depth] += work;
         w->found.clear();
@@ -193,16 +214,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
       error = std::current_exception();
     }
     ++epochs;
-    const double cpu_now = process_cpu(), wall_now = wall();
-    // Another epoch is expected to take as long as the last one.
-    const auto over = [](double now, double last, double limit) {
-      return limit > 0 && now + (now - last) > limit;
-    };
-    shared.stop = error || (options.epochs && epochs >= options.epochs) ||
-                  over(cpu_now, cpu_last, options.cpu_seconds) ||
-                  over(wall_now, wall_last, options.wall_seconds);
-    cpu_last = cpu_now;
-    wall_last = wall_now;
+    shared.stop = error || (options.epochs && epochs >= options.epochs);
   };
   std::barrier barrier(options.threads, merge);
   std::barrier ready(options.threads);
