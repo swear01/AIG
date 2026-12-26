@@ -8,6 +8,7 @@ executable reports none.
 import json
 import math
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -17,8 +18,8 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from aigdriver import (AigCrash, AigError, CheckpointUsage, Session, Stats, flow_script,  # noqa: E402
-                       fmt_path, replay, validate_command, with_depth_cap)
+from aigdriver import (OPT_COMMANDS, AigCrash, AigError, CheckpointUsage, Session, Stats,  # noqa: E402
+                       flow_script, fmt_path, replay, validate_command, with_depth_cap)
 from objective import score  # noqa: E402
 
 
@@ -64,6 +65,18 @@ class Parsing(unittest.TestCase):
                     "fraig $(x)", "quit"]:
             with self.assertRaises(ValueError, msg=bad):
                 validate_command(bad)
+
+    def test_allowlist_matches_engine(self):
+        """Every engine command that optimizes the graph is open to the explorer."""
+        source = open(os.path.join(HERE, "..", "..", "src", "cli", "command_loop.cpp")).read()
+        names = set()
+        for table in ("const Command kCommands[]", "const Flow kFlows[]"):
+            body = source.split(table, 1)[1].split("\n};", 1)[0]
+            names |= set(re.findall(r'^\s*\{"([a-z_0-9]+)",', body, re.M)) | set(re.findall(r'\{"([a-z_0-9]+)", *cmd_', body))
+        others = {"read", "write", "stats", "run", "checkpoint", "restore", "discard", "checkpoints",
+                  "rewrite_pair"}  # rewrite_pair is not implemented
+        self.assertLess(others, names)
+        self.assertEqual(names - others, OPT_COMMANDS)
 
     def test_depth_cap(self):
         self.assertEqual(with_depth_cap("rewrite -z", 30), "rewrite -z --max-depth 30")
