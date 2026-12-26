@@ -125,6 +125,10 @@ struct Worker {
         net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
       const std::uint64_t began = engine.clock();
       engine.load(*net);
+      if (engine.uniform() < cfg.remap_probability) {
+        engine.remap(goal);
+        record();
+      }
       const double exchange_rate =
           cfg.exchange_low * std::pow(cfg.exchange_high / cfg.exchange_low, engine.uniform());
       int aim = engine.depth();

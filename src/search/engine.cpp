@@ -13,15 +13,14 @@
 #include <cstring>
 #include <new>
 
+#include "sop.hpp"
+
 namespace aig::search {
 namespace {
 
 using Ints = std::vector<int>;
 
 constexpr std::size_t kBlock = 32;  // words re-evaluated at a time on complete tables
-constexpr std::array<Word, 6> kMasks{0xaaaaaaaaaaaaaaaaull, 0xccccccccccccccccull,
-                                     0xf0f0f0f0f0f0f0f0ull, 0xff00ff00ff00ff00ull,
-                                     0xffff0000ffff0000ull, 0xffffffff00000000ull};
 
 Word sign(int lit) { return Word{0} - static_cast<Word>(lit & 1); }
 int random_bit(Word x, std::mt19937_64& rng) {
@@ -60,19 +59,6 @@ bool same_table(const Word* p, const Word* q, Word flip, std::size_t words) {
   return true;
 }
 
-// Level of the conjunction of signals at these levels, joining the earliest two first. Uses up
-// the list.
-int tree_level(Ints& levels) {
-  if (levels.empty()) return 0;
-  std::sort(levels.rbegin(), levels.rend());
-  while (levels.size() > 1) {
-    const int x = levels[levels.size() - 2] + 1;
-    levels.resize(levels.size() - 2);
-    levels.insert(std::upper_bound(levels.begin(), levels.end(), x, std::greater<>()), x);
-  }
-  return levels[0];
-}
-
 }  // namespace
 
 std::size_t table_words(std::uint32_t inputs) {
@@ -91,7 +77,8 @@ void Settings::set(std::string_view name, double value) {
     throw std::invalid_argument("setting out of range: " + std::string(name));
   *found = value;
   if (next.cut_leaves < 3 || next.cut_leaves > 16 || next.pair_factors < 2 ||
-      next.exchange_low <= 0 || next.exchange_high < next.exchange_low || next.growth < 1)
+      next.exchange_low <= 0 || next.exchange_high < next.exchange_low || next.growth < 1 || next.remap_leaves < 2 ||
+      next.remap_cuts < 1)
     throw std::invalid_argument("setting out of range: " + std::string(name));
   *this = next;
 }
@@ -524,6 +511,11 @@ Aig Engine::save() const {
   }
   for (int x : g_.outs) net.add_po(lit(x));
   return net;
+}
+
+void Engine::remap(int goal) {
+  load(remapper_.run(save(), goal, static_cast<int>(cfg_.remap_leaves),
+                     static_cast<int>(cfg_.remap_cuts), rng_, clock_));
 }
 
 bool Engine::correct() const {
@@ -1275,32 +1267,6 @@ bool Engine::expand(int k) {
 
 namespace {
 
-// Irredundant cover of a function between `on` and `upper` over variables below n
-// (Minato-Morreale). The result is meaningless once there are more than `limit` cubes.
-template <class Cube>
-Word cover(Word on, Word upper, int n, std::vector<Cube>& cubes, std::size_t limit) {
-  if (!on || cubes.size() > limit) return 0;
-  if (!~upper) {
-    cubes.push_back({0, 0});
-    return ~Word{0};
-  }
-  const int v = n - 1, s = 1 << v;
-  const auto half = [&](Word t, int side) {
-    const Word x = side ? t & kMasks[v] : t & ~kMasks[v];
-    return side ? x | x >> s : x | x << s;
-  };
-  const Word on0 = half(on, 0), on1 = half(on, 1), up0 = half(upper, 0), up1 = half(upper, 1);
-  const std::size_t first = cubes.size();
-  const Word c0 = cover(on0 & ~up1, up0, v, cubes, limit);
-  const std::size_t second = cubes.size();
-  const Word c1 = cover(on1 & ~up0, up1, v, cubes, limit);
-  const std::size_t third = cubes.size();
-  for (std::size_t i = first; i < second; ++i) cubes[i].neg |= 1u << v;
-  for (std::size_t i = second; i < third; ++i) cubes[i].pos |= 1u << v;
-  const Word c2 = cover((on0 & ~c0) | (on1 & ~c1), up0 & up1, v, cubes, limit);
-  return ((c0 | c2) & ~kMasks[v]) | ((c1 | c2) & kMasks[v]);
-}
-
 // The same for 2^(n-6) words. The scratch space takes 4 times as many.
 template <class Cube>
 void cover(const Word* on, const Word* upper, int n, std::vector<Cube>& cubes, std::size_t limit,
@@ -1497,6 +1463,30 @@ bool Engine::collapse(int k) {
   return true;
 }
 
+// Applies one kind of depth move (as in Counts::deepened) to gate k.
+bool Engine::deepen_at(int k, int kind) {
+  switch (kind) {
+    case 0: return balance(k);
+    case 1: return expand(k);
+    case 2:
+      if (!resub(k, g_.level[k] - 1, INT_MIN / 2)) return false;
+      mark_cone(k);
+      substitute(k, build(best_));
+      return true;
+    default: return collapse(k);
+  }
+}
+
+// Probability of trying each kind of depth move: its yield per work, relative to the best kind.
+std::array<double, 4> Engine::kind_chances() const {
+  std::array<double, 4> chance{};
+  // One more win for each kind, so that a kind without wins yet is not judged too early.
+  for (std::size_t i = 0; i < 4; ++i) chance[i] = (kind_wins_[i] + 1) / (kind_work_[i] + 1e6);
+  const double best = *std::max_element(chance.begin(), chance.end());
+  for (double& c : chance) c = std::max(cfg_.kind_least, std::pow(c / best, cfg_.kind_power));
+  return chance;
+}
+
 bool Engine::deepen(int goal, double exchange) {
   adapt_sample();
   analyse(goal);
@@ -1542,23 +1532,50 @@ bool Engine::deepen(int goal, double exchange) {
   };
   int samples = static_cast<int>(cfg_.critical_samples);
   long visited = 0;
+  const auto chances = kind_chances();
+  for (int i = 0; i < 4; ++i) {
+    kind_work_[i] *= 1 - 1 / cfg_.kind_memory;
+    kind_wins_[i] *= 1 - 1 / cfg_.kind_memory;
+  }
+  int observed = -1;  // resub() observes its gate, and collapse() needs an observed one
+  const auto attempt = [&](int k, int kind) {
+    const auto began = clock_;
+    if (kind == 3 && observed != k) observe(k);
+    if (kind >= 2) observed = k;
+    const bool made = rate(kind, deepen_at(k, kind));
+    kind_work_[kind] += static_cast<double>(clock_ - began);
+    return made;
+  };
+  skipped_.clear();
   for (int k : nodes) {
     if (samples <= 0 || (visited++ >= stale && chosen_kind >= 0)) break;
-    bool any = rate(0, balance(k));
-    any |= rate(1, expand(k));
-    if (resub(k, g_.level[k] - 1, INT_MIN / 2)) {
-      mark_cone(k);
-      substitute(k, build(best_));
-      any |= rate(2, true);
-    }
-    any |= rate(3, collapse(k));
+    bool any = false;
+    unsigned left = 0;
+    for (int kind = 0; kind < 4; ++kind)
+      if (chances[kind] >= 1 || uniform() < chances[kind])
+        any |= attempt(k, kind);
+      else
+        left |= 1u << kind;
     samples -= any;
+    if (any) continue;
+    if (left)
+      skipped_.emplace_back(k, left);
+    else if (memory)
+      failed_[name(k)] = depth_steps_;
+  }
+  // Nothing worked: try what was left out.
+  for (const auto& [k, left] : skipped_) {
+    if (chosen_kind >= 0) break;
+    bool any = false;
+    for (int kind = 0; kind < 4; ++kind)
+      if (left >> kind & 1) any |= attempt(k, kind);
     if (memory && !any) failed_[name(k)] = depth_steps_;
   }
   if (failed_.size() > 100000) failed_.clear();
   release(base_);
   if (chosen_kind < 0) return false;
   ++counts_.deepened[static_cast<std::size_t>(chosen_kind)];
+  ++kind_wins_[static_cast<std::size_t>(chosen_kind)];
   std::swap(g_, chosen_);
   release(chosen_);
   analysed_ = false;
