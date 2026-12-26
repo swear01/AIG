@@ -41,7 +41,7 @@ namespace {
 Status allocate_words(std::uint32_t*& data, std::size_t words) {
   cudaMemPool_t pool{};
   if (auto status = detail::check(default_pool(pool), "GPU memory pool"); !status) return status;
-  auto threshold = std::numeric_limits<cuuint64_t>::max();
+  auto threshold = std::numeric_limits<std::uint64_t>::max();
   if (auto status = detail::check(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
                                                           &threshold), "GPU memory pool"); !status)
     return status;
