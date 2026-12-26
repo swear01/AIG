@@ -1,0 +1,280 @@
+#include "search/search.hpp"
+
+#include <algorithm>
+#include <barrier>
+#include <chrono>
+#include <cmath>
+#include <ctime>
+#include <exception>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <tuple>
+
+namespace aig::search {
+namespace {
+
+double process_cpu() {
+  timespec t{};
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+  return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
+}
+
+bool add(Front& front, int depth, const Aig& net) {
+  const auto after = front.upper_bound(depth);
+  if (after != front.begin() && std::prev(after)->second.num_ands() <= net.num_ands()) return false;
+  for (auto it = front.lower_bound(depth); it != front.end();)
+    it = it->second.num_ands() >= net.num_ands() ? front.erase(it) : std::next(it);
+  front.emplace(depth, net);
+  return true;
+}
+
+struct Shared {
+  Front front;
+  std::map<int, double> spent;  // estimated work per depth
+  std::vector<std::pair<int, Aig>> starts;
+  bool stop = false;
+};
+
+struct Worker {
+  const Options& options;
+  Shared& shared;
+  Engine engine;
+  Front front;  // the shared front of the last exchange and own finds since
+  std::vector<std::pair<int, Aig>> found;
+  std::map<int, double> spent, served;  // own view of all work; own work since the exchange
+  std::uint64_t next;                   // clock of the next exchange
+  std::exception_ptr error;
+
+  Worker(const Options& o, Shared& s, int index, const Aig& golden)
+      : options(o),
+        shared(s),
+        engine(o.seed * 1000003 + static_cast<std::uint64_t>(index), golden, o.settings),
+        next(0) {}
+
+  void start_epoch() {
+    front = shared.front;
+    spent = shared.spent;
+    next = std::max(next, engine.clock()) + static_cast<std::uint64_t>(options.epoch_ms * 1e6);
+  }
+  void record() {
+    const int depth = engine.depth();
+    const auto after = front.upper_bound(depth);
+    if (after != front.begin() &&
+        static_cast<int>(std::prev(after)->second.num_ands()) <= engine.area())
+      return;
+    if (!engine.correct()) throw std::logic_error("rewriting changed the function");
+    const Aig net = engine.save();
+    add(front, depth, net);
+    found.emplace_back(depth, net);
+  }
+  // Smallest known area at this depth, or that of the shallowest circuit.
+  int area_near(int depth) const {
+    auto it = front.upper_bound(depth);
+    if (it != front.begin()) --it;
+    return static_cast<int>(it->second.num_ands());
+  }
+
+  // Runs until exchange() returns false.
+  template <class Exchange>
+  void run(Exchange exchange) {
+    const Settings& cfg = options.settings;
+    bool going = true;
+    const auto proceed = [&] {
+      while (going && engine.clock() >= next) going = exchange();
+      return going;
+    };
+    while (proceed()) {
+      if (front.begin()->second.num_ands() == 0) {  // wires only: nothing to improve
+        engine.advance(next - engine.clock());
+        continue;
+      }
+      // Choose a depth by work done against its weight, down to one below the front.
+      const int least = front.begin()->first;
+      const int most = std::min(options.max_depth, std::prev(front.end())->first);
+      int goal = std::max(1, least - 1);
+      double lowest = 1e300;
+      for (int d = goal, last = std::max(goal, most); d <= last; ++d) {
+        const double t = spent[d] * std::pow(d, cfg.depth_bias) * (1 + 0.1 * engine.uniform());
+        if (t < lowest) {
+          lowest = t;
+          goal = d;
+        }
+      }
+      const int served_depth = goal;
+      // Start from this depth, or push down a circuit that is a few levels deeper.
+      auto from = front.upper_bound(goal + engine.pick(static_cast<int>(cfg.reach) + 1));
+      if (from != front.begin()) --from;
+      const Aig* net = &from->second;
+      if (engine.uniform() < cfg.dive_probability) goal = 1;
+      if (engine.uniform() < cfg.start_probability)
+        net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
+      const std::uint64_t began = engine.clock();
+      engine.load(*net);
+      const double exchange_rate =
+          cfg.exchange_low * std::pow(cfg.exchange_high / cfg.exchange_low, engine.uniform());
+      int aim = engine.depth();
+      bool ok = true;
+      while (engine.depth() > goal && proceed()) {
+        const int depth = engine.depth();
+        if (depth <= aim) aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
+        if (!engine.deepen(std::max(goal, aim), exchange_rate) ||
+            engine.area() > cfg.growth * std::max(1, area_near(depth - 1))) {
+          ok = false;
+          break;
+        }
+        for (int i = static_cast<int>(cfg.cleanup); i > 0; --i)
+          engine.shrink(std::max(goal, aim), 0);
+        if (engine.depth() < depth) record();
+      }
+      if (ok && going) {
+        int low = engine.area();
+        for (int dry = 0; dry < static_cast<int>(cfg.patience) && proceed();) {
+          const auto uphill = static_cast<int>(cfg.uphill);
+          int slack = engine.uniform() < cfg.uphill_probability ? engine.pick(uphill + 1) : 0;
+          if (engine.area() + slack > low + uphill) slack = 0;
+          engine.shrink(goal, slack);
+          if (engine.area() < low) {
+            low = engine.area();
+            dry = 0;
+            record();
+          } else {
+            ++dry;
+          }
+        }
+        record();
+      }
+      const auto work = static_cast<double>(engine.clock() - began);
+      spent[served_depth] += work;
+      served[served_depth] += work;
+    }
+  }
+};
+
+}  // namespace
+
+Front search(const std::vector<Aig>& starts, const Options& options, Report* report) {
+  if (starts.empty()) throw std::invalid_argument("no starting circuit");
+  if (options.threads < 1 || !(options.epoch_ms > 0))
+    throw std::invalid_argument("threads and epoch must be positive");
+  if (!options.epochs && !(options.cpu_seconds > 0) && !(options.wall_seconds > 0))
+    throw std::invalid_argument("the search needs a limit");
+  const double cpu_start = process_cpu();
+  const auto wall_start = std::chrono::steady_clock::now();
+  const auto wall = [&] {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
+  };
+
+  Shared shared;
+  {
+    Engine e(options.seed, starts[0], options.settings);
+    for (const Aig& net : starts) {
+      e.load(net);
+      if (!e.correct()) throw std::invalid_argument("starting circuits differ in function");
+      shared.starts.emplace_back(e.depth(), e.save());
+      add(shared.front, e.depth(), shared.starts.back().second);
+    }
+  }
+  std::vector<std::optional<Worker>> workers(static_cast<std::size_t>(options.threads));
+  std::uint64_t epochs = 0;
+  double cpu_last = cpu_start, wall_last = 0;
+  std::exception_ptr error;
+  // Runs alone, between epochs.
+  const auto merge = [&]() noexcept {
+    try {
+      for (auto& w : workers) {
+        if (w->error && !error) error = w->error;
+        for (const auto& [depth, net] : w->found) add(shared.front, depth, net);
+        for (const auto& [depth, work] : w->served) shared.spent[depth] += work;
+        w->found.clear();
+        w->served.clear();
+      }
+    } catch (...) {
+      error = std::current_exception();
+    }
+    ++epochs;
+    const double cpu_now = process_cpu(), wall_now = wall();
+    // Another epoch is expected to take as long as the last one.
+    const auto over = [](double now, double last, double limit) {
+      return limit > 0 && now + (now - last) > limit;
+    };
+    shared.stop = error || (options.epochs && epochs >= options.epochs) ||
+                  over(cpu_now, cpu_last, options.cpu_seconds) ||
+                  over(wall_now, wall_last, options.wall_seconds);
+    cpu_last = cpu_now;
+    wall_last = wall_now;
+  };
+  std::barrier barrier(options.threads, merge);
+  std::barrier ready(options.threads);
+  const auto body = [&](int index) {
+    std::optional<Worker>& w = workers[static_cast<std::size_t>(index)];
+    // Memory of an engine is touched first by its own thread.
+    std::exception_ptr failed;
+    try {
+      w.emplace(options, shared, index, starts[0]);
+    } catch (...) {
+      failed = std::current_exception();
+    }
+    if (failed) std::rethrow_exception(failed);  // out of memory: nothing to salvage
+    ready.arrive_and_wait();
+    const auto exchange = [&] {
+      barrier.arrive_and_wait();
+      if (shared.stop) return false;
+      w->start_epoch();
+      return true;
+    };
+    w->start_epoch();
+    try {
+      w->run(exchange);
+    } catch (...) {
+      w->error = std::current_exception();
+      barrier.arrive_and_wait();  // merge() sees the error and stops everyone
+    }
+  };
+  {
+    std::vector<std::jthread> threads;
+    for (int i = 0; i < options.threads; ++i) threads.emplace_back(body, i);
+  }
+  if (error) std::rethrow_exception(error);
+  if (report) {
+    report->epochs = epochs;
+    report->cpu_seconds = process_cpu() - cpu_start;
+    report->wall_seconds = wall();
+    for (const auto& w : workers) report->threads.push_back(w->engine.counts());
+  }
+  return shared.front;
+}
+
+bool equivalent(const Aig& a, const Aig& b) {
+  if (a.num_pis != b.num_pis || a.num_pos() != b.num_pos() || a.num_pis > kMaxInputs) return false;
+  constexpr std::size_t kWords = 16;
+  const std::size_t words = table_words(a.num_pis);
+  const auto simulate = [](const Aig& g, std::size_t from, std::vector<Word>& t) {
+    static constexpr Word kMask[] = {0xaaaaaaaaaaaaaaaaull, 0xccccccccccccccccull,
+                                     0xf0f0f0f0f0f0f0f0ull, 0xff00ff00ff00ff00ull,
+                                     0xffff0000ffff0000ull, 0xffffffff00000000ull};
+    t.assign(g.num_nodes() * kWords, 0);
+    for (NodeId k = 1; k < g.num_nodes(); ++k)
+      for (std::size_t w = 0; w < kWords; ++w)
+        if (g.is_pi(k)) {
+          t[k * kWords + w] = k <= 6 ? kMask[k - 1] : Word{0} - ((from + w) >> (k - 7) & 1);
+        } else {
+          const Lit x = g.fanin0[k], y = g.fanin1[k];
+          t[k * kWords + w] = (t[lit_id(x) * kWords + w] ^ (Word{0} - (x & 1))) &
+                              (t[lit_id(y) * kWords + w] ^ (Word{0} - (y & 1)));
+        }
+  };
+  std::vector<Word> s, t;
+  for (std::size_t from = 0; from < words; from += kWords) {
+    simulate(a, from, s);
+    simulate(b, from, t);
+    for (std::size_t o = 0; o < a.pos.size(); ++o)
+      for (std::size_t w = 0; w < kWords; ++w)
+        if ((s[lit_id(a.pos[o]) * kWords + w] ^ (Word{0} - (a.pos[o] & 1))) !=
+            (t[lit_id(b.pos[o]) * kWords + w] ^ (Word{0} - (b.pos[o] & 1))))
+          return false;
+  }
+  return true;
+}
+
+}  // namespace aig::search

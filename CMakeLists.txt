@@ -5,16 +5,21 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/AigSelectCompiler.cmake)
 project(AIG VERSION 0.2.0 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
+option(AIG_CPU_ONLY
+  "Build only aig-search and the host libraries and tests; needs neither CUDA nor a download" OFF)
 include(CTest)
 include(AigToolchain)
-include(AigDependencies)
+if(NOT AIG_CPU_ONLY)
+  include(AigDependencies)
+endif()
 
 # Module directories are owned by different work streams; each is added only
 # once it exists so modules can land independently.
 #   tools/gen_rwr_lib, src/rwr, tests/rwr -> aig_rwr
 #   src/aig, tests/aig                    -> aig_core
+#   src/search, tests/search              -> aig_search, aig-search (CPU only)
 #   src/cli                               -> aig_cli
-foreach(_aig_dir IN ITEMS
+set(_aig_modules
     src/aig
     tools/gen_rwr_lib
     src/rwr
@@ -22,8 +27,13 @@ foreach(_aig_dir IN ITEMS
     src/eval
     src/refactor
     src/resub
-    src/gpu
-    src/cli)
+    src/search)
+set(_aig_tests tests/aig tests/rwr tests/analysis tests/resub tests/search)
+if(NOT AIG_CPU_ONLY)
+  list(APPEND _aig_modules src/gpu src/cli)
+  list(APPEND _aig_tests tests/cec tests/gpu)
+endif()
+foreach(_aig_dir IN LISTS _aig_modules)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_aig_dir}/CMakeLists.txt)
     add_subdirectory(${_aig_dir})
   endif()
@@ -35,7 +45,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp AND TARGET aig_cli)
 endif()
 
 if(BUILD_TESTING)
-  foreach(_aig_dir IN ITEMS tests tests/aig tests/rwr tests/cec tests/analysis tests/resub tests/gpu)
+  foreach(_aig_dir IN ITEMS tests ${_aig_tests})
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_aig_dir}/CMakeLists.txt)
       add_subdirectory(${_aig_dir})
     endif()

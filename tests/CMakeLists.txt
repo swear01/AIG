@@ -18,13 +18,17 @@ function(aig_add_gpu_test name)
   aig_require_device(${name})
 endfunction()
 
+aig_add_test(toolchain_smoke toolchain/toolchain_smoke.cpp)
+target_link_libraries(toolchain_smoke PRIVATE OpenMP::OpenMP_CXX)
+
+if(AIG_CPU_ONLY)
+  return()
+endif()
+
 # Exits 0 with a CUDA device and 77 without; tests outside C++ use it to skip.
 add_executable(cuda_device_probe support/cuda_device_probe.cpp)
 target_include_directories(cuda_device_probe PRIVATE support)
 target_link_libraries(cuda_device_probe PRIVATE CUDA::cudart aig_warnings)
-
-aig_add_test(toolchain_smoke toolchain/toolchain_smoke.cpp)
-target_link_libraries(toolchain_smoke PRIVATE OpenMP::OpenMP_CXX)
 
 aig_add_gpu_test(cuda_smoke toolchain/cuda_smoke.cu)
 set_target_properties(cuda_smoke PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)

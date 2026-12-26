@@ -18,6 +18,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(OpenMP REQUIRED COMPONENTS CXX)
+find_package(Threads REQUIRED)
 
 # Common warnings for project targets: link against aig_warnings.
 add_library(aig_warnings INTERFACE)
@@ -28,8 +29,12 @@ if(AIG_WERROR)
   target_compile_options(aig_warnings INTERFACE $<$<COMPILE_LANGUAGE:CXX>:-Werror>)
 endif()
 
-# ---- CUDA (required) -------------------------------------------------------
-# Every pass runs on the GPU; there is no CPU-only build.
+# ---- CUDA --------------------------------------------------------------------
+# Every pass of `aig` runs on the GPU. AIG_CPU_ONLY builds the separate aig-search instead.
+if(AIG_CPU_ONLY)
+  message(STATUS "AIG: CPU only, building aig-search without aig")
+  return()
+endif()
 if(NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX})
   find_program(AIG_NVCC NAMES nvcc
     HINTS ENV CUDA_HOME ENV CUDA_PATH
