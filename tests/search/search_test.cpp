@@ -93,6 +93,40 @@ void engine_steps() {
   }
 }
 
+void remaps() {
+  // Rebuilding keeps the function, for every cut size.
+  for (std::uint32_t inputs : {1u, 2u, 5u, 8u, 12u})
+    for (int leaves : {2, 4, 6}) {
+      const Aig golden = random_circuit(inputs, 150, 6, inputs);
+      search::Remapper remapper;
+      std::mt19937_64 rng(3);
+      std::uint64_t work = 0;
+      for (int goal : {0, 100}) {
+        const Aig net = remapper.run(golden, goal, leaves, 8, rng, work);
+        EXPECT(check_topological(net).has_value());
+        EXPECT(search::equivalent(net, golden));
+      }
+      EXPECT(work > 0);
+      search::Settings settings;
+      settings.remap_leaves = leaves;
+      search::Engine e(7, golden, settings);
+      e.remap(1);
+      EXPECT(e.correct());
+      EXPECT(search::equivalent(e.save(), golden));
+    }
+  // A ripple carry is not the shallowest form, and a circuit without gates stays as it is.
+  search::Engine e(7, adder(8), {});
+  const int before = e.depth();
+  e.remap(1);
+  EXPECT(e.depth() < before);
+  Aig bare = Aig::with_inputs(2);
+  bare.add_po(kLitFalse);
+  bare.add_po(lit_not(bare.pi_lit(1)));
+  search::Engine none(7, bare, {});
+  none.remap(1);
+  EXPECT(none.correct() && none.area() == 0);
+}
+
 void improves_adder() {
   const Aig golden = adder(6);
   search::Options options;
@@ -163,6 +197,7 @@ void corner_cases() {
 
 int main() {
   engine_steps();
+  remaps();
   improves_adder();
   repeats();
   corner_cases();
