@@ -14,6 +14,9 @@ inline Status check(cudaError_t status, const char* operation) {
   return std::unexpected(std::string(operation) + ": " + cudaGetErrorString(status));
 }
 
+// Returns the pool memory that no buffer uses to the driver, after all device work is done.
+cudaError_t trim_pool();
+
 inline Status copy_and_wait(void* to, const void* from, std::size_t bytes,
                             cudaMemcpyKind kind, cudaStream_t stream) {
   if (auto status = check(cudaMemcpyAsync(to, from, bytes, kind, stream), "cudaMemcpyAsync");

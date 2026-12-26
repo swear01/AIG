@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -231,5 +232,11 @@ int main(int argc, char** argv) {
   }
   return aig::cli::run_command_loop(engine, std::cin, std::cout, std::cerr,
                                     {.mode = aig::cli::Mode::interactive,
-                                     .prompt = ::isatty(STDIN_FILENO) == 1});
+                                     .prompt = ::isatty(STDIN_FILENO) == 1,
+                                     // While no command is waiting, other processes can use
+                                     // the device memory the last pass freed.
+                                     .before_read = [&] {
+                                       pollfd input{STDIN_FILENO, POLLIN, 0};
+                                       if (::poll(&input, 1, 0) == 0) gpu.release_unused_memory();
+                                     }});
 }

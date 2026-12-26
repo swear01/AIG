@@ -433,9 +433,30 @@ void search_list_sizes() {
   }
 }
 
+// A released buffer stays in the pool for the next one until the pool is trimmed.
+void pool_keeps_released_memory() {
+  const auto reserved = [] {
+    cudaMemPool_t pool{};
+    unsigned long long bytes = 0;
+    CHECK(cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess);
+    CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &bytes) == cudaSuccess);
+    return static_cast<std::size_t>(bytes);
+  };
+  constexpr std::size_t words = std::size_t{1} << 26;
+  gpu::detail::WordBuffer buffer;
+  CHECK(buffer.reserve(words).has_value());
+  CHECK(buffer.discard().has_value());
+  CHECK(cudaDeviceSynchronize() == cudaSuccess);
+  const auto kept = reserved();
+  CHECK(kept >= words * sizeof(std::uint32_t));
+  CHECK(gpu::detail::trim_pool() == cudaSuccess);
+  CHECK(reserved() + words * sizeof(std::uint32_t) <= kept);
+}
+
 }  // namespace
 
 int main() {
+  pool_keeps_released_memory();
   check_root_order();
   search_list_sizes();
   listed_roots();

@@ -23,6 +23,7 @@
 
 #include "aig/canon.hpp"
 #include "fraig_sat.hpp"  // available_cpus
+#include "internal.cuh"
 
 namespace aig::gpu {
 namespace {
@@ -1365,6 +1366,8 @@ Result<Aig> rewire(const Aig& input, std::uint32_t max_depth, const RewireOption
   auto start = canon.run(input);
   if (!start) return std::unexpected(start.error());
   Aig cur = std::move(*start);
+  // The windows use plain allocations and size their scratch by the free memory.
+  REWIRE_CUDA(detail::trim_pool());
   const auto t_begin = Clock::now();
   Pool pool(detail::available_cpus());
   Selector selector(o, pool);

@@ -331,9 +331,17 @@ bool RewriteEngine::discard_workspaces(int keep_slot) {
     }
   }
 
-  if (cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
+  // Kernel stacks and allocations outside the pool can only use what the pool gives back.
+  if (detail::trim_pool() != cudaSuccess) return false;
   cudaGetLastError();
   return true;
+}
+
+void RewriteEngine::release_unused_memory() {
+  // Before the first graph there is nothing to return, and CUDA need not start.
+  if (!device_bytes()) return;
+  detail::trim_pool();
+  cudaGetLastError();
 }
 
 Result<Aig> RewriteEngine::download() const {

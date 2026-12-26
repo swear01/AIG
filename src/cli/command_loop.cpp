@@ -628,6 +628,7 @@ int run_command_loop(Engine& engine, std::istream& in, std::ostream& out, std::o
   CommandContext context;
   while (true) {
     if (options.prompt) err << "aig> " << std::flush;
+    if (options.before_read) options.before_read();
     if (!std::getline(in, line)) {
       if (in.bad()) {
         err << "aig: error: read error\n" << std::flush;
