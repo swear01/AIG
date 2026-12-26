@@ -111,11 +111,15 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
       return status;
     evaluator_.hash_revision_ = graph.revision_;
     // The graph is not published yet and its arrays belong to this slot. The first
-    // attempt uses the slots the batch freed, so every buffer of the pass still fits.
+    // attempt takes the slots the batch freed. A zero-gain batch frees next to none
+    // while its rounds still add ANDs, so a sixteenth of the ANDs is always spare.
+    // A guess that is too small evaluates every listed root again after a restart,
+    // and the restart then takes all slots of the arrays.
     const auto slots = static_cast<std::uint32_t>(g.fanin1 - g.fanin0);
     auto capacity = slots;
     if (!restarted) {
-      capacity = std::min(slots, std::max(base_nodes, g.node_count));
+      const auto spare = (g.node_count - g.first_and) / 16 + 1024;
+      capacity = std::min(slots, std::max(base_nodes, g.node_count + spare));
       capacity = g.node_count + std::min(followup_spare_, capacity - g.node_count);
     }
     if (auto status = rounds.begin(const_cast<Lit*>(g.fanin0), const_cast<Lit*>(g.fanin1),
