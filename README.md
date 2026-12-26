@@ -4,7 +4,7 @@
 
 首版提供 AIG → AIG 最佳化，讀寫 AIGER。AIG 和其他電路表示之間的轉換留到下一階段。
 
-專案以 Linux 為開發、測試與部署平台，使用 C++23、GCC 和 `nvcc`。只支援 CUDA 建置。`fraig` 的 SAT 求解以及 `rewire` 的 window 選取與重建使用 CPU。
+專案以 Linux 為開發、測試與部署平台，使用 C++23、GCC 和 `nvcc`。`aig` 只支援 CUDA 建置。`fraig` 的 SAT 求解以及 `rewire` 的 window 選取與重建使用 CPU。
 
 [架構與開發規則](docs/architecture.md)定義資料表示、改寫語意、工具鏈和驗收方式。使用說明、指令參考、內部設計與效能量測見 [wiki](https://github.com/swear01/AIG/wiki)。
 
@@ -54,6 +54,18 @@ discard base
 ```
 
 比較三次 `stats`，先排除超出目標深度的結果，再比 AND 數。若第二條路線必須守住基準深度，將第一個 `stats` 的 `depth` 值傳給 `resub --max-depth`。`stats` 的時間只涵蓋前一條指令。選擇 cut 預算與管理顯存見 [Wiki 使用指南](https://github.com/swear01/AIG/wiki/Usage)。
+
+## 沒有 GPU 的小型電路
+
+`aig-search` 是獨立的 CPU 執行檔，適合最多 20 個輸入、幾十到幾千個 AND 的電路。它從一張以上功能相同的 AIGER 出發，隨機搜尋整條深度對 AND 數的前緣。
+
+```sh
+cmake -S . -B build-cpu -G Ninja -DAIG_CPU_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cpu
+build-cpu/src/search/aig-search --out front --cpu 600 --threads 4 --seed 1 start*.aig
+```
+
+每個深度寫一個 `front/<深度>.aig`。預設針對建置主機的指令集編譯，要搬到別台機器時加 `-DAIG_SEARCH_NATIVE=OFF`。做法見[架構](docs/architecture.md#cpu-小型電路搜尋)。
 
 ## LLM 流程探索
 

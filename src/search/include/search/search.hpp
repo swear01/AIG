@@ -1,0 +1,44 @@
+// Parallel search for a depth-area front of small circuits (see engine.hpp).
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <vector>
+
+#include "aig/aig.hpp"
+#include "search/engine.hpp"
+
+namespace aig::search {
+
+struct Options {
+  Settings settings;
+  std::uint64_t seed = 1;
+  int threads = 1;
+  int max_depth = 64;        // no time goes to deeper circuits, unless all are deeper
+  double epoch_ms = 500;     // estimated work of one thread between exchanges
+  std::uint64_t epochs = 0;  // stop after this many exchanges; 0: no limit
+  double cpu_seconds = 0;    // stop before the process has used this much; 0: no limit
+  double wall_seconds = 0;   // likewise for elapsed time
+};
+
+struct Report {
+  std::uint64_t epochs = 0;
+  double cpu_seconds = 0;
+  double wall_seconds = 0;
+  std::vector<Counts> threads;
+};
+
+// The smallest circuit found per depth, without those that a shallower one matches in area.
+using Front = std::map<int, Aig>;
+
+// Every circuit in `starts` must compute the same function; at least one is needed.
+//
+// Threads work alone and exchange their fronts after equal amounts of estimated work, in thread
+// order. The result therefore depends only on the starts, the options and the number of
+// exchanges, not on timing. Time limits are checked at exchanges only.
+Front search(const std::vector<Aig>& starts, const Options& options, Report* report = nullptr);
+
+// Whether two circuits have the same outputs for every input, by simulation from scratch.
+bool equivalent(const Aig& a, const Aig& b);
+
+}  // namespace aig::search
