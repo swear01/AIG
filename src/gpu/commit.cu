@@ -249,82 +249,242 @@ __device__ Lit intern(Build b, Lit x, Lit y) {
   }
 }
 
-// Keep the insertion-sort path local. Longer trees use two global arrays.
-constexpr std::uint32_t kLocalBalanceLeaves = 64;
+// Builds one tree of more than kLocalBalanceLeaves leaves with all 32 lanes of a warp. Every
+// lane calls it with the same arguments. The terms are sorted by (level, literal), then the
+// earliest level is paired off in order, round by round: an odd last term is paired first in
+// the next round. A joined term is one level later than its round, so the joined terms form a
+// second queue ordered by level, and the pairs are those of joining the two earliest terms
+// one at a time.
+struct WideBalance {
+  Build b;
+  unsigned lane;
 
-// `spare` holds `count` more words and is used when the tree has many terms.
-__device__ Lit balance_resolved(Build b, Lit* work, Lit* spare, std::uint32_t count,
-                                bool prefer_sharing) {
-  const auto level = [&](Lit lit) { return b.level[lit >> 1]; };
-  const auto later = [&](Lit a, Lit c) {
-    const auto left = level(a), right = level(c);
-    return left == right ? a > c : left > right;
-  };
-  const auto deduplicate = [&] {
-    std::uint32_t unique = 0;
-    Lit previous = kLitInvalid;
-    for (std::uint32_t i = 0; i < count; ++i) {
-      const Lit lit = work[i];
-      if (lit == kLitFalse || (lit ^ 1u) == previous) return 0u;
-      if (lit != kLitTrue && lit != previous) work[unique++] = lit;
-      previous = lit;
+  static constexpr unsigned kAll = 0xffffffffu;
+
+  __device__ std::uint32_t level(Lit lit) const { return b.level[lit >> 1]; }
+
+  // Resolves the leaves from `checked` on into `work`. Stops at the first group with a leaf
+  // that is not rebuilt yet and names that node in `blocked`.
+  __device__ bool resolve(const Lit* leaves, Lit* work, std::uint32_t count,
+                          std::uint32_t& checked, NodeId& blocked) const {
+    for (; checked < count; checked += 32) {
+      const auto i = checked + lane;
+      NodeId missing = 0;
+      if (i < count) {
+        const auto lit = leaves[i];
+        const auto id = lit >> 1;
+        const auto mapped = id < b.graph.first_and
+            ? id << 1 : Atomic(b.mapping[id]).load(cuda::memory_order_acquire);
+        if (mapped == kWaiting) missing = id;
+        else work[i] = mapped ^ (lit & 1u);
+      }
+      if (const auto waiting = __ballot_sync(kAll, missing != 0)) {
+        blocked = __shfl_sync(kAll, missing, __ffs(waiting) - 1);
+        return false;
+      }
     }
-    if (!unique) work[unique++] = kLitTrue;
-    return unique;
-  };
-  if (count > kLocalBalanceLeaves) {
-    // One thread builds the tree, so its cost stays linear in the terms: a radix sort by
-    // (level, literal), then a merge of two queues. Both queues stay ordered by level,
-    // because joining the two earliest terms never gives an earlier one than the last.
-    // Equal and complementary literals have one level, so they end up as neighbours.
-    unsigned long long differing = 0;
-    for (std::uint32_t i = 1; i < count; ++i) {
-      differing |= (static_cast<unsigned long long>(level(work[i]) ^ level(work[0])) << 32) |
-                   (work[i] ^ work[0]);
+    __syncwarp();
+    return true;
+  }
+
+  // Stable radix sort by (level, literal), skipping the digits that do not differ. Each lane
+  // moves one consecutive piece of the terms.
+  __device__ void sort(Lit*& work, Lit*& spare, std::uint32_t count) const {
+    const auto first = work[0];
+    const auto first_level = level(first);
+    std::uint32_t literals = 0, levels = 0;
+    for (auto i = lane; i < count; i += 32) {
+      literals |= work[i] ^ first;
+      levels |= level(work[i]) ^ first_level;
     }
-    // A stable pass per 4-bit digit that differs, low digits first.
+    for (int offset = 16; offset; offset >>= 1) {
+      literals |= __shfl_xor_sync(kAll, literals, offset);
+      levels |= __shfl_xor_sync(kAll, levels, offset);
+    }
+    const auto piece = (count + 31) / 32;
+    const auto begin = min(lane * piece, count), end = min(begin + piece, count);
     for (unsigned shift = 0; shift < 64; shift += 4) {
-      if (!((differing >> shift) & 15u)) continue;
+      if (!(((shift < 32 ? literals >> shift : levels >> (shift - 32))) & 15u)) continue;
       const auto digit = [&](Lit lit) {
-        return ((shift < 32 ? lit >> shift : level(lit) >> (shift - 32))) & 15u;
+        return (shift < 32 ? lit >> shift : level(lit) >> (shift - 32)) & 15u;
       };
-      std::uint32_t begin[16] = {};
-      for (std::uint32_t i = 0; i < count; ++i) ++begin[digit(work[i])];
+      std::uint32_t at[16] = {};
+      for (auto i = begin; i < end; ++i) ++at[digit(work[i])];
       std::uint32_t sum = 0;
-      for (auto& bucket : begin) {
-        const auto size = bucket;
-        bucket = sum;
-        sum += size;
+      for (auto& bucket : at) {
+        auto up_to = bucket;  // of the lanes up to this one
+        for (int offset = 1; offset < 32; offset <<= 1) {
+          const auto below = __shfl_up_sync(kAll, up_to, offset);
+          if (lane >= static_cast<unsigned>(offset)) up_to += below;
+        }
+        bucket = sum + up_to - bucket;
+        sum += __shfl_sync(kAll, up_to, 31);
       }
-      for (std::uint32_t i = 0; i < count; ++i) {
+      for (auto i = begin; i < end; ++i) {
         const Lit lit = work[i];
-        spare[begin[digit(lit)]++] = lit;
+        spare[at[digit(lit)]++] = lit;
       }
+      __syncwarp();
       auto* sorted = spare;
       spare = work;
       work = sorted;
     }
-    count = deduplicate();
-    if (!count) return kLitFalse;
-    // `work` holds the terms in order and `spare` the joined ones.
-    std::uint32_t next = 0, head = 0, tail = 0;
-    const auto earliest = [&] {
-      if (head == tail || (next < count && level(work[next]) <= level(spare[head])))
-        return work[next++];
-      return spare[head++];
-    };
-    for (auto terms = count; terms > 1; --terms) {
-      const Lit a = earliest();
-      const Lit joined = intern(b, a, earliest());
-      if (joined == kLitFalse) return kLitFalse;
-      // An existing or simplified node can arrive earlier than the last joined term.
-      auto at = tail++;
-      for (const auto arrival = level(joined); at > head && level(spare[at - 1]) > arrival; --at)
-        spare[at] = spare[at - 1];
-      spare[at] = joined;
-    }
-    return earliest();
   }
+
+  // Drops true and repeated terms of a sorted list. Equal and complementary literals have one
+  // level, so they are neighbours. Returns false if the tree is constant false.
+  __device__ bool deduplicate(Lit* work, std::uint32_t& count) const {
+    std::uint32_t unique = 0;
+    Lit last = kLitInvalid;  // of the group before
+    for (std::uint32_t base = 0; base < count; base += 32) {
+      const auto i = base + lane;
+      const Lit lit = i < count ? work[i] : kLitTrue;
+      const Lit below = __shfl_up_sync(kAll, lit, 1);
+      const Lit previous = lane ? below : last;
+      const bool zero = i < count && (lit == kLitFalse || (lit ^ 1u) == previous);
+      if (__any_sync(kAll, zero)) return false;
+      const bool keep = lit != kLitTrue && lit != previous;
+      const auto kept = __ballot_sync(kAll, keep);
+      last = __shfl_sync(kAll, lit, 31);
+      if (keep) work[unique + __popc(kept & ((1u << lane) - 1))] = lit;
+      __syncwarp();
+      unique += __popc(kept);
+    }
+    count = unique;
+    return true;
+  }
+
+  // One past the last term of [begin, end) that arrives by `arrival`. The terms are ordered.
+  __device__ std::uint32_t arrived(const Lit* terms, std::uint32_t begin, std::uint32_t end,
+                                   std::uint32_t arrival) const {
+    while (begin < end) {
+      const auto step = (end - begin + 31) / 32;
+      const auto last = begin + (lane + 1) * step - 1;
+      const bool whole = last < end && level(terms[last]) <= arrival;
+      begin += __popc(__ballot_sync(kAll, whole)) * step;
+      end = min(end, begin + step - 1);
+    }
+    return begin;
+  }
+
+  // Builds the tree over the resolved terms in `work`. `spare` holds `count` more words.
+  __device__ Lit build(Lit* work, Lit* spare, std::uint32_t count) const {
+    sort(work, spare, count);
+    if (!deduplicate(work, count)) return kLitFalse;
+    if (!count) return kLitTrue;
+    std::uint32_t next = 0, head = 0, tail = 0;
+    Lit odd = kLitInvalid;
+    for (;;) {
+      if (next == count && head == tail) return odd;
+      const auto arrival = min(next < count ? level(work[next]) : kWaiting,
+                               head < tail ? level(spare[head]) : kWaiting);
+      const auto next_end = arrived(work, next, count, arrival);
+      const auto head_end = arrived(spare, head, tail, arrival);
+      const std::uint32_t carried = odd != kLitInvalid;
+      const auto from_work = carried + next_end - next;
+      const auto terms = from_work + head_end - head;
+      const auto term = [&](std::uint32_t i) {
+        if (i < carried) return odd;
+        return i < from_work ? work[next + i - carried] : spare[head + i - from_work];
+      };
+      const auto pairs = terms / 2;
+      bool ordered = true;
+      for (std::uint32_t base = 0; base < pairs; base += 32) {
+        const auto i = base + lane;
+        Lit joined = kLitInvalid;
+        if (i < pairs) {
+          joined = intern(b, term(2 * i), term(2 * i + 1));
+          spare[tail + i] = joined;
+        }
+        if (__any_sync(kAll, joined == kLitFalse)) return kLitFalse;
+        if (__any_sync(kAll, i < pairs && level(joined) != arrival + 1)) ordered = false;
+      }
+      odd = terms % 2 ? term(terms - 1) : kLitInvalid;
+      next = next_end;
+      head = head_end;
+      __syncwarp();
+      if (!ordered && lane == 0) {
+        // A pair that simplified to one of its terms arrives earlier than the others.
+        for (auto end = tail; end < tail + pairs; ++end) {
+          const Lit joined = spare[end];
+          auto at = end;
+          for (const auto own = level(joined); at > head && level(spare[at - 1]) > own; --at)
+            spare[at] = spare[at - 1];
+          spare[at] = joined;
+        }
+      }
+      __syncwarp();
+      tail += pairs;
+    }
+  }
+};
+
+// A tree with more leaves than a warp has lanes is built by the whole warp. One lane would look
+// up the pairs of a term one after another, a cost that grows with the square of the leaves,
+// while the other lanes and every later tree wait for it.
+constexpr std::uint32_t kLaneBalanceLeaves = 32;
+
+struct ArrivalTerm {
+  Lit lit;
+  std::uint32_t level;
+};
+
+// Who builds a tree of at most kLocalBalanceLeaves leaves. One lane does everything itself. In
+// a team every lane of a warp holds the same terms and takes the same steps; the lanes split
+// the hash lookups and one of them adds the new AND.
+struct OneLane {
+  template <class Probe>
+  __device__ bool first(std::uint32_t count, std::uint32_t& at, Lit& hit, Probe probe) const {
+    for (auto i = count; i-- > 0;) {
+      if (!probe(i, hit)) return false;
+      if (hit == kLitInvalid) continue;
+      at = i;
+      return true;
+    }
+    return false;
+  }
+
+  __device__ Lit add(Build b, Lit x, Lit y) const { return intern(b, x, y); }
+};
+
+struct WarpTeam {
+  unsigned lane;
+
+  static constexpr unsigned kAll = 0xffffffffu;
+
+  // The highest term below `count` with a hit, unless probe() refuses a higher one.
+  template <class Probe>
+  __device__ bool first(std::uint32_t count, std::uint32_t& at, Lit& hit, Probe probe) const {
+    for (std::uint32_t done = 0; done < count; done += 32) {
+      const auto below = done + lane;
+      Lit own = kLitInvalid;
+      const bool open = below < count && probe(count - 1 - below, own);
+      const auto hits = __ballot_sync(kAll, open && own != kLitInvalid);
+      const auto closed = __ballot_sync(kAll, !open);
+      if (const auto stop = hits | closed) {
+        const auto winner = __ffs(stop) - 1;
+        if (!((hits >> winner) & 1u)) return false;
+        hit = __shfl_sync(kAll, own, winner);
+        at = count - 1 - (done + winner);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  __device__ Lit add(Build b, Lit x, Lit y) const {
+    Lit out = kLitInvalid;
+    if (lane == 0) out = intern(b, x, y);
+    __syncwarp();
+    return __shfl_sync(kAll, out, 0);
+  }
+};
+
+// Builds a tree of at most kLocalBalanceLeaves leaves, by insertion sort. The latest term comes
+// first.
+template <class Team>
+__device__ Lit balance_resolved(Build b, ArrivalTerm* work, std::uint32_t count,
+                                bool prefer_sharing, Team team) {
   const auto lookup = [&](Lit x, Lit y) {
     const Lit a = min(x, y), c = max(x, y);
     if (a == 0 || (a ^ 1u) == c) return kLitFalse;
@@ -339,56 +499,61 @@ __device__ Lit balance_resolved(Build b, Lit* work, Lit* spare, std::uint32_t co
   for (std::uint32_t i = 1; i < count; ++i) {
     auto position = i;
     const auto leaf = work[i];
-    while (position && later(leaf, work[position - 1])) {
-      work[position] = work[position - 1];
-      --position;
+    for (; position; --position) {
+      const auto before = work[position - 1];
+      if (leaf.level == before.level ? leaf.lit <= before.lit : leaf.level < before.level) break;
+      work[position] = before;
     }
     work[position] = leaf;
   }
-  count = deduplicate();
-  if (!count) return kLitFalse;
+  std::uint32_t unique = 0;
+  Lit previous = kLitInvalid;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const auto term = work[i];
+    if (term.lit == kLitFalse || (term.lit ^ 1u) == previous) return kLitFalse;
+    if (term.lit != kLitTrue && term.lit != previous) work[unique++] = term;
+    previous = term.lit;
+  }
+  if (!unique) return kLitTrue;
+  count = unique;
   while (count > 1) {
-    const Lit a = work[--count];
+    const auto a = work[--count];
     auto partner = count - 1;
-    const auto partner_level = level(work[partner]);
+    const auto partner_level = work[partner].level;
     Lit combined = kLitInvalid;
-    for (auto i = count; i-- > 0;) {
-      if (!prefer_sharing && level(work[i]) != partner_level) break;
-      combined = lookup(a, work[i]);
-      if (combined == kLitInvalid) continue;
-      partner = i;
-      break;
-    }
+    const auto reuse = [&](Lit lit, std::uint32_t terms, bool sharing) {
+      return team.first(terms, partner, combined, [&](std::uint32_t i, Lit& hit) {
+        if (!sharing && work[i].level != partner_level) return false;
+        hit = lookup(lit, work[i].lit);
+        return true;
+      });
+    };
+    bool shared = reuse(a.lit, count, prefer_sharing);
     // A shared pair among the other minimum-level terms keeps the same
     // arrival bound even when the first term has no reusable partner.
-    if (!prefer_sharing && combined == kLitInvalid && count >= 2 &&
-        level(a) == partner_level && level(work[count - 2]) == partner_level) {
+    if (!shared && !prefer_sharing && count >= 2 && a.level == partner_level &&
+        work[count - 2].level == partner_level) {
       const auto second = work[count - 1];
-      for (auto i = count - 1; i-- > 0;) {
-        if (level(work[i]) != partner_level) break;
-        combined = lookup(second, work[i]);
-        if (combined == kLitInvalid) continue;
-        work[count - 1] = a;
-        partner = i;
-        break;
-      }
+      shared = reuse(second.lit, count - 1, false);
+      if (shared) work[count - 1] = a;
     }
-    if (combined == kLitInvalid) combined = intern(b, a, work[partner]);
+    if (!shared) combined = team.add(b, a.lit, work[partner].lit);
     work[partner] = work[--count];
     bool duplicate = false;
-    for (std::uint32_t i = 0; i < count; ++i) duplicate |= work[i] == combined;
+    for (std::uint32_t i = 0; i < count; ++i) duplicate |= work[i].lit == combined;
     if (duplicate) continue;
 
     // Leave existing terms ahead of a newly formed term at the same level.
+    const auto arrival = b.level[combined >> 1];
     auto position = count;
-    while (position && level(work[position - 1]) < level(combined)) {
+    while (position && work[position - 1].level < arrival) {
       work[position] = work[position - 1];
       --position;
     }
-    work[position] = combined;
+    work[position] = {combined, arrival};
     ++count;
   }
-  return work[0];
+  return work[0].lit;
 }
 
 // All dependencies of a tree root are older boundary nodes in the same graph.
@@ -397,15 +562,25 @@ struct RebuildBalance {
   Build b;
   BalanceView trees;
   NodeId blocked = 0;
+  std::uint32_t checked = 0;  // resolved leaves of a tree for the whole warp
 
-  __device__ bool operator()(NodeId root) {
+  enum class Step { waiting, done, team };
+
+  __device__ void publish(NodeId root, Lit output) const {
+    Atomic(b.mapping[root]).store(output, cuda::memory_order_release);
+  }
+
+  // Returns `team` for a tree that the whole warp should try to build.
+  __device__ Step operator()(NodeId root) {
     // Retry only the missing dependency until it is ready. The full scan
     // below still acquires each mapping before using its node and level.
     if (blocked) {
-      if (Atomic(b.mapping[blocked]).load(cuda::memory_order_relaxed) == kWaiting) return false;
+      if (Atomic(b.mapping[blocked]).load(cuda::memory_order_relaxed) == kWaiting)
+        return Step::waiting;
       blocked = 0;
     }
-    if (const auto parent = trees.parents[root]; parent && parent != kLitInvalid) return true;
+    if (const auto parent = trees.parents[root]; parent && parent != kLitInvalid)
+      return Step::done;
     const auto resolve = [&](Lit lit) {
       const auto id = lit >> 1;
       if (id < b.graph.first_and) return lit;
@@ -415,29 +590,75 @@ struct RebuildBalance {
     };
     const auto begin = trees.offsets[root];
     const auto count = trees.offsets[root + 1] - begin;
+    if (count > kLaneBalanceLeaves) return Step::team;
     Lit output;
     if (!count) {
       const auto left = resolve(b.graph.fanin0[root]), right = resolve(b.graph.fanin1[root]);
-      if (left == kWaiting || right == kWaiting) return false;
+      if (left == kWaiting || right == kWaiting) return Step::waiting;
       output = intern(b, left, right);
     } else {
-      Lit short_tree[kLocalBalanceLeaves];
-      auto* work = count <= kLocalBalanceLeaves ? short_tree : trees.work + begin;
+      ArrivalTerm work[kLaneBalanceLeaves];
       for (std::uint32_t i = 0; i < count; ++i) {
-        work[i] = resolve(trees.leaves[begin + i]);
-        if (work[i] == kWaiting) return false;
+        const auto lit = resolve(trees.leaves[begin + i]);
+        if (lit == kWaiting) return Step::waiting;
+        work[i] = {lit, b.level[lit >> 1]};
       }
-      // The leaves of this root are resolved, so their words are free for the sort.
-      output = balance_resolved(b, work, trees.leaves + begin, count, trees.prefer_sharing);
+      output = balance_resolved(b, work, count, trees.prefer_sharing, OneLane{});
     }
-    Atomic(b.mapping[root]).store(output, cuda::memory_order_release);
-    return true;
+    publish(root, output);
+    return Step::done;
   }
 };
 
+// Each warp claims a consecutive group of nodes, as in warp_traverse. Its lanes work on their
+// own roots until some reach a tree for the whole warp, which they then build one by one.
 __global__ void rebuild_balance(Build b, BalanceView trees) {
-  warp_traverse<false>(b.graph.node_count, b.graph.first_and, b.state->next_tile,
-                       RebuildBalance{b, trees});
+  constexpr unsigned width = 32, all = 0xffffffffu;
+  const auto count = b.graph.node_count - b.graph.first_and;
+  const auto groups = count / width + (count % width != 0);
+  const auto lane = threadIdx.x % width;
+  using Step = RebuildBalance::Step;
+  for (;;) {
+    unsigned group = 0;
+    if (lane == 0) group = atomicAdd(b.state->next_tile, 1u);
+    group = __shfl_sync(all, group, 0);
+    if (group >= groups) return;
+    const auto offset = group * width + lane;
+    const NodeId root = b.graph.first_and + offset;
+    RebuildBalance rebuild{b, trees};
+    auto step = offset < count ? Step::waiting : Step::done;
+    do {
+      if (step != Step::done) step = rebuild(root);
+      for (auto team = __ballot_sync(all, step == Step::team); team; team &= team - 1) {
+        const auto owner = __ffs(team) - 1;
+        const auto tree = __shfl_sync(all, root, owner);
+        const auto begin = trees.offsets[tree];
+        const auto leaves = trees.offsets[tree + 1] - begin;
+        auto checked = __shfl_sync(all, rebuild.checked, owner);
+        NodeId blocked = 0;
+        const WideBalance builder{b, lane};
+        const bool ready = builder.resolve(trees.leaves + begin, trees.work + begin, leaves,
+                                           checked, blocked);
+        // The leaves of this root are resolved, so their words are free for the sort.
+        Lit output = kWaiting;
+        if (ready && leaves > kLocalBalanceLeaves) {
+          output = builder.build(trees.work + begin, trees.leaves + begin, leaves);
+        } else if (ready) {
+          ArrivalTerm work[kLocalBalanceLeaves];
+          for (std::uint32_t i = 0; i < leaves; ++i) {
+            const auto lit = trees.work[begin + i];
+            work[i] = {lit, b.level[lit >> 1]};
+          }
+          output = balance_resolved(b, work, leaves, trees.prefer_sharing, WarpTeam{lane});
+        }
+        if (lane != static_cast<unsigned>(owner)) continue;
+        rebuild.checked = checked;
+        rebuild.blocked = blocked;
+        step = ready ? Step::done : Step::waiting;
+        if (ready) rebuild.publish(root, output);
+      }
+    } while (__any_sync(all, step != Step::done));
+  }
 }
 
 struct Rebuild {
