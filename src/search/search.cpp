@@ -155,7 +155,7 @@ struct Worker {
 
 Front search(const std::vector<Aig>& starts, const Options& options, Report* report) {
   if (starts.empty()) throw std::invalid_argument("no starting circuit");
-  if (options.threads < 1 || !(options.epoch_ms > 0))
+  if (options.threads < 1 || !(options.epoch_ms > 0 && options.epoch_ms < 1e9))
     throw std::invalid_argument("threads and epoch must be positive");
   if (!options.epochs && !(options.cpu_seconds > 0) && !(options.wall_seconds > 0))
     throw std::invalid_argument("the search needs a limit");

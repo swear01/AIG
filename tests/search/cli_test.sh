@@ -15,7 +15,7 @@ while read -r depth ands file; do
 done <"$work/1.txt"
 [[ -s $work/1.txt ]]
 "$binary" --settings | grep -qx 'cut_leaves=10'
-for bad in "--epochs x" "--set nope=1" "--set patience" "--bogus" "--epochs 1 $work/none.aig"; do
+for bad in "--epochs x" "--cpu inf" "--epochs 1 --epoch-ms inf" "--set nope=1" "--set patience" "--bogus" "--epochs 1 $work/none.aig"; do
   # shellcheck disable=SC2086
   if "$binary" --out "$work/bad" $bad "$fixtures/and2.aig" >/dev/null 2>&1; then
     echo "accepted: $bad" >&2

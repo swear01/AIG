@@ -14,7 +14,7 @@ struct Options {
   Settings settings;
   std::uint64_t seed = 1;
   int threads = 1;
-  int max_depth = 64;        // no time goes to deeper circuits
+  int max_depth = 64;        // no time goes to deeper circuits, unless all are deeper
   double epoch_ms = 500;     // estimated work of one thread between exchanges
   std::uint64_t epochs = 0;  // stop after this many exchanges; 0: no limit
   double cpu_seconds = 0;    // stop before the process has used this much; 0: no limit

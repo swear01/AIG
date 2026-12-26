@@ -80,18 +80,20 @@ std::size_t table_words(std::uint32_t inputs) {
 }
 
 void Settings::set(std::string_view name, double value) {
+  Settings next = *this;  // a rejected value changes nothing
   double* found = nullptr;
 #define X(field, unused) \
-  if (name == #field) found = &field;
+  if (name == #field) found = &next.field;
   AIG_SEARCH_SETTINGS(X)
 #undef X
   if (!found) throw std::invalid_argument("unknown setting " + std::string(name));
   if (!std::isfinite(value) || value < 0 || value > 1e9)
     throw std::invalid_argument("setting out of range: " + std::string(name));
   *found = value;
-  if (cut_leaves < 3 || cut_leaves > 16 || pair_factors < 2 || exchange_low <= 0 ||
-      exchange_high < exchange_low || growth < 1)
+  if (next.cut_leaves < 3 || next.cut_leaves > 16 || next.pair_factors < 2 ||
+      next.exchange_low <= 0 || next.exchange_high < next.exchange_low || next.growth < 1)
     throw std::invalid_argument("setting out of range: " + std::string(name));
+  *this = next;
 }
 
 // ---- tables ----------------------------------------------------------------------------------

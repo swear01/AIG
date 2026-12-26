@@ -1,5 +1,6 @@
 // aig-search: CPU search for a depth-area front of small circuits.
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -24,7 +25,7 @@ circuit found per depth as DIR/<depth>.aig. Prints "<depth> <ANDs> <file>" per c
   --epochs N      stop after N exchanges between threads (reproduces a run exactly)
   --threads N     search threads (default 1)
   --seed N        random seed (default 1)
-  --max-depth N   spend no time on deeper circuits (default 64)
+  --max-depth N   aim at no deeper circuits (default 64); while all are deeper, get there first
   --epoch-ms X    estimated work of a thread between exchanges (default 500)
   --set NAME=X    change a search setting; --settings lists them
 At least one of --cpu, --wall and --epochs is required.
@@ -34,7 +35,8 @@ template <class T>
 T number(std::string_view text, std::string_view what) {
   T value{};
   const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-  if (error != std::errc{} || end != text.data() + text.size() || !(value >= T{0}))
+  if (error != std::errc{} || end != text.data() + text.size() ||
+      !(value >= T{0}) || !std::isfinite(static_cast<double>(value)))
     throw std::invalid_argument("invalid number for " + std::string(what) + ": " +
                                 std::string(text));
   return value;
