@@ -438,7 +438,9 @@ void pool_keeps_released_memory() {
   const auto reserved = [] {
     cudaMemPool_t pool{};
     unsigned long long bytes = 0;
-    CHECK(cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess);
+    int device = 0;
+    CHECK(cudaGetDevice(&device) == cudaSuccess);
+    CHECK(cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess);
     CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &bytes) == cudaSuccess);
     return static_cast<std::size_t>(bytes);
   };

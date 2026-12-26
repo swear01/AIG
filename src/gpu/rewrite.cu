@@ -338,8 +338,6 @@ bool RewriteEngine::discard_workspaces(int keep_slot) {
 }
 
 void RewriteEngine::release_unused_memory() {
-  // Before the first graph there is nothing to return, and CUDA need not start.
-  if (!device_bytes()) return;
   detail::trim_pool();
   cudaGetLastError();
 }

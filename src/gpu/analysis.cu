@@ -13,34 +13,39 @@
 
 namespace aig::gpu {
 
-// Buffers come from the device's default stream-ordered pool. By default it hands freed
-// memory back to the driver at the next synchronization, and a pass on a large graph then
-// maps the same gigabytes again several times. The pool keeps them instead, until
-// trim_pool() returns what no buffer uses.
-static cudaError_t retained_pool(cudaMemPool_t& pool) {
+namespace {
+// Set by the first allocation, so an idle process that never used CUDA does not start it.
+std::atomic<bool> pool_used{false};
+
+cudaError_t default_pool(cudaMemPool_t& pool) {
   int device = 0;
   if (const auto status = cudaGetDevice(&device); status != cudaSuccess) return status;
-  if (const auto status = cudaDeviceGetDefaultMemPool(&pool, device); status != cudaSuccess)
-    return status;
-  static const cudaError_t retained = [&] {
-    cuuint64_t threshold = std::numeric_limits<cuuint64_t>::max();
-    return cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
-  }();
-  return retained;
+  return cudaDeviceGetDefaultMemPool(&pool, device);
 }
+}  // namespace
 
 cudaError_t detail::trim_pool() {
+  if (!pool_used.load(std::memory_order_relaxed)) return cudaSuccess;
   cudaMemPool_t pool{};
-  if (const auto status = retained_pool(pool); status != cudaSuccess) return status;
+  if (const auto status = default_pool(pool); status != cudaSuccess) return status;
   // Only blocks whose release has completed can go back to the driver.
   if (const auto status = cudaDeviceSynchronize(); status != cudaSuccess) return status;
   return cudaMemPoolTrimTo(pool, 0);
 }
 
 namespace {
+// Buffers come from the device's default stream-ordered pool. By default it hands freed
+// memory back to the driver at the next synchronization, and a pass on a large graph then
+// maps the same gigabytes again several times. The pool keeps them instead, until
+// trim_pool() returns what no buffer uses.
 Status allocate_words(std::uint32_t*& data, std::size_t words) {
   cudaMemPool_t pool{};
-  if (auto status = detail::check(retained_pool(pool), "GPU memory pool"); !status) return status;
+  if (auto status = detail::check(default_pool(pool), "GPU memory pool"); !status) return status;
+  auto threshold = std::numeric_limits<cuuint64_t>::max();
+  if (auto status = detail::check(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold,
+                                                          &threshold), "GPU memory pool"); !status)
+    return status;
+  pool_used.store(true, std::memory_order_relaxed);
   auto result = cudaMallocAsync(&data, words * sizeof(*data), nullptr);
   if (result == cudaErrorMemoryAllocation) {
     // Blocks kept for reuse may not fit this request. Return them and ask once more.
