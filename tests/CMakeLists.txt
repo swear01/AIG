@@ -92,6 +92,10 @@ if(Python3_Interpreter_FOUND)
   endif()
 endif()
 
+# The host-side runner loop, with stub gh and docker commands (ci/runner/README.md).
+add_test(NAME runner_loop
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/ci/runner_test.sh ${PROJECT_SOURCE_DIR}/ci/runner/runner.sh)
+
 # The self-hosted runner's job-started hook rejects fork pull requests (ci/runner/README.md).
 if(Python3_Interpreter_FOUND)
   add_test(NAME runner_job_started_hook

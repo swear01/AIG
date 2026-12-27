@@ -11,10 +11,17 @@ REPO="${AIG_RUNNER_REPO:-swear01/AIG}"
 NAME="${AIG_RUNNER_NAME:-aig-gpu}"
 IMAGE="${AIG_RUNNER_IMAGE:-aig-gpu-runner:latest}"
 VOLUME="${AIG_RUNNER_VOLUME:-aig-runner-work}"
+JOB_NAME='CUDA build and tests (self-hosted GPU)'  # as in ci.yml
 LOCK="${AIG_GPU_LOCK:-/tmp/aig-ge-gpu.lock}"
+# Tells hosts that share a home directory, and so this unit, apart. A digest,
+# because runner names appear in the public job log.
+HOST_ID="${AIG_RUNNER_HOST_ID:-$(sha256sum /etc/machine-id | cut -c1-8)}"
 # Host directory. Mounted read-only in the job, so pull-request code cannot
 # change it. Replaced only after GitHub reports a successful push to main.
-SEALED="${AIG_SCCACHE_MAIN:-$HOME/.aig-ci/sccache-main}"
+# One per host: swapping it would break a job that is copying it elsewhere.
+SEALED="${AIG_SCCACHE_MAIN:-$HOME/.aig-ci/sccache-main-$HOST_ID}"
+RETRY_MIN=30    # seconds between containers, and after the first failure
+RETRY_MAX=1800  # the wait doubles with every further failure up to this
 UNIT=aig-gpu-runner.service
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -35,77 +42,88 @@ restore_sealed() {
   fi
 }
 
-# Copy the main job's cache onto the sealed directory. A pull request can
-# write the work volume, so the decision uses the GitHub job record, not a
-# file the job created. Returns 1 when that record is not visible yet.
-promote_main_cache() {
-  local runner_name=$1 id line conclusion job_name event branch
-  local -a ids
-  mapfile -t ids < <(gh api "repos/$REPO/actions/runs?per_page=10" --jq '.workflow_runs[].id')
-  for id in "${ids[@]}"; do
-    [[ -n $id ]] || continue
+# Prints the conclusion of the push-to-main CI job that ran on runner $1, or
+# nothing when it ran another job. Returns 1 when GitHub cannot be asked.
+main_job_conclusion() {
+  local runner_name=$1 ids id line
+  ids=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=5" \
+    --jq '.workflow_runs[].id') || return 1
+  for id in $ids; do
+    [[ $id =~ ^[0-9]+$ ]] || return 1
     line=$(gh api "repos/$REPO/actions/runs/$id/jobs" \
-      --jq ".jobs[] | select(.runner_name==\"${runner_name}\") | [.conclusion,.name] | @tsv") || return 1
-    [[ -n $line ]] || continue
-    conclusion=${line%%$'\t'*}
-    job_name=${line#*$'\t'}
-    [[ -n $conclusion && $conclusion != null ]] || return 1
-    if [[ $conclusion != success || $job_name != "CUDA build and tests (self-hosted GPU)" ]]; then
-      return 0
-    fi
-    event=$(gh api "repos/$REPO/actions/runs/$id" --jq .event)
-    branch=$(gh api "repos/$REPO/actions/runs/$id" --jq .head_branch)
-    [[ $event == push && $branch == main ]] || return 0
-    local stage=${SEALED}.stage old=${SEALED}.old
-    rm -rf "$stage"
-    mkdir -p "$stage"
-    docker rm -f aig-sccache-promote >/dev/null 2>&1 || true
-    # This function is called from `&&`, which turns set -e off for the whole
-    # call, so the copy's status has to be checked directly.
-    if ! docker run --rm --name aig-sccache-promote --entrypoint /bin/bash \
-      --mount "type=volume,src=$VOLUME,dst=/work,readonly" \
-      --mount "type=bind,src=$stage,dst=/dest" \
-      "$IMAGE" -c '[[ -d /work/sccache/refs_heads_main ]] && cp -a /work/sccache/refs_heads_main/. /dest/'; then
-      echo "sccache: snapshot copy failed for $runner_name" >&2
-      rm -rf "$stage"
-      return 0
-    fi
-    if [[ -n $(ls -A "$stage") ]]; then
-      rm -rf "$old"
-      mv "$SEALED" "$old"
-      if ! mv "$stage" "$SEALED"; then
-        mv "$old" "$SEALED" || true
-        echo "sccache: snapshot swap failed; restored the previous one" >&2
-        return 0
-      fi
-      rm -rf "$old"
-      echo "sccache: sealed main cache updated from $runner_name"
-    else
-      rm -rf "$stage"
-    fi
-    return 0
+      --jq ".jobs[] | select(.runner_name==\"$runner_name\" and .name==\"$JOB_NAME\") | .conclusion // \"pending\"") || return 1
+    [[ -z $line ]] || { printf '%s\n' "$line"; return 0; }
   done
-  return 1
 }
 
+# Copy the main job's cache onto the sealed directory. A pull request can
+# write the work volume, so the decision uses the GitHub job record, not a
+# file the job created. An API error skips the update: the old snapshot stays.
+promote_main_cache() {
+  local runner_name=$1 conclusion attempt
+  for attempt in 1 2 3 4 5 6; do
+    conclusion=$(main_job_conclusion "$runner_name") \
+      || { echo 'sccache: GitHub API error; snapshot not updated' >&2; return 0; }
+    [[ $conclusion == pending ]] || break
+    sleep 5  # GitHub records the conclusion shortly after the runner exits
+  done
+  [[ $conclusion == success ]] || return 0
+  local stage=${SEALED}.stage old=${SEALED}.old
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  docker rm -f aig-sccache-promote >/dev/null 2>&1 || true
+  # The callers test this function's status, which turns set -e off for the
+  # whole call, so the copy's status has to be checked directly.
+  if ! docker run --rm --name aig-sccache-promote --entrypoint /bin/bash \
+    --mount "type=volume,src=$VOLUME,dst=/work,readonly" \
+    --mount "type=bind,src=$stage,dst=/dest" \
+    "$IMAGE" -c '[[ -d /work/sccache/refs_heads_main ]] && cp -a /work/sccache/refs_heads_main/. /dest/'; then
+    echo "sccache: snapshot copy failed for $runner_name" >&2
+    rm -rf "$stage"
+    return 0
+  fi
+  if [[ -z $(ls -A "$stage") ]]; then
+    rm -rf "$stage"
+    return 0
+  fi
+  rm -rf "$old"
+  mv "$SEALED" "$old"
+  if ! mv "$stage" "$SEALED"; then
+    mv "$old" "$SEALED" || true
+    echo "sccache: snapshot swap failed; restored the previous one" >&2
+    return 0
+  fi
+  rm -rf "$old"
+  echo "sccache: sealed main cache updated from $runner_name"
+}
+
+# Registers one runner and waits for it. Returns 0 only when it ran a job.
 run_once() {
+  # Before any API call: a host without the image must not touch GitHub.
+  docker image inspect "$IMAGE" >/dev/null 2>&1 \
+    || { echo "no image $IMAGE (or Docker is not answering); run: ci/runner/runner.sh build" >&2; return 1; }
   # The lock must exist as a file; a missing bind source would fail the run.
   [[ -f "$LOCK" ]] || { touch "$LOCK"; chmod 0666 "$LOCK"; }
   restore_sealed
   mkdir -p "$SEALED"
-  local token id runner_name rc
-  runner_name="$NAME-$(date +%Y%m%d-%H%M%S)"
+  local token ids id prefix="$NAME-$HOST_ID-" runner_name log rc=0
+  runner_name="$prefix$(date +%Y%m%d-%H%M%S)"
   # A runner killed mid-job (stop, reboot) leaves an offline entry whose
   # session lingers on GitHub; remove those and register under a new name.
-  # Hosts serving the same repo need distinct AIG_RUNNER_NAME values.
-  for id in $(gh api "repos/$REPO/actions/runners" --paginate \
-      --jq ".runners[] | select(.status == \"offline\" and (.name | startswith(\"$NAME-\"))) | .id"); do
-    gh api -X DELETE "repos/$REPO/actions/runners/$id" || true
+  # Only this host's: another host's runner is offline between registering and
+  # connecting, and deleting it then makes that host start over.
+  ids=$(gh api "repos/$REPO/actions/runners" --paginate \
+    --jq ".runners[] | select(.status == \"offline\" and (.name | startswith(\"$prefix\"))) | .id") \
+    || { echo 'cannot list the runners' >&2; return 1; }
+  for id in $ids; do
+    [[ $id =~ ^[0-9]+$ ]] || { echo "unexpected runner id: $id" >&2; return 1; }
+    gh api -X DELETE "repos/$REPO/actions/runners/$id" >/dev/null || return 1
   done
-  token="$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token)" || token=
-  [[ -n "$token" && "$token" != null ]] || { echo 'no registration token (gh needs repo admin rights)' >&2; return 1; }
+  token=$(gh api -X POST "repos/$REPO/actions/runners/registration-token" --jq .token) \
+    || { echo 'no registration token (gh needs repo admin rights)' >&2; return 1; }
+  [[ -n "$token" && "$token" != null ]] || { echo 'empty registration token' >&2; return 1; }
   docker rm -f "$NAME" >/dev/null 2>&1 || true
-  set +e
+  log=$(mktemp)
   printf '%s\n' "$token" | docker run --rm -i --init --name "$NAME" \
     --gpus all \
     --cap-drop ALL --security-opt no-new-privileges \
@@ -115,23 +133,34 @@ run_once() {
     -e RUNNER_URL="https://github.com/$REPO" \
     -e RUNNER_NAME="$runner_name" \
     -e RUNNER_LABELS="self-hosted,linux,x64,gpu" \
-    "$IMAGE"
-  rc=$?
-  set -e
-  local attempt
-  for attempt in 1 2 3 4 5 6 7 8; do
-    promote_main_cache "$runner_name" && break
-    sleep 4
-  done
-  return "$rc"
+    "$IMAGE" | tee "$log" || rc=$?
+  if ! grep -q 'Running job: ' "$log"; then
+    rm -f "$log"
+    echo "runner exited with status $rc without a job" >&2
+    return 1
+  fi
+  rm -f "$log"
+  promote_main_cache "$runner_name"
 }
 
+# The wait after a failure that followed a wait of $1 seconds.
+next_wait() { echo $(($1 * 2 < RETRY_MAX ? $1 * 2 : RETRY_MAX)); }
+
 cmd_loop() {
+  local pause=$RETRY_MIN failures=0 started
   trap 'docker stop -t 30 "$NAME" >/dev/null 2>&1; exit 0' TERM INT
   while true; do
+    started=$SECONDS
     run_once &
-    wait $! || echo "runner exited with status $?; restarting in 30 s" >&2
-    sleep 30 &
+    if wait $!; then
+      failures=0 pause=$RETRY_MIN
+    else
+      # A runner that stayed up for a while was working; its end is a new failure.
+      ((SECONDS - started < 600)) || failures=0 pause=$RETRY_MIN
+      ((failures++ == 0)) || pause=$(next_wait "$pause")
+      echo "attempt failed ($failures in a row); next one in $pause s" >&2
+    fi
+    sleep "$pause" &
     wait $!
   done
 }
@@ -174,8 +203,11 @@ cmd_status() {
   systemctl --user --no-pager status "$UNIT" | head -5 || true
   docker ps --filter "name=^${NAME}\$" --format 'container: {{.Names}} {{.Status}}'
   gh api "repos/$REPO/actions/runners" \
-    --jq ".runners[] | select(.name | startswith(\"$NAME-\")) | \"github: \(.name) \(.status) busy=\(.busy) labels=\([.labels[].name] | join(\",\"))\""
+    --jq ".runners[] | select(.name | startswith(\"$NAME-$HOST_ID-\")) | \"github: \(.name) \(.status) busy=\(.busy) labels=\([.labels[].name] | join(\",\"))\""
 }
+
+# Sourced by tests/ci/runner_test.sh: define the functions only.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 
 case "${1:-}" in
   build) cmd_build ;;

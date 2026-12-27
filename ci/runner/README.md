@@ -16,7 +16,8 @@ The runner lives in a Docker container:
 - It is ephemeral: each container registers, runs one job, unregisters and
   exits. `runner.sh loop` then fetches a new registration token and starts a
   fresh container. A systemd user service runs that loop and restarts it if it
-  dies.
+  dies. After a failure (no image, GitHub API error, a runner that ended without
+  a job) the wait doubles from 30 s up to 30 minutes; a job resets it.
 - The registration token goes to the container on stdin. It does not appear in
   the container's environment, the host's process list or `docker inspect`,
   and is not stored on the host.
@@ -50,8 +51,8 @@ ci/runner/runner.sh uninstall             # stop and remove the service
 ```
 
 Stopping the service stops the container. A job that was running fails, and
-the runner stays listed as offline until the next start, which deletes offline
-`aig-gpu-*` entries before registering a new one. To remove an entry by hand:
+the runner stays listed as offline until the next start, which deletes this
+host's offline entries before registering a new one. To remove an entry by hand:
 
 ```bash
 gh api repos/OWNER/REPO/actions/runners --jq '.runners[] | [.id, .name, .status] | @tsv'
@@ -81,6 +82,19 @@ journalctl --user -u aig-gpu-runner -n 50     # loop and runner log
 docker logs aig-gpu                           # current container
 ```
 
+## Several hosts
+
+Any number of hosts can serve the repository; GitHub gives a job to an idle one.
+Build the image on each host first: without it the loop waits and does not call
+GitHub. Runner names carry a digest of `/etc/machine-id`, and a host deletes only
+its own offline runners. Names are public in the job log, so the digest stands in
+for the host name.
+
+Hosts that share a home directory also share the unit file and the enabled state.
+`install`, `uninstall`, `systemctl --user enable` and `disable` on one host then
+apply to the others at their next start or `daemon-reload`; `start`, `stop` and
+`restart` act on one host only.
+
 ## Settings
 
 `runner.sh` reads these environment variables (the service stores the values
@@ -89,7 +103,9 @@ used at `install` time):
 | Variable | Default |
 | --- | --- |
 | `AIG_RUNNER_REPO` | `swear01/AIG` |
-| `AIG_RUNNER_NAME` | `aig-gpu` (container name; each registration is `aig-gpu-<timestamp>`). Use a distinct value per host if several hosts serve one repo: each host deletes offline runners with its prefix. |
+| `AIG_RUNNER_NAME` | `aig-gpu` (container name; each registration is `aig-gpu-<host id>-<timestamp>`) |
+| `AIG_RUNNER_HOST_ID` | first 8 digits of the SHA-256 of `/etc/machine-id` |
+| `AIG_SCCACHE_MAIN` | `~/.aig-ci/sccache-main-<host id>` |
 | `AIG_RUNNER_IMAGE` | `aig-gpu-runner:latest` |
 | `AIG_RUNNER_VOLUME` | `aig-runner-work` |
 | `AIG_GPU_LOCK` | `/tmp/aig-ge-gpu.lock` |
@@ -115,7 +131,7 @@ it to, so:
 - the container has no host access beyond the GPU, the work volume and the
   lock file, and each job starts in a fresh container. The work volume
   persists. `main`'s sccache snapshot lives on the host at
-  `~/.aig-ci/sccache-main` and is mounted read-only at `/sccache-main`.
+  `~/.aig-ci/sccache-main-<host id>` and is mounted read-only at `/sccache-main`.
   A job can write every path on `/work`, so it cannot update the snapshot.
   After GitHub reports a successful push to `main`, the host copies that
   job's cache over the snapshot. Each job re-checks the sccache binary
