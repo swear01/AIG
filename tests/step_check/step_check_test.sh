@@ -86,6 +86,7 @@ expect 2 '^step 1: error \(invalid K' -k 251 "$up" "$down"
 expect 2 '^usage' "$up"
 expect 2 '^error: invalid -j' -j 0 "$up" "$down"
 expect 2 '^error: invalid -k' -k "4 x" "$up" "$down"
+expect 2 '^error: invalid -k' -k 04 "$up" "$down" # the slices would be named k4
 AIG_ABC=$work/none expect 2 '^error: no ABC' "$up" "$down"
 expect 0 '^usage' -h
 

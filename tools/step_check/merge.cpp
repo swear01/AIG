@@ -211,6 +211,8 @@ class Merger {
     return std::span(products_).subspan(start_[index], start_[index + 1] - start_[index]);
   }
 
+  std::span<const Lit> product(const Lit&&) const = delete;  // would dangle
+
   Lit merge_and(Lit a, Lit b) {
     if (a == kLitFalse || b == kLitFalse || a == lit_not(b)) return kLitFalse;
     if (a == kLitTrue || a == b) return b;

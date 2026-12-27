@@ -33,7 +33,7 @@ shift $((OPTIND - 1))
 [[ $# -ge 2 ]] || { usage >&2; exit 2; }
 [[ $jobs =~ ^[1-9][0-9]*$ ]] || die "invalid -j '$jobs'"
 [[ $limit =~ ^[1-9][0-9]*$ ]] || die "invalid -t '$limit'"
-[[ $levels =~ ^\ *[0-9]+(\ +[0-9]+)*\ *$ ]] || die "invalid -k '$levels'"
+[[ $levels =~ ^\ *(0|[1-9][0-9]*)(\ +(0|[1-9][0-9]*))*\ *$ ]] || die "invalid -k '$levels'"
 
 pair_slice=$(dirname "$(realpath "$0")")/pair_slice
 [[ -x $pair_slice ]] || die "no pair_slice next to this script; run the copy in the build directory"
