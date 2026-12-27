@@ -71,6 +71,8 @@ struct Settings {
   X(retries, 60)             /* times an episode goes on after no gate can be rebuilt earlier */  \
   X(retry_moves, 2)          /* most gates rebuilt at any cost before going on */                 \
   X(retry_walk, 50)          /* area steps before going on */                                    \
+  X(retry_focus, 0)          /* share of these changes at gates on the longest paths */          \
+  X(retry_tight, 0)          /* 1: these area steps make no further path as long as the depth */ \
   X(below_near, 0)           /* episodes for a new shallowest level start this much deeper */    \
   X(below_reach, 0)          /* to this much deeper; 0: reach */                                 \
   X(below_growth, 0)         /* their area limit; 0: growth */                                   \
@@ -180,14 +182,16 @@ class Engine {
   int depth() const { return g_.depth(); }
 
   // Replaces one random gate, within the depth limit, with zero to three gates over existing
-  // signals. The area grows by at most `slack`. Equal-size changes are kept.
-  bool shrink(int depth, int slack);
+  // signals. The area grows by at most `slack`. Equal-size changes are kept. With probability
+  // `focus` it is a gate without spare levels.
+  bool shrink(int depth, int slack, double focus = 0);
   // Makes some gates on paths longer than `goal` shallower. `exchange` is the area worth one
   // gate that is no longer late. `samples` rebuildable gates are compared.
   bool deepen(int goal, double exchange, int samples);
 
   // Rebuilds random gates regardless of depth and area, to get away from a dead end.
-  void shake(int moves);
+  // `focus` is the share of gates taken from the longest paths.
+  void shake(int moves, double focus = 0);
 
   // Rebuilds the whole circuit for about `goal` levels, or as few as its cuts allow.
   void remap(int goal);
@@ -229,6 +233,7 @@ class Engine {
   void sort_gates();
 
   void analyse(int depth);
+  int choose(double focus);
   int freed(int k, const int* keep, int count);
   void observe(int k);
   template <class F>
@@ -289,6 +294,7 @@ class Engine {
   bool loose_ = false;  // depth moves may leave a gate as deep as before, or deeper
   int target_ = 0;
   std::vector<int> required_;
+  std::vector<int> tight_;  // gates without spare levels
   // Of the observed gate.
   struct Step {
     int node, x, y;  // operands: position in the cone, or -1 when unaffected

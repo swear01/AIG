@@ -133,14 +133,14 @@ void shakes() {
     const Aig golden = random_circuit(inputs, 150, 6, inputs);
     search::Engine e(7, golden, {});
     for (int i = 0; i < 60; ++i) {
-      e.shake(1 + i % 3);
+      e.shake(1 + i % 3, i % 2 ? 0.5 : 0);
       EXPECT(e.correct());
       const Aig net = e.save();
       EXPECT(check_topological(net).has_value());
       EXPECT(static_cast<int>(net.num_ands()) == e.area());
       EXPECT(static_cast<int>(depth(net)) == e.depth());
       EXPECT(search::equivalent(net, golden));
-      for (int j = 0; j < 20; ++j) e.shrink(e.depth(), 0);
+      for (int j = 0; j < 20; ++j) e.shrink(e.depth() - j % 2, 0, i % 2 ? 0.5 : 0);
       e.deepen(1, 1, 3);
       EXPECT(e.correct());
     }
@@ -179,6 +179,8 @@ void repeats() {
   options.settings.below_growth = 3;
   options.settings.below_samples = 2;
   options.settings.charge_running = 1;
+  options.settings.retry_focus = 0.5;
+  options.settings.retry_tight = 1;
   const search::Front other = search::search({golden}, options);
   EXPECT(other == search::search({golden}, options));
   EXPECT(other != first);

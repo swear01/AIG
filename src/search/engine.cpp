@@ -533,11 +533,20 @@ void Engine::analyse(int depth) {
   analysed_ = true;
   target_ = depth;
   required_.assign(static_cast<std::size_t>(g_.nodes()), depth);
+  tight_.clear();
   for (std::size_t i = g_.order.size(); i-- > 0;) {
     const int k = g_.order[i], need = required_[k] - 1;
     for (int x : {g_.a[k] >> 1, g_.b[k] >> 1}) required_[x] = std::min(required_[x], need);
+    if (g_.level[k] >= required_[k]) tight_.push_back(k);
   }
   advance(3 * g_.order.size());
+}
+
+// A random gate of the analysed circuit, with probability `focus` one without spare levels.
+int Engine::choose(double focus) {
+  if (focus > 0 && uniform() < focus && !tight_.empty())
+    return tight_[static_cast<std::size_t>(pick(static_cast<int>(tight_.size())))];
+  return g_.order[static_cast<std::size_t>(pick(area()))];
 }
 
 // Gates that disappear when gate k is replaced and the kept nodes stay. Lists them in gone_.
@@ -1138,11 +1147,11 @@ void Engine::multiplex(int k, int floor) {
   }
 }
 
-bool Engine::shrink(int depth, int slack) {
+bool Engine::shrink(int depth, int slack, double focus) {
   if (area() == 0) return false;
   adapt_sample();
   analyse(depth);
-  const int k = g_.order[pick(area())];
+  const int k = choose(focus);
   ++counts_.tried;
   if (!resub(k, std::max(required_[k], g_.level[k]), -slack)) return false;
   // Merging with a gate that is about to disappear could keep it and everything below it.
@@ -1582,12 +1591,13 @@ bool Engine::deepen(int goal, double exchange, int samples) {
   return true;
 }
 
-void Engine::shake(int moves) {
+void Engine::shake(int moves, double focus) {
   failed_.clear();
   adapt_sample();
   loose_ = true;
   for (; moves > 0 && area() > 0; --moves) {
-    const int k = g_.order[pick(area())];
+    if (focus > 0) analyse(depth());
+    const int k = choose(focus);
     copy(g_, base_);
     const auto rebuild = [&](int kind) {
       if (kind == 3) observe(k);
