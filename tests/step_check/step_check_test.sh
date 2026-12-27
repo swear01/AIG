@@ -60,7 +60,10 @@ cat >"$work/fake_abc" <<'EOF'
 #!/usr/bin/env bash
 [[ $1 == -q && $2 =~ ^'&r '(.*)'; &cec -y '(.*)$ && -s ${BASH_REMATCH[1]} && -s ${BASH_REMATCH[2]} ]] || exit 9
 printf '%b\n' "${FAKE_VERDICT-Networks are equivalent.  Time = 0.00 sec}"
-[[ -z ${FAKE_HANG-} ]] || exec sleep 60
+if [[ -n ${FAKE_HANG-} ]]; then
+  trap '' TERM
+  sleep 30
+fi
 exit "${FAKE_STATUS-0}"
 EOF
 chmod +x "$work/fake_abc"
@@ -76,7 +79,10 @@ for verdict in "Networks are NOT EQUIVALENT." "Networks are UNDECIDED." "" \
   FAKE_VERDICT=$verdict expect 1 '^step 1: not proved \(tried k = 0 2;' -k "0 2" "$up" "$down"
 done
 FAKE_STATUS=1 expect 1 '^step 1: not proved' "$up" "$down"
+# The limit holds even when ABC ignores SIGTERM and leaves a child behind.
+SECONDS=0
 FAKE_HANG=1 expect 1 '^step 1: not proved' -t 1 -k 4 "$up" "$down"
+[[ $SECONDS -lt 25 ]]
 # Errors win over unproved steps, and the other steps still run.
 expect 2 '^2 steps: 1 equivalent, 0 not proved, 1 failed$' "$up" "$down" "$fixtures/and2.aig"
 expect 2 '^step 1: error \(interfaces differ' "$up" "$fixtures/and2.aig"

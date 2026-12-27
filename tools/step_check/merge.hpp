@@ -9,8 +9,8 @@
 // same literal are proved equal. Different literals prove nothing.
 //
 // Every AND stores its whole literal set, so a chain of n uncomplemented ANDs takes O(n^2)
-// memory. Circuits stay far from that (12 literals per merged AND on a 16M-AND graph); a single product of
-// hundreds of thousands of literals would not fit.
+// memory. Circuits stay far from that (12 literals per merged AND on a 16M-AND graph); a single
+// product of hundreds of thousands of literals would not fit.
 #pragma once
 
 #include <cstddef>

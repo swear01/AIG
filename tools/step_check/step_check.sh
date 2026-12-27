@@ -44,12 +44,14 @@ trap 'rm -rf "$work"' EXIT
 export pair_slice abc work levels limit
 
 # ABC exits 0 even when it cannot read a file or finds a difference, so only its verdict line
-# counts.
+# counts. --foreground lets Ctrl-C reach ABC. The output goes to a file because a pipe would
+# also wait for any process ABC leaves behind.
 proved_by_abc() {
-  local k=$1 output
-  output=$(timeout --foreground "$limit" "$abc" -q "&r s.k$k.a.aig; &cec -y s.k$k.b.aig" 2>/dev/null) &&
-    grep -qE '^Networks are equivalent([ .]|$)' <<<"$output" &&
-    ! grep -q '^Networks are NOT EQUIVALENT' <<<"$output"
+  local k=$1
+  timeout --foreground --kill-after=5 "$limit" \
+    "$abc" -q "&r s.k$k.a.aig; &cec -y s.k$k.b.aig" >abc.log 2>/dev/null &&
+    grep -qE '^Networks are equivalent([ .]|$)' abc.log &&
+    ! grep -q '^Networks are NOT EQUIVALENT' abc.log
 }
 
 # Checks one step, prints its line and leaves its result in $work/STEP.result.
