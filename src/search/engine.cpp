@@ -1260,7 +1260,7 @@ bool Engine::expand(int k) {
     r = land(land(s ^ 1, lo) ^ 1, hi ^ 1) ^ 1;
   else
     r = land(land(s, hi) ^ 1, land(s ^ 1, lo) ^ 1) ^ 1;
-  if (g_.level[r >> 1] >= g_.level[k]) return false;
+  if (!loose_ && g_.level[r >> 1] >= g_.level[k]) return false;
   substitute(k, r);
   return true;
 }
@@ -1397,7 +1397,7 @@ bool Engine::collapse(int k) {
     }
     // Estimate the depth of both phases and build only the shallower one, if it helps.
     chosen.clear();
-    int least = g_.level[k];
+    int least = loose_ ? INT_MAX : g_.level[k];
     const auto limit = static_cast<std::size_t>(cfg_.cubes);
     for (int phase = 0; phase < 2; ++phase) {
       for (std::size_t i = 0; i < m; ++i) upper[i] = phase ? ~on[i] : ~off[i];
@@ -1458,7 +1458,7 @@ bool Engine::collapse(int k) {
     products_.push_back(tree(leaves_) ^ 1);
   }
   const int lit = tree(products_) ^ 1 ^ inverted;
-  if (g_.level[lit >> 1] >= g_.level[k]) return false;
+  if (!loose_ && g_.level[lit >> 1] >= g_.level[k]) return false;
   substitute(k, lit);
   return true;
 }
@@ -1580,6 +1580,31 @@ bool Engine::deepen(int goal, double exchange) {
   release(chosen_);
   analysed_ = false;
   return true;
+}
+
+void Engine::shake(int moves) {
+  failed_.clear();
+  adapt_sample();
+  loose_ = true;
+  for (; moves > 0 && area() > 0; --moves) {
+    const int k = g_.order[pick(area())];
+    copy(g_, base_);
+    const auto rebuild = [&](int kind) {
+      if (kind == 3) observe(k);
+      if (deepen_at(k, kind)) return true;
+      if (!fresh_.empty()) {
+        fresh_.clear();
+        std::fill(marks_.begin(), marks_.end(), 0);
+        copy(base_, g_);
+      }
+      return false;
+    };
+    const int first = pick(2) ? 1 : 3;
+    if (!rebuild(first)) rebuild(4 - first);
+    release(base_);
+    analysed_ = false;
+  }
+  loose_ = false;
 }
 
 // Gates that are too deep for a depth goal.

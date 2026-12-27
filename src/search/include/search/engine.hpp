@@ -67,7 +67,10 @@ struct Settings {
   X(exchange_high, 5)                                                                            \
   X(growth, 1.8)             /* area limit of a depth reduction, relative to the front */        \
   X(depth_bias, 1)           /* time per depth is proportional to depth ** -depth_bias */        \
-  X(stride, 0.1)             /* largest share of the depth removed in one round */
+  X(stride, 0.1)             /* largest share of the depth removed in one round */ \
+  X(retries, 0)              /* times an episode goes on after no gate can be rebuilt earlier */ \
+  X(retry_moves, 2)          /* most gates rebuilt at any cost before going on */ \
+  X(retry_walk, 50)          /* area steps before going on */
 #define X(name, value) double name = value;
   AIG_SEARCH_SETTINGS(X)
 #undef X
@@ -178,6 +181,9 @@ class Engine {
   // gate that is no longer late.
   bool deepen(int goal, double exchange);
 
+  // Rebuilds random gates regardless of depth and area, to get away from a dead end.
+  void shake(int moves);
+
   // Rebuilds the whole circuit for about `goal` levels, or as few as its cuts allow.
   void remap(int goal);
 
@@ -275,6 +281,7 @@ class Engine {
 
   // Of the current circuit.
   bool analysed_ = false;
+  bool loose_ = false;  // depth moves may leave a gate as deep as before, or deeper
   int target_ = 0;
   std::vector<int> required_;
   // Of the observed gate.
