@@ -125,15 +125,29 @@ struct Worker {
         net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
       const std::uint64_t began = engine.clock();
       engine.load(*net);
+      if (engine.uniform() < cfg.remap_probability) {
+        engine.remap(goal);
+        record();
+      }
       const double exchange_rate =
           cfg.exchange_low * std::pow(cfg.exchange_high / cfg.exchange_low, engine.uniform());
       int aim = engine.depth();
       bool ok = true;
+      int retries = static_cast<int>(cfg.retries);
       while (engine.depth() > goal && proceed()) {
         const int depth = engine.depth();
         if (depth <= aim) aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
-        if (!engine.deepen(std::max(goal, aim), exchange_rate) ||
-            engine.area() > cfg.growth * std::max(1, area_near(depth - 1))) {
+        const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate);
+        if (stuck && retries-- > 0) {
+          // Change the structure and go on from there.
+          if (cfg.retry_moves >= 1)
+            engine.shake(1 + engine.pick(static_cast<int>(cfg.retry_moves)));
+          for (int i = static_cast<int>(cfg.retry_walk); i > 0; --i)
+            engine.shrink(engine.depth(), engine.pick(static_cast<int>(cfg.uphill) + 1));
+          if (engine.depth() < depth) record();
+          continue;
+        }
+        if (stuck || engine.area() > cfg.growth * std::max(1, area_near(depth - 1))) {
           ok = false;
           break;
         }

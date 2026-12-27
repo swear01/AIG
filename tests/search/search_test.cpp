@@ -93,6 +93,60 @@ void engine_steps() {
   }
 }
 
+void remaps() {
+  // Rebuilding keeps the function, for every cut size.
+  for (std::uint32_t inputs : {1u, 2u, 5u, 8u, 12u})
+    for (int leaves : {2, 4, 6}) {
+      const Aig golden = random_circuit(inputs, 150, 6, inputs);
+      search::Remapper remapper;
+      std::mt19937_64 rng(3);
+      std::uint64_t work = 0;
+      for (int goal : {0, 100}) {
+        const Aig net = remapper.run(golden, goal, leaves, 8, rng, work);
+        EXPECT(check_topological(net).has_value());
+        EXPECT(search::equivalent(net, golden));
+      }
+      EXPECT(work > 0);
+      search::Settings settings;
+      settings.remap_leaves = leaves;
+      search::Engine e(7, golden, settings);
+      e.remap(1);
+      EXPECT(e.correct());
+      EXPECT(search::equivalent(e.save(), golden));
+    }
+  // A ripple carry is not the shallowest form, and a circuit without gates stays as it is.
+  search::Engine e(7, adder(8), {});
+  const int before = e.depth();
+  e.remap(1);
+  EXPECT(e.depth() < before);
+  Aig bare = Aig::with_inputs(2);
+  bare.add_po(kLitFalse);
+  bare.add_po(lit_not(bare.pi_lit(1)));
+  search::Engine none(7, bare, {});
+  none.remap(1);
+  EXPECT(none.correct() && none.area() == 0);
+}
+
+void shakes() {
+  // Rebuilding gates at any cost keeps the function, and the engine works on afterwards.
+  for (std::uint32_t inputs : {1u, 3u, 6u, 9u, 12u}) {
+    const Aig golden = random_circuit(inputs, 150, 6, inputs);
+    search::Engine e(7, golden, {});
+    for (int i = 0; i < 60; ++i) {
+      e.shake(1 + i % 3);
+      EXPECT(e.correct());
+      const Aig net = e.save();
+      EXPECT(check_topological(net).has_value());
+      EXPECT(static_cast<int>(net.num_ands()) == e.area());
+      EXPECT(static_cast<int>(depth(net)) == e.depth());
+      EXPECT(search::equivalent(net, golden));
+      for (int j = 0; j < 20; ++j) e.shrink(e.depth(), 0);
+      e.deepen(1, 1);
+      EXPECT(e.correct());
+    }
+  }
+}
+
 void improves_adder() {
   const Aig golden = adder(6);
   search::Options options;
@@ -115,6 +169,7 @@ void repeats() {
   options.epochs = 3;
   options.epoch_ms = 30;
   options.seed = 11;
+  options.settings.retries = 5;
   const search::Front first = search::search({golden}, options);
   EXPECT(first == search::search({golden}, options));
   check_front(first, golden);
@@ -155,6 +210,7 @@ void corner_cases() {
   search::Settings settings;
   EXPECT(rejects([&] { settings.set("no_such_setting", 1); }));
   EXPECT(rejects([&] { settings.set("cut_leaves", 17); }));
+  EXPECT(rejects([&] { settings.set("kind_memory", 0); }));
   EXPECT(settings.cut_leaves == search::Settings{}.cut_leaves);
   EXPECT(!search::equivalent(adder(2), random_circuit(4, 30, 3, 1)));
 }
@@ -163,6 +219,8 @@ void corner_cases() {
 
 int main() {
   engine_steps();
+  remaps();
+  shakes();
   improves_adder();
   repeats();
   corner_cases();

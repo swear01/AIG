@@ -1,5 +1,5 @@
 # aig_search: the CPU engine for small circuits. aig-search: its command line.
-add_library(aig_search STATIC engine.cpp search.cpp)
+add_library(aig_search STATIC engine.cpp remap.cpp search.cpp)
 target_include_directories(aig_search PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(aig_search PUBLIC aig_core Threads::Threads PRIVATE aig_warnings)
 option(AIG_SEARCH_NATIVE "Compile the CPU search for the instruction set of this machine" ON)
