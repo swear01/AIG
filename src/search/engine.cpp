@@ -78,7 +78,8 @@ void Settings::set(std::string_view name, double value) {
   *found = value;
   if (next.cut_leaves < 3 || next.cut_leaves > 16 || next.pair_factors < 2 ||
       next.exchange_low <= 0 || next.exchange_high < next.exchange_low || next.growth < 1 ||
-      next.kind_memory < 1 || next.remap_leaves < 2 || next.remap_cuts < 1)
+      next.kind_memory < 1 || next.remap_leaves < 2 || next.remap_cuts < 1 ||
+      (next.below_growth > 0 && next.below_growth < 1) || next.charge_running > 1)
     throw std::invalid_argument("setting out of range: " + std::string(name));
   *this = next;
 }
@@ -1487,7 +1488,7 @@ std::array<double, 4> Engine::kind_chances() const {
   return chance;
 }
 
-bool Engine::deepen(int goal, double exchange) {
+bool Engine::deepen(int goal, double exchange, int samples) {
   adapt_sample();
   analyse(goal);
   Ints& nodes = nodes_;
@@ -1530,7 +1531,6 @@ bool Engine::deepen(int goal, double exchange) {
     }
     return made;
   };
-  int samples = static_cast<int>(cfg_.critical_samples);
   long visited = 0;
   const auto chances = kind_chances();
   for (int i = 0; i < 4; ++i) {

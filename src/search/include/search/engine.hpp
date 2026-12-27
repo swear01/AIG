@@ -70,7 +70,12 @@ struct Settings {
   X(stride, 0.1)             /* largest share of the depth removed in one round */                \
   X(retries, 60)             /* times an episode goes on after no gate can be rebuilt earlier */  \
   X(retry_moves, 2)          /* most gates rebuilt at any cost before going on */                 \
-  X(retry_walk, 50)          /* area steps before going on */
+  X(retry_walk, 50)          /* area steps before going on */                                    \
+  X(below_near, 0)           /* episodes for a new shallowest level start this much deeper */    \
+  X(below_reach, 0)          /* to this much deeper; 0: reach */                                 \
+  X(below_growth, 0)         /* their area limit; 0: growth */                                   \
+  X(below_samples, 0)        /* their gates compared per depth step; 0: critical_samples */      \
+  X(charge_running, 0)       /* 1: unfinished episodes count in the work per depth */
 #define X(name, value) double name = value;
   AIG_SEARCH_SETTINGS(X)
 #undef X
@@ -178,8 +183,8 @@ class Engine {
   // signals. The area grows by at most `slack`. Equal-size changes are kept.
   bool shrink(int depth, int slack);
   // Makes some gates on paths longer than `goal` shallower. `exchange` is the area worth one
-  // gate that is no longer late.
-  bool deepen(int goal, double exchange);
+  // gate that is no longer late. `samples` rebuildable gates are compared.
+  bool deepen(int goal, double exchange, int samples);
 
   // Rebuilds random gates regardless of depth and area, to get away from a dead end.
   void shake(int moves);
