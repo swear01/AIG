@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <barrier>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <ctime>
 #include <exception>
@@ -109,7 +110,8 @@ struct Worker {
       int goal = std::max(1, least - 1);
       double lowest = 1e300;
       for (int d = goal, last = std::max(goal, most); d <= last; ++d) {
-        const double t = spent[d] * std::pow(d, cfg.depth_bias) * (1 + 0.1 * engine.uniform());
+        double t = spent[d] * std::pow(d, cfg.depth_bias) * (1 + 0.1 * engine.uniform());
+        if (d < least) t /= cfg.frontier;
         if (t < lowest) {
           lowest = t;
           goal = d;
@@ -134,12 +136,24 @@ struct Worker {
       int aim = engine.depth();
       bool ok = true;
       int retries = static_cast<int>(cfg.retries);
+      // The best dead end so far: its aim, and its gates too deep for that and area.
+      std::tuple<int, int, int> best{INT_MAX, 0, 0};
       while (engine.depth() > goal && proceed()) {
         const int depth = engine.depth();
         if (depth <= aim) aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
         const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate);
         if (stuck && retries-- > 0) {
           // Change the structure and go on from there.
+          if (cfg.retry_back > 0) {
+            const int to = std::max(goal, aim);
+            const std::tuple now{to, engine.late(to), engine.area()};
+            if (now <= best) {
+              best = now;
+              engine.mark();
+            } else if (engine.uniform() < cfg.retry_back) {
+              engine.back();
+            }
+          }
           if (cfg.retry_moves >= 1)
             engine.shake(1 + engine.pick(static_cast<int>(cfg.retry_moves)));
           for (int i = static_cast<int>(cfg.retry_walk); i > 0; --i)
@@ -155,6 +169,7 @@ struct Worker {
           engine.shrink(std::max(goal, aim), 0);
         if (engine.depth() < depth) record();
       }
+      engine.forget();
       if (ok && going) {
         int low = engine.area();
         for (int dry = 0; dry < static_cast<int>(cfg.patience) && proceed();) {

@@ -78,7 +78,7 @@ void Settings::set(std::string_view name, double value) {
   *found = value;
   if (next.cut_leaves < 3 || next.cut_leaves > 16 || next.pair_factors < 2 ||
       next.exchange_low <= 0 || next.exchange_high < next.exchange_low || next.growth < 1 ||
-      next.kind_memory < 1 || next.remap_leaves < 2 || next.remap_cuts < 1)
+      next.kind_memory < 1 || next.frontier <= 0 || next.remap_leaves < 2 || next.remap_cuts < 1)
     throw std::invalid_argument("setting out of range: " + std::string(name));
   *this = next;
 }
@@ -1587,7 +1587,15 @@ void Engine::shake(int moves) {
   adapt_sample();
   loose_ = true;
   for (; moves > 0 && area() > 0; --moves) {
-    const int k = g_.order[pick(area())];
+    int k = g_.order[pick(area())];
+    if (cfg_.retry_critical > 0 && uniform() < cfg_.retry_critical) {
+      analyse(depth());
+      Ints& critical = nodes_;
+      critical.clear();
+      for (int j : g_.order)
+        if (g_.level[j] >= required_[j]) critical.push_back(j);
+      if (!critical.empty()) k = critical[pick(static_cast<int>(critical.size()))];
+    }
     copy(g_, base_);
     const auto rebuild = [&](int kind) {
       if (kind == 3) observe(k);
@@ -1607,7 +1615,11 @@ void Engine::shake(int moves) {
   loose_ = false;
 }
 
-// Gates that are too deep for a depth goal.
+void Engine::back() {
+  copy(marked_, g_);
+  analysed_ = false;
+}
+
 int Engine::late(int goal) {
   Ints& need = levels_;
   need.assign(static_cast<std::size_t>(g_.nodes()), goal);

@@ -70,7 +70,10 @@ struct Settings {
   X(stride, 0.1)             /* largest share of the depth removed in one round */                \
   X(retries, 60)             /* times an episode goes on after no gate can be rebuilt earlier */  \
   X(retry_moves, 2)          /* most gates rebuilt at any cost before going on */                 \
-  X(retry_walk, 50)          /* area steps before going on */
+  X(retry_walk, 50)          /* area steps before going on */                                    \
+  X(retry_back, 0)           /* chance to go back to the best dead end after a worse one */      \
+  X(retry_critical, 0)       /* share of those gates taken from the longest paths */             \
+  X(frontier, 1)             /* time for one level below the front, relative to its weight */
 #define X(name, value) double name = value;
   AIG_SEARCH_SETTINGS(X)
 #undef X
@@ -184,6 +187,13 @@ class Engine {
   // Rebuilds random gates regardless of depth and area, to get away from a dead end.
   void shake(int moves);
 
+  // Number of gates too deep for a depth goal.
+  int late(int goal);
+  // Remembers the circuit, returns to the remembered one, or forgets it.
+  void mark() { copy(g_, marked_); }
+  void back();
+  void forget() { release(marked_); }
+
   // Rebuilds the whole circuit for about `goal` levels, or as few as its cuts allow.
   void remap(int goal);
 
@@ -253,7 +263,6 @@ class Engine {
   bool expand(int k);
   bool collapse(int k);
   void patterns(const std::vector<int>& cut, std::vector<Word>& on, std::vector<Word>& off);
-  int late(int goal);
   bool deepen_at(int k, int kind);
   std::array<double, 4> kind_chances() const;
 
@@ -264,7 +273,7 @@ class Engine {
   Tables tables_;
   std::mt19937_64 rng_;
   Remapper remapper_;
-  Graph g_, base_, chosen_, empty_;
+  Graph g_, base_, chosen_, empty_, marked_;
   std::vector<Word> input_hash_;
   std::vector<Word> spec_;
   std::vector<std::uint32_t> sampled_;  // pattern behind each sample bit
