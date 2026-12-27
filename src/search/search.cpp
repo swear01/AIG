@@ -156,6 +156,7 @@ struct Worker {
         return below && special > 0 ? special : general;
       };
       const double growth = own(cfg.below_growth, cfg.growth);
+      const double stride = own(cfg.below_stride, cfg.stride);
       const int samples = static_cast<int>(own(cfg.below_samples, cfg.critical_samples));
       // Start from this depth, or push down a circuit that is a few levels
       // deeper.
@@ -180,7 +181,7 @@ struct Worker {
       int retries = static_cast<int>(cfg.retries);
       while (engine.depth() > goal && proceed()) {
         const int depth = engine.depth();
-        if (depth <= aim) aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
+        if (depth <= aim) aim = depth - 1 - static_cast<int>(stride * depth * engine.uniform());
         const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate, samples);
         if (stuck && retries-- > 0) {
           // Change the structure and go on from there.

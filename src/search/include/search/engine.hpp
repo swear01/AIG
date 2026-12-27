@@ -77,6 +77,7 @@ struct Settings {
   X(below_reach, 0)          /* to this much deeper; 0: reach */                                 \
   X(below_growth, 0)         /* their area limit; 0: growth */                                   \
   X(below_samples, 0)        /* their gates compared per depth step; 0: critical_samples */      \
+  X(below_stride, 0)         /* their stride; 0: stride */                                       \
   X(charge_running, 0)       /* 1: unfinished episodes count in the work per depth */
 #define X(name, value) double name = value;
   AIG_SEARCH_SETTINGS(X)

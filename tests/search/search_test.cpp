@@ -178,6 +178,7 @@ void repeats() {
   options.settings.below_reach = 7;
   options.settings.below_growth = 3;
   options.settings.below_samples = 2;
+  options.settings.below_stride = 1;
   options.settings.charge_running = 1;
   options.settings.retry_focus = 0.5;
   options.settings.retry_tight = 1;
