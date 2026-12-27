@@ -48,7 +48,7 @@ struct Settings {
   X(cubes, 40)               /* products of a collapsed cut */                                   \
   X(cut_checks, 12)          /* checks of a collapsed cut on all patterns */                     \
   X(depth_memory, 8)         /* depth steps before retrying a gate that failed */                \
-  X(critical_samples, 6)     /* rebuildable gates compared per depth step */                     \
+  X(critical_samples, 3)     /* rebuildable gates compared per depth step */                     \
   X(kind_power, 1)           /* how strongly depth moves are tried by their yield; 0: always */  \
   X(kind_least, 0.1)         /* least probability of trying a kind of depth move */              \
   X(kind_memory, 300)        /* depth steps over which the yield is measured */                  \
@@ -66,10 +66,10 @@ struct Settings {
   X(exchange_low, 0.3)       /* gates worth one late gate, drawn from this range */              \
   X(exchange_high, 5)                                                                            \
   X(growth, 1.8)             /* area limit of a depth reduction, relative to the front */        \
-  X(depth_bias, 1)           /* time per depth is proportional to depth ** -depth_bias */        \
-  X(stride, 0.1)             /* largest share of the depth removed in one round */ \
-  X(retries, 0)              /* times an episode goes on after no gate can be rebuilt earlier */ \
-  X(retry_moves, 2)          /* most gates rebuilt at any cost before going on */ \
+  X(depth_bias, 2)           /* time per depth is proportional to depth ** -depth_bias */        \
+  X(stride, 0.1)             /* largest share of the depth removed in one round */                \
+  X(retries, 60)             /* times an episode goes on after no gate can be rebuilt earlier */  \
+  X(retry_moves, 2)          /* most gates rebuilt at any cost before going on */                 \
   X(retry_walk, 50)          /* area steps before going on */
 #define X(name, value) double name = value;
   AIG_SEARCH_SETTINGS(X)
