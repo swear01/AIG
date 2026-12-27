@@ -17,6 +17,7 @@ import os
 import pathlib
 import re
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -42,6 +43,12 @@ GIVE_UP = 1800
 
 def log(*words):
     print(*words, flush=True)
+
+
+def is_open(connection):
+    """Whether the other side still waits. It sends nothing after its request, so a readable
+    connection has ended."""
+    return not select.select([connection], [], [], 0)[0]
 
 
 class Refused(Exception):
@@ -346,21 +353,13 @@ class Dispatcher:
                 with contextlib.suppress(OSError):
                     connection.sendall(json.dumps({"log": text}).encode() + b"\n")
 
-            def connected():
-                try:
-                    return connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b""
-                except BlockingIOError:
-                    return True
-                except OSError:
-                    return False
-
             try:
                 connection.settimeout(10)
                 operation, run, attempt = parse(connection.recv(300))
                 log(f"request: {operation} for run {run} attempt {attempt}")
                 self.check_run(run, attempt)
                 label = (self.pick(say) if operation == "pick"
-                         else self.colab(run, attempt, say, connected))
+                         else self.colab(run, attempt, say, lambda: is_open(connection)))
                 result = {"label": label}
             except Refused as error:
                 result = {"error": str(error)}

@@ -197,7 +197,7 @@ cmd_probe() {
   if top=$(docker top "$NAME" -eo comm 2>/dev/null); then
     if grep -q Runner.Worker <<<"$top"; then
       ready=true busy=true
-    elif docker logs "$NAME" 2>&1 | grep -q 'Listening for Jobs'; then
+    elif [[ $(docker logs "$NAME" 2>&1) == *'Listening for Jobs'* ]]; then
       ready=true
     fi
   fi

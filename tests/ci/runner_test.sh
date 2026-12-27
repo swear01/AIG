@@ -98,7 +98,8 @@ chmod +x "$dir/bin/nvidia-smi"
 probe() {  # expected fields, docker top output, docker logs output
   sed -i '/# probe$/d' "$dir/bin/docker"
   printf '[[ $1 != top ]] || { echo "%s"; [[ -n "%s" ]]; exit; } # probe\n' "$2" "$2" >> "$dir/bin/docker"
-  printf '[[ $1 != logs ]] || echo "%s" # probe\n' "$3" >> "$dir/bin/docker"
+  # More output than a pipe holds follows, as a reader that stops early would break it.
+  printf '[[ $1 != logs ]] || { echo "%s"; seq 100000; } # probe\n' "$3" >> "$dir/bin/docker"
   local got; got=$(bash "$script" probe)
   [[ $got == "{\"label\":\"aig-gpu-host1\",$1,\"free_mib\":7000,\"min_free_mib\":6144}" ]] \
     || { echo "FAIL: $name: $got"; fail=1; }

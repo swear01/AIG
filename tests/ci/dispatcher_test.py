@@ -309,6 +309,14 @@ class DispatcherTest(unittest.TestCase):
 
 
 class SocketTest(unittest.TestCase):
+    def test_is_open(self):
+        ours, theirs = socket.socketpair()
+        with theirs:
+            theirs.settimeout(10)
+            self.assertTrue(dispatcher.is_open(theirs))
+            ours.close()
+            self.assertFalse(dispatcher.is_open(theirs))
+
     def test_pick_client_and_server(self):
         import os
         import subprocess
