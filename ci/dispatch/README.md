@@ -4,13 +4,14 @@ CI builds and tests on our own GPU machines (`ci/runner`). When none of them has
 free GPU memory, one run gets a Colab L4 and the runtime is deleted afterwards. Colab is
 the fallback: it takes about 13 minutes instead of 2, and it does not always have a GPU.
 
-One host runs the dispatcher and three small pick runners. The jobs of `ci.yml`:
+One host runs the dispatcher and four small runners, two for each of its jobs. The jobs of
+`ci.yml`:
 
 | Job | Runs on | Does |
 | --- | --- | --- |
-| `pick` | pick runner | asks the dispatcher for a machine |
+| `pick` | small runner | asks the dispatcher for a machine |
 | `gpu` | the picked machine | builds, checks the memory again, tests |
-| `colab-vm` | pick runner | only when no machine is free, or the memory was gone after the build: has a runtime started |
+| `colab-vm` | small runner | only when no machine is free, or the memory was gone after the build: has a runtime started |
 | `colab` | that runtime | builds and tests |
 | `result` | GitHub | passes only when the tests ran and passed in one of the two |
 
@@ -50,7 +51,7 @@ After a restart the dispatcher lets a running job finish and deletes half-made r
 
 ## Security
 
-Pull requests can change `ci.yml`, so whatever they contain can run in a pick container.
+Pull requests can change `ci.yml`, so whatever they contain can run in a small runner.
 
 - The container has no credential, GPU, Docker socket or volume; it is limited to one CPU and
   1 GiB. Its one way out is the dispatcher's socket, besides the network that a runner needs.
@@ -63,7 +64,7 @@ Pull requests can change `ci.yml`, so whatever they contain can run in a pick co
   there too.
 - Colab runtimes have two metadata services for mounting Google Drive (`TBE_CREDS_ADDR`,
   `TBE_EPHEM_CREDS_ADDR`). As the job's user, every credential path on both returned 404, and
-  the runtime has no service account (checked on an L4 on 2026-12-28). Colab's own code asks
+  the runtime has no service account (checked on an L4). Colab's own code asks
   the connected notebook client for the user's approval before it uses them; the dispatcher
   answers no such request and disconnects after starting the script.
 

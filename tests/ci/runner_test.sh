@@ -87,6 +87,7 @@ reset 'pick without a dispatcher'; run 1; calls 0 '^gh'
 mkdir "$dir/aig-dispatch"
 reset 'pick'; run 0; calls 1 'RUNNER_LABELS=self-hosted,aig-pick '
 calls 1 '--memory 1g'; calls 0 '--gpus'; calls 0 'type=volume'; calls 0 '/sccache-main'; calls 0 'actions/runs'
+AIG_PICK_LABEL=aig-colab-vm run 0; calls 1 'RUNNER_LABELS=self-hosted,aig-colab-vm '
 unset AIG_RUNNER_KIND
 
 # probe: what the dispatcher reads.

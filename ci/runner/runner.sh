@@ -116,7 +116,7 @@ run_once() {
   local -a options=(--cap-drop ALL --security-opt no-new-privileges)
   local labels
   if [[ $KIND == pick ]]; then
-    labels=self-hosted,aig-pick
+    labels=self-hosted,${AIG_PICK_LABEL:-aig-pick}
     [[ -d $DISPATCH_DIR ]] || { echo "no dispatcher: $DISPATCH_DIR is missing" >&2; return 1; }
     options+=(--cpus 1 --memory 1g --memory-swap 1g --pids-limit 256
       --mount "type=bind,src=$DISPATCH_DIR,dst=/run/aig-dispatch,readonly")

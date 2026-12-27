@@ -138,7 +138,7 @@ jobs:
     if: >-
       !cancelled() && needs.pick.result == 'success' &&
       (needs.pick.outputs.label == 'colab' || needs.gpu.outputs.tested == 'false')
-    runs-on: [self-hosted, aig-pick]
+    runs-on: [self-hosted, aig-colab-vm]  # apart from aig-pick, as this can wait for a while
     timeout-minutes: 50
     outputs:
       label: ${{ steps.ask.outputs.label }}

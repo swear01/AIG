@@ -8,7 +8,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNNER="$(cd "$HERE/../runner" && pwd)/runner.sh"
 UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-PICKERS=(aig-pick-runner@1.service aig-pick-runner@2.service aig-pick-runner@3.service)
+# Two groups, as a colab-vm job can wait for minutes and must not hold up the picks.
+PICKERS=(aig-pick-runner@{1,2}.service aig-colab-vm-runner@{1,2}.service)
 
 cmd_install() {
   local gh docker path host
@@ -61,34 +62,37 @@ OnUnitInactiveSec=10min
 [Install]
 WantedBy=timers.target
 EOF
-  cat > "$UNITS/aig-pick-runner@.service" <<EOF
+  local label
+  for label in aig-pick aig-colab-vm; do
+    cat > "$UNITS/$label-runner@.service" <<EOF
 [Unit]
-Description=AIG CI pick runner %i (ephemeral, one job per container)
+Description=AIG CI $label runner %i (ephemeral, one job per container)
 After=aig-dispatch.service
 $host
 
 [Service]
 ExecStart="$RUNNER" loop
-Environment=PATH=$path AIG_RUNNER_KIND=pick AIG_RUNNER_NAME=aig-pick-%i AIG_RUNNER_IMAGE=aig-pick-runner:latest
+Environment=PATH=$path AIG_RUNNER_KIND=pick AIG_RUNNER_NAME=$label-%i AIG_PICK_LABEL=$label AIG_RUNNER_IMAGE=aig-pick-runner:latest
 Restart=always
 RestartSec=30
 
 [Install]
 WantedBy=default.target
 EOF
+  done
   systemctl --user daemon-reload
   systemctl --user enable --now aig-dispatch.service aig-dispatch-sweep.timer "${PICKERS[@]}"
 }
 
 cmd_uninstall() {
   systemctl --user disable --now "${PICKERS[@]}" aig-dispatch-sweep.timer aig-dispatch.service || true
-  rm -f "$UNITS"/aig-dispatch{,-sweep}.service "$UNITS/aig-dispatch-sweep.timer" "$UNITS/aig-pick-runner@.service"
+  rm -f "$UNITS"/aig-dispatch{,-sweep}.service "$UNITS/aig-dispatch-sweep.timer" "$UNITS"/aig-{pick,colab-vm}-runner@.service
   systemctl --user daemon-reload
 }
 
 cmd_status() {
-  systemctl --user --no-pager list-units --all 'aig-dispatch*' 'aig-pick-runner@*' || true
-  docker ps --filter name=^aig-pick- --format '{{.Names}} {{.Status}}'
+  systemctl --user --no-pager list-units --all 'aig-dispatch*' 'aig-*-runner@*' || true
+  docker ps --filter ancestor=aig-pick-runner:latest --format '{{.Names}} {{.Status}}'
   journalctl --user -u aig-dispatch.service -n 10 --no-pager
 }
 
