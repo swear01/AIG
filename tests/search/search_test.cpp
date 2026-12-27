@@ -189,6 +189,7 @@ void optional_moves() {
     s.retry_back = 0.7;
     s.retry_critical = 0.5;
     s.frontier = 3;
+    s.laps = 3;
     s.below_near = 2;
     s.below_reach = 5;
     s.below_growth = 3;

@@ -74,6 +74,8 @@ struct Settings {
   X(retry_walk, 50)          /* area steps before going on */                                    \
   X(retry_back, 0)           /* chance to go back to the best dead end after a worse one */      \
   X(retry_critical, 0)       /* share of those gates taken from the longest paths */             \
+  X(laps, 0)                 /* times an episode goes on after its area steps ran dry */         \
+  X(lap_moves, 2)            /* most gates rebuilt at any cost before that */                    \
   X(frontier, 1)             /* time for one level below the front, relative to its weight */    \
   X(below_near, 0)           /* episodes for a new shallowest level start this much deeper */    \
   X(below_reach, 0)          /* to this much deeper; 0: reach */                                 \

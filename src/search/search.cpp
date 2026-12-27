@@ -170,60 +170,65 @@ struct Worker {
       }
       const double exchange_rate =
           cfg.exchange_low * std::pow(cfg.exchange_high / cfg.exchange_low, engine.uniform());
-      int aim = engine.depth();
-      bool ok = true;
-      int retries = static_cast<int>(cfg.retries);
-      // The best dead end so far: its aim, and its gates too deep for that and area.
-      std::tuple<int, int, int> best{INT_MAX, 0, 0};
-      while (engine.depth() > goal && proceed()) {
-        const int depth = engine.depth();
-        if (depth <= aim) aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
-        const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate, samples);
-        if (stuck && retries-- > 0) {
-          // Change the structure and go on from there.
-          if (cfg.retry_back > 0) {
-            const int to = std::max(goal, aim);
-            const std::tuple now{to, engine.late(to), engine.area()};
-            if (now <= best) {
-              best = now;
-              engine.mark();
-            } else if (engine.uniform() < cfg.retry_back) {
-              engine.back();
+      for (int laps = static_cast<int>(cfg.laps);; --laps) {
+        int aim = engine.depth();
+        bool ok = true;
+        int retries = static_cast<int>(cfg.retries);
+        // The best dead end so far: its aim, and its gates too deep for that and area.
+        std::tuple<int, int, int> best{INT_MAX, 0, 0};
+        while (engine.depth() > goal && proceed()) {
+          const int depth = engine.depth();
+          if (depth <= aim)
+            aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
+          const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate, samples);
+          if (stuck && retries-- > 0) {
+            // Change the structure and go on from there.
+            if (cfg.retry_back > 0) {
+              const int to = std::max(goal, aim);
+              const std::tuple now{to, engine.late(to), engine.area()};
+              if (now <= best) {
+                best = now;
+                engine.mark();
+              } else if (engine.uniform() < cfg.retry_back) {
+                engine.back();
+              }
+            }
+            if (cfg.retry_moves >= 1)
+              engine.shake(1 + engine.pick(static_cast<int>(cfg.retry_moves)));
+            for (int i = static_cast<int>(cfg.retry_walk); i > 0; --i)
+              engine.shrink(engine.depth(), engine.pick(static_cast<int>(cfg.uphill) + 1));
+            if (engine.depth() < depth) record();
+            continue;
+          }
+          if (stuck || engine.area() > growth * std::max(1, area_near(depth - 1))) {
+            ok = false;
+            break;
+          }
+          for (int i = static_cast<int>(cfg.cleanup); i > 0; --i)
+            engine.shrink(std::max(goal, aim), 0);
+          if (engine.depth() < depth) record();
+        }
+        engine.forget();
+        if (ok && going) {
+          int low = engine.area();
+          for (int dry = 0; dry < static_cast<int>(cfg.patience) && proceed();) {
+            const auto uphill = static_cast<int>(cfg.uphill);
+            int slack = engine.uniform() < cfg.uphill_probability ? engine.pick(uphill + 1) : 0;
+            if (engine.area() + slack > low + uphill) slack = 0;
+            engine.shrink(goal, slack);
+            if (engine.area() < low) {
+              low = engine.area();
+              dry = 0;
+              record();
+            } else {
+              ++dry;
             }
           }
-          if (cfg.retry_moves >= 1)
-            engine.shake(1 + engine.pick(static_cast<int>(cfg.retry_moves)));
-          for (int i = static_cast<int>(cfg.retry_walk); i > 0; --i)
-            engine.shrink(engine.depth(), engine.pick(static_cast<int>(cfg.uphill) + 1));
-          if (engine.depth() < depth) record();
-          continue;
+          record();
+          if (engine.uniform() < cfg.drift_probability) drift();
         }
-        if (stuck || engine.area() > growth * std::max(1, area_near(depth - 1))) {
-          ok = false;
-          break;
-        }
-        for (int i = static_cast<int>(cfg.cleanup); i > 0; --i)
-          engine.shrink(std::max(goal, aim), 0);
-        if (engine.depth() < depth) record();
-      }
-      engine.forget();
-      if (ok && going) {
-        int low = engine.area();
-        for (int dry = 0; dry < static_cast<int>(cfg.patience) && proceed();) {
-          const auto uphill = static_cast<int>(cfg.uphill);
-          int slack = engine.uniform() < cfg.uphill_probability ? engine.pick(uphill + 1) : 0;
-          if (engine.area() + slack > low + uphill) slack = 0;
-          engine.shrink(goal, slack);
-          if (engine.area() < low) {
-            low = engine.area();
-            dry = 0;
-            record();
-          } else {
-            ++dry;
-          }
-        }
-        record();
-        if (engine.uniform() < cfg.drift_probability) drift();
+        if (!ok || !going || laps <= 0) break;
+        engine.shake(1 + engine.pick(std::max(1, static_cast<int>(cfg.lap_moves))));
       }
       charge();
       serving = 0;
