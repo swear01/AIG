@@ -180,6 +180,7 @@ void repeats() {
   options.settings.below_samples = 2;
   options.settings.below_stride = 1;
   options.settings.charge_running = 1;
+  options.settings.interleave = 1;
   options.settings.retry_focus = 0.5;
   options.settings.retry_tight = 1;
   const search::Front other = search::search({golden}, options);

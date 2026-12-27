@@ -32,8 +32,16 @@ bool add(Front& front, int depth, const Aig& net) {
 struct Shared {
   Front front;
   std::map<int, double> spent;  // estimated work per depth
+  std::vector<int> running;     // depth served by each thread at the last exchange, or 0
   std::vector<std::pair<int, Aig>> starts;
   bool stop = false;
+};
+
+// A depth episode that waits for its next turn.
+struct Paused {
+  Aig net;
+  int goal, aim, retries, kind, lead;
+  double exchange_rate;
 };
 
 struct Worker {
@@ -48,6 +56,7 @@ struct Worker {
   std::uint64_t next;                   // clock of the next exchange
   std::map<std::pair<int, int>, std::array<double, 4>> yields;
   double gained = 0;
+  std::map<int, Paused> paused;  // by the depth they serve
   std::exception_ptr error;
 
   Worker(const Options& o, Shared& s, int i, const Aig& golden)
@@ -66,6 +75,11 @@ struct Worker {
         net = std::move(own->second);
     front = std::move(merged);
     spent = shared.spent;
+    // What the others will add before the next exchange.
+    if (options.settings.interleave > 0)
+      for (std::size_t i = 0; i < shared.running.size(); ++i)
+        if (static_cast<int>(i) != index && shared.running[i])
+          spent[shared.running[i]] += options.epoch_ms * 1e6;
     next = std::max(next, engine.clock()) + static_cast<std::uint64_t>(options.epoch_ms * 1e6);
   }
   void record() {
@@ -132,11 +146,14 @@ struct Worker {
   void run(Exchange exchange) {
     const Settings& cfg = options.settings;
     bool going = true;
-    const bool charge_running = cfg.charge_running > 0;
+    const bool interleave = cfg.interleave > 0;
+    const bool charge_running = cfg.charge_running > 0 || interleave;
+    bool exchanged = false;
     const auto proceed = [&] {
       while (going && engine.clock() >= next) {
         if (charge_running && depth_served) charge();
         going = exchange();
+        exchanged = true;
       }
       return going;
     };
@@ -149,9 +166,9 @@ struct Worker {
       if (first) {
         // Nothing is known of the others yet: leave the first choices to the threads before.
         const auto before = spent;
-        for (int i = 0; i < index; ++i) spent[choose_depth()] += 1;
+        for (int i = 0; i < index; ++i) spent[choose_depth()] += options.epoch_ms * 1e6;
         depth_served = choose_depth();
-        spent = before;
+        if (!interleave) spent = before;
         first = false;
       } else {
         depth_served = choose_depth();
@@ -167,31 +184,60 @@ struct Worker {
       // Start from this depth, or push down a circuit that is a few levels deeper.
       const int far = static_cast<int>(own(cfg.below_reach, cfg.reach));
       const int near = below ? std::min(far, static_cast<int>(cfg.below_near)) : 0;
-      auto from = front.upper_bound(goal + near + engine.pick(far - near + 1));
-      if (from != front.begin()) --from;
-      const Aig* net = &from->second;
-      if (engine.uniform() < cfg.dive_probability) goal = 1;
-      if (engine.uniform() < cfg.start_probability)
-        net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
       charged = engine.clock();
       const auto began = engine.clock();
       gained = 0;
-      engine.load(*net);
-      int kind = below + (goal < depth_served ? 8 : 0);
-      for (const auto& start : shared.starts)
-        if (net == &start.second) kind |= 4;
-      const int lead = std::clamp(engine.depth() - depth_served, 0, 10);
-      if (engine.uniform() < cfg.remap_probability) {
-        kind |= 2;
-        engine.remap(goal);
-        record();
+      double exchange_rate = 0;
+      int aim = 0, retries = 0, kind = 0, lead = 0;
+      const auto waiting = paused.find(goal);
+      // An episode for a level that was found since is over.
+      const bool stale = waiting != paused.end() && !below && (waiting->second.kind & 1) &&
+                         waiting->second.goal == goal;
+      if (waiting != paused.end() && !stale &&
+          (below || engine.uniform() < cfg.dive_probability)) {
+        Paused& p = waiting->second;
+        engine.load(p.net);
+        goal = p.goal, aim = p.aim, retries = p.retries, kind = p.kind, lead = p.lead;
+        exchange_rate = p.exchange_rate;
+        paused.erase(waiting);
+      } else {
+        const bool dive = waiting == paused.end() || stale;
+        if (stale) paused.erase(waiting);
+        auto from = front.upper_bound(goal + near + engine.pick(far - near + 1));
+        if (from != front.begin()) --from;
+        const Aig* net = &from->second;
+        if (engine.uniform() < cfg.dive_probability && dive) goal = 1;
+        if (engine.uniform() < cfg.start_probability)
+          net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
+        engine.load(*net);
+        kind = below + (goal < depth_served ? 8 : 0);
+        for (const auto& start : shared.starts)
+          if (net == &start.second) kind |= 4;
+        lead = std::clamp(engine.depth() - depth_served, 0, 10);
+        if (engine.uniform() < cfg.remap_probability) {
+          kind |= 2;
+          engine.remap(goal);
+          record();
+        }
+        exchange_rate =
+            cfg.exchange_low * std::pow(cfg.exchange_high / cfg.exchange_low, engine.uniform());
+        aim = engine.depth();
+        retries = static_cast<int>(cfg.retries);
       }
-      const double exchange_rate =
-          cfg.exchange_low * std::pow(cfg.exchange_high / cfg.exchange_low, engine.uniform());
-      int aim = engine.depth();
+      bool pause = false;
       bool ok = true;
-      int retries = static_cast<int>(cfg.retries);
+      exchanged = false;
       while (engine.depth() > goal && proceed()) {
+        if (interleave && exchanged) {
+          exchanged = false;
+          // Go on only while this depth is still the one with the least work.
+          if (choose_depth() != depth_served) {
+            paused.insert_or_assign(
+                depth_served, Paused{engine.save(), goal, aim, retries, kind, lead, exchange_rate});
+            pause = true;
+            break;
+          }
+        }
         const int depth = engine.depth();
         if (depth <= aim) aim = depth - 1 - static_cast<int>(stride * depth * engine.uniform());
         const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate, samples);
@@ -214,7 +260,7 @@ struct Worker {
           engine.shrink(std::max(goal, aim), 0);
         if (engine.depth() < depth) record();
       }
-      if (ok && going) {
+      if (ok && going && !pause) {
         int low = engine.area();
         for (int dry = 0; dry < static_cast<int>(cfg.patience) && proceed();) {
           const auto uphill = static_cast<int>(cfg.uphill);
@@ -234,7 +280,7 @@ struct Worker {
       }
       charge();
       auto& y = yields[{kind, lead}];
-      y[0] += 1, y[1] += gained > 0, y[2] += 1e-9 * static_cast<double>(engine.clock() - began);
+      y[0] += !pause, y[1] += gained > 0, y[2] += 1e-9 * static_cast<double>(engine.clock() - began);
       y[3] += gained;
       depth_served = 0;
     }
@@ -266,6 +312,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     }
   }
   std::vector<std::optional<Worker>> workers(static_cast<std::size_t>(options.threads));
+  shared.running.resize(workers.size());
   std::uint64_t epochs = 0;
   std::exception_ptr error;
   // Runs alone, between epochs.
@@ -284,6 +331,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
         for (const auto& [depth, work] : w->served) shared.spent[depth] += work;
         w->found.clear();
         w->served.clear();
+        shared.running[static_cast<std::size_t>(w->index)] = w->depth_served;
       }
     } catch (...) {
       error = std::current_exception();
