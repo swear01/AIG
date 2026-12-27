@@ -191,7 +191,7 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
   if (graph_ands) {
     evaluator_.selected_view_ = {};
     detail::BalanceView ordered;
-    std::uint32_t leaves = 0, oversized = 0;
+    bool trees = false, oversized = false;
     const auto link = [&](Lit* parents, std::uint32_t* spare) -> Status {
       if (!prefetch) {
         if (auto status = detail::link_balance_range(g, parents, g.first_and, graph_ands,
@@ -226,7 +226,7 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
       return {};
     };
     const auto prepared = detail::prepare_balance(
-        g, evaluator_.selected_, scan_scratch_, ordered, leaves, oversized,
+        g, evaluator_.selected_, scan_scratch_, ordered, trees, oversized,
         input ? detail::depth_words(g.node_count) : 0, link);
     if (!prepared) {
       // An uploaded graph that did not get this far is not kept, whatever stopped it.
@@ -241,7 +241,7 @@ Result<Snapshot> RewriteEngine::balance_impl(const Aig* input, std::uint32_t max
     SelectedView selection;
     AnalysisView timing;
     detail::RankedCommit* ranked = nullptr;
-    bool should_rebuild = leaves != 0;
+    bool should_rebuild = trees;
     if (oversized) {
       // The leaf total signals a nonempty rebuild to shared compaction.
       selection = {nullptr, ordered.offsets + g.node_count, nullptr, nullptr};

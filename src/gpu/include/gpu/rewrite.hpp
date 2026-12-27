@@ -342,6 +342,7 @@ class RewriteEngine {
     return result;
   }
   Result<void> reroot_child(int child);
+  void encode_children(int version, const AigView& graph, int except = -1);
   void prune(int version);
   Status splice(int version);
   Status materialize(int version, detail::WordBuffer& out, AigView& view);

@@ -21,6 +21,10 @@ struct CommitResult {
 
 enum class DepthRetry { none, prune, budget, non_deepening };
 
+// A balance tree with more leaves is wide: its leaves are found by linking its nodes to the
+// root instead of one walk, and the rebuild sorts them in device memory.
+inline constexpr std::uint32_t kLocalBalanceLeaves = 64;
+
 struct BalanceView {
   const Lit* parents = nullptr;
   const std::uint32_t* offsets = nullptr;
@@ -28,6 +32,7 @@ struct BalanceView {
   // rebuilt once per collection of its leaves.
   Lit* leaves = nullptr;
   Lit* work = nullptr;
+  NodeId* tree = nullptr;  // per AND the root of its tree while leaves are collected; or null
   bool prefer_sharing = false;
 };
 

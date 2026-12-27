@@ -30,9 +30,10 @@ if(AIG_WERROR)
 endif()
 
 # ---- CUDA --------------------------------------------------------------------
-# Every pass of `aig` runs on the GPU. AIG_CPU_ONLY builds the separate aig-search instead.
+# Every pass of `aig` runs on the GPU. AIG_CPU_ONLY builds the host-only tools
+# (aig-search, tools/step_check) instead.
 if(AIG_CPU_ONLY)
-  message(STATUS "AIG: CPU only, building aig-search without aig")
+  message(STATUS "AIG: CPU only, building aig-search and tools/step_check without aig")
   return()
 endif()
 if(NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX})

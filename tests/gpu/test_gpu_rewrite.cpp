@@ -1,5 +1,6 @@
 // Exercise candidate evaluation through the same round used by the CLI.
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -700,6 +701,94 @@ void wide_tree_after_sharing_retry() {
   }
 }
 
+// Trees of many sizes and shapes side by side: one lane builds the small ones, a warp the
+// others, and the leaves of the largest are not found by one walk.
+void mixed_balance_trees() {
+  gpu::RewriteEngine engine;
+  constexpr unsigned kInputs = 256;
+  Aig graph = Aig::with_inputs(kInputs);
+  std::uint64_t state = 0x2545f4914f6cdd1dULL;
+  const auto random = [&](std::uint32_t below) {
+    state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+    return static_cast<std::uint32_t>(state >> 33) % below;
+  };
+  // Outputs keep these pairs out of every tree, so they are distinct leaves of level 1.
+  std::vector<Lit> pairs;
+  for (unsigned i = 0; i < kInputs; ++i) {
+    for (unsigned step = 1; step <= 12; ++step) {
+      pairs.push_back(lit_not(graph.add_and(graph.pi_lit(i), graph.pi_lit((i + step) % kInputs))));
+      graph.add_po(pairs.back());
+    }
+  }
+  std::uint32_t expected_depth = 1;
+  const std::vector<unsigned> sizes{2, 3, 31, 32, 33, 34, 63, 64, 65, 66, 96, 97, 1000, 3000,
+                                    33, 47, 64, 65, 200, 5, 128, 129, 40, 41, 42, 43, 44, 45};
+  for (std::size_t t = 0; t < sizes.size(); ++t) {
+    std::vector<Lit> terms;
+    const auto start = random(static_cast<std::uint32_t>(pairs.size()));
+    for (unsigned i = 0; i < sizes[t]; ++i) terms.push_back(pairs[(start + i) % pairs.size()]);
+    Lit tree = terms.front();
+    if (t % 3 == 0) {
+      for (std::size_t i = 1; i < terms.size(); ++i) tree = graph.add_and(tree, terms[i]);
+    } else {
+      // Joins neighbours in random order; the last tree standing is the root.
+      while (terms.size() > 1) {
+        const auto at = random(static_cast<std::uint32_t>(terms.size() - 1));
+        terms[at] = graph.add_and(terms[at], terms[at + 1]);
+        terms.erase(terms.begin() + at + 1);
+      }
+      tree = terms.front();
+    }
+    graph.add_po(t % 2 ? tree : lit_not(tree));
+    expected_depth = std::max(expected_depth, 1 + static_cast<std::uint32_t>(
+                                                      std::bit_width(sizes[t] - 1)));
+  }
+  const auto input = canonicalize(graph);
+  CHECK_OK(input);
+  if (!input) return;
+  const auto balanced = engine.balance(&*input, depth(*input), false);
+  CHECK(balanced && balanced->depth == expected_depth);
+  auto output = engine.download();
+  CHECK_OK(output);
+  if (!output) return;
+  CHECK_OK(check_canonical(*output));
+  for (unsigned round = 0; round < 8; ++round) {
+    std::vector<std::uint64_t> patterns(graph.num_pis);
+    for (auto& word : patterns) {
+      // Mostly zeros, so that the wide ANDs of complemented pairs are not always false.
+      word = 0;
+      for (unsigned bit = 0; bit < round; ++bit) word |= std::uint64_t{1} << random(64);
+    }
+    CHECK(test::simulate(*input, patterns) == test::simulate(*output, patterns));
+  }
+}
+
+// A term finds the only partner it can share an AND with among more terms than a warp has
+// lanes. The tree depends on that AND, so it is rebuilt before the tree looks for it.
+void shared_pair_in_a_warp_tree() {
+  gpu::RewriteEngine engine;
+  constexpr unsigned kLeaves = 60;
+  Aig graph = Aig::with_inputs(kLeaves + 1);
+  const auto shared = graph.add_and(graph.pi_lit(2), graph.pi_lit(55));
+  const auto late = lit_not(graph.add_and(shared, graph.pi_lit(kLeaves)));
+  Lit tree = late;
+  for (unsigned i = 0; i < kLeaves; ++i) tree = graph.add_and(tree, graph.pi_lit(i));
+  graph.add_po(tree);
+  graph.add_po(shared);
+  const auto input = canonicalize(graph);
+  CHECK_OK(input);
+  if (!input) return;
+  const auto balanced = engine.balance(&*input, depth(*input), false);
+  // The shared AND, the late leaf, and one AND less than the 61 terms, one of them shared.
+  CHECK(balanced && balanced->ands == 2 + kLeaves - 1);
+  const auto output = engine.download();
+  CHECK_OK(output);
+  if (!output) return;
+  std::vector<std::uint64_t> patterns(graph.num_pis, ~std::uint64_t{0});
+  for (unsigned i = 0; i < graph.num_pis; ++i) patterns[i] ^= std::uint64_t{1} << i;
+  CHECK(test::simulate(*input, patterns) == test::simulate(*output, patterns));
+}
+
 void balance_without_ands() {
   gpu::RewriteEngine engine;
   Aig graph = Aig::with_inputs(2);
@@ -1171,6 +1260,8 @@ int main() {
   resident_balance(65, 8);
   wide_balance_tree();
   wide_tree_after_sharing_retry();
+  mixed_balance_trees();
+  shared_pair_in_a_warp_tree();
   balance_without_ands();
   resident_balance_tight_bound();
   rejected_inputs();

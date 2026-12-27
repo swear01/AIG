@@ -6,7 +6,7 @@ project(AIG VERSION 0.2.0 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 option(AIG_CPU_ONLY
-  "Build only aig-search and the host libraries and tests; needs neither CUDA nor a download" OFF)
+  "Build only aig-search, tools/step_check, and the host libraries and tests; needs neither CUDA nor a download" OFF)
 include(CTest)
 include(AigToolchain)
 if(NOT AIG_CPU_ONLY)
@@ -18,6 +18,7 @@ endif()
 #   tools/gen_rwr_lib, src/rwr, tests/rwr -> aig_rwr
 #   src/aig, tests/aig                    -> aig_core
 #   src/search, tests/search              -> aig_search, aig-search (CPU only)
+#   tools/step_check, tests/step_check    -> pair_slice, step_check.sh (host only)
 #   src/cli                               -> aig_cli
 set(_aig_modules
     src/aig
@@ -27,8 +28,9 @@ set(_aig_modules
     src/eval
     src/refactor
     src/resub
-    src/search)
-set(_aig_tests tests/aig tests/rwr tests/analysis tests/resub tests/search)
+    src/search
+    tools/step_check)
+set(_aig_tests tests/aig tests/rwr tests/analysis tests/resub tests/search tests/step_check)
 if(NOT AIG_CPU_ONLY)
   list(APPEND _aig_modules src/gpu src/cli)
   list(APPEND _aig_tests tests/cec tests/gpu)
