@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Host-side control for the AIG self-hosted GPU runner. See README.md.
+# Host-side control for the AIG self-hosted runners. See README.md.
 #   runner.sh build     build the image
 #   runner.sh loop      register, run one job, repeat (what the service runs)
 #   runner.sh install   install and start the systemd user service
 #   runner.sh uninstall stop and remove the service
 #   runner.sh status    service, container and GitHub runner state
+#   runner.sh probe     GPU memory and runner state as one JSON line (for ci/dispatch)
 set -euo pipefail
 
 REPO="${AIG_RUNNER_REPO:-swear01/AIG}"
-NAME="${AIG_RUNNER_NAME:-aig-gpu}"
-IMAGE="${AIG_RUNNER_IMAGE:-aig-gpu-runner:latest}"
+# gpu: builds and tests. pick: only asks the dispatcher where to run; no GPU, no volume.
+KIND="${AIG_RUNNER_KIND:-gpu}"
+NAME="${AIG_RUNNER_NAME:-aig-$KIND}"
+IMAGE="${AIG_RUNNER_IMAGE:-aig-$KIND-runner:latest}"
 VOLUME="${AIG_RUNNER_VOLUME:-aig-runner-work}"
 JOB_NAME='CUDA build and tests (self-hosted GPU)'  # as in ci.yml
 LOCK="${AIG_GPU_LOCK:-/tmp/aig-ge-gpu.lock}"
@@ -20,13 +23,21 @@ HOST_ID="${AIG_RUNNER_HOST_ID:-$(sha256sum /etc/machine-id | cut -c1-8)}"
 # change it. Replaced only after GitHub reports a successful push to main.
 # One per host: swapping it would break a job that is copying it elsewhere.
 SEALED="${AIG_SCCACHE_MAIN:-$HOME/.aig-ci/sccache-main-$HOST_ID}"
-RETRY_MIN=30    # seconds between containers, and after the first failure
+# Free GPU memory a CI run needs, in MiB. The tests were measured at 3.2 GiB together on an
+# RTX 4090; the rest is margin, as they use more when more is free. A file can override it.
+MIN_FREE_FILE="${AIG_GPU_MIN_FREE_FILE:-$HOME/.config/aig-ci/min-free-mib}"
+MIN_FREE_MIB=$(cat "$MIN_FREE_FILE" 2>/dev/null) || MIN_FREE_MIB=6144
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+DISPATCH_DIR="${AIG_DISPATCH_DIR:-$RUNTIME_DIR/aig-dispatch}"
+# Failures in a row of the running loop; absent when no loop runs.
+FAILURES_FILE="$RUNTIME_DIR/$NAME.failures"
+RETRY_MIN=30    # seconds after the first failure
 RETRY_MAX=1800  # the wait doubles with every further failure up to this
 UNIT=aig-gpu-runner.service
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 cmd_build() {
-  docker build --pull --build-arg RUNNER_UID="$(id -u)" -t "$IMAGE" "$HERE"
+  docker build --pull --build-arg RUNNER_UID="$(id -u)" --target "$KIND" -t "$IMAGE" "$HERE"
 }
 
 # A crash between the two renames leaves the snapshot directory missing.
@@ -102,10 +113,24 @@ run_once() {
   # Before any API call: a host without the image must not touch GitHub.
   docker image inspect "$IMAGE" >/dev/null 2>&1 \
     || { echo "no image $IMAGE (or Docker is not answering); run: ci/runner/runner.sh build" >&2; return 1; }
-  # The lock must exist as a file; a missing bind source would fail the run.
-  [[ -f "$LOCK" ]] || { touch "$LOCK"; chmod 0666 "$LOCK"; }
-  restore_sealed
-  mkdir -p "$SEALED"
+  local -a options=(--cap-drop ALL --security-opt no-new-privileges)
+  local labels
+  if [[ $KIND == pick ]]; then
+    labels=self-hosted,${AIG_PICK_LABEL:-aig-pick}
+    [[ -d $DISPATCH_DIR ]] || { echo "no dispatcher: $DISPATCH_DIR is missing" >&2; return 1; }
+    options+=(--cpus 1 --memory 1g --memory-swap 1g --pids-limit 256
+      --mount "type=bind,src=$DISPATCH_DIR,dst=/run/aig-dispatch,readonly")
+  else
+    labels=self-hosted,linux,x64,gpu,$NAME-$HOST_ID
+    # The lock must exist as a file; a missing bind source would fail the run.
+    [[ -f "$LOCK" ]] || { touch "$LOCK"; chmod 0666 "$LOCK"; }
+    restore_sealed
+    mkdir -p "$SEALED"
+    options+=(--gpus all -e AIG_GPU_MIN_FREE_MIB="$MIN_FREE_MIB"
+      --mount "type=volume,src=$VOLUME,dst=/work"
+      --mount "type=bind,src=$LOCK,dst=/tmp/aig-ge-gpu.lock"
+      --mount "type=bind,src=$SEALED,dst=/sccache-main,readonly")
+  fi
   local token ids id prefix="$NAME-$HOST_ID-" runner_name log rc=0
   runner_name="$prefix$(date +%Y%m%d-%H%M%S)"
   # A runner killed mid-job (stop, reboot) leaves an offline entry whose
@@ -125,14 +150,10 @@ run_once() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
   log=$(mktemp)
   printf '%s\n' "$token" | docker run --rm -i --init --name "$NAME" \
-    --gpus all \
-    --cap-drop ALL --security-opt no-new-privileges \
-    --mount "type=volume,src=$VOLUME,dst=/work" \
-    --mount "type=bind,src=$LOCK,dst=/tmp/aig-ge-gpu.lock" \
-    --mount "type=bind,src=$SEALED,dst=/sccache-main,readonly" \
+    "${options[@]}" \
     -e RUNNER_URL="https://github.com/$REPO" \
     -e RUNNER_NAME="$runner_name" \
-    -e RUNNER_LABELS="self-hosted,linux,x64,gpu" \
+    -e RUNNER_LABELS="$labels" \
     "$IMAGE" | tee "$log" || rc=$?
   if ! grep -q 'Running job: ' "$log"; then
     rm -f "$log"
@@ -140,7 +161,7 @@ run_once() {
     return 1
   fi
   rm -f "$log"
-  promote_main_cache "$runner_name"
+  [[ $KIND != gpu ]] || promote_main_cache "$runner_name"
 }
 
 # The wait after a failure that followed a wait of $1 seconds.
@@ -149,20 +170,41 @@ next_wait() { echo $(($1 * 2 < RETRY_MAX ? $1 * 2 : RETRY_MAX)); }
 cmd_loop() {
   local pause=$RETRY_MIN failures=0 started
   trap 'docker stop -t 30 "$NAME" >/dev/null 2>&1; exit 0' TERM INT
+  trap 'rm -f "$FAILURES_FILE"' EXIT
   while true; do
     started=$SECONDS
     run_once &
     if wait $!; then
       failures=0 pause=$RETRY_MIN
+      [[ $KIND != pick ]] || pause=1  # a run needs a pick runner up to twice
     else
       # A runner that stayed up for a while was working; its end is a new failure.
       ((SECONDS - started < 600)) || failures=0 pause=$RETRY_MIN
-      ((failures++ == 0)) || pause=$(next_wait "$pause")
+      if ((failures++ == 0)); then pause=$RETRY_MIN; else pause=$(next_wait "$pause"); fi
       echo "attempt failed ($failures in a row); next one in $pause s" >&2
     fi
+    echo "$failures" > "$FAILURES_FILE"
     sleep "$pause" &
     wait $!
   done
+}
+
+# {"label","ready","busy","locked","free_mib","min_free_mib"}. ready: a runner is up, or the
+# loop is between two of them. locked: someone other than a CI job holds the GPU lock.
+cmd_probe() {
+  local free ready=false busy=false locked=false top
+  free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1)
+  if top=$(docker top "$NAME" -eo pid,comm 2>/dev/null); then
+    if grep -q Runner.Worker <<<"$top"; then
+      ready=true busy=true
+    elif [[ $(docker logs "$NAME" 2>&1) == *'Listening for Jobs'* ]]; then
+      ready=true
+    fi
+  fi
+  [[ $(cat "$FAILURES_FILE" 2>/dev/null) != 0 ]] || ready=true
+  if [[ $busy == false && -e $LOCK ]] && ! flock -n "$LOCK" true; then locked=true; fi
+  printf '{"label":"%s","ready":%s,"busy":%s,"locked":%s,"free_mib":%d,"min_free_mib":%d}\n' \
+    "$NAME-$HOST_ID" "$ready" "$busy" "$locked" "$free" "$MIN_FREE_MIB"
 }
 
 cmd_install() {
@@ -215,5 +257,6 @@ case "${1:-}" in
   install) cmd_install ;;
   uninstall) cmd_uninstall ;;
   status) cmd_status ;;
-  *) sed -n '2,8p' "$0"; exit 2 ;;
+  probe) cmd_probe ;;
+  *) sed -n '2,9p' "$0"; exit 2 ;;
 esac

@@ -95,6 +95,15 @@ Hosts that share a home directory also share the unit file and the enabled state
 apply to the others at their next start or `daemon-reload`; `start`, `stop` and
 `restart` act on one host only.
 
+## Free GPU memory
+
+Other programs use these GPUs. CI goes to a host only while it has at least 6144 MiB of
+free GPU memory; see [ci/dispatch](../dispatch/README.md). The complete test run was
+measured at 3.2 GiB on an RTX 4090, and `rewire` uses more when more is free. To change
+the limit, write a number to `~/.config/aig-ci/min-free-mib` and restart the service.
+`runner.sh probe` prints what the dispatcher sees. `ci/test.sh` checks the memory again
+after the build.
+
 ## Settings
 
 `runner.sh` reads these environment variables (the service stores the values
@@ -105,6 +114,8 @@ used at `install` time):
 | `AIG_RUNNER_REPO` | `swear01/AIG` |
 | `AIG_RUNNER_NAME` | `aig-gpu` (container name; each registration is `aig-gpu-<host id>-<timestamp>`) |
 | `AIG_RUNNER_HOST_ID` | first 8 digits of the SHA-256 of `/etc/machine-id` |
+| `AIG_RUNNER_KIND` | `gpu`; `pick` runs the runners that ask the dispatcher where to go |
+| `AIG_GPU_MIN_FREE_FILE` | `~/.config/aig-ci/min-free-mib` |
 | `AIG_SCCACHE_MAIN` | `~/.aig-ci/sccache-main-<host id>` |
 | `AIG_RUNNER_IMAGE` | `aig-gpu-runner:latest` |
 | `AIG_RUNNER_VOLUME` | `aig-runner-work` |

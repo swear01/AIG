@@ -2,10 +2,35 @@
 # GCC 16.2 (conda-forge, the same build the project targets), CMake 4.4, Ninja,
 # Python 3, Berkeley ABC for the CEC tests, and the Actions runner.
 # Build and run with ci/runner/runner.sh; see README.md.
-FROM nvidia/cuda:13.5.0-devel-ubuntu26.04
-
+# Two images: `pick` asks the dispatcher where to run (ci/dispatch), `gpu` builds and tests.
 ARG RUNNER_VERSION=2.338.2
 ARG RUNNER_SHA256=baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40
+
+FROM ubuntu:26.04 AS pick
+ARG RUNNER_VERSION
+ARG RUNNER_SHA256
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl python3 \
+    && mkdir -p /opt/actions-runner && cd /opt/actions-runner \
+    && curl -fsSL -o /tmp/runner.tgz \
+      "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
+    && echo "${RUNNER_SHA256}  /tmp/runner.tgz" | sha256sum -c - \
+    && tar -xzf /tmp/runner.tgz && rm /tmp/runner.tgz \
+    && ./bin/installdependencies.sh \
+    && rm -rf /var/lib/apt/lists/*
+ARG RUNNER_UID=1000
+RUN (userdel -r ubuntu 2>/dev/null || true) \
+    && useradd -m -u "${RUNNER_UID}" -s /bin/bash runner \
+    && install -d -o runner -g runner /work \
+    && chown -R runner:runner /opt/actions-runner
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint
+COPY --chmod=0755 job-started.sh ask.py /opt/aig-runner/
+ENV ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/aig-runner/job-started.sh
+USER runner
+ENTRYPOINT ["/usr/local/bin/runner-entrypoint"]
+
+FROM nvidia/cuda:13.5.0-devel-ubuntu26.04 AS gpu
+ARG RUNNER_VERSION
+ARG RUNNER_SHA256
 ARG ABC_COMMIT=ff1075f95038593c34c2303d537c2643d83e3f2f
 ARG MICROMAMBA_VERSION=2.4.0-0
 ARG MICROMAMBA_SHA256=47501108624fa857ffb7c57e9eaf7cec641ec075e4b44b23a00b2f162e251cc0
