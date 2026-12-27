@@ -513,6 +513,14 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 每個新演算法先加一個最小重現 fixture，再以短迭代合入。每個 PR 的快速檢查跑不需 GPU 的核心測試、AIGER roundtrip 和小圖 CEC。改到 GPU 路徑時，用下節的 CUDA 建置編譯並執行最小 host/device 測例，再用同一批 fixtures 驗證 GPU 結果（CEC、深度、冪等），並對變更的執行路徑做記憶體檢查。改到工具鏈時，再用候選組合執行同一套驗證，通過後才更新固定版本。對照測試直接保存失敗的 AIG、參數和種子，讓修正可以用小案例重跑。跨電路的效能 sweep 留給會影響執行行為的變更。輸出不要求逐位元一致，以 CEC 等價、AND 數與深度判斷；失敗時要能定位到某一輪、某個 window 和候選。
 
+### 大圖的逐步等價檢查
+
+千萬 AND 級的圖用 `tools/step_check` 驗證：流程每一步寫一張圖，`step_check.sh` 只比相鄰的兩張，每一步都等價，頭尾就等價。它是主機端的開發工具，不是 `aig` 的指令。
+
+`pair_slice` 把兩張圖合併成一張。兩個 AND 只有在展開後的 literal 集合相同，或在同一組至多 4 個節點上真值表相同或互補時才合併，互補時對應到反相的 literal；雜湊只用來找候選，集合與真值表都逐項比對。合併後用隨機樣式模擬兩張原圖與合併圖，任何節點不符就報錯。還沒對上的輸出，保留兩邊不共用的邏輯與其下 k 層共用邏輯，更深的共用節點換成自由輸入，再交給 ABC `&cec -y`。
+
+自由輸入涵蓋該節點所有可能的值，所以子圖等價就證明原圖等價；子圖不等價、逾時或未判定都只回報「未證明」，再換下一個 k。ABC 的判定沿用上面的規則：正常結束，而且有一行以 `Networks are equivalent` 開頭。結束碼 0 表示每一步都已證明，1 表示有步驟未證明，2 表示用法、輸入或執行有錯。
+
 ## Linux 工具鏈
 
 引擎、CLI 與自動化介接統一用 C++，批次流程使用 `aig` 指令腳本。專案禁止使用 Python 程式、bindings 或執行期依賴，適用範圍包含測試、benchmark 與 CI 腳本。
@@ -521,7 +529,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。所有 C++ 程式與 CUDA host code 都用 GCC 16.2，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。主機與 GPU 共用候選格式，kernel 介面使用定寬索引、長度及可直接搬運的資料。
 
-`aig` 只有 CUDA 建置（CPU 實作太慢，2026-12-10 移除）。必須有 nvcc，找不到時 CMake 設定階段即報錯，沒有 `AIG_ENABLE_CUDA` 選項。這種建置一律取得 CaDiCaL。`-DAIG_CPU_ONLY=ON` 只建 `aig-search` 與主機端測試，不需要 nvcc，也不取得任何依賴。
+`aig` 只有 CUDA 建置（CPU 實作太慢，2026-12-10 移除）。必須有 nvcc，找不到時 CMake 設定階段即報錯，沒有 `AIG_ENABLE_CUDA` 選項。這種建置一律取得 CaDiCaL。`-DAIG_CPU_ONLY=ON` 只建 `aig-search`、逐步等價檢查 `tools/step_check` 與主機端測試，不需要 nvcc，也不取得任何依賴。
 
 - **工具鏈**採用 GCC 16.2、C++23 + CUDA Toolkit 13.5。開發用 GPU 機器上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在主機和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/) · [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 
