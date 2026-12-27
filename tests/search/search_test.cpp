@@ -86,7 +86,7 @@ void engine_steps() {
         EXPECT(search::equivalent(net, golden));
       }
     }
-    for (int i = 0; i < 10 && e.deepen(1, 1); ++i) {
+    for (int i = 0; i < 10 && e.deepen(1, 1, 3); ++i) {
       EXPECT(e.correct());
       EXPECT(search::equivalent(e.save(), golden));
     }
@@ -141,7 +141,7 @@ void shakes() {
       EXPECT(static_cast<int>(depth(net)) == e.depth());
       EXPECT(search::equivalent(net, golden));
       for (int j = 0; j < 20; ++j) e.shrink(e.depth(), 0);
-      e.deepen(1, 1);
+      e.deepen(1, 1, 3);
       EXPECT(e.correct());
     }
   }
@@ -173,6 +173,49 @@ void repeats() {
   const search::Front first = search::search({golden}, options);
   EXPECT(first == search::search({golden}, options));
   check_front(first, golden);
+}
+
+void optional_moves() {
+  // The switches that are off by default also keep the function and repeat for a seed.
+  for (std::uint32_t inputs : {4u, 8u, 12u}) {
+    const Aig golden = random_circuit(inputs, 200, 8, inputs);
+    search::Options options;
+    options.threads = 3;
+    options.epochs = 3;
+    options.epoch_ms = 30;
+    search::Settings& s = options.settings;
+    s.products = 4;
+    s.retries = 20;
+    s.retry_back = 0.7;
+    s.retry_critical = 0.5;
+    s.frontier = 3;
+    s.below_near = 2;
+    s.below_reach = 5;
+    s.below_growth = 3;
+    s.below_samples = 2;
+    s.charge_running = 1;
+    const search::Front first = search::search({golden}, options);
+    EXPECT(first == search::search({golden}, options));
+    check_front(first, golden);
+
+    search::Engine e(7, golden, s);
+    for (int i = 0; i < 100; ++i) {
+      const int area = e.area(), slack = i % 3;
+      e.shrink(e.depth(), slack);
+      EXPECT(e.area() <= area + slack);
+      EXPECT(e.correct());
+    }
+    // Going back restores the marked circuit, also after the function's tables were reused.
+    e.mark();
+    const Aig marked = e.save();
+    e.shake(5);
+    e.back();
+    EXPECT(e.save() == marked);
+    EXPECT(e.correct());
+    e.forget();
+    e.shake(2);
+    EXPECT(e.correct());
+  }
 }
 
 void corner_cases() {
@@ -211,6 +254,8 @@ void corner_cases() {
   EXPECT(rejects([&] { settings.set("no_such_setting", 1); }));
   EXPECT(rejects([&] { settings.set("cut_leaves", 17); }));
   EXPECT(rejects([&] { settings.set("kind_memory", 0); }));
+  EXPECT(rejects([&] { settings.set("frontier", 0); }));
+  EXPECT(rejects([&] { settings.set("below_growth", 0.5); }));
   EXPECT(settings.cut_leaves == search::Settings{}.cut_leaves);
   EXPECT(!search::equivalent(adder(2), random_circuit(4, 30, 3, 1)));
 }
@@ -223,6 +268,7 @@ int main() {
   shakes();
   improves_adder();
   repeats();
+  optional_moves();
   corner_cases();
   if (failures) std::fprintf(stderr, "%d failures\n", failures);
   return failures != 0;
