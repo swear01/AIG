@@ -4,7 +4,8 @@
 // ANDs become one node when
 //   - they are the same product: the sets of literals below them, expanded through every
 //     uncomplemented AND, are equal; or
-//   - with cuts, they have the same truth table over the same at most 4 merged nodes.
+//   - with cuts, they have the same truth table over the same at most 4 merged nodes. Tables
+//     that are complements also match; one AND then maps to the complemented literal.
 // Hashes only find the candidates; sets and tables are compared in full, so outputs with the
 // same literal are proved equal. Different literals prove nothing.
 //
