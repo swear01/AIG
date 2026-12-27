@@ -30,6 +30,7 @@ esac
 EOF
 chmod +x "$dir/bin/"*
 export PATH="$dir/bin:$PATH" STUB="$dir/stub"
+export XDG_RUNTIME_DIR=$dir AIG_GPU_MIN_FREE_FILE=$dir/min-free
 export AIG_RUNNER_HOST_ID=host1 AIG_GPU_LOCK="$dir/lock" AIG_SCCACHE_MAIN="$dir/sealed"
 
 fail=0
@@ -75,6 +76,45 @@ reset 'failed main job'; echo failure > "$STUB/conclusion"; run 0; cache old
 reset 'API error after the job'; echo '{}' > "$STUB/runs"; touch "$STUB/runs_fail"; run 0; calls 1 'workflows/ci.yml'; cache old
 
 reset 'conclusion never recorded'; echo pending > "$STUB/conclusion"; run 0; calls 6 'actions/runs/7/jobs'; cache old
+
+reset 'labels'; echo 5000 > "$dir/min-free"; run 0
+calls 1 'RUNNER_LABELS=self-hosted,linux,x64,gpu,aig-gpu-host1 '; calls 1 'AIG_GPU_MIN_FREE_MIB=5000'
+rm "$dir/min-free"
+
+# The pick container gets no GPU, no volume and no cache, and promotes nothing.
+export AIG_RUNNER_KIND=pick
+reset 'pick without a dispatcher'; run 1; calls 0 '^gh'
+mkdir "$dir/aig-dispatch"
+reset 'pick'; run 0; calls 1 'RUNNER_LABELS=self-hosted,aig-pick '
+calls 1 '--memory 1g'; calls 0 '--gpus'; calls 0 'type=volume'; calls 0 '/sccache-main'; calls 0 'actions/runs'
+unset AIG_RUNNER_KIND
+
+# probe: what the dispatcher reads.
+cat > "$dir/bin/nvidia-smi" <<'EOF'
+#!/usr/bin/env bash
+echo 7000
+EOF
+chmod +x "$dir/bin/nvidia-smi"
+probe() {  # expected fields, docker top output, docker logs output
+  sed -i '/# probe$/d' "$dir/bin/docker"
+  printf '[[ $1 != top ]] || { echo "%s"; [[ -n "%s" ]]; exit; } # probe\n' "$2" "$2" >> "$dir/bin/docker"
+  printf '[[ $1 != logs ]] || echo "%s" # probe\n' "$3" >> "$dir/bin/docker"
+  local got; got=$(bash "$script" probe)
+  [[ $got == "{\"label\":\"aig-gpu-host1\",$1,\"free_mib\":7000,\"min_free_mib\":6144}" ]] \
+    || { echo "FAIL: $name: $got"; fail=1; }
+}
+name='probe: no container'; probe '"ready":false,"busy":false,"locked":false' '' ''
+name='probe: registering'; probe '"ready":false,"busy":false,"locked":false' Runner.Listener 'Settings Saved'
+name='probe: idle'; probe '"ready":true,"busy":false,"locked":false' Runner.Listener 'Listening for Jobs'
+name='probe: busy'; probe '"ready":true,"busy":true,"locked":false' Runner.Worker ''
+echo 0 > "$dir/aig-gpu.failures"
+name='probe: between runners'; probe '"ready":true,"busy":false,"locked":false' '' ''
+echo 2 > "$dir/aig-gpu.failures"
+name='probe: failing'; probe '"ready":false,"busy":false,"locked":false' '' ''
+exec 9>>"$dir/lock"; flock 9
+name='probe: benchmark'; probe '"ready":true,"busy":false,"locked":true' Runner.Listener 'Listening for Jobs'
+name='probe: CI tests hold the lock'; probe '"ready":true,"busy":true,"locked":false' Runner.Worker ''
+exec 9>&-
 
 # The wait grows with every failure in a row and starts over after a job.
 name=backoff
