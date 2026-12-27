@@ -55,6 +55,10 @@ class Refused(Exception):
     """The request cannot be served; the text is public."""
 
 
+class NoAnswer(Refused):
+    """GitHub is unreachable, or the account's hourly API limit is used up."""
+
+
 class Config:
     def __init__(self, path):
         parser = configparser.ConfigParser()
@@ -104,14 +108,14 @@ class State:
 
 
 def gh(*arguments):
-    """The parsed answer of `gh api`. Raises Refused when GitHub does not answer."""
+    """The parsed answer of `gh api`. Raises NoAnswer when GitHub does not answer."""
     try:
         done = subprocess.run(["gh", "api", *arguments], capture_output=True, text=True,
                               timeout=60, check=True)
         return json.loads(done.stdout) if done.stdout.strip() else {}
     except (subprocess.SubprocessError, ValueError) as error:
         log("gh failed:", arguments[-1], getattr(error, "stderr", "") or type(error).__name__)
-        raise Refused("GitHub did not answer the dispatcher") from None
+        raise NoAnswer("GitHub did not answer the dispatcher") from None
 
 
 def versions():
@@ -283,7 +287,10 @@ class Dispatcher:
 
     def look_after(self, name):
         """Waits until the runtime released itself, finished or ran out of time; then cleans up."""
-        created = self.state.runtimes()[name]["created"]
+        entry = self.state.runtimes().get(name)
+        if not entry:
+            return  # the sweep was faster
+        created = entry["created"]
         while time.time() < created + LIFETIME + GRACE:
             try:
                 if name not in self.client.names():
@@ -357,7 +364,12 @@ class Dispatcher:
                 connection.settimeout(10)
                 operation, run, attempt = parse(connection.recv(300))
                 log(f"request: {operation} for run {run} attempt {attempt}")
-                self.check_run(run, attempt)
+                try:
+                    self.check_run(run, attempt)
+                except NoAnswer:
+                    # Picking spends nothing, and our own machines work without the API.
+                    if operation != "pick":
+                        raise
                 label = (self.pick(say) if operation == "pick"
                          else self.colab(run, attempt, say, lambda: is_open(connection)))
                 result = {"label": label}

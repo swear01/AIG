@@ -56,8 +56,9 @@ Pull requests can change `ci.yml`, so whatever they contain can run in a small r
 - The container has no credential, GPU, Docker socket or volume; it is limited to one CPU and
   1 GiB. Its one way out is the dispatcher's socket, besides the network that a runner needs.
 - The socket accepts `{"op": "pick" or "colab", "run": N, "attempt": N}`. The dispatcher asks
-  GitHub whether that is a running `ci.yml` run of this repository, not of a fork. The answer
-  is a label or an error without host names, project names or API messages.
+  GitHub whether that is a running `ci.yml` run of this repository, not of a fork. When
+  GitHub does not answer (the account's API limit is per hour), `pick` still works, as it
+  spends nothing, and `colab` is refused. The answer is a label or an error without host names, project names or API messages.
 - The Google and GitHub logins stay on the host, in the dispatcher. GitHub Secrets hold none.
 - A runtime receives the single-use runner configuration and nothing else. The job runs as an
   unprivileged user with an empty environment, and `job-started.sh` rejects fork pull requests

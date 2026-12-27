@@ -174,6 +174,17 @@ class DispatcherTest(unittest.TestCase):
             self.dispatcher.answer(theirs)
             return [json.loads(line) for line in ours.makefile()]
 
+    def test_without_github_only_picking_works(self):
+        silent = mock.patch.object(dispatcher, "gh", side_effect=dispatcher.NoAnswer("silence"))
+        with silent, mock.patch.object(self.dispatcher, "probe", lambda _: host("x", 9000)):
+            self.assertEqual(self.exchange({"op": "pick", "run": 5, "attempt": 1})[-1],
+                             {"label": "x"})
+            self.assertEqual(self.exchange({"op": "colab", "run": 5, "attempt": 1}),
+                             [{"error": "silence"}])
+        self.run_info = RUN | {"status": "completed"}
+        self.assertIn("error", self.exchange({"op": "pick", "run": 5, "attempt": 1})[-1])
+        self.assert_clean()
+
     def test_answers_hide_internal_errors(self):
         with mock.patch.object(self.dispatcher, "pick", side_effect=ValueError("secret-host")):
             answer = self.exchange({"op": "pick", "run": 5, "attempt": 1})
