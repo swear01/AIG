@@ -62,9 +62,10 @@ Pull requests can change `ci.yml`, so whatever they contain can run in a pick co
   unprivileged user with an empty environment, and `job-started.sh` rejects fork pull requests
   there too.
 - Colab runtimes have two metadata services for mounting Google Drive (`TBE_CREDS_ADDR`,
-  `TBE_EPHEM_CREDS_ADDR`). They return 404 for every credential path until the user approves
-  access in a connected notebook client. The dispatcher answers no such request and
-  disconnects after starting the script. The runtime has no service account.
+  `TBE_EPHEM_CREDS_ADDR`). As the job's user, every credential path on both returned 404, and
+  the runtime has no service account (checked on an L4 on 2026-12-28). Colab's own code asks
+  the connected notebook client for the user's approval before it uses them; the dispatcher
+  answers no such request and disconnects after starting the script.
 
 ## Set up
 
