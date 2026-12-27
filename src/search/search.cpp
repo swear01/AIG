@@ -46,6 +46,8 @@ struct Worker {
   int index, depth_served = 0;          // thread; depth of the running episode
   std::uint64_t charged = 0;            // clock up to which that episode is in served
   std::uint64_t next;                   // clock of the next exchange
+  std::map<std::pair<int, int>, std::array<double, 4>> yields;
+  double gained = 0;
   std::exception_ptr error;
 
   Worker(const Options& o, Shared& s, int i, const Aig& golden)
@@ -73,6 +75,15 @@ struct Worker {
         static_cast<int>(std::prev(after)->second.num_ands()) <= engine.area())
       return;
     if (!engine.correct()) throw std::logic_error("rewriting changed the function");
+    for (auto it = after; ; ++it) {
+      const int from = it == after ? depth : std::prev(it)->first;
+      const int to = it == front.end() ? from + 1 : it->first;
+      const double old = it == front.begin() ? 2.0 * engine.area() : std::prev(it)->second.num_ands();
+      if (old <= engine.area()) break;
+      for (int d = from; d < to; ++d)
+        gained += std::log(std::min(2.0, old / std::max(1, engine.area()))) / d;
+      if (it == front.end()) break;
+    }
     const Aig net = engine.save();
     add(front, depth, net);
     found.emplace_back(depth, net);
@@ -163,8 +174,15 @@ struct Worker {
       if (engine.uniform() < cfg.start_probability)
         net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
       charged = engine.clock();
+      const auto began = engine.clock();
+      gained = 0;
       engine.load(*net);
+      int kind = below + (goal < depth_served ? 8 : 0);
+      for (const auto& start : shared.starts)
+        if (net == &start.second) kind |= 4;
+      const int lead = std::clamp(engine.depth() - depth_served, 0, 10);
       if (engine.uniform() < cfg.remap_probability) {
+        kind |= 2;
         engine.remap(goal);
         record();
       }
@@ -215,6 +233,9 @@ struct Worker {
         if (engine.uniform() < cfg.drift_probability) drift();
       }
       charge();
+      auto& y = yields[{kind, lead}];
+      y[0] += 1, y[1] += gained > 0, y[2] += 1e-9 * static_cast<double>(engine.clock() - began);
+      y[3] += gained;
       depth_served = 0;
     }
   }
@@ -306,7 +327,11 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     report->epochs = epochs;
     report->cpu_seconds = process_cpu() - cpu_start;
     report->wall_seconds = wall();
-    for (const auto& w : workers) report->threads.push_back(w->engine.counts());
+    for (const auto& w : workers) {
+      report->threads.push_back(w->engine.counts());
+      for (const auto& [key, y] : w->yields)
+        for (std::size_t i = 0; i < 4; ++i) report->yields[key][i] += y[i];
+    }
   }
   return shared.front;
 }

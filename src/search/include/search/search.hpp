@@ -1,6 +1,7 @@
 // Parallel search for a depth-area front of small circuits (see engine.hpp).
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <vector>
@@ -31,6 +32,10 @@ struct Report {
   double cpu_seconds = 0;
   double wall_seconds = 0;
   std::vector<Counts> threads;
+  // By kind of episode (1: below the front, 2: rebuilt first, 4: from an input circuit, 8: until
+  // stuck) and levels between its start and its goal: episodes, those that improved the own
+  // front, estimated seconds, and summed log area ratio per depth, weighted by 1/depth.
+  std::map<std::pair<int, int>, std::array<double, 4>> yields;
 };
 
 // The smallest circuit found per depth, without those that a shallower one matches in area.

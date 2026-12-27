@@ -125,6 +125,9 @@ int main(int argc, char** argv) try {
                  static_cast<unsigned long long>(c.deepened[1]),
                  static_cast<unsigned long long>(c.deepened[2]),
                  static_cast<unsigned long long>(c.deepened[3]));
+  for (const auto& [key, y] : report.yields)
+    std::fprintf(stderr, "episodes %d %d %.0f %.0f %.2f %.5f\n", key.first, key.second, y[0], y[1],
+                 y[2], y[3]);
   return 0;
 } catch (const std::exception& e) {
   std::cerr << "aig-search: " << e.what() << '\n';
