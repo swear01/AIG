@@ -194,7 +194,7 @@ cmd_loop() {
 cmd_probe() {
   local free ready=false busy=false locked=false top
   free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1)
-  if top=$(docker top "$NAME" -eo comm 2>/dev/null); then
+  if top=$(docker top "$NAME" -eo pid,comm 2>/dev/null); then
     if grep -q Runner.Worker <<<"$top"; then
       ready=true busy=true
     elif [[ $(docker logs "$NAME" 2>&1) == *'Listening for Jobs'* ]]; then
