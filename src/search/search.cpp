@@ -42,11 +42,10 @@ struct Worker {
   Engine engine;
   Front front;  // the shared front of the last exchange and own finds since
   std::vector<std::pair<int, Aig>> found;
-  std::map<int, double> spent,
-      served;                   // own view of all work; own work since the exchange
-  int index, depth_served = 0;  // of the running episode
-  std::uint64_t charged = 0;    // clock up to which that episode is in served
-  std::uint64_t next;           // clock of the next exchange
+  std::map<int, double> spent, served;  // own view of all work; own work since the exchange
+  int index, depth_served = 0;          // thread; depth of the running episode
+  std::uint64_t charged = 0;            // clock up to which that episode is in served
+  std::uint64_t next;                   // clock of the next exchange
   std::exception_ptr error;
 
   Worker(const Options& o, Shared& s, int i, const Aig& golden)
@@ -57,8 +56,7 @@ struct Worker {
         next(0) {}
 
   void start_epoch() {
-    // An own circuit as good as the shared one stays, so that the threads
-    // remain different.
+    // An own circuit as good as the shared one stays, so that the threads remain different.
     Front merged = shared.front;
     for (auto& [depth, net] : merged)
       if (const auto own = front.find(depth);
@@ -79,8 +77,7 @@ struct Worker {
     add(front, depth, net);
     found.emplace_back(depth, net);
   }
-  // Replaces the own circuit of this depth by an equally large one, to go on
-  // from there later.
+  // Replaces the own circuit of this depth by an equally large one, to go on from there later.
   void drift() {
     const auto own = front.find(engine.depth());
     if (own != front.end() && static_cast<int>(own->second.num_ands()) == engine.area()) {
@@ -102,8 +99,7 @@ struct Worker {
     served[depth_served] += work;
     charged = engine.clock();
   }
-  // The depth with the least work against its weight, down to one below the
-  // front.
+  // The depth with the least work against its weight, down to one below the front.
   int choose_depth() {
     const int least = front.begin()->first;
     const int most = std::min(options.max_depth, std::prev(front.end())->first);
@@ -140,8 +136,7 @@ struct Worker {
         continue;
       }
       if (first) {
-        // Nothing is known of the others yet: leave the first choices to the
-        // threads before.
+        // Nothing is known of the others yet: leave the first choices to the threads before.
         const auto before = spent;
         for (int i = 0; i < index; ++i) spent[choose_depth()] += 1;
         depth_served = choose_depth();
@@ -158,8 +153,7 @@ struct Worker {
       const double growth = own(cfg.below_growth, cfg.growth);
       const double stride = own(cfg.below_stride, cfg.stride);
       const int samples = static_cast<int>(own(cfg.below_samples, cfg.critical_samples));
-      // Start from this depth, or push down a circuit that is a few levels
-      // deeper.
+      // Start from this depth, or push down a circuit that is a few levels deeper.
       const int far = static_cast<int>(own(cfg.below_reach, cfg.reach));
       const int near = below ? std::min(far, static_cast<int>(cfg.below_near)) : 0;
       auto from = front.upper_bound(goal + near + engine.pick(far - near + 1));
