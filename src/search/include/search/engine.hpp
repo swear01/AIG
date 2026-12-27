@@ -38,6 +38,7 @@ struct Settings {
   X(outer_factors, 6)        /* outer literals of two-gate forms */                              \
   X(xor_checks, 16)          /* signature matches tried for an XOR */                            \
   X(selectors, 3)            /* selectors tried for a multiplexer */                             \
+  X(products, 0)             /* first products tried for a sum of two products */                \
   X(enough, 24)              /* candidates after which enumeration stops */                      \
   X(checks, 6)               /* candidates checked on all patterns */                            \
   X(sample_grow, 0.2)        /* share of failed checks above which the sample doubles */         \
@@ -258,6 +259,7 @@ class Engine {
   void two_gates(int k, int limit, int floor);
   void exclusive(int k, int floor);
   void multiplex(int k, int floor);
+  void two_products(int k, int floor);
 
   bool balance(int k);
   bool expand(int k);

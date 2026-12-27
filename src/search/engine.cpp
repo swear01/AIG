@@ -936,6 +936,7 @@ bool Engine::resub(int k, int limit, int floor) {
     if (room - 3 >= floor) {
       exclusive(k, floor);
       multiplex(k, floor);
+      if (cfg_.products >= 1) two_products(k, floor);
     }
   }
   return !found_.empty() && settle_candidates(k);
@@ -1134,6 +1135,58 @@ void Engine::multiplex(int k, int floor) {
     m.root = Move::fresh(2);
     // s & ~x and ~s & ~y, joined: the value is 1 where the selected signal is.
     if (fits(k, m)) offer(m, k, floor);
+  }
+}
+
+// (s & y) | (u & v) or its complement: fix a product that covers part of the patterns where the
+// value is 1 and none of the others, then look for a pair that covers the rest.
+void Engine::two_products(int k, int floor) {
+  if (packs_.empty()) return;
+  for (int t = static_cast<int>(cfg_.products); t > 0; --t) {
+    const int phase = pick(2), on = phase ? 2 : 0, off = 2 - on;
+    const int row = pick(static_cast<int>(packs_.size())), s = 2 * packed_pool_[row] + pick(2);
+    const Pack& u = packs_[row];
+    std::array<Word, 2> covered, excess;
+    for (int i = 0; i < 2; ++i) {
+      covered[i] = packed_care_[on + i] & (u[on + i] ^ sign(s));
+      excess[i] = packed_care_[off + i] & (u[off + i] ^ sign(s));
+    }
+    advance(10);
+    if (!(covered[0] | covered[1]) || !(excess[0] | excess[1])) continue;
+    int most = 0, ties = 0, other = -1, other_row = -1;
+    for (std::size_t i = 0; i < packs_.size(); ++i) {
+      const Pack& d = packs_[i];
+      const bool none = !((excess[0] & d[off]) | (excess[1] & d[off + 1]));
+      const bool all = !((excess[0] & ~d[off]) | (excess[1] & ~d[off + 1]));
+      if (none == all) continue;
+      const Word flip = sign(all);
+      const int n = std::popcount(covered[0] & (d[on] ^ flip)) +
+                    std::popcount(covered[1] & (d[on + 1] ^ flip));
+      if (n > most) ties = 0;
+      if (n && n >= most && pick(++ties) == 0) {
+        most = n;
+        other = 2 * packed_pool_[i] + all;
+        other_row = static_cast<int>(i);
+      }
+    }
+    advance(4 * packs_.size());
+    if (other < 0) continue;
+    Pack need = packed_care_;
+    for (int i = on; i < on + 2; ++i)
+      need[i] &= ~((u[i] ^ sign(s)) & (packs_[other_row][i] ^ sign(other)));
+    if (!(need[on] | need[on + 1])) continue;  // one gate would do
+    classify_packed(need);
+    packed_pairs(phase ? down2_ : up2_, need, !phase, [&](int x, int y) {
+      Move m;
+      m.gates = 3;
+      m.arg[0] = {s, other};
+      m.arg[1] = {x ^ phase, y ^ phase};
+      m.arg[2] = {Move::fresh(0, 1), Move::fresh(1, 1)};
+      m.root = Move::fresh(2, !phase);
+      if (!fits(k, m)) return false;
+      offer(m, k, floor);
+      return true;
+    });
   }
 }
 
