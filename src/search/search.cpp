@@ -138,7 +138,10 @@ struct Worker {
         const int depth = engine.depth();
         if (depth <= aim) aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
         const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate);
-        if (stuck && retries-- > 0) {
+        const auto used = static_cast<double>(engine.clock() - began);
+        const bool more = cfg.retry_share <= 0 ||
+                          used <= cfg.retry_share * static_cast<double>(engine.clock());
+        if (stuck && more && retries-- > 0) {
           // Change the structure and go on from there.
           if (cfg.retry_moves >= 1)
             engine.shake(1 + engine.pick(static_cast<int>(cfg.retry_moves)));
