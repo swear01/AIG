@@ -9,6 +9,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -81,7 +83,7 @@ struct Settings {
 // Truth tables of one thread, reference counted. Row s has a complete and a sampled table.
 class Tables {
  public:
-  explicit Tables(std::size_t words) : words_(words), stride_(kLeastSample) {}
+  explicit Tables(std::size_t words) : words_(words) {}
   ~Tables();
   Tables(const Tables&) = delete;
   Tables& operator=(const Tables&) = delete;
@@ -93,30 +95,33 @@ class Tables {
   }
   Word* full(int s) const { return full_[s]; }  // never moves
   // Moves when get() adds rows.
-  Word* sample(int s) { return samples_.data() + static_cast<std::size_t>(s) * stride_; }
+  Word* sample(int s) { return samples_.get() + static_cast<std::size_t>(s) * stride_; }
   const Word* sample(int s) const {
-    return samples_.data() + static_cast<std::size_t>(s) * stride_;
+    return samples_.get() + static_cast<std::size_t>(s) * stride_;
   }
-  // Changes the size of all samples and leaves their contents undefined.
-  void resize_samples(std::size_t words) {
-    stride_ = words;
-    samples_.assign(refs_.size() * stride_, 0);
-  }
+  // Changes the size of all samples and clears them.
+  void resize_samples(std::size_t words);
   std::size_t rows() const { return refs_.size(); }
   bool used(int s) const { return refs_[s] > 0; }
 
  private:
-  std::size_t words_, stride_;
+  struct Free {
+    void operator()(Word* p) const { std::free(p); }
+  };
+  void reserve_samples(std::size_t rows);
+
+  std::size_t words_, stride_ = kLeastSample;
   std::vector<void*> chunks_;
   std::vector<Word*> full_;
-  std::vector<Word> samples_;
+  std::unique_ptr<Word[], Free> samples_;
+  std::size_t sample_rows_ = 0;  // room in samples_
   std::vector<int> refs_, unused_;
 };
 
 // Open-addressing hash map from 64-bit keys to node numbers.
 class FlatMap {
  public:
-  void clear();
+  void clear();  // takes constant time
   // Value of a key, or -1.
   int find(Word key) const;
   void set(Word key, int value);  // adds or overwrites
@@ -126,13 +131,16 @@ class FlatMap {
   struct Entry {
     Word key = 0;
     int value = -1;
+    unsigned era = 0;  // entries from before the last clear() are empty
   };
+  bool holds(const Entry& e) const { return e.value >= 0 && e.era == era_; }
   std::size_t home(Word key) const {
     return static_cast<std::size_t>(key * 0x9e3779b97f4a7c15ull >> 20) & (entries_.size() - 1);
   }
   std::size_t slot(Word key) const;
   std::vector<Entry> entries_ = std::vector<Entry>(1 << 9);
   std::size_t used_ = 0;
+  unsigned era_ = 0;
 };
 
 // A circuit that is edited in place. Node 0 is constant false, then come the inputs; gate
@@ -291,6 +299,11 @@ class Engine {
   };
   std::vector<Step> cone_;
   std::vector<int> cone_at_, ends_;
+  struct Rows {
+    unsigned start, changed;  // of flipped_, and which stretches of the sample are there
+  };
+  std::vector<Rows> rows_at_;  // by position in the cone
+  std::vector<int> reach_;  // last position in the cone that uses this one
   std::vector<char> changed_;
   std::vector<Word> flipped_;
   Sample on_{}, off_{}, care_{};
@@ -299,17 +312,23 @@ class Engine {
   std::size_t last_block_ = 0;
   // Candidate search.
   std::vector<int> pool_, touched_, gone_, stack_;
+  struct Open {
+    int node;
+    std::uint8_t seen;  // combinations of the value of the gate and of the node
+  };
+  std::vector<Open> open_;
   std::vector<Factor> up_, down_, up2_, down2_;
   std::vector<Word> rows_;
   struct Pick {
-    int word, at, part;  // sample word, first bit in the pack, 0 for on-patterns and 2 for off
+    int word, shift;  // sample word, first bit in the word of the pack
     Word mask;
   };
-  std::vector<Pick> picks_;
-  std::vector<Pack> packs_;  // by position in packed_pool_
+  std::array<std::vector<Pick>, 4> picks_;  // by word of the pack: two for on-, two for off-
+  std::array<std::vector<Word>, 4> packs_;  // by word of the pack and position in packed_pool_
   std::vector<int> packed_pool_;
   Pack packed_care_{};
-  FlatMap matches_;
+  std::vector<Word> signatures_;
+  std::array<Word, 512> seen_signatures_{};  // hashes of signatures, one bit each
   std::vector<Move> found_;
   Move best_;
   // Depth moves.

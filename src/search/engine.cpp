@@ -1,7 +1,7 @@
 #include "search/engine.hpp"
 
 #include <sys/mman.h>
-#ifdef __BMI2__
+#if defined(__AVX__) || defined(__BMI2__)
 #include <immintrin.h>
 #endif
 
@@ -15,12 +15,18 @@
 
 #include "sop.hpp"
 
+#ifndef __clang__
+#pragma GCC diagnostic ignored "-Wpsabi"  // vectors only pass between functions that are inlined
+#endif
+
 namespace aig::search {
 namespace {
 
 using Ints = std::vector<int>;
 
-constexpr std::size_t kBlock = 32;  // words re-evaluated at a time on complete tables
+constexpr std::size_t kBlock = 32;    // words re-evaluated at a time on complete tables
+constexpr std::size_t kStretch = 16;  // and on the sample
+static_assert(kLeastSample % kStretch == 0 && kMostSample / kStretch <= 32);
 
 Word sign(int lit) { return Word{0} - static_cast<Word>(lit & 1); }
 int random_bit(Word x, std::mt19937_64& rng) {
@@ -104,7 +110,7 @@ int Tables::get() {
       full_.push_back(reinterpret_cast<Word*>(p + i * row));
       refs_.push_back(0);
     }
-    samples_.resize(refs_.size() * stride_);
+    reserve_samples(refs_.size());
     for (std::size_t i = 0; i < count; ++i)
       unused_.push_back(static_cast<int>(refs_.size() - 1 - i));
   }
@@ -114,38 +120,64 @@ int Tables::get() {
   return s;
 }
 
+void Tables::reserve_samples(std::size_t rows) {
+  if (rows <= sample_rows_) return;
+  constexpr std::size_t kPage = std::size_t{1} << 21;
+  const std::size_t room = std::max(rows, 2 * sample_rows_);
+  const std::size_t bytes = (room * stride_ * sizeof(Word) + kPage - 1) / kPage * kPage;
+  std::unique_ptr<Word[], Free> grown(static_cast<Word*>(std::aligned_alloc(kPage, bytes)));
+  if (!grown) throw std::bad_alloc();
+  madvise(grown.get(), bytes, MADV_HUGEPAGE);
+  const std::size_t kept = sample_rows_ * stride_;
+  std::copy_n(samples_.get(), kept, grown.get());
+  std::fill_n(grown.get() + kept, room * stride_ - kept, 0);
+  samples_ = std::move(grown);
+  sample_rows_ = room;
+}
+
+void Tables::resize_samples(std::size_t words) {
+  // Long rows get a spare cache line, for the same reason as in get().
+  stride_ = words + (words >= 64 ? 8 : 0);
+  samples_.reset();
+  sample_rows_ = 0;
+  reserve_samples(refs_.size());
+}
+
 void FlatMap::clear() {
-  std::fill(entries_.begin(), entries_.end(), Entry{});
   used_ = 0;
+  if (++era_ == 0) std::fill(entries_.begin(), entries_.end(), Entry{});
 }
 
 std::size_t FlatMap::slot(Word key) const {
   std::size_t i = home(key);
-  while (entries_[i].value >= 0 && entries_[i].key != key) i = (i + 1) & (entries_.size() - 1);
+  while (holds(entries_[i]) && entries_[i].key != key) i = (i + 1) & (entries_.size() - 1);
   return i;
 }
 
-int FlatMap::find(Word key) const { return entries_[slot(key)].value; }
+int FlatMap::find(Word key) const {
+  const Entry& e = entries_[slot(key)];
+  return holds(e) ? e.value : -1;
+}
 
 void FlatMap::set(Word key, int value) {
   std::size_t i = slot(key);
-  if (entries_[i].value < 0 && 2 * ++used_ >= entries_.size()) {
+  if (!holds(entries_[i]) && 2 * ++used_ >= entries_.size()) {
     std::vector<Entry> old(2 * entries_.size());
     std::swap(old, entries_);
     for (const Entry& e : old)
-      if (e.value >= 0) entries_[slot(e.key)] = e;
+      if (holds(e)) entries_[slot(e.key)] = e;
     i = slot(key);
   }
-  entries_[i] = {key, value};
+  entries_[i] = {key, value, era_};
 }
 
 void FlatMap::erase(Word key, int value) {
   std::size_t hole = slot(key);
-  if (entries_[hole].value != value) return;
+  if (!holds(entries_[hole]) || entries_[hole].value != value) return;
   --used_;
   // Close the gap so that every key stays reachable from its home.
   const std::size_t mask = entries_.size() - 1;
-  for (std::size_t i = (hole + 1) & mask; entries_[i].value >= 0; i = (i + 1) & mask)
+  for (std::size_t i = (hole + 1) & mask; holds(entries_[i]); i = (i + 1) & mask)
     if (((i - home(entries_[i].key)) & mask) >= ((i - hole) & mask)) {
       entries_[hole] = entries_[i];
       hole = i;
@@ -561,27 +593,45 @@ int Engine::freed(int k, const int* keep, int count) {
 }
 
 namespace {
-// Re-evaluates the cone above a changed root, whose row 0 of `rows` is set. A gate without a
-// changed operand keeps its value.
-template <class Cone, class Table>
-[[gnu::always_inline]] inline void propagate(const Cone& cone, std::size_t words, Word* rows,
-                                             char* changed, Table table) {
-  for (std::size_t j = 1; j < cone.size(); ++j) {
-    const auto& s = cone[j];
-    const bool cx = s.x >= 0 && changed[s.x], cy = s.y >= 0 && changed[s.y];
-    changed[j] = 0;
-    if (!cx && !cy) continue;
-    const Word* p = cx ? rows + static_cast<std::size_t>(s.x) * words : table(s.a >> 1);
-    const Word* q = cy ? rows + static_cast<std::size_t>(s.y) * words : table(s.b >> 1);
-    const Word* old = table(s.node);
-    const Word fp = sign(s.a), fq = sign(s.b);
-    Word* r = rows + j * words;
-    Word diff = 0;
-    for (std::size_t w = 0; w < words; ++w) {
-      r[w] = (p[w] ^ fp) & (q[w] ^ fq);
-      diff |= r[w] ^ old[w];
+// How the value of a gate changes with those of its operands. dx and dy are the changes, or null;
+// a value is only read if the other operand changed. Returns whether there is a change.
+template <std::size_t kWords>
+[[gnu::always_inline]] inline bool change(const Word* dx, const Word* dy, const Word* x,
+                                          const Word* y, Word fx, Word fy, Word* out) {
+  Word any = 0;
+  if (dx && dy)
+    for (std::size_t w = 0; w < kWords; ++w) {
+      const Word p = x[w] ^ fx, q = y[w] ^ fy;
+      out[w] = (p & q) ^ ((p ^ dx[w]) & (q ^ dy[w]));
+      any |= out[w];
     }
-    changed[j] = diff != 0;
+  else if (dx)
+    for (std::size_t w = 0; w < kWords; ++w) any |= out[w] = dx[w] & (y[w] ^ fy);
+  else
+    for (std::size_t w = 0; w < kWords; ++w) any |= out[w] = dy[w] & (x[w] ^ fx);
+  return any != 0;
+}
+
+// Carries the change of a root in row 0 of `rows` up its cone, on kWords words. moved[] tells
+// which gates change. The walk ends when no later gate uses one of those.
+template <std::size_t kWords, class Cone, class Table>
+[[gnu::always_inline]] inline void propagate(const Cone& cone, const Ints& reach, Word* rows,
+                                             char* moved, Table table) {
+  std::memset(moved, 0, cone.size());
+  moved[0] = 1;
+  int last = reach[0];
+  for (int j = 1; j <= last; ++j) {
+    const auto& s = cone[static_cast<std::size_t>(j)];
+    const auto row = [&](int at) {
+      return at >= 0 && moved[at] ? rows + static_cast<std::size_t>(at) * kWords : nullptr;
+    };
+    const Word *dx = row(s.x), *dy = row(s.y);
+    if (!dx && !dy) continue;
+    if (!change<kWords>(dx, dy, table(s.a >> 1), table(s.b >> 1), sign(s.a), sign(s.b),
+                        rows + static_cast<std::size_t>(j) * kWords))
+      continue;
+    moved[j] = 1;
+    last = std::max(last, reach[static_cast<std::size_t>(j)]);
   }
 }
 }  // namespace
@@ -590,14 +640,20 @@ template <class Cone, class Table>
 void Engine::observe(int k) {
   cone_at_.assign(static_cast<std::size_t>(g_.nodes()), -1);
   cone_.clear();
+  reach_.clear();
   cone_at_[k] = 0;
   cone_.push_back({k, -1, -1, 0, 0});
+  reach_.push_back(0);
   for (auto i = static_cast<std::size_t>(g_.place[k]) + 1; i < g_.order.size(); ++i) {
     const int j = g_.order[i], a = g_.a[j], b = g_.b[j];
     const int x = cone_at_[a >> 1], y = cone_at_[b >> 1];
     if ((x & y) == -1) continue;
-    cone_at_[j] = static_cast<int>(cone_.size());
+    const int at = static_cast<int>(cone_.size());
+    cone_at_[j] = at;
     cone_.push_back({j, x, y, a, b});
+    reach_.push_back(0);
+    if (x >= 0) reach_[x] = at;
+    if (y >= 0) reach_[y] = at;
   }
   ends_.clear();
   for (int x : g_.outs)
@@ -606,19 +662,53 @@ void Engine::observe(int k) {
   ends_.erase(std::unique(ends_.begin(), ends_.end()), ends_.end());
 
   const std::size_t m = cone_.size(), words = sampled_words_;
-  flipped_.resize(m * std::max(words, kBlock));
+  flipped_.resize(m * std::max(words, kBlock));  // for check() too
   changed_.resize(m);
   const Word* t = sample(k);
-  for (std::size_t w = 0; w < words; ++w) flipped_[w] = ~t[w];
-  changed_[0] = 1;
-  propagate(cone_, words, flipped_.data(), changed_.data(),
-            [&](int node) { return sample(node); });
+  // One walk up the cone. Only the stretches of the sample where an operand changed are
+  // evaluated, and only the changed ones are kept, one after the other.
+  const std::size_t stretches = words / kStretch;
+  rows_at_.resize(m);
+  rows_at_[0] = {0, static_cast<unsigned>((std::uint64_t{1} << stretches) - 1)};
+  std::fill_n(flipped_.begin(), words, ~Word{0});
+  auto used = static_cast<unsigned>(stretches);
+  const auto row = [&](const Rows& r, unsigned bit) {
+    return flipped_.data() +
+           (r.start + static_cast<unsigned>(std::popcount(r.changed & (bit - 1)))) * kStretch;
+  };
+  for (std::size_t j = 1; j < m; ++j) {
+    const Step& s = cone_[j];
+    const Rows rx = s.x >= 0 ? rows_at_[s.x] : Rows{0, 0};
+    const Rows ry = s.y >= 0 ? rows_at_[s.y] : Rows{0, 0};
+    Rows& mine = rows_at_[j];
+    mine = {used, 0};
+    unsigned left = rx.changed | ry.changed;
+    if (!left) continue;
+    const Word *x = sample(s.a >> 1), *y = sample(s.b >> 1);
+    if (j + 4 < m) {
+      const Step& later = cone_[j + 4];
+      __builtin_prefetch(sample(later.a >> 1));
+      __builtin_prefetch(sample(later.b >> 1));
+    }
+    for (; left; left &= left - 1) {
+      const unsigned bit = left & (0 - left);
+      const std::size_t from = static_cast<std::size_t>(std::countr_zero(left)) * kStretch;
+      if (!change<kStretch>(rx.changed & bit ? row(rx, bit) : nullptr,
+                            ry.changed & bit ? row(ry, bit) : nullptr, x + from, y + from,
+                            sign(s.a), sign(s.b), flipped_.data() + used * kStretch))
+        continue;
+      mine.changed |= bit;
+      ++used;
+    }
+  }
   std::fill_n(care_.begin(), words, 0);
   for (int j : ends_) {
-    if (!changed_[j]) continue;
-    const Word* p = &flipped_[j * words];
-    const Word* old = sample(cone_[j].node);
-    for (std::size_t w = 0; w < words; ++w) care_[w] |= p[w] ^ old[w];
+    const Rows& r = rows_at_[j];
+    const Word* p = flipped_.data() + r.start * kStretch;
+    for (unsigned left = r.changed; left; left &= left - 1, p += kStretch) {
+      const std::size_t from = static_cast<std::size_t>(std::countr_zero(left)) * kStretch;
+      for (std::size_t w = 0; w < kStretch; ++w) care_[from + w] |= p[w];
+    }
   }
   for (std::size_t w = 0; w < words; ++w) {
     on_[w] = care_[w] & t[w];
@@ -660,21 +750,16 @@ bool Engine::check(int k, F value) {
     value(from, flipped_.data());
     const Word* t = full(k) + from;
     Word diff = 0;
-    for (std::size_t w = 0; w < kBlock; ++w) diff |= flipped_[w] ^ t[w];
+    for (std::size_t w = 0; w < kBlock; ++w) diff |= flipped_[w] ^= t[w];
     if (!diff) continue;
-    changed_[0] = 1;
-    propagate(cone_, kBlock, flipped_.data(), changed_.data(),
+    propagate<kBlock>(cone_, reach_, flipped_.data(), changed_.data(),
                       [&](int node) { return full(node) + from; });
     wrong_.fill(0);
     diff = 0;
     for (int j : ends_) {
       if (!changed_[j]) continue;
       const Word* p = &flipped_[j * kBlock];
-      const Word* old = full(cone_[j].node) + from;
-      for (std::size_t w = 0; w < kBlock; ++w) {
-        wrong_[w] |= p[w] ^ old[w];
-        diff |= wrong_[w];
-      }
+      for (std::size_t w = 0; w < kBlock; ++w) diff |= wrong_[w] |= p[w];
     }
     if (!diff) continue;
     last_block_ = at;
@@ -754,29 +839,92 @@ void Engine::learn(std::size_t word, Word wrong) {
 
 // ---- resubstitution --------------------------------------------------------------------------
 
+namespace {
+constexpr std::size_t kAhead = 8;  // nodes whose samples are fetched early
+
+// Whether four words of a table have ones, and zeros, on the patterns in `care`.
+struct Split {
+  bool ones, zeros;
+};
+[[gnu::always_inline]] inline Split split(const Word* care, const Word* t) {
+#ifdef __AVX__
+  const __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(care));
+  const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t));
+  return {!_mm256_testz_si256(v, c), !_mm256_testc_si256(v, c)};
+#else
+  Word ones = 0, zeros = 0;
+  for (std::size_t w = 0; w < 4; ++w) {
+    ones |= care[w] & t[w];
+    zeros |= care[w] & ~t[w];
+  }
+  return {ones != 0, zeros != 0};
+#endif
+}
+
+// Four words at a time. Arrays read this way have room for whole vectors.
+using Four [[gnu::vector_size(32)]] = Word;
+[[gnu::always_inline]] inline Four four(const Word* p) {
+  Four v;
+  std::memcpy(&v, p, sizeof v);
+  return v;
+}
+[[gnu::always_inline]] inline Four all(Word x) { return Four{x, x, x, x}; }
+// One bit per word that is zero.
+[[gnu::always_inline]] inline unsigned zeros(Four v) {
+#ifdef __AVX2__
+  const __m256i z = _mm256_cmpeq_epi64(reinterpret_cast<__m256i>(v), _mm256_setzero_si256());
+  return static_cast<unsigned>(_mm256_movemask_pd(_mm256_castsi256_pd(z)));
+#else
+  return static_cast<unsigned>((v[0] == 0) | (v[1] == 0) << 1 | (v[2] == 0) << 2 |
+                               (v[3] == 0) << 3);
+#endif
+}
+std::size_t rounded(std::size_t n) { return (n + 3) / 4 * 4; }
+}  // namespace
+
 // Sorts literals of the pool up to this level into up_, those that are 1 on every on-pattern,
 // and down_, those that are 0 on every off-pattern.
 void Engine::classify(int level) {
   up_.clear();
   down_.clear();
-  for (int d : pool_) {
-    if (g_.level[d] > level) continue;
-    const Word* t = sample(d);
-    Word v0 = 0, v1 = 0, v2 = 0, v3 = 0;
-    const auto scan = [&](std::size_t from, std::size_t to) {
-      for (std::size_t w = from; w < to; ++w) {
-        v0 |= on_[w] & ~t[w];
-        v1 |= on_[w] & t[w];
-        v2 |= off_[w] & t[w];
-        v3 |= off_[w] & ~t[w];
-      }
-      return v0 && v1 && v2 && v3;
-    };
-    if (scan(0, 4) || scan(4, sampled_words_)) continue;
-    if (!v0) up_.push_back({2 * d, 0});
-    if (!v1) up_.push_back({2 * d + 1, 0});
-    if (!v2) down_.push_back({2 * d, 0});
-    if (!v3) down_.push_back({2 * d + 1, 0});
+  // Most nodes show all four combinations early. Those that do not go on to the next words; the
+  // list is kept without branches, because which ones they are is hard to predict.
+  constexpr std::uint8_t kAll = 15;
+  open_.resize(pool_.size());
+  std::size_t left = 0;
+  const auto look = [&](Open& o, std::size_t w) {
+    const Word* t = sample(o.node) + w;
+    const Split on = split(&on_[w], t), off = split(&off_[w], t);
+    o.seen = static_cast<std::uint8_t>(o.seen | on.zeros | on.ones << 1 | off.ones << 2 |
+                                       off.zeros << 3);
+  };
+  for (std::size_t i = 0; i < pool_.size(); ++i) {
+    if (i + kAhead < pool_.size()) __builtin_prefetch(sample(pool_[i + kAhead]));
+    Open o{pool_[i], 0};
+    look(o, 0);
+    open_[left] = o;
+    left += (o.seen != kAll) & (g_.level[o.node] <= level);
+  }
+  // Once more within the first cache line. The rest of a sample is one stretch of memory, so each
+  // node is then finished in one go.
+  const std::size_t few = left;
+  left = 0;
+  for (std::size_t i = 0; i < few; ++i) {
+    Open o = open_[i];
+    look(o, 4);
+    open_[left] = o;
+    left += o.seen != kAll;
+  }
+  for (std::size_t i = 0; i < left; ++i) {
+    if (i + 2 < left) __builtin_prefetch(sample(open_[i + 2].node) + 8);
+    Open& o = open_[i];
+    for (std::size_t w = 8; w < sampled_words_ && o.seen != kAll; w += 4) look(o, w);
+    const auto [d, seen] = o;
+    if (seen == kAll) continue;
+    if (!(seen & 1)) up_.push_back({2 * d, 0});
+    if (!(seen & 2)) up_.push_back({2 * d + 1, 0});
+    if (!(seen & 4)) down_.push_back({2 * d, 0});
+    if (!(seen & 8)) down_.push_back({2 * d + 1, 0});
   }
   advance(pool_.size() * (4 + sampled_words_ / 8));
 }
@@ -802,11 +950,8 @@ void Engine::pairs(std::vector<Factor>& list, bool conjunction, F found) {
     for (std::size_t j = 0; j < i; ++j) {
       ++tried;
       const Word *p = &rows_[i * sampled_words_], *q = &rows_[j * sampled_words_];
-      Word both = 0;
-      for (std::size_t w = 0; w < 4; ++w) both |= p[w] & q[w];
-      for (std::size_t w = 4; w < sampled_words_ && !both; w += 4)
-        both |= (p[w] & q[w]) | (p[w + 1] & q[w + 1]) | (p[w + 2] & q[w + 2]) |
-                (p[w + 3] & q[w + 3]);
+      bool both = false;
+      for (std::size_t w = 0; w < sampled_words_ && !both; w += 4) both = split(p + w, q + w).ones;
       if (!both) found(list[i].lit, list[j].lit);
     }
   advance(n * sampled_words_ + tried * 2);
@@ -956,8 +1101,9 @@ Word gather_bits(Word x, Word mask) {
 // Moves with two or three gates look at many divisors many times. They use a short extract of
 // the observable patterns, with both values in equal shares, and then check the whole sample.
 void Engine::pack(int limit) {
-  picks_.clear();
+  for (auto& p : picks_) p.clear();
   packed_care_.fill(0);
+  std::size_t picked = 0;
   const auto start = static_cast<std::size_t>(pick(static_cast<int>(sampled_words_)));
   for (int part : {0, 2}) {
     int filled = 0;
@@ -966,7 +1112,15 @@ void Engine::pack(int limit) {
       Word mask = part ? off_[w] : on_[w];
       if (!mask) continue;
       while (std::popcount(mask) > 128 - filled) mask &= mask - 1;
-      picks_.push_back({static_cast<int>(w), filled, part, mask});
+      ++picked;
+      if (filled < 64 && filled + std::popcount(mask) > 64) {  // crosses into the second word
+        Word high = mask;
+        for (int i = filled; i < 64; ++i) high &= high - 1;
+        picks_[part].push_back({static_cast<int>(w), filled, mask ^ high});
+        filled = 64;
+        mask = high;
+      }
+      picks_[part + (filled >> 6)].push_back({static_cast<int>(w), filled & 63, mask});
       filled += std::popcount(mask);
     }
     for (int i = 0; i < 2; ++i) {
@@ -975,23 +1129,25 @@ void Engine::pack(int limit) {
     }
   }
   packed_pool_.clear();
-  packs_.clear();
   for (int d : pool_)
-    if (g_.level[d] <= limit) {
-      packed_pool_.push_back(d);
-      packs_.push_back(packed(d));
-    }
-  advance(100 + packs_.size() * (3 + 2 * picks_.size()));
+    if (g_.level[d] <= limit) packed_pool_.push_back(d);
+  const std::size_t n = packed_pool_.size();
+  for (auto& words : packs_) words.resize(std::max(words.size(), rounded(n)));
+  for (std::size_t i = 0; i < n; ++i) {
+    if (i + kAhead < n) __builtin_prefetch(sample(packed_pool_[i + kAhead]));
+    const Pack t = packed(packed_pool_[i]);
+    for (std::size_t j = 0; j < 4; ++j) packs_[j][i] = t[j];
+  }
+  advance(100 + n * (3 + 2 * picked));
 }
 
 Engine::Pack Engine::packed(int node) const {
   const Word* t = sample(node);
-  Pack out{};
-  for (const Pick& p : picks_) {
-    const Word bits = gather_bits(t[p.word], p.mask);
-    const int at = p.part + (p.at >> 6), shift = p.at & 63;
-    out[at] |= bits << shift;
-    if (shift && at == p.part) out[at + 1] |= bits >> (64 - shift);
+  Pack out;
+  for (std::size_t i = 0; i < 4; ++i) {
+    Word bits = 0;
+    for (const Pick& p : picks_[i]) bits |= gather_bits(t[p.word], p.mask) << p.shift;
+    out[i] = bits;
   }
   return out;
 }
@@ -1000,18 +1156,25 @@ Engine::Pack Engine::packed(int node) const {
 void Engine::classify_packed(const Pack& need) {
   up2_.clear();
   down2_.clear();
-  for (std::size_t i = 0; i < packs_.size(); ++i) {
-    const Pack& t = packs_[i];
-    const Word v0 = (need[0] & ~t[0]) | (need[1] & ~t[1]), v1 = (need[0] & t[0]) | (need[1] & t[1]);
-    const Word v2 = (need[2] & t[2]) | (need[3] & t[3]), v3 = (need[2] & ~t[2]) | (need[3] & ~t[3]);
-    if (v0 && v1 && v2 && v3) continue;
-    const int d = packed_pool_[i], row = static_cast<int>(i);
-    if (!v0) up2_.push_back({2 * d, row});
-    if (!v1) up2_.push_back({2 * d + 1, row});
-    if (!v2) down2_.push_back({2 * d, row});
-    if (!v3) down2_.push_back({2 * d + 1, row});
+  const std::size_t n = packed_pool_.size();
+  const Four n0 = all(need[0]), n1 = all(need[1]), n2 = all(need[2]), n3 = all(need[3]);
+  for (std::size_t at = 0; at < n; at += 4) {
+    const Four t0 = four(&packs_[0][at]), t1 = four(&packs_[1][at]);
+    const Four t2 = four(&packs_[2][at]), t3 = four(&packs_[3][at]);
+    const unsigned z0 = zeros((n0 & ~t0) | (n1 & ~t1)), z1 = zeros((n0 & t0) | (n1 & t1));
+    const unsigned z2 = zeros((n2 & t2) | (n3 & t3)), z3 = zeros((n2 & ~t2) | (n3 & ~t3));
+    for (unsigned left = z0 | z1 | z2 | z3; left; left &= left - 1) {
+      const int j = std::countr_zero(left);
+      const std::size_t i = at + static_cast<std::size_t>(j);
+      if (i >= n) break;
+      const int d = packed_pool_[i], row = static_cast<int>(i);
+      if (z0 >> j & 1) up2_.push_back({2 * d, row});
+      if (z1 >> j & 1) up2_.push_back({2 * d + 1, row});
+      if (z2 >> j & 1) down2_.push_back({2 * d, row});
+      if (z3 >> j & 1) down2_.push_back({2 * d + 1, row});
+    }
   }
-  advance(3 * packs_.size());
+  advance(3 * n);
 }
 
 template <class F>
@@ -1019,24 +1182,30 @@ void Engine::packed_pairs(std::vector<Factor>& list, const Pack& need, bool conj
                           F found) {
   const std::size_t n = std::min(list.size(), static_cast<std::size_t>(cfg_.pair_factors));
   if (n < 2) return;
-  rows_.resize(2 * n);
+  const std::size_t room = rounded(n);
+  rows_.assign(2 * room, 0);
+  Word *first = rows_.data(), *second = first + room;
   const int part = conjunction ? 2 : 0;
   for (std::size_t i = 0; i < n; ++i) {
     std::swap(list[i], list[i + pick(static_cast<int>(list.size() - i))]);
-    const Pack& t = packs_[list[i].row];
+    const auto row = static_cast<std::size_t>(list[i].row);
     const Word flip = sign(list[i].lit) ^ (conjunction ? 0 : ~Word{0});
-    rows_[2 * i] = need[part] & (t[part] ^ flip);
-    rows_[2 * i + 1] = need[part + 1] & (t[part + 1] ^ flip);
+    first[i] = need[part] & (packs_[part][row] ^ flip);
+    second[i] = need[part + 1] & (packs_[part + 1][row] ^ flip);
   }
   const auto enough = static_cast<std::size_t>(cfg_.enough);
   // Most pairs that agree on the extract also agree on the sample.
   int wrong = 4 * static_cast<int>(cfg_.enough);
   std::size_t tried = 0;
   for (std::size_t i = 1; i < n && found_.size() < enough && wrong > 0; ++i) {
-    const Word p = rows_[2 * i], q = rows_[2 * i + 1];
-    for (std::size_t j = 0; j < i; ++j)
-      if (((p & rows_[2 * j]) | (q & rows_[2 * j + 1])) == 0 && !found(list[i].lit, list[j].lit))
-        --wrong;
+    const Four p = all(first[i]), q = all(second[i]);
+    for (std::size_t at = 0; at < i; at += 4)
+      for (unsigned left = zeros((p & four(first + at)) | (q & four(second + at))); left;
+           left &= left - 1) {
+        const std::size_t j = at + static_cast<std::size_t>(std::countr_zero(left));
+        if (j >= i) break;
+        if (!found(list[i].lit, list[j].lit)) --wrong;
+      }
     tried += i;
   }
   advance(n * 4 + tried);
@@ -1081,13 +1250,29 @@ void Engine::exclusive(int k, int floor) {
            std::rotl(t[2] & packed_care_[2], 31) ^ std::rotl(t[3] & packed_care_[3], 47);
   };
   const Word ones = signature(packed_care_), key = signature(packed(k));
-  matches_.clear();
+  const std::size_t n = packed_pool_.size();
+  signatures_.resize(std::max(signatures_.size(), rounded(n)));
+  Word* const seen = signatures_.data();
+  const auto rotate = [](Four v, int s) { return v << s | v >> (64 - s); };
+  for (std::size_t at = 0; at < n; at += 4) {
+    const Four v = (four(&packs_[0][at]) & all(packed_care_[0])) ^
+                   rotate(four(&packs_[1][at]) & all(packed_care_[1]), 17) ^
+                   rotate(four(&packs_[2][at]) & all(packed_care_[2]), 31) ^
+                   rotate(four(&packs_[3][at]) & all(packed_care_[3]), 47);
+    std::memcpy(seen + at, &v, sizeof v);
+  }
+  // Matches are rare: a bit per hash tells that there is none for most signatures.
+  seen_signatures_.fill(0);
+  const auto hashed = [](Word v) { return v * 0x9e3779b97f4a7c15ull >> 49; };
   int checks = static_cast<int>(cfg_.xor_checks);
-  for (std::size_t i = 0; i < packs_.size() && checks > 0; ++i) {
-    const Word v = signature(packs_[i]);
+  for (std::size_t i = 0; i < n && checks > 0; ++i) {
+    const Word v = seen[i];
     for (int inv = 0; inv < 2; ++inv) {
-      const int other = matches_.find(v ^ key ^ (inv ? ones : 0));
-      if (other < 0) continue;
+      const Word wanted = v ^ key ^ (inv ? ones : 0), hash = hashed(wanted);
+      if (!(seen_signatures_[hash >> 6] >> (hash & 63) & 1)) continue;
+      std::size_t other = i;  // the latest one
+      while (other > 0 && seen[other - 1] != wanted) --other;
+      if (other-- == 0) continue;
       --checks;
       const int x = 2 * packed_pool_[i], y = 2 * packed_pool_[other] + inv;
       Move m;
@@ -1098,33 +1283,40 @@ void Engine::exclusive(int k, int floor) {
       m.root = Move::fresh(2);
       if (fits(k, m)) offer(m, k, floor);
     }
-    matches_.set(v, static_cast<int>(i));
+    const Word hash = hashed(v);
+    seen_signatures_[hash >> 6] |= Word{1} << (hash & 63);
   }
-  advance(300 + 6 * packs_.size());
+  advance(300 + 6 * n);
 }
 
 // s ? x : y for a few selectors s.
 void Engine::multiplex(int k, int floor) {
-  if (packs_.empty()) return;
+  const std::size_t size = packed_pool_.size();
+  if (size == 0) return;
   for (int t = static_cast<int>(cfg_.selectors); t > 0; --t) {
-    const int row = pick(static_cast<int>(packs_.size())), s = packed_pool_[row];
+    const int row = pick(static_cast<int>(size)), s = packed_pool_[row];
     std::array<int, 2> data{-1, -1};
     for (int half = 0; half < 2; ++half) {
       Pack need;
-      for (int i = 0; i < 4; ++i) need[i] = packed_care_[i] & (packs_[row][i] ^ sign(half));
+      for (int i = 0; i < 4; ++i) need[i] = packed_care_[i] & (packs_[i][row] ^ sign(half));
       if (!(need[0] | need[1]) || !(need[2] | need[3])) break;  // the two-gate forms cover this
       int n = 0;
-      for (std::size_t i = 0; i < packs_.size(); ++i) {
-        const Pack& d = packs_[i];
-        const Word same = (need[0] & ~d[0]) | (need[1] & ~d[1]) | (need[2] & d[2]) | (need[3] & d[3]);
-        const Word opposite =
-            (need[0] & d[0]) | (need[1] & d[1]) | (need[2] & ~d[2]) | (need[3] & ~d[3]);
-        if (same && opposite) continue;
-        if (pick(++n) == 0) data[half] = 2 * packed_pool_[i] + (same != 0);
+      const Four n0 = all(need[0]), n1 = all(need[1]), n2 = all(need[2]), n3 = all(need[3]);
+      for (std::size_t at = 0; at < size; at += 4) {
+        const Four d0 = four(&packs_[0][at]), d1 = four(&packs_[1][at]);
+        const Four d2 = four(&packs_[2][at]), d3 = four(&packs_[3][at]);
+        const unsigned same = zeros((n0 & ~d0) | (n1 & ~d1) | (n2 & d2) | (n3 & d3));
+        const unsigned opposite = zeros((n0 & d0) | (n1 & d1) | (n2 & ~d2) | (n3 & ~d3));
+        for (unsigned left = same | opposite; left; left &= left - 1) {
+          const int j = std::countr_zero(left);
+          const std::size_t i = at + static_cast<std::size_t>(j);
+          if (i >= size) break;
+          if (pick(++n) == 0) data[half] = 2 * packed_pool_[i] + !(same >> j & 1);
+        }
       }
       if (data[half] < 0) break;
     }
-    advance(4 * packs_.size());
+    advance(4 * size);
     if (data[0] < 0 || data[1] < 0) continue;
     Move m;
     m.gates = 3;
@@ -1331,14 +1523,16 @@ void Engine::patterns(const Ints& cut, std::vector<Word>& on, std::vector<Word>&
   for (std::size_t at = 0; at < sampled_words_; ++at) {
     const Word care = on_[at] | off_[at];
     if (!care) continue;
+    std::array<Word, 16> signal;
+    for (int i = 0; i < n; ++i) signal[i] = sample(cut[i])[at];
     for (int from = 0; from < 64; from += 8) {
       if (!(care >> from & 255)) continue;
       // The cut patterns of eight assignments, a byte of each half per assignment.
       Word low = 0, high = 0;
       for (int i = 0; i < std::min(n, 8); ++i)
-        low |= spread_bits(sample(cut[i])[at] >> from & 255) << i;
+        low |= spread_bits(signal[i] >> from & 255) << i;
       for (int i = 8; i < n; ++i)
-        high |= spread_bits(sample(cut[i])[at] >> from & 255) << (i - 8);
+        high |= spread_bits(signal[i] >> from & 255) << (i - 8);
       const Word kind =
           spread_bits(on_[at] >> from & 255) | spread_bits(off_[at] >> from & 255) << 1;
       for (int i = 0; i < 64; i += 8)
