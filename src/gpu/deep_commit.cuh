@@ -78,9 +78,12 @@ __global__ void link_budget(Build b, RankWord* links) {
 
 // A chain gives the cap of its start minus the summed distances. Links only
 // lead to higher IDs, and any value read on the way is a valid upper bound.
+// Threads start roughly in index order, so the highest IDs go first: the
+// chains above a node are then already short when it follows them.
 __global__ void jump_budget(Build b, RankWord* links) {
-  const auto id = b.graph.first_and + thread_index();
-  if (!*b.selected.count || id >= b.graph.node_count) return;
+  const auto index = thread_index();
+  if (!*b.selected.count || index >= b.graph.node_count - b.graph.first_and) return;
+  const auto id = b.graph.node_count - 1 - index;
   auto word = RankAtomic(links[id]).load(cuda::memory_order_relaxed);
   for (;;) {
     const auto parent = static_cast<NodeId>(word >> 32);
