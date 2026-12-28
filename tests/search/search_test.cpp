@@ -180,12 +180,21 @@ void repeats() {
   options.settings.below_samples = 2;
   options.settings.below_stride = 1;
   options.settings.charge_running = 1;
+  options.settings.interleave = 1;
   options.settings.retry_focus = 0.5;
   options.settings.retry_tight = 1;
   const search::Front other = search::search({golden}, options);
   EXPECT(other == search::search({golden}, options));
   EXPECT(other != first);
   check_front(other, golden);
+  // And threads of their own for new levels.
+  options.settings.below_threads = 1;
+  options.settings.below_dive = 0.5;
+  options.settings.dive_probability = 0;
+  const search::Front divided = search::search({golden}, options);
+  EXPECT(divided == search::search({golden}, options));
+  EXPECT(divided != other);
+  check_front(divided, golden);
 }
 
 void corner_cases() {
