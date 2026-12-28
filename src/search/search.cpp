@@ -116,6 +116,8 @@ struct Worker {
       o.flow_passes = 1 + pick(2);
       o.exact_passes = pick(3);
       o.noise = uniform() < 0.7 ? 0.3 * uniform() : 0;
+      const double trees = options.settings.rebuild_trees;
+      o.trees = trees > 0 && uniform() < trees;
       const int kind = pick(3);  // as shallow as possible, one level less, or for area only
       int goal = kind == 0 ? 0 : depth - (kind == 1);
       const double between = options.settings.rebuild_between;

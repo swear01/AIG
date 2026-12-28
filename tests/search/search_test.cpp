@@ -236,6 +236,7 @@ void whole_passes() {
         o.flow_passes = i % 3;
         o.exact_passes = i % 4;
         o.noise = 0.1 * (i % 3);
+        o.trees = i % 8 < 4;
         net = mapper.run(net, i % 4 ? before : 0, o, rng, work);
         if (o.leaves == 2 && o.cuts > 1) EXPECT(static_cast<int>(depth(net)) <= before);
       } else {
@@ -263,6 +264,9 @@ void whole_passes() {
   options.epochs = 3;
   options.epoch_ms = 30;
   options.settings.rebuild = 0.6;
+  options.settings.rebuild_between = 0.5;
+  options.settings.rebuild_trees = 0.5;
+  options.settings.retry_share = 0.1;
   const Aig golden = random_circuit(10, 400, 6, 3);
   for (double polish : {0.0, 0.3, 1.0}) {
     options.settings.polish = polish;

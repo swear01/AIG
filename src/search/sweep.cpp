@@ -52,7 +52,8 @@ Aig sweep(const Aig& net, std::uint64_t& work) {
     ++users[y];
     order.push_back(k);
   }
-  std::stable_sort(order.begin(), order.end(), [&](NodeId x, NodeId y) { return level[x] < level[y]; });
+  std::stable_sort(order.begin(), order.end(),
+                   [&](NodeId x, NodeId y) { return level[x] < level[y]; });
 
   // Tables are kept while a later gate needs them.
   std::vector<std::vector<Word>> pool;
