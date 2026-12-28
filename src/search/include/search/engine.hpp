@@ -61,6 +61,10 @@ struct Settings {
   X(patience, 600)           /* area steps without progress before restarting */                 \
   X(uphill, 2)               /* gates an area step may add */                                    \
   X(refactor, 0)             /* share of area steps that rebuild a whole cut */                  \
+  X(joint, 0)                /* share of area work that rebuilds several gates at once */         \
+  X(joint_leaves, 10)        /* leaves of the window they are taken from */                      \
+  X(joint_roots, 6)          /* most gates rebuilt at once */                                    \
+  X(joint_least, 4)          /* least gates that only they use, themselves included */           \
   X(uphill_probability, 0.1) /* share of area steps that may add gates */                        \
   X(start_probability, 0.1)  /* episodes that restart from an input circuit */                   \
   X(dive_probability, 0.3)   /* episodes that reduce depth until stuck */                        \
@@ -174,6 +178,9 @@ struct Move {
 struct Counts {
   std::uint64_t tried = 0, taken = 0, checked = 0, refuted = 0;
   std::array<std::uint64_t, 4> deepened{};  // balance, expand, resubstitute, collapse
+  // Joint moves: tried, with a window, roots rebuilt by up to three gates, by decomposition, as
+  // a sum of products, not at all; moves taken, and those that made the circuit smaller.
+  std::array<std::uint64_t, 8> joint{};
 };
 
 class Engine {
@@ -275,7 +282,13 @@ class Engine {
   bool balance(int k);
   bool expand(int k);
   bool collapse(int k);
+  void open_cut(int k, std::size_t size);
   bool refactor(int k, int limit, int slack);
+  bool rebuild(int k, int limit, int slack);
+  void ban_old();
+  bool improve(int k, int slack);
+  bool joint(int slack);
+  int decompose(const Sample& on, const Sample& off, int limit, int& budget);
   bool holds(int k, const std::vector<int>& cut, const std::vector<Cube>& cubes, int inverted);
   void require_failed(int k, const std::vector<int>& cut, std::vector<Word>& on,
                       std::vector<Word>& off);
@@ -290,7 +303,7 @@ class Engine {
   Tables tables_;
   std::mt19937_64 rng_;
   Remapper remapper_;
-  Graph g_, base_, chosen_, empty_, marked_;
+  Graph g_, base_, chosen_, empty_, marked_, joint_base_;
   std::vector<Word> input_hash_;
   std::vector<Word> spec_;
   std::vector<std::uint32_t> sampled_;  // pattern behind each sample bit
@@ -304,6 +317,11 @@ class Engine {
   std::vector<unsigned char> marks_;   // why the users of a node need an update
   std::vector<int> fresh_, dead_, count_;
   std::vector<char> keep_out_;  // nodes that new gates must not merge with
+  // During a joint move: 1 for gates to be removed, which nothing new may use, and 2 for new ones.
+  std::vector<char> era_;
+  bool joining_ = false;
+  std::uint64_t joint_work_ = 0, area_work_ = 0;
+  std::vector<int> window_, roots_;
 
   // Of the current circuit.
   bool analysed_ = false;

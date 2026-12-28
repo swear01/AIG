@@ -224,6 +224,10 @@ int Engine::new_node(int a, int b, int level, int slot, Word hash) {
   }
   if (keep_out_.size() < n) keep_out_.resize(n, 0);
   keep_out_[k] = 0;
+  if (joining_) {
+    if (era_.size() < n) era_.resize(n, 0);
+    era_[k] = 2;
+  }
   return k;
 }
 
@@ -883,7 +887,7 @@ bool Engine::resub(int k, int limit, int floor) {
   for (int d = 1; d <= inputs_; ++d) pool_.push_back(d);
   for (int d : g_.order) {
     if (g_.level[d] > limit) break;
-    if (cone_at_[d] < 0) pool_.push_back(d);
+    if (cone_at_[d] < 0 && !(joining_ && era_[d] == 1)) pool_.push_back(d);
   }
   const auto cap = static_cast<std::size_t>(cfg_.divisors);
   if (pool_.size() > cap) {
@@ -1195,13 +1199,28 @@ bool Engine::shrink(int depth, int slack) {
   if (area() == 0) return false;
   adapt_sample();
   analyse(depth);
+  if (cfg_.joint > 0) {
+    const auto began = clock_;
+    const bool turn = static_cast<double>(joint_work_) <=
+                      cfg_.joint * static_cast<double>(area_work_);
+    const bool made = turn ? joint(slack) : improve(g_.order[pick(area())], slack);
+    area_work_ += clock_ - began;
+    if (turn) joint_work_ += clock_ - began;
+    return made;
+  }
   const int k = g_.order[pick(area())];
-  ++counts_.tried;
   if (cfg_.refactor > 0 && uniform() < cfg_.refactor) {
+    ++counts_.tried;
     const bool made = refactor(k, std::max(required_[k], g_.level[k]), slack);
     counts_.taken += made;
     return made;
   }
+  return improve(k, slack);
+}
+
+// Area step at gate k. analyse() must be up to date.
+bool Engine::improve(int k, int slack) {
+  ++counts_.tried;
   if (!resub(k, std::max(required_[k], g_.level[k]), -slack)) return false;
   // Merging with a gate that is about to disappear could keep it and everything below it.
   freed(k, nullptr, 0);
@@ -1599,12 +1618,10 @@ int factored(std::vector<Cube> rest, Leaf& leaf, Join& join) {
 }
 }  // namespace
 
-// Rebuilds gate k from the signals of a reconvergent cut, as a factored sum of products. The
-// area grows by at most `slack`.
-bool Engine::refactor(int k, int limit, int slack) {
+// Finds a reconvergent cut of gate k with up to `size` signals.
+void Engine::open_cut(int k, std::size_t size) {
   Ints& cut = cut_;
   cut.assign(1, k);
-  const auto size = static_cast<std::size_t>(4 + pick(std::max(1, static_cast<int>(cfg_.cut_leaves) - 3)));
   std::vector<char>& seen = seen_;
   seen.assign(static_cast<std::size_t>(g_.nodes()), 0);
   while (true) {
@@ -1627,8 +1644,20 @@ bool Engine::refactor(int k, int limit, int slack) {
         cut.push_back(c);
       }
   }
+}
+
+// Rebuilds gate k from the signals of a reconvergent cut, as a factored sum of products. The
+// area grows by at most `slack`.
+bool Engine::refactor(int k, int limit, int slack) {
+  open_cut(k, static_cast<std::size_t>(
+                  4 + pick(std::max(1, static_cast<int>(cfg_.cut_leaves) - 3))));
+  return cut_.size() >= 3 && rebuild(k, limit, slack);
+}
+
+// The same from the signals in cut_, which must determine gate k.
+bool Engine::rebuild(int k, int limit, int slack) {
+  Ints& cut = cut_;
   const auto n = static_cast<int>(cut.size());
-  if (n < 3) return false;
   std::shuffle(cut.begin(), cut.end(), rng_);
   const int gone = freed(k, cut.data(), n);
   advance(300);
@@ -1678,6 +1707,7 @@ bool Engine::refactor(int k, int limit, int slack) {
   copy(g_, base_);
   mark_cone(k);
   for (int y : gone_) keep_out_[y] = 1;
+  ban_old();
   const auto leaf = [&](int i, unsigned negated) { return 2 * cut[i] + static_cast<int>(negated); };
   const auto join = [&](Ints& terms, bool disjunction) {
     if (disjunction)
@@ -1695,6 +1725,348 @@ bool Engine::refactor(int k, int limit, int slack) {
   }
   if (!made) copy(base_, g_);
   release(base_);
+  analysed_ = false;
+  return made;
+}
+
+// ---- joint area moves ------------------------------------------------------------------------
+//
+// One gate at a time cannot change a structure that several gates share: whichever is rebuilt,
+// the others keep it alive. A joint move takes some gates of a small window (the roots) and bans
+// every gate that only they use. It rebuilds the roots one after another. Each step keeps the
+// outputs, so the don't-cares are those of the circuit at that moment, and later roots may use
+// the new gates of earlier ones. The old gates disappear with the last root.
+
+void Engine::ban_old() {
+  if (!joining_) return;
+  for (int k : g_.order)
+    if (era_[k] == 1) keep_out_[k] = 1;
+}
+
+// Builds a function between `on` and ~`off` on the sample from the signals of pool_, up to a
+// level and a number of gates. Returns its literal, or -1; then gates may be left over.
+int Engine::decompose(const Sample& on, const Sample& off, int limit, int& budget) {
+  const std::size_t words = sampled_words_;
+  Word ones = 0, zeros = 0;
+  for (std::size_t w = 0; w < words; ++w) {
+    ones |= on[w];
+    zeros |= off[w];
+  }
+  if (!ones) return 0;
+  if (!zeros) return 1;
+  if (limit < 0) return -1;
+  struct Choice {
+    int lit, left;  // patterns of the other value that a second factor has to exclude
+  };
+  std::array<std::vector<Choice>, 2> lists;  // for a conjunction and a disjunction
+  for (int d : pool_) {
+    if (g_.level[d] > limit) continue;
+    const Word* t = sample(d);
+    Word v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+    for (std::size_t w = 0; w < words; ++w) {
+      v0 |= on[w] & ~t[w];
+      v1 |= on[w] & t[w];
+      v2 |= off[w] & t[w];
+      v3 |= off[w] & ~t[w];
+      if (v0 && v1 && v2 && v3) break;
+    }
+    if (!v0 && !v2) return 2 * d;
+    if (!v1 && !v3) return 2 * d + 1;
+    if (g_.level[d] >= limit) continue;
+    if (!v0) lists[0].push_back({2 * d, 0});
+    if (!v1) lists[0].push_back({2 * d + 1, 0});
+    if (!v2) lists[1].push_back({2 * d, 0});
+    if (!v3) lists[1].push_back({2 * d + 1, 0});
+  }
+  advance(pool_.size() * (4 + words / 4));
+  if (budget < 1 || limit < 1) return -1;
+  // f = x & rest, or f = x | rest. The rest is easiest when x settles many patterns.
+  int side = -1;
+  Choice first{};
+  double most = 0;
+  for (int i = 0; i < 2; ++i) {
+    const Sample& other = i ? on : off;
+    double all = 0;
+    for (std::size_t w = 0; w < words; ++w) all += std::popcount(other[w]);
+    auto& list = lists[static_cast<std::size_t>(i)];
+    if (list.size() > 256) {
+      std::shuffle(list.begin(), list.end(), rng_);
+      list.resize(256);
+    }
+    for (Choice& c : list) {
+      const Word* t = sample(c.lit >> 1);
+      const Word flip = sign(c.lit) ^ (i ? ~Word{0} : 0);
+      for (std::size_t w = 0; w < words; ++w) c.left += std::popcount(other[w] & (t[w] ^ flip));
+      const double settled = (1 - c.left / all) * (0.7 + 0.3 * uniform());
+      if (settled <= most) continue;
+      most = settled;
+      side = i;
+      first = c;
+    }
+  }
+  advance((lists[0].size() + lists[1].size()) * (4 + words / 2));
+  const auto join = [&](int x, int y, int inverted) {
+    const int before = static_cast<int>(fresh_.size());
+    const int lit = land(x ^ inverted, y ^ inverted) ^ inverted;
+    if (static_cast<int>(fresh_.size()) > before) {
+      --budget;
+      pool_.push_back(lit >> 1);
+    }
+    return lit;
+  };
+  if (side >= 0 && most > 0.15) {
+    Sample rest = side ? on : off;
+    const Word* t = sample(first.lit >> 1);
+    const Word flip = sign(first.lit) ^ (side ? ~Word{0} : 0);
+    for (std::size_t w = 0; w < words; ++w) rest[w] &= t[w] ^ flip;
+    --budget;  // keep one gate for the join
+    const int y = side ? decompose(rest, off, limit - 1, budget)
+                       : decompose(on, rest, limit - 1, budget);
+    ++budget;
+    return y < 0 ? -1 : join(first.lit, y, side);
+  }
+  if (budget < 3 || limit < 2) return -1;
+  // f = s ? f1 : f0, or f = s ^ rest, for the selector that leaves the least mixed halves.
+  int chosen = -1;
+  bool exclusive = false;
+  double best = 1e18;
+  const int count = static_cast<int>(pool_.size());
+  for (int tries = std::min(48, count); tries > 0; --tries) {
+    const int s = pool_[static_cast<std::size_t>(pick(count))];
+    if (g_.level[s] > limit - 2) continue;
+    const Word* t = sample(s);
+    std::array<double, 4> n{};
+    for (std::size_t w = 0; w < words; ++w) {
+      n[0] += std::popcount(on[w] & t[w]);
+      n[1] += std::popcount(off[w] & t[w]);
+      n[2] += std::popcount(on[w] & ~t[w]);
+      n[3] += std::popcount(off[w] & ~t[w]);
+    }
+    const double split = std::min(n[0], n[1]) + std::min(n[2], n[3]);
+    const double same = std::min(n[0] + n[3], n[1] + n[2]);
+    const double noise = 0.8 + 0.4 * uniform();
+    if (split * noise < best) {
+      best = split * noise;
+      chosen = s;
+      exclusive = same <= split;
+    }
+  }
+  advance(48 * (4 + words));
+  if (chosen < 0) return -1;
+  const Sample t = [&] {
+    Sample copy{};
+    std::copy_n(sample(chosen), words, copy.begin());
+    return copy;
+  }();
+  budget -= 3;
+  Sample p{}, q{};
+  int lit = -1;
+  if (exclusive) {
+    for (std::size_t w = 0; w < words; ++w) {
+      p[w] = (on[w] & ~t[w]) | (off[w] & t[w]);
+      q[w] = (off[w] & ~t[w]) | (on[w] & t[w]);
+    }
+    const int y = decompose(p, q, limit - 2, budget);
+    budget += 3;
+    if (y < 0) return -1;
+    const int x = 2 * chosen;
+    const int u = join(x, y, 0), v = join(x ^ 1, y ^ 1, 0);
+    lit = join(u ^ 1, v ^ 1, 0);
+  } else {
+    for (std::size_t w = 0; w < words; ++w) {
+      p[w] = on[w] & t[w];
+      q[w] = off[w] & t[w];
+    }
+    const int high = decompose(p, q, limit - 2, budget);
+    if (high < 0) return -1;
+    for (std::size_t w = 0; w < words; ++w) {
+      p[w] = on[w] & ~t[w];
+      q[w] = off[w] & ~t[w];
+    }
+    const int low = decompose(p, q, limit - 2, budget);
+    budget += 3;
+    if (low < 0) return -1;
+    const int x = 2 * chosen;
+    const int u = join(x, high, 0), v = join(x ^ 1, low, 0);
+    lit = join(u ^ 1, v ^ 1, 0) ^ 1;
+  }
+  return budget < 0 ? -1 : lit;
+}
+
+bool Engine::joint(int slack) {
+  ++counts_.joint[0];
+  const int before = area();
+  if (before < 4) return false;
+  open_cut(g_.order[pick(before)],
+           static_cast<std::size_t>(5 + pick(std::max(1, static_cast<int>(cfg_.joint_leaves) - 4))));
+  // Gates that depend on nothing but the cut.
+  constexpr std::size_t kWindow = 60;
+  std::vector<char>& inside = seen_;
+  inside.assign(static_cast<std::size_t>(g_.nodes()), 0);
+  for (int c : cut_) inside[c] = 1;
+  window_.clear();
+  for (int k : g_.order) {
+    if (inside[k] || !inside[g_.a[k] >> 1] || !inside[g_.b[k] >> 1]) continue;
+    inside[k] = 2;
+    window_.push_back(k);
+    if (window_.size() == kWindow) break;
+  }
+  advance(200 + 2 * g_.order.size());
+  if (window_.size() < 3) return false;
+  // The roots have a user outside.
+  count_.assign(static_cast<std::size_t>(g_.nodes()), 0);
+  for (int k : window_) {
+    ++count_[g_.a[k] >> 1];
+    ++count_[g_.b[k] >> 1];
+  }
+  roots_.clear();
+  for (int k : window_)
+    if (g_.refs[k] > count_[k]) roots_.push_back(k);
+  if (roots_.size() < 2) return false;
+  std::shuffle(roots_.begin(), roots_.end(), rng_);
+  const int most = std::min(static_cast<int>(roots_.size()), static_cast<int>(cfg_.joint_roots));
+  roots_.resize(static_cast<std::size_t>(2 + pick(most - 1)));
+  // Gates that disappear with all of them.
+  era_.assign(static_cast<std::size_t>(g_.nodes()), 0);
+  stack_ = roots_;
+  for (int k : roots_) era_[k] = 1;
+  touched_.clear();
+  int old = 0;
+  while (!stack_.empty()) {
+    const int k = stack_.back();
+    stack_.pop_back();
+    ++old;
+    for (int x : {g_.a[k] >> 1, g_.b[k] >> 1}) {
+      touched_.push_back(x);
+      if (--g_.refs[x] == 0 && inside[x] == 2 && !era_[x]) {
+        era_[x] = 1;
+        stack_.push_back(x);
+      }
+    }
+  }
+  for (int x : touched_) ++g_.refs[x];
+  if (old < static_cast<int>(cfg_.joint_least)) return false;
+  ++counts_.joint[1];
+
+  const int depth = target_;
+  copy(g_, joint_base_);
+  joining_ = true;
+  const auto restart = [&] {
+    fresh_.clear();
+    std::fill(marks_.begin(), marks_.end(), 0);
+    copy(joint_base_, g_);
+  };
+  bool made = true;
+  for (int k : roots_) {
+    if (g_.slot[k] < 0 || era_[k] != 1) continue;  // gone with an earlier one
+    analyse(depth);
+    const int limit = std::max(required_[k], g_.level[k]);
+    int alive = 0;
+    for (int j : g_.order) alive += era_[j] == 1;
+    const int budget = before + slack - (area() - alive);  // new gates still allowed
+    if (budget < 0) {
+      made = false;
+      break;
+    }
+    if (resub(k, limit, INT_MIN / 2) && best_.gates <= budget) {
+      mark_cone(k);
+      ban_old();
+      substitute(k, build(best_));
+      ++counts_.joint[2];
+      continue;
+    }
+    bool done = false;
+    for (int tries = 3; tries > 0 && budget > 3 && !done; --tries) {
+      observe(k);
+      pool_.clear();
+      for (int d = 1; d <= inputs_; ++d) pool_.push_back(d);
+      for (int d : g_.order)
+        if (g_.level[d] < limit && cone_at_[d] < 0 && era_[d] != 1) pool_.push_back(d);
+      const auto cap = static_cast<std::size_t>(cfg_.divisors);
+      if (pool_.size() > cap) {
+        std::shuffle(pool_.begin(), pool_.end(), rng_);
+        pool_.resize(cap);
+      }
+      mark_cone(k);
+      ban_old();
+      copy(g_, base_);
+      int left = budget;
+      const Sample on = on_, off = off_;
+      const int lit = decompose(on, off, limit, left);
+      if (lit >= 0 && left >= 0 && g_.level[lit >> 1] <= limit) {
+        const bool valid = check(k, [&](std::size_t from, Word* out) {
+          const Word* t = full(lit >> 1) + from;
+          for (std::size_t w = 0; w < kBlock; ++w) out[w] = t[w] ^ sign(lit);
+        });
+        if (valid) {
+          substitute(k, lit);
+          done = true;
+        } else {
+          std::size_t w = static_cast<std::size_t>(pick(kBlock));
+          while (!wrong_[w]) w = (w + 1) % kBlock;
+          learn(wrong_from_ + w, wrong_[w]);
+        }
+      }
+      if (!done) {
+        fresh_.clear();
+        std::fill(marks_.begin(), marks_.end(), 0);
+        // Numbers of dropped gates may be used again.
+        copy(base_, g_);
+      }
+      release(base_);
+    }
+    if (done) {
+      ++counts_.joint[3];
+      continue;
+    }
+    // From the signals next to the old gates.
+    cut_.clear();
+    stack_.assign(1, k);
+    inside.assign(static_cast<std::size_t>(g_.nodes()), 0);
+    while (!stack_.empty()) {
+      const int x = stack_.back();
+      stack_.pop_back();
+      for (int y : {g_.a[x] >> 1, g_.b[x] >> 1}) {
+        if (inside[y]) continue;
+        inside[y] = 1;
+        if (y > inputs_ && era_[y] == 1)
+          stack_.push_back(y);
+        else
+          cut_.push_back(y);
+      }
+    }
+    if (cut_.size() >= 3 && cut_.size() <= 12 &&
+        rebuild(k, limit, budget - freed(k, cut_.data(), static_cast<int>(cut_.size())))) {
+      ++counts_.joint[4];
+      continue;
+    }
+    ++counts_.joint[5];
+    made = false;
+    break;
+  }
+  if (made) {
+    // Greedy results usually leave something to clean up.
+    window_.clear();
+    for (int k : g_.order) {
+      if (era_[k] == 1) era_[k] = 0;
+      if (era_[k] == 2) window_.push_back(k);
+    }
+    std::shuffle(window_.begin(), window_.end(), rng_);
+    for (int k : window_)
+      if (g_.slot[k] >= 0 && era_[k] == 2) {
+        analyse(depth);
+        improve(k, 0);
+      }
+    made = area() <= before + slack;
+  }
+  joining_ = false;
+  if (made) {
+    ++counts_.joint[6];
+    counts_.joint[7] += area() < before;
+  } else {
+    restart();
+  }
+  release(joint_base_);
   analysed_ = false;
   return made;
 }
