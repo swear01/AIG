@@ -274,6 +274,8 @@ void whole_passes() {
   const Aig golden = random_circuit(10, 400, 6, 3);
   for (double polish : {0.0, 0.3, 1.0}) {
     options.settings.polish = polish;
+    options.settings.rebuild_resub = polish;
+    options.settings.opening_rounds = polish > 0 ? 3 : 0;
     options.settings.pause = polish > 0;
     const search::Front first = search::search({golden}, options);
     EXPECT(first == search::search({golden}, options));

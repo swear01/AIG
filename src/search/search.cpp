@@ -133,6 +133,13 @@ struct Worker {
       result = mapper.run(result, goal, o, rng, work);
     }
     result = sweep(result, work);
+    if (options.settings.rebuild_resub > 0 && uniform() < options.settings.rebuild_resub) {
+      squeeze(result, [&](auto&& step) {
+        step(work);
+        return true;
+      });
+      return result;
+    }
     const int rounds = 1 + pick(4), least = pick(4) ? 0 : 1;
     for (int i = 0; i < rounds; ++i) {
       Rewriter::Options o;
@@ -245,8 +252,6 @@ struct Worker {
       const Aig& net = nets[n];
       const int depth = static_cast<int>(aig::depth(net));
       if (!timed([&](auto& work) { rewrite(net, 1, work); })) return;
-      const bool resub = options.settings.opening_resub > 0;
-      std::vector<Aig> mapped;
       for (const int leaves : {4, 6}) {
         Mapper::Options o;
         o.leaves = leaves;
@@ -264,18 +269,8 @@ struct Worker {
               }
             }))
           return;
-        if (resub) {
-          mapped.insert(mapped.end(), results.begin(), results.end());
-          continue;
-        }
         for (const Aig& x : results)
           if (!timed([&](auto& work) { rewrite(x, 1, work); })) return;
-      }
-      if (resub) {
-        Aig own = net;
-        if (!squeeze(own, timed)) return;
-        for (Aig& x : mapped)
-          if (!squeeze(x, timed)) return;
       }
       if (!polished_front()) return;
     }
@@ -303,6 +298,41 @@ struct Worker {
           }))
         return false;
     return true;
+  }
+  // Maps the starting circuits as shallow as possible, then circuits of the front near their own
+  // depth, each time followed by the area passes. The threads differ by their random choices.
+  template <class Proceed>
+  void open_rounds(int index, Proceed proceed) {
+    const auto timed = [&](auto&& step) {
+      std::uint64_t work = 0;
+      step(work);
+      engine.advance(work);
+      return proceed();
+    };
+    std::vector<Aig> nets;
+    for (const auto& [depth, net] : front) nets.push_back(net);
+    const auto rounds = static_cast<std::size_t>(options.settings.opening_rounds);
+    for (std::size_t i = 0; i < rounds; ++i) {
+      const std::size_t own = i * static_cast<std::size_t>(options.threads) +
+                              static_cast<std::size_t>(index);
+      const bool first = own < nets.size();
+      Aig net = first ? nets[own]
+                      : std::next(front.begin(), pick(static_cast<int>(front.size())))->second;
+      Mapper::Options o;
+      const int kind = pick(3), depth = static_cast<int>(aig::depth(net));
+      o.leaves = first || kind == 0 ? 4 : 5;
+      o.cuts = o.leaves == 4 ? 12 : 10;
+      o.trees = o.leaves > 4;
+      o.exact_passes = first ? 1 : 2;
+      o.noise = first ? 0 : 0.15;
+      if (!timed([&](auto& work) {
+            const int goal = first ? 0 : kind == 0 ? depth : kind == 1 ? depth - 1 : depth + 1;
+            net = sweep(mapper.run(net, goal, o, rng, work), work);
+            offer(net);
+          }))
+        return;
+      if (!squeeze(net, timed)) return;
+    }
   }
   bool offer(const Aig& net) {
     const auto after = front.upper_bound(static_cast<int>(aig::depth(net)));
@@ -414,6 +444,8 @@ struct Worker {
       return going;
     };
     if (cfg.opening >= 1 && front.begin()->second.num_ands() > 0) open(index, proceed);
+    if (cfg.opening_rounds >= 1 && front.begin()->second.num_ands() > 0)
+      open_rounds(index, proceed);
     while (proceed()) {
       if (front.begin()->second.num_ands() == 0) {  // wires only: nothing to improve
         engine.advance(next - engine.clock());
