@@ -62,10 +62,156 @@ std::uint32_t Mapper::form(Table table) {
     }
     f.gates[phase] = static_cast<std::uint8_t>(std::min(gates, 255));
   }
+  if (std::min(f.count[0], f.count[1]) > 1) decompose(table, f);
   forms_.push_back(f);
   keys_[at] = table;
   values_[at] = static_cast<std::uint32_t>(forms_.size());
   return static_cast<std::uint32_t>(forms_.size() - 1);
+}
+
+// Splits off blocks that share no variables with the rest of the function, as long as there are
+// any: conjunctions and parities of two signals, then any functions of three. What is left becomes
+// a sum of products over the blocks.
+void Mapper::decompose(Table t, Form& f) {
+  struct Draft {
+    std::vector<std::uint8_t> literals;
+    bool parity = false;
+  };
+  std::vector<Draft> steps;
+  std::array<std::uint8_t, kLeaves> lit{};  // the signal that each variable stands for
+  for (std::size_t v = 0; v < kLeaves; ++v) lit[v] = static_cast<std::uint8_t>(2 * v);
+  const auto cofactor = [](Table x, int v, bool one) {
+    const int shift = 1 << v;
+    return one ? (x & kMasks[v]) | (x & kMasks[v]) >> shift
+               : (x & ~kMasks[v]) | (x & ~kMasks[v]) << shift;
+  };
+  // `once` marks the literals whose signals nothing else uses.
+  const auto add = [&](std::vector<std::uint8_t> literals, bool parity, unsigned once) {
+    Draft d;
+    d.parity = parity;
+    bool inverted = false;
+    for (std::size_t i = 0; i < literals.size(); ++i) {
+      std::uint8_t x = literals[i];
+      // Take over the operands of a step of the same kind.
+      const bool open = once >> i & 1 && x >= 2 * kLeaves && (parity || !(x & 1)) &&
+                        steps[static_cast<std::size_t>(x / 2 - kLeaves)].parity == parity;
+      if (parity) {
+        inverted ^= x & 1;
+        x &= 0xfe;
+      }
+      if (open) {
+        auto& from = steps[static_cast<std::size_t>(x / 2 - kLeaves)].literals;
+        d.literals.insert(d.literals.end(), from.begin(), from.end());
+        from.clear();
+      } else {
+        d.literals.push_back(x);
+      }
+    }
+    steps.push_back(std::move(d));
+    return static_cast<std::uint8_t>(2 * (kLeaves + static_cast<int>(steps.size()) - 1) + inverted);
+  };
+  // Sum of products of a function of the current variables, or of its complement.
+  const auto sum = [&](Table x) {
+    struct Wide {
+      unsigned pos, neg;
+    };
+    std::array<std::vector<Wide>, 2> cubes;
+    std::array<int, 2> cost{};
+    for (std::size_t phase = 0; phase < 2; ++phase) {
+      const Table on = phase ? ~x : x;
+      cover(on, on, kLeaves, cubes[phase], 64);
+      for (const Wide& q : cubes[phase]) cost[phase] += std::popcount(q.pos | q.neg);
+    }
+    const std::size_t phase = cost[1] < cost[0];
+    std::array<int, kLeaves> uses{};
+    for (const Wide& q : cubes[phase])
+      for (unsigned left = q.pos | q.neg; left; left &= left - 1)
+        ++uses[static_cast<std::size_t>(std::countr_zero(left))];
+    std::vector<std::uint8_t> products;
+    for (const Wide& q : cubes[phase]) {
+      std::vector<std::uint8_t> factors;
+      unsigned once = 0;
+      for (unsigned left = q.pos | q.neg; left; left &= left - 1) {
+        const int v = std::countr_zero(left);
+        once |= unsigned{uses[static_cast<std::size_t>(v)] == 1} << factors.size();
+        factors.push_back(
+            static_cast<std::uint8_t>(lit[static_cast<std::size_t>(v)] ^ (q.neg >> v & 1)));
+      }
+      const std::uint8_t product = factors.size() == 1 ? factors[0] : add(factors, false, once);
+      products.push_back(static_cast<std::uint8_t>(product ^ 1));
+    }
+    const std::uint8_t made = products.size() == 1 ? products[0] : add(products, false, ~0u);
+    return static_cast<std::uint8_t>(made ^ 1 ^ phase);
+  };
+  const auto find = [&]() -> bool {
+    std::array<int, kLeaves> v{};
+    int n = 0;
+    for (int i = 0; i < kLeaves; ++i)
+      if (cofactor(t, i, false) != cofactor(t, i, true)) v[static_cast<std::size_t>(n++)] = i;
+    const auto at = [&](int i) { return static_cast<std::size_t>(v[static_cast<std::size_t>(i)]); };
+    const auto replace = [&](std::size_t x, std::uint8_t by, Table low, Table high) {
+      lit[x] = by;
+      t = (low & ~kMasks[x]) | (high & kMasks[x]);
+    };
+    for (int i = 0; i < n; ++i)
+      for (int j = i + 1; j < n; ++j) {
+        const std::size_t x = at(i), y = at(j);
+        std::array<Table, 4> c;
+        for (std::size_t k = 0; k < 4; ++k)
+          c[k] = cofactor(cofactor(t, static_cast<int>(x), k & 1), static_cast<int>(y), k >> 1);
+        if (c[0] == c[3] && c[1] == c[2]) {
+          replace(x, add({lit[x], lit[y]}, true, 3), c[0], c[1]);
+          return true;
+        }
+        for (std::size_t k = 0; k < 4; ++k) {
+          if (c[k ^ 1] != c[k ^ 2] || c[k ^ 1] != c[k ^ 3]) continue;
+          const auto a = static_cast<std::uint8_t>(lit[x] ^ !(k & 1));
+          const auto b = static_cast<std::uint8_t>(lit[y] ^ !(k >> 1));
+          replace(x, add({a, b}, false, 3), c[k ^ 1], c[k]);
+          return true;
+        }
+      }
+    if (n < 4) return false;
+    for (int i = 0; i < n; ++i)
+      for (int j = i + 1; j < n; ++j)
+        for (int l = j + 1; l < n; ++l) {
+          const std::array<std::size_t, 3> x{at(i), at(j), at(l)};
+          std::array<Table, 8> c;
+          Table block = 0, other = 0;
+          bool two = true;
+          for (std::size_t k = 0; k < 8 && two; ++k) {
+            c[k] = t;
+            Table here = ~Table{0};
+            for (std::size_t b = 0; b < 3; ++b) {
+              c[k] = cofactor(c[k], static_cast<int>(x[b]), k >> b & 1);
+              here &= k >> b & 1 ? kMasks[x[b]] : ~kMasks[x[b]];
+            }
+            if (c[k] == c[0]) continue;
+            if (!block) other = c[k];
+            two = c[k] == other;
+            block |= here;
+          }
+          if (!two) continue;
+          replace(x[0], sum(block), c[0], other);
+          return true;
+        }
+    return false;
+  };
+  bool split = false;
+  while (find()) split = true;
+  if (!split) return;
+  f.root = sum(t);
+  int gates = 0;
+  f.steps = static_cast<std::uint32_t>(steps_.size());
+  f.step_count = static_cast<std::uint8_t>(steps.size());
+  for (const Draft& d : steps) {
+    const int n = static_cast<int>(d.literals.size());
+    gates += std::max(0, n - 1) * (d.parity ? 3 : 1);
+    steps_.push_back({static_cast<std::uint32_t>(literals_.size()), static_cast<std::uint8_t>(n),
+                      d.parity});
+    literals_.insert(literals_.end(), d.literals.begin(), d.literals.end());
+  }
+  f.gates[2] = static_cast<std::uint8_t>(std::min(gates, 254));
 }
 
 // Joins the leaves of two cuts and expresses both tables over them.
@@ -111,13 +257,47 @@ int Mapper::phase_arrival(const Cut& cut, const Form& f, int phase) const {
   return base + levels(sum);
 }
 
+int Mapper::tree_arrival(const Cut& cut, const Form& f) const {
+  std::array<int, 6 + 256> level;
+  for (int i = 0; i < cut.size; ++i) level[static_cast<std::size_t>(i)] = arrival_[cut.leaf[i]];
+  std::array<int, 64> open;
+  for (std::size_t j = 0; j < f.step_count; ++j) {
+    const Step& step = steps_[f.steps + j];
+    std::size_t n = step.count;
+    for (std::size_t i = 0; i < n; ++i) {  // latest first
+      const int x = level[literals_[step.first + i] >> 1];
+      std::size_t to = i;
+      for (; to > 0 && open[to - 1] < x; --to) open[to] = open[to - 1];
+      open[to] = x;
+    }
+    for (; n > 1; --n) {
+      const int x = open[n - 2] + (step.parity ? 2 : 1);
+      std::size_t to = n - 2;
+      for (; to > 0 && open[to - 1] < x; --to) open[to] = open[to - 1];
+      open[to] = x;
+    }
+    level[kLeaves + j] = step.count ? open[0] : 0;
+  }
+  return level[f.root >> 1];
+}
+
 void Mapper::rate(Cut& cut, int required) const {
   const Form& f = forms_[cut.form];
   const std::array<int, 2> at{phase_arrival(cut, f, 0), phase_arrival(cut, f, 1)};
   int phase = at[1] < at[0] || (at[1] == at[0] && f.gates[1] < f.gates[0]);
   if (at[phase ^ 1] <= required && f.gates[phase ^ 1] < f.gates[phase]) phase ^= 1;
+  int arrival = at[phase];
+  if (trees_ && f.gates[2] != 255) {
+    const int tree = tree_arrival(cut, f);
+    const bool smaller = f.gates[2] < f.gates[phase];
+    if (arrival <= required ? tree <= required && smaller
+                            : tree < arrival || (tree == arrival && smaller)) {
+      phase = 2;
+      arrival = tree;
+    }
+  }
   cut.phase = static_cast<std::uint8_t>(phase);
-  cut.arrival = static_cast<std::int16_t>(at[phase]);
+  cut.arrival = static_cast<std::int16_t>(arrival);
 }
 
 double Mapper::flow(const Cut& cut) const {
@@ -262,7 +442,7 @@ std::array<int, 6> Mapper::spans(const Cut& cut) const {
     std::array<std::int8_t, kLeaves> span;  // -1 for leaves that are not in this part
   };
   const Form& f = forms_[cut.form];
-  const auto join = [](std::vector<Part>& parts) {
+  const auto join = [](std::vector<Part>& parts, int height = 1) {
     const auto later = [](const Part& p, const Part& q) { return p.level > q.level; };
     std::sort(parts.begin(), parts.end(), later);
     while (parts.size() > 1) {
@@ -270,15 +450,36 @@ std::array<int, 6> Mapper::spans(const Cut& cut) const {
       parts.pop_back();
       const Part x = parts.back();
       parts.pop_back();
-      y.level = 1 + std::max(x.level, y.level);
+      y.level = height + std::max(x.level, y.level);
       for (std::size_t i = 0; i < kLeaves; ++i) {
         const int span = std::max(x.span[i], y.span[i]);
-        y.span[i] = static_cast<std::int8_t>(span < 0 ? -1 : span + 1);
+        y.span[i] = static_cast<std::int8_t>(span < 0 ? -1 : span + height);
       }
       parts.insert(std::lower_bound(parts.begin(), parts.end(), y, later), y);
     }
   };
   std::vector<Part> products, factors;
+  if (cut.phase == 2) {
+    std::vector<Part> signals(static_cast<std::size_t>(kLeaves + f.step_count));
+    for (std::size_t i = 0; i < static_cast<std::size_t>(cut.size); ++i) {
+      signals[i].level = arrival_[cut.leaf[i]];
+      signals[i].span.fill(-1);
+      signals[i].span[i] = 0;
+    }
+    for (std::size_t j = 0; j < f.step_count; ++j) {
+      const Step& step = steps_[f.steps + j];
+      if (!step.count) continue;
+      factors.clear();
+      for (std::size_t i = 0; i < step.count; ++i)
+        factors.push_back(signals[literals_[step.first + i] >> 1]);
+      join(factors, step.parity ? 2 : 1);
+      signals[kLeaves + j] = factors[0];
+    }
+    std::array<int, kLeaves> result{};
+    for (std::size_t i = 0; i < kLeaves; ++i)
+      result[i] = std::max<int>(0, signals[f.root >> 1].span[i]);
+    return result;
+  }
   for (int j = 0; j < f.count[cut.phase]; ++j) {
     const Cube q = cubes_[f.first[cut.phase] + static_cast<std::size_t>(j)];
     factors.clear();
@@ -355,7 +556,14 @@ Aig Mapper::build(const Aig& net) const {
     return made;
   };
   // Joins the earliest two first; equal levels in the order of their literals, to share more.
-  const auto tree = [&](std::vector<Lit>& lits) -> Lit {
+  const auto parity = [&](Lit x, Lit y) -> Lit {
+    const Lit inverted = (x ^ y) & 1;
+    x &= ~Lit{1};
+    y &= ~Lit{1};
+    const Lit one = conjunction(x, y ^ 1), two = conjunction(x ^ 1, y);
+    return conjunction(one ^ 1, two ^ 1) ^ 1 ^ inverted;
+  };
+  const auto tree = [&](std::vector<Lit>& lits, bool odd = false) -> Lit {
     if (lits.empty()) return 1;
     const auto later = [&](Lit x, Lit y) {
       const int p = level[lit_id(x)], q = level[lit_id(y)];
@@ -367,16 +575,32 @@ Aig Mapper::build(const Aig& net) const {
       lits.pop_back();
       const Lit y = lits.back();
       lits.pop_back();
-      const Lit made = conjunction(x, y);
+      const Lit made = odd ? parity(x, y) : conjunction(x, y);
       lits.insert(std::lower_bound(lits.begin(), lits.end(), made, later), made);
     }
     return lits[0];
   };
-  std::vector<Lit> factors, products;
+  std::vector<Lit> factors, products, signals;
   for (NodeId k = net.first_and(); k < nodes; ++k) {
     if (!refs_[k]) continue;
     const Cut& c = best_[k];
     const Form& f = forms_[c.form];
+    if (c.phase == 2) {
+      signals.assign(static_cast<std::size_t>(kLeaves + f.step_count), 0);
+      for (std::size_t i = 0; i < c.size; ++i) signals[i] = map[c.leaf[i]];
+      for (std::size_t j = 0; j < f.step_count; ++j) {
+        const Step& step = steps_[f.steps + j];
+        if (!step.count) continue;
+        factors.clear();
+        for (std::size_t i = 0; i < step.count; ++i) {
+          const std::uint8_t x = literals_[step.first + i];
+          factors.push_back(signals[x >> 1] ^ (x & 1));
+        }
+        signals[kLeaves + j] = tree(factors, step.parity);
+      }
+      map[k] = signals[f.root >> 1] ^ (f.root & 1);
+      continue;
+    }
     products.clear();
     for (int j = 0; j < f.count[c.phase]; ++j) {
       const Cube q = cubes_[f.first[c.phase] + static_cast<std::size_t>(j)];
@@ -399,9 +623,12 @@ Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_
   if (forms_.size() > (1u << 20)) {
     forms_.clear();
     cubes_.clear();
+    steps_.clear();
+    literals_.clear();
     keys_.clear();
     values_.clear();
   }
+  trees_ = options.trees;
   stride_ = static_cast<std::size_t>(options.cuts) + 2;
   cuts_.resize(nodes * stride_);
   kept_.assign(nodes, 0);
