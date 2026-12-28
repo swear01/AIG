@@ -129,7 +129,7 @@ void Tables::reserve_samples(std::size_t rows) {
   if (!grown) throw std::bad_alloc();
   madvise(grown.get(), bytes, MADV_HUGEPAGE);
   const std::size_t kept = sample_rows_ * stride_;
-  std::copy_n(samples_.get(), kept, grown.get());
+  if (kept) std::copy_n(samples_.get(), kept, grown.get());
   std::fill_n(grown.get() + kept, room * stride_ - kept, 0);
   samples_ = std::move(grown);
   sample_rows_ = room;
@@ -875,8 +875,8 @@ using Four [[gnu::vector_size(32)]] = Word;
   const __m256i z = _mm256_cmpeq_epi64(reinterpret_cast<__m256i>(v), _mm256_setzero_si256());
   return static_cast<unsigned>(_mm256_movemask_pd(_mm256_castsi256_pd(z)));
 #else
-  return static_cast<unsigned>((v[0] == 0) | (v[1] == 0) << 1 | (v[2] == 0) << 2 |
-                               (v[3] == 0) << 3);
+  return static_cast<unsigned>((v[0] == 0) | ((v[1] == 0) << 1) | ((v[2] == 0) << 2) |
+                               ((v[3] == 0) << 3));
 #endif
 }
 std::size_t rounded(std::size_t n) { return (n + 3) / 4 * 4; }
