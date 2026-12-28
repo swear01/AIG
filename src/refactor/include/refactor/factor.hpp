@@ -373,6 +373,8 @@ class Factor {
           size = split.quotients;
           continue;
         }
+        // Only the final sum needs numeric order to reproduce the same AND tree.
+        sort_cubes(cubes + first, size);
         result = sum(cubes + first, size);
       }
       while (pending && result != kLitInvalid) {
@@ -410,8 +412,9 @@ class Factor {
     const Cube divisor = repeated & (Cube{0} - repeated);
     if (!divisor) return {0, 0, 0};
 
-    // Literals with the same quotient form one OR divisor. Comparing the
-    // sorted subcovers makes this exact, including for opposite polarities.
+    // ISOP emits cubes lexicographically (highest variable first: low, high, absent).
+    // Stable filtering and removing a fixed literal preserve that order, so equal
+    // quotients still compare element by element without sorting the entire cover.
     Cube group = divisor;
     for (Cube rest = repeated & ~divisor; rest; rest &= rest - 1) {
       const Cube term = rest & (Cube{0} - rest);
@@ -669,7 +672,6 @@ AIG_REFACTOR_HD Lit factor_truth(ConstWords truth, unsigned leaves, unsigned aff
   cover.size = 0;
   sop::isop(truth, leaves, complement, scratch);
   if (cover.overflow()) return kLitInvalid;
-  sop::sort_cubes(cover.cubes, cover.size);
   const Lit lit = FactorFor<Builder, Scratch>(builder, scratch.cubes, scratch.joins).run(cover.cubes, cover.size);
   if (lit == kLitInvalid) return kLitInvalid;
   return sop::combine_affine(builder, lit ^ static_cast<Lit>(complement), affine);
@@ -684,7 +686,6 @@ AIG_REFACTOR_HD Lit factor_interval(ConstWords on, ConstWords allowed, unsigned 
   if (leaves <= 6) sop::isop_word(on[0], allowed[0], leaves, 0, cover);
   else sop::isop_words(on, allowed, scratch.result, leaves, 0, cover, scratch.words);
   if (cover.overflow()) return kLitInvalid;
-  sop::sort_cubes(cover.cubes, cover.size);
   return FactorFor<Builder, Scratch>(builder, scratch.cubes, scratch.joins).run(cover.cubes, cover.size);
 }
 

@@ -75,6 +75,8 @@ void check_window_growth() {
   const View graph{left, right, refs, levels, nullptr, 4, 7};
   Window window;
   window.start(graph, 6);
+  CHECK(window.find(6) == 0);
+  CHECK(window.find(6 + 32) == window.n_nodes);  // Same filter bit as the root.
   std::uint64_t values[kMaxWindow + 1], truth;
   window.grow(graph, 2);
   Cone(graph, window).truth(window, &truth, values);
@@ -119,6 +121,43 @@ void check_divisor_order() {
     Probe probe;
     Factor<Probe>(probe, scratch.cubes, scratch.joins).run(cubes, 256);
     CHECK(probe.first == (frequency < 128 ? 2u : 1u));
+  }
+}
+
+// Compare every builder call, not just the Boolean result: reordering an AND can
+// change which old nodes are reused or where a fixed budget runs out.
+void check_factor_order() {
+  using namespace refactor_detail::sop;
+  struct Trace {
+    std::vector<Lit> calls;
+    Lit leaf(unsigned var, bool negated) { return 2 * (var + 1) + negated; }
+    Lit and_lit(Lit a, Lit b) {
+      calls.push_back(a);
+      calls.push_back(b);
+      return 32 + static_cast<Lit>(calls.size());
+    }
+  };
+  std::mt19937_64 rng(5721);
+  for (unsigned trial = 0; trial < 1024; ++trial) {
+    Word on[4], allowed[4], result[4], words[9];
+    for (unsigned i = 0; i < 4; ++i) {
+      on[i] = rng();
+      allowed[i] = trial % 2 ? on[i] : on[i] | rng();
+    }
+    FactorScratch<4> scratch;
+    auto& cover = scratch.cover;
+    isop_words(on, allowed, result, 8, 0, cover, words);
+    CHECK(!cover.overflow());
+    if (cover.overflow()) continue;
+    auto sorted = cover;
+    sort_cubes(sorted.cubes, sorted.size);
+    Trace before, after;
+    const auto run = [&](Trace& trace, Cover& input) {
+      return Factor<Trace>(trace, scratch.cubes, scratch.joins).run(input.cubes, input.size);
+    };
+    const auto expected = run(before, sorted);
+    CHECK(run(after, cover) == expected);
+    CHECK(before.calls == after.calls);
   }
 }
 
@@ -343,6 +382,7 @@ void dont_care_random(gpu::RewriteEngine& engine) {
 int main() {
   check_isop_base();
   check_cube_order();
+  check_factor_order();
   check_divisor_order();
   check_window_growth();
   aig::gpu::RewriteEngine device;
