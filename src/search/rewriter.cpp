@@ -49,9 +49,17 @@ int Rewriter::find(int x, int y) const {
 }
 
 void Rewriter::put(int k) {
+  if (2 * taken_ > table_.size()) {  // a search ends at an empty slot, so many must remain
+    std::vector<int> old(2 * table_.size(), kEmpty);
+    old.swap(table_);
+    taken_ = 0;
+    for (int x : old)
+      if (x >= 0) put(x);
+  }
   const std::size_t mask = table_.size() - 1;
   std::size_t at = scatter(a_[k], b_[k]) & mask;
   while (table_[at] >= 0) at = (at + 1) & mask;
+  taken_ += table_[at] == kEmpty;
   table_[at] = k;
 }
 
@@ -435,6 +443,7 @@ Aig Rewriter::run(const Aig& net, int depth, const Options& options, std::mt1993
   std::size_t size = 1 << 10;
   while (size < 8 * n) size *= 2;
   table_.assign(size, kEmpty);
+  taken_ = 0;
   std::vector<int> order;
   for (std::size_t k = 0; k < n; ++k) {
     if (k <= net.num_pis) {

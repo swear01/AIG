@@ -56,6 +56,7 @@ class Rewriter {
   std::vector<std::uint64_t> words_;
 
   std::vector<int> a_, b_, level_, refs_, required_, moved_, table_;
+  std::size_t taken_ = 0;  // slots of table_ that are not empty
   std::vector<std::uint8_t> state_;  // 0 not reached, 1 done, 2 gone
   std::vector<std::uint32_t> mark_;
   std::uint32_t stamp_ = 0;
