@@ -467,8 +467,8 @@ __global__ void place_ranked(const NodeId* sorted, NodeId* order, NodeId first_a
   if (i < ands) order[sorted[i]] = first_and + i;
 }
 
-// Writes the graph under its new IDs, and for the next analysis its exact
-// levels and a guess of each reverse level.
+// Writes the graph under its new IDs, and the exact AND levels for the next
+// analysis.
 __global__ void renumber_ranked(AigView from, const NodeId* sorted, const NodeId* order,
                                 const std::uint32_t* level, Lit* first, Lit* second, Lit* pos,
                                 std::uint32_t* seed) {
