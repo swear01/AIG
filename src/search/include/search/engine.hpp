@@ -67,6 +67,7 @@ struct Settings {
   X(ladder_points, 3)        /* ways to build a gate that they keep */                          \
   X(ladder_goals, 6)         /* depths per pass */                                              \
   X(ladder_kept, 3)          /* results per pass that are rewritten */                          \
+  X(lag, 1)                  /* epochs before the threads know what the others found */         \
   X(rebuild_trees, 0)        /* mapping passes that also split functions into blocks */          \
   X(polish, 0)               /* share of the work spent on area steps only */                    \
   X(pause, 0)                /* 1: long episodes pause while rebuild or polish is behind */      \

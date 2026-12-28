@@ -7,16 +7,19 @@
 #include "search/sweep.hpp"
 
 #include <algorithm>
-#include <barrier>
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <ctime>
+#include <deque>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 namespace aig::search {
 namespace {
@@ -36,23 +39,96 @@ bool add(Front& front, int depth, const Aig& net) {
   return true;
 }
 
-struct Shared {
-  Front front;
-  std::map<int, double> spent;  // estimated work per depth
+// What a thread found and spent in one epoch.
+struct Batch {
+  std::vector<std::pair<int, Aig>> found;
+  std::map<int, double> served;  // estimated work per depth
+};
+
+// The threads work through epochs of equal estimated work. In epoch e a thread knows what the
+// others did up to epoch e - lag, no matter how far they are, so that timing changes nothing.
+class Shared {
+ public:
   std::vector<std::pair<int, Aig>> starts;
   std::shared_ptr<const std::vector<Word>> functions;  // tables of the outputs
-  bool stop = false;
+  Front front;                                         // of the starts and the counted epochs
+  std::uint64_t epochs = 0;                            // that count
+  std::exception_ptr error;
+
+  // over() tells whether a time limit has passed.
+  Shared(int threads, std::uint64_t lag, std::uint64_t most, std::function<bool()> over)
+      : lag_(lag), most_(most), over_(std::move(over)), rows_(static_cast<std::size_t>(threads)) {}
+
+  // Ends `count` epochs of a thread, with all that it did in the first of them.
+  void complete(std::size_t index, Batch batch, std::uint64_t count) {
+    const std::lock_guard lock(mutex_);
+    Row& row = rows_[index];
+    row.batches.push_back(std::make_shared<const Batch>(std::move(batch)));
+    for (std::uint64_t i = 1; i < count; ++i) row.batches.push_back(nullptr);
+    row.done += count;
+    const std::uint64_t all = least(&Row::done);
+    // Work that ended after a limit does not count.
+    if (all > epochs && !stop_ && over_()) stop_ = true;
+    for (; epochs < all && !stop_; ++epochs) {
+      for (Row& x : rows_)
+        if (const auto& b = x.batches[epochs - x.dropped])
+          for (const auto& [depth, net] : b->found) add(front, depth, net);
+      stop_ = most_ && epochs + 1 >= most_;
+    }
+    changed_.notify_all();
+  }
+  // Waits for what the next epoch of a thread may know, and returns the part that is new to it.
+  // Nothing if the search is over.
+  std::optional<std::vector<std::shared_ptr<const Batch>>> news(std::size_t index) {
+    std::unique_lock lock(mutex_);
+    Row& own = rows_[index];
+    const std::uint64_t need = own.done >= lag_ ? own.done - lag_ + 1 : 0;
+    changed_.wait(lock, [&] {
+      return stop_ || (least(&Row::done) >= need && !(most_ && own.done >= most_));
+    });
+    if (stop_) return std::nullopt;
+    std::vector<std::shared_ptr<const Batch>> result;
+    for (; own.seen < need; ++own.seen)
+      for (const Row& x : rows_)
+        if (const auto& b = x.batches[own.seen - x.dropped]; b && &x != &own) result.push_back(b);
+    for (const std::uint64_t known = std::min(epochs, least(&Row::seen)); Row& x : rows_)
+      for (; x.dropped < known; ++x.dropped) x.batches.pop_front();
+    return result;
+  }
+  void fail(std::exception_ptr e) {
+    const std::lock_guard lock(mutex_);
+    if (!error) error = std::move(e);
+    stop_ = true;
+    changed_.notify_all();
+  }
+
+ private:
+  struct Row {
+    std::deque<std::shared_ptr<const Batch>> batches;  // from epoch `dropped` on
+    std::uint64_t dropped = 0, done = 0, seen = 0;     // epochs
+  };
+  std::uint64_t least(std::uint64_t Row::*count) const {
+    std::uint64_t n = ~std::uint64_t{0};
+    for (const Row& x : rows_) n = std::min(n, x.*count);
+    return n;
+  }
+  std::uint64_t lag_, most_;
+  std::function<bool()> over_;
+  std::vector<Row> rows_;
+  bool stop_ = false;
+  std::mutex mutex_;
+  std::condition_variable changed_;
 };
 
 struct Worker {
   const Options& options;
   Shared& shared;
   Engine engine;
-  Front front;  // the shared front of the last exchange and own finds since
-  std::vector<std::pair<int, Aig>> found;
-  std::map<int, double> spent, served;  // own view of all work; own work since the exchange
-  std::uint64_t next;                   // clock of the next exchange
-  std::exception_ptr error;
+  std::size_t index;
+  Front front;                   // of the starts, all own finds and those of the others so far
+  std::map<int, double> spent;   // estimated work per depth, likewise
+  Batch batch;                   // of this epoch
+  std::uint64_t epoch, next;     // work per epoch, and the clock at the end of this one
   // Passes over whole circuits.
   Mapper mapper;
   Rewriter rewriter;
@@ -63,24 +139,30 @@ struct Worker {
   std::map<int, std::pair<double, std::uint32_t>> polished;
   double polish_work = 0;
 
-  Worker(const Options& o, Shared& s, int index)
+  Worker(const Options& o, Shared& s, int i)
       : options(o),
         shared(s),
-        engine(o.seed * 1000003 + static_cast<std::uint64_t>(index), s.starts[0].second.num_pis,
+        engine(o.seed * 1000003 + static_cast<std::uint64_t>(i), s.starts[0].second.num_pis,
                s.functions, o.settings),
-        next(0),
-        rng(o.seed * 7919 + static_cast<std::uint64_t>(index)) {}
+        index(static_cast<std::size_t>(i)),
+        front(s.front),
+        epoch(std::max<std::uint64_t>(1, static_cast<std::uint64_t>(o.epoch_ms * 1e6))),
+        next(engine.clock() + epoch),
+        rng(o.seed * 7919 + static_cast<std::uint64_t>(i)) {}
 
-  void start_epoch() {
-    // An own circuit as good as the shared one stays, so that the threads remain different.
-    Front merged = shared.front;
-    for (auto& [depth, net] : merged)
-      if (const auto own = front.find(depth);
-          own != front.end() && own->second.num_ands() == net.num_ands())
-        net = std::move(own->second);
-    front = std::move(merged);
-    spent = shared.spent;
-    next = std::max(next, engine.clock()) + static_cast<std::uint64_t>(options.epoch_ms * 1e6);
+  // Ends the epochs up to the clock and learns what the others found. Of equally small circuits
+  // the own one stays, so that the threads remain different. Returns false after the last epoch.
+  bool exchange() {
+    const std::uint64_t count = (engine.clock() - next) / epoch + 1;
+    next += count * epoch;
+    shared.complete(index, std::exchange(batch, {}), count);
+    const auto news = shared.news(index);
+    if (!news) return false;
+    for (const auto& b : *news) {
+      for (const auto& [depth, net] : b->found) add(front, depth, net);
+      for (const auto& [depth, work] : b->served) spent[depth] += work;
+    }
+    return true;
   }
   void record() {
     const int depth = engine.depth();
@@ -91,7 +173,7 @@ struct Worker {
     if (!engine.correct()) throw std::logic_error("rewriting changed the function");
     const Aig net = engine.save();
     add(front, depth, net);
-    found.emplace_back(depth, net);
+    batch.found.emplace_back(depth, net);
   }
   // Replaces the own circuit of this depth by an equally large one, to go on from there later.
   void drift() {
@@ -205,9 +287,10 @@ struct Worker {
   }
   // Passes over whole circuits, cheap ones first, so that a short search has the results of a
   // fixed flow early: maps a start for several depths and rewrites the results as long as they
-  // shrink, then does the same once more from what that left. The threads share the starts.
+  // shrink, then does the same once more from what that left. The threads share the starts. If
+  // there are more threads than starts, those of one start differ in what they do first.
   template <class Proceed>
-  void open(int index, Proceed proceed) {
+  void open(Proceed proceed) {
     const Settings& cfg = options.settings;
     std::vector<Aig> nets;
     for (const auto& [depth, net] : front) nets.push_back(net);
@@ -296,9 +379,11 @@ struct Worker {
       t.misses = t.gain < cfg.opening_least ? t.misses + 1 : 0;
       ++t.rounds;
     };
+    double noise = 0;
     const auto map = [&](const Aig& net, int leaves, std::uint64_t& work) {
       const int depth = static_cast<int>(aig::depth(net));
       Mapper::Options o;
+      o.noise = noise;
       o.leaves = leaves;
       o.cuts = leaves == 4 ? 8 : 16;
       o.exact_passes = 1;
@@ -363,13 +448,31 @@ struct Worker {
       // A second mapping of the shallowest result often saves another level.
       return rounds(12) && map(Aig(front.begin()->second), 6, work) && rounds(INT_MAX);
     };
-    for (std::size_t n = static_cast<std::size_t>(index); n < nets.size();
+    // The other ways to begin: two mappings for depth in a row, or area first.
+    const auto deep = [&](const Aig& net) {
+      std::uint64_t work = 0;
+      return map(net, 6, work) && map(Aig(front.begin()->second), 6, work) && rounds(INT_MAX);
+    };
+    const auto small = [&](const Aig& net) {
+      follow(net);
+      return rounds(INT_MAX);
+    };
+    const std::size_t role = index / nets.size();
+    if (role > 2) noise = 0.15;
+    for (std::size_t n = index % nets.size(); n < nets.size();
          n += static_cast<std::size_t>(options.threads)) {
-      if (!cycle({nets[n]})) return;
-      // Again from the smallest and the shallowest result.
+      const Aig& net = nets[n];
+      if (!(role % 4 == 1 ? deep(net) : role % 4 == 2 ? small(net) : cycle({net}))) return;
+      // Again from the smallest and the shallowest result, or from any two.
       std::vector<Aig> again{std::prev(front.end())->second};
       if (front.size() > 1) again.push_back(front.begin()->second);
+      if (role > 0) {
+        noise = 0.15;
+        for (Aig& x : again)
+          x = std::next(front.begin(), pick(static_cast<int>(front.size())))->second;
+      }
       if (!cycle(again)) return;
+      noise = 0;
     }
     for (const auto& [depth, net] : Front(front)) {
       const auto at = front.find(depth);
@@ -398,7 +501,7 @@ struct Worker {
     engine.advance(work);
     const int depth = static_cast<int>(aig::depth(net));
     add(front, depth, net);
-    found.emplace_back(depth, net);
+    batch.found.emplace_back(depth, net);
     return true;
   }
   bool improves(const Aig& net) const {
@@ -497,16 +600,14 @@ struct Worker {
       polish(proceed);
   }
 
-  // Runs until exchange() returns false.
-  template <class Exchange>
-  void run(int index, Exchange exchange) {
+  void run() {
     const Settings& cfg = options.settings;
     bool going = true;
     const auto proceed = [&] {
       while (going && engine.clock() >= next) going = exchange();
       return going;
     };
-    if (cfg.opening >= 1 && front.begin()->second.num_ands() > 0) open(index, proceed);
+    if (cfg.opening >= 1 && front.begin()->second.num_ands() > 0) open(proceed);
     while (proceed()) {
       if (front.begin()->second.num_ands() == 0) {  // wires only: nothing to improve
         engine.advance(next - engine.clock());
@@ -581,7 +682,7 @@ struct Worker {
       }
       const auto work = static_cast<double>(engine.clock() - began);
       spent[served_depth] += work;
-      served[served_depth] += work;
+      batch.served[served_depth] += work;
     }
   }
 };
@@ -600,7 +701,14 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
   };
 
-  Shared shared;
+  Shared shared(options.threads, static_cast<std::uint64_t>(options.settings.lag), options.epochs,
+                [&] {
+                  const auto over = [](double now, double limit) {
+                    return limit > 0 && now >= limit;
+                  };
+                  return over(process_cpu(), options.cpu_seconds) ||
+                         over(wall(), options.wall_seconds);
+                });
   {
     if (starts[0].num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
     shared.functions = std::make_shared<const std::vector<Word>>(outputs(starts[0]));
@@ -617,65 +725,21 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     }
   }
   std::vector<std::optional<Worker>> workers(static_cast<std::size_t>(options.threads));
-  std::uint64_t epochs = 0;
-  std::exception_ptr error;
-  // Runs alone, between epochs.
-  const auto merge = [&]() noexcept {
-    try {
-      for (auto& w : workers)
-        if (w->error && !error) error = w->error;
-      // Work that ended after a limit does not count.
-      const auto over = [](double now, double limit) { return limit > 0 && now >= limit; };
-      if (error || over(process_cpu(), options.cpu_seconds) || over(wall(), options.wall_seconds)) {
-        shared.stop = true;
-        return;
-      }
-      for (auto& w : workers) {
-        for (const auto& [depth, net] : w->found) add(shared.front, depth, net);
-        for (const auto& [depth, work] : w->served) shared.spent[depth] += work;
-        w->found.clear();
-        w->served.clear();
-      }
-    } catch (...) {
-      error = std::current_exception();
-    }
-    ++epochs;
-    shared.stop = error || (options.epochs && epochs >= options.epochs);
-  };
-  std::barrier barrier(options.threads, merge);
-  std::barrier ready(options.threads);
-  const auto body = [&](int index) {
-    std::optional<Worker>& w = workers[static_cast<std::size_t>(index)];
-    // Memory of an engine is touched first by its own thread.
-    std::exception_ptr failed;
-    try {
-      w.emplace(options, shared, index);
-    } catch (...) {
-      failed = std::current_exception();
-    }
-    if (failed) std::rethrow_exception(failed);  // out of memory: nothing to salvage
-    ready.arrive_and_wait();
-    const auto exchange = [&] {
-      barrier.arrive_and_wait();
-      if (shared.stop) return false;
-      w->start_epoch();
-      return true;
-    };
-    w->start_epoch();
-    try {
-      w->run(index, exchange);
-    } catch (...) {
-      w->error = std::current_exception();
-      barrier.arrive_and_wait();  // merge() sees the error and stops everyone
-    }
-  };
   {
     std::vector<std::jthread> threads;
-    for (int i = 0; i < options.threads; ++i) threads.emplace_back(body, i);
+    for (int i = 0; i < options.threads; ++i)
+      threads.emplace_back([&, i] {
+        try {
+          // Memory of an engine is touched first by its own thread.
+          workers[static_cast<std::size_t>(i)].emplace(options, shared, i).run();
+        } catch (...) {
+          shared.fail(std::current_exception());
+        }
+      });
   }
-  if (error) std::rethrow_exception(error);
+  if (shared.error) std::rethrow_exception(shared.error);
   if (report) {
-    report->epochs = epochs;
+    report->epochs = shared.epochs;
     report->cpu_seconds = process_cpu() - cpu_start;
     report->wall_seconds = wall();
     for (const auto& w : workers) report->threads.push_back(w->engine.counts());

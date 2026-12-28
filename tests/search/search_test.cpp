@@ -176,9 +176,16 @@ void repeats() {
   options.epoch_ms = 30;
   options.seed = 11;
   options.settings.retries = 5;
-  const search::Front first = search::search({golden}, options);
-  EXPECT(first == search::search({golden}, options));
-  check_front(first, golden);
+  for (const double lag : {1.0, 3.0, 50.0}) {  // the last one: no exchange at all
+    options.epochs = 6;
+    options.settings.lag = lag;
+    options.settings.opening = lag > 1;
+    search::Report report;
+    const search::Front first = search::search({golden}, options, &report);
+    EXPECT(report.epochs == options.epochs);
+    EXPECT(first == search::search({golden}, options));
+    check_front(first, golden);
+  }
 }
 
 void corner_cases() {
@@ -219,6 +226,7 @@ void corner_cases() {
   EXPECT(rejects([&] { settings.set("cut_leaves", 17); }));
   EXPECT(rejects([&] { settings.set("kind_memory", 0); }));
   EXPECT(rejects([&] { settings.set("rebuild_steps", 0); }));
+  EXPECT(rejects([&] { settings.set("lag", 0.5); }));
   EXPECT(rejects([&] { settings.set("ladder_points", 0); }));
   EXPECT(rejects([&] { settings.set("ladder_kept", 0); }));
   EXPECT(settings.cut_leaves == search::Settings{}.cut_leaves);
