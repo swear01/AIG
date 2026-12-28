@@ -6,7 +6,10 @@
 #include <vector>
 
 #include "search/engine.hpp"
+#include "search/mapper.hpp"
+#include "search/rewriter.hpp"
 #include "search/search.hpp"
+#include "search/sweep.hpp"
 
 namespace {
 
@@ -215,9 +218,61 @@ void corner_cases() {
   EXPECT(!search::equivalent(adder(2), random_circuit(4, 30, 3, 1)));
 }
 
+void whole_passes() {
+  // Every pass keeps the function; mapping reaches its depth and rewriting never adds gates.
+  std::mt19937_64 rng(5);
+  search::Mapper mapper;
+  search::Rewriter rewriter;
+  std::uint64_t work = 0;
+  for (std::uint32_t inputs : {1u, 3u, 6u, 9u, 13u}) {
+    const Aig golden = inputs == 6 ? adder(3) : random_circuit(inputs, 300, 7, inputs);
+    Aig net = golden;
+    for (int i = 0; i < 40; ++i) {
+      const int before = static_cast<int>(depth(net)), area = static_cast<int>(net.num_ands());
+      if (i % 2 == 0) {
+        search::Mapper::Options o;
+        o.leaves = 2 + i / 2 % 5;
+        o.cuts = 1 + i % 7;
+        o.flow_passes = i % 3;
+        o.exact_passes = i % 4;
+        o.noise = 0.1 * (i % 3);
+        net = mapper.run(net, i % 4 ? before : 0, o, rng, work);
+        if (o.leaves == 2 && o.cuts > 1) EXPECT(static_cast<int>(depth(net)) <= before);
+      } else {
+        search::Rewriter::Options o;
+        o.cuts = 1 + i % 9;
+        o.leaves = i % 4 == 1 ? 4 : 5 + i % 8;
+        o.least = i % 3 != 0;
+        o.keep_depth = i % 5 != 0;
+        net = rewriter.run(net, 0, o, rng, work);
+        EXPECT(static_cast<int>(net.num_ands()) <= area);
+        if (o.keep_depth) EXPECT(static_cast<int>(depth(net)) <= before);
+        const Aig swept = search::sweep(net, work);
+        EXPECT(swept.num_ands() <= net.num_ands());
+        EXPECT(depth(swept) <= depth(net));
+        net = swept;
+      }
+      EXPECT(check_topological(net).has_value());
+      EXPECT(search::equivalent(net, golden));
+    }
+  }
+  EXPECT(work > 0);
+  // In the search.
+  search::Options options;
+  options.threads = 2;
+  options.epochs = 3;
+  options.epoch_ms = 30;
+  options.settings.rebuild = 0.6;
+  const Aig golden = random_circuit(10, 400, 6, 3);
+  const search::Front first = search::search({golden}, options);
+  EXPECT(first == search::search({golden}, options));
+  check_front(first, golden);
+}
+
 }  // namespace
 
 int main() {
+  whole_passes();
   engine_steps();
   remaps();
   shakes();
