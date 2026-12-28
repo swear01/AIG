@@ -55,6 +55,8 @@ struct Settings {
   X(remap_probability, 0.2)  /* episodes that first rebuild the whole circuit for depth */       \
   X(remap_leaves, 6)         /* leaves per cut there, at most 6 */                               \
   X(remap_cuts, 8)           /* cuts kept per gate */                                            \
+  X(rebuild, 0)              /* share of the work spent on passes over whole circuits */         \
+  X(rebuild_steps, 4)        /* passes without progress before starting over */                 \
   X(reach, 3)                /* start from circuits up to this many levels deeper */             \
   X(cleanup, 20)             /* area steps after each depth step */                              \
   X(patience, 600)           /* area steps without progress before restarting */                 \

@@ -1,5 +1,9 @@
 #include "search/search.hpp"
 
+#include "search/mapper.hpp"
+#include "search/rewriter.hpp"
+#include "search/sweep.hpp"
+
 #include <algorithm>
 #include <barrier>
 #include <chrono>
@@ -45,12 +49,19 @@ struct Worker {
   std::map<int, double> spent, served;  // own view of all work; own work since the exchange
   std::uint64_t next;                   // clock of the next exchange
   std::exception_ptr error;
+  // Passes over whole circuits.
+  Mapper mapper;
+  Rewriter rewriter;
+  std::mt19937_64 rng;
+  std::map<int, double> rebuilt;  // own work of them per starting depth
+  double rebuild_work = 0;
 
   Worker(const Options& o, Shared& s, int index, const Aig& golden)
       : options(o),
         shared(s),
         engine(o.seed * 1000003 + static_cast<std::uint64_t>(index), golden, o.settings),
-        next(0) {}
+        next(0),
+        rng(o.seed * 7919 + static_cast<std::uint64_t>(index)) {}
 
   void start_epoch() {
     // An own circuit as good as the shared one stays, so that the threads remain different.
@@ -89,6 +100,64 @@ struct Worker {
     return static_cast<int>(it->second.num_ands());
   }
 
+  double uniform() { return static_cast<double>(rng() >> 11) * 0x1p-53; }
+  int pick(int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); }
+  // Maybe maps the circuit anew, then merges equal gates and rewrites it.
+  Aig pass(const Aig& net, std::uint64_t& work) {
+    const int depth = static_cast<int>(aig::depth(net));
+    Aig result = net;
+    if (pick(4)) {
+      Mapper::Options o;
+      o.leaves = 4 + pick(3);
+      o.cuts = o.leaves == 4 ? 8 + pick(9) : 5 + pick(14);
+      o.flow_passes = 1 + pick(2);
+      o.exact_passes = pick(3);
+      o.noise = uniform() < 0.7 ? 0.3 * uniform() : 0;
+      const int kind = pick(3);  // as shallow as possible, one level less, or for area only
+      result = mapper.run(result, kind == 0 ? 0 : depth - (kind == 1), o, rng, work);
+    }
+    result = sweep(result, work);
+    const int rounds = 1 + pick(4), least = pick(4) ? 0 : 1;
+    for (int i = 0; i < rounds; ++i) {
+      Rewriter::Options o;
+      o.cuts = 6 + pick(7);
+      o.least = least;
+      if (pick(4) == 0) o.leaves = 6 + pick(6);
+      result = rewriter.run(result, 0, o, rng, work);
+    }
+    return result;
+  }
+  // Passes from the circuit of the depth that had the least work, until nothing improves.
+  template <class Proceed>
+  void rebuild(Proceed proceed) {
+    int from = 0;
+    double least = 1e300;
+    for (const auto& [depth, net] : front) {
+      const double t = (rebuilt[depth] + 1) * depth * (1 + 0.1 * uniform());
+      if (t < least) {
+        least = t;
+        from = depth;
+      }
+    }
+    Aig net = front.at(from);
+    for (int left = static_cast<int>(options.settings.rebuild_steps); left > 0 && proceed();
+         --left) {
+      const auto began = engine.clock();
+      std::uint64_t work = 0;
+      net = pass(net, work);
+      engine.advance(work);
+      const auto after = front.upper_bound(static_cast<int>(aig::depth(net)));
+      if (after == front.begin() || std::prev(after)->second.num_ands() > net.num_ands()) {
+        engine.load(net);
+        record();
+        left = static_cast<int>(options.settings.rebuild_steps) + 1;
+      }
+      const auto spent_now = static_cast<double>(engine.clock() - began);
+      rebuild_work += spent_now;
+      rebuilt[from] += spent_now;
+    }
+  }
+
   // Runs until exchange() returns false.
   template <class Exchange>
   void run(Exchange exchange) {
@@ -101,6 +170,10 @@ struct Worker {
     while (proceed()) {
       if (front.begin()->second.num_ands() == 0) {  // wires only: nothing to improve
         engine.advance(next - engine.clock());
+        continue;
+      }
+      if (cfg.rebuild > 0 && rebuild_work <= cfg.rebuild * static_cast<double>(engine.clock())) {
+        rebuild(proceed);
         continue;
       }
       // Choose a depth by work done against its weight, down to one below the front.
