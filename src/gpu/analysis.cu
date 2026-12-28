@@ -542,22 +542,100 @@ Status analyze(const DeviceAig& g, DeviceAnalysis& out, cudaStream_t stream) {
 
 namespace {
 
-// Rank both level directions into the analysis arrays.
+// Record where the ANDs of every key start, and the end of the last one.
+__global__ void find_groups(const std::uint32_t* key, std::uint32_t ands, std::uint32_t* begin) {
+  const auto i = detail::thread_index();
+  if (i >= ands) return;
+  for (auto k = i ? key[i - 1] + 1 : 0u; k <= key[i]; ++k) begin[k] = i;
+  if (i + 1 == ands) begin[key[i] + 1] = ands;
+}
+
+__device__ void walk_nodes(AigView g, std::uint32_t* level, std::uint32_t* rev, std::uint32_t i,
+                           std::uint32_t up, std::uint32_t up_end, std::uint32_t down,
+                           std::uint32_t down_end) {
+  if (level && i < up_end - up) {
+    const NodeId node = g.first_and + up + i;
+    level[node] = 1 + max(level[g.fanin0[node] >> 1], level[g.fanin1[node] >> 1]);
+  }
+  if (i < down_end - down) {
+    const NodeId node = g.first_and + down + i;
+    const auto above = rev[node] + 1;
+    atomicMax(rev + (g.fanin0[node] >> 1), above);
+    atomicMax(rev + (g.fanin1[node] >> 1), above);
+  }
+}
+
+__global__ void walk_group(AigView g, std::uint32_t* level, std::uint32_t* rev, std::uint32_t up,
+                           std::uint32_t up_end, std::uint32_t down, std::uint32_t down_end) {
+  walk_nodes(g, level, rev, detail::thread_index(), up, up_end, down, down_end);
+}
+
+// One block takes `steps` consecutive groups, none wider than the block.
+__global__ void walk_narrow(AigView g, std::uint32_t* level, std::uint32_t* rev,
+                            const std::uint32_t* begin, std::uint32_t lo, std::uint32_t hi,
+                            std::uint32_t steps) {
+  for (std::uint32_t i = 0; i < steps; ++i, ++lo, --hi) {
+    walk_nodes(g, level, rev, threadIdx.x, begin[lo], begin[lo + 1], begin[hi - 1], begin[hi]);
+    __syncthreads();
+  }
+}
+
+// Both level directions of a graph whose AND IDs are sorted by key, one group at a time.
+Status walk_groups(AigView graph, std::uint32_t* data, detail::WordBuffer& scratch,
+                   const RankSeed& seed, cudaStream_t stream) {
+  using detail::blocks;
+  using detail::kBlockSize;
+  const std::size_t n = graph.node_count;
+  const auto ands = graph.node_count - graph.first_and;
+  if (!ands) return {};
+  auto* level = data + n;
+  auto* rev = data + 2 * n;
+  std::uint32_t last = 0;
+  if (auto status = detail::copy_and_wait(&last, seed.and_key + ands - 1, sizeof(last),
+                                          cudaMemcpyDeviceToHost, stream); !status) return status;
+  std::vector<std::uint32_t> begin(std::size_t{last} + 2);
+  if (auto status = scratch.reserve(begin.size()); !status) return status;
+  find_groups<<<blocks(ands), kBlockSize, 0, stream>>>(seed.and_key, ands, scratch.data());
+  if (auto status = detail::check(cudaGetLastError(), "group ANDs by level"); !status) return status;
+  if (seed.exact) {
+    if (auto status = detail::check(cudaMemcpyAsync(level + graph.first_and, seed.and_key,
+                                                    std::size_t{ands} * sizeof(*level),
+                                                    cudaMemcpyDeviceToDevice, stream),
+                                    "copy ranked levels"); !status) return status;
+    level = nullptr;
+  }
+  if (auto status = detail::copy_and_wait(begin.data(), scratch.data(),
+                                          begin.size() * sizeof(begin[0]), cudaMemcpyDeviceToHost,
+                                          stream); !status) return status;
+  const auto width = [&](std::uint32_t lo, std::uint32_t hi) {
+    return std::max(level ? begin[lo + 1] - begin[lo] : 0, begin[hi] - begin[hi - 1]);
+  };
+  for (std::uint32_t lo = 0, hi = last + 1; hi != 0;) {
+    std::uint32_t steps = 0;
+    while (steps < hi && width(lo + steps, hi - steps) <= kBlockSize) ++steps;
+    if (steps) {
+      walk_narrow<<<1, kBlockSize, 0, stream>>>(graph, level, rev, scratch.data(), lo, hi, steps);
+    } else {
+      steps = 1;
+      walk_group<<<blocks(width(lo, hi)), kBlockSize, 0, stream>>>(
+          graph, level, rev, begin[lo], begin[lo + 1], begin[hi - 1], begin[hi]);
+    }
+    lo += steps;
+    hi -= steps;
+  }
+  return detail::check(cudaGetLastError(), "walk level groups");
+}
+
+// Fill both level directions of the analysis arrays without the tile walk.
 Status rank_analysis(AigView graph, std::uint32_t* data, detail::WordBuffer& scratch,
                      const RankSeed* seed, cudaStream_t stream) {
+  if (seed) return walk_groups(graph, data, scratch, *seed, stream);
   const std::size_t n = graph.node_count;
   if (auto status = scratch.reserve(detail::rank_scratch_words(n, true) + 1); !status)
     return status;
   auto* links = detail::align_words(scratch.data());
-  detail::RankView rank{graph, data + n, data + 2 * n, links, links + n,
-                        reinterpret_cast<std::uint32_t*>(links + 2 * n)};
-  if (seed) {
-    if (auto status = detail::check(cudaMemcpyAsync(data + n, seed->level, n * sizeof(*data),
-                                                    cudaMemcpyDeviceToDevice, stream),
-                                    "copy ranked levels"); !status) return status;
-    rank.level_known = true;
-    rank.rev_guess = seed->rev_guess;
-  }
+  const detail::RankView rank{graph, data + n, data + 2 * n, links, links + n,
+                              reinterpret_cast<std::uint32_t*>(links + 2 * n)};
   std::uint32_t rounds = 0;
   bool acyclic = false;
   if (auto status = detail::rank_levels(rank, stream, rounds, acyclic); !status) return status;

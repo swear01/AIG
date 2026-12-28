@@ -70,9 +70,10 @@ class Followup {
   // Writes the graph in topological ID order without holes. With `info`, the roots listed
   // by the last frontier are carried over as kInfoCarry, with room for their
   // pending replacements. The AND reference counts in the new order borrow the
-  // rounds' storage until the next begin() or discard().
+  // rounds' storage until the next begin() or discard(), and so do the keys the ANDs are
+  // sorted by, which rise along every edge.
   Status finish(WordBuffer& scratch, WordBuffer& output, AigView& view, WordBuffer* info,
-                const std::uint32_t*& and_uses);
+                const std::uint32_t*& and_uses, const std::uint32_t*& and_key);
   Status discard();
 
   // The graph and the roots of the current round. With a device count the evaluation reads

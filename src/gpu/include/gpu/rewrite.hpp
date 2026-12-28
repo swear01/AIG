@@ -184,8 +184,7 @@ struct RankedCommit {
   bool enabled = false;     // the analysis of the current graph was ranked
   bool has_pruned = false;  // pruned holds a mask for the current graph
   WordBuffer pruned;
-  // Exact levels and guessed reverse levels of the snapshot seed_revision,
-  // written while its IDs were assigned.
+  // Exact AND levels of the snapshot seed_revision, written while its IDs were assigned.
   WordBuffer seed;
   std::uint64_t seed_revision = 0;
   std::vector<CommitTrace>* trace = nullptr;

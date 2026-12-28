@@ -1161,7 +1161,8 @@ Status Followup::finish_commit(cudaStream_t stream) {
 }
 
 Status Followup::finish(WordBuffer& scratch, WordBuffer& output, AigView& view_out,
-                        WordBuffer* info, const std::uint32_t*& and_uses) {
+                        WordBuffer* info, const std::uint32_t*& and_uses,
+                        const std::uint32_t*& and_key) {
   const auto p = view();
   const auto ands = count_ - first_and_;
   const NodeId nodes = first_and_ + live_ands_;
@@ -1214,6 +1215,7 @@ Status Followup::finish(WordBuffer& scratch, WordBuffer& output, AigView& view_o
   }
   if (auto status = check(cudaGetLastError(), "renumber follow-up graph"); !status) return status;
   and_uses = uses;
+  and_key = keys_out;
   view_out = {first, second, pos, nodes, first_and_, po_count_};
   return check(cudaStreamSynchronize(nullptr), "renumber follow-up graph");
 }

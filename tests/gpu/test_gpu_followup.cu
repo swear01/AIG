@@ -111,8 +111,8 @@ Aig download(gpu::AigView view, std::uint32_t pis) {
 Aig finish_and_check(Followup& rounds, const Aig& graph, WordBuffer* carried) {
   WordBuffer scratch, output;
   gpu::AigView view;
-  const std::uint32_t* and_uses = nullptr;
-  CHECK(rounds.finish(scratch, output, view, carried, and_uses).has_value());
+  const std::uint32_t *and_uses = nullptr, *and_key = nullptr;
+  CHECK(rounds.finish(scratch, output, view, carried, and_uses, and_key).has_value());
   const auto compact = download(view, graph.num_pis);
   CHECK_OK(check_topological(compact));
   CHECK(test::truth_tables(compact) == test::truth_tables(graph));
@@ -124,6 +124,14 @@ Aig finish_and_check(Followup& rounds, const Aig& graph, WordBuffer* carried) {
   CHECK(cudaMemcpy(actual.data(), and_uses, actual.size() * sizeof(std::uint32_t),
                    cudaMemcpyDeviceToHost) == cudaSuccess);
   CHECK(actual == expected);
+  // Every AND of one key can be analyzed at once.
+  std::vector<std::uint32_t> key(view.node_count);
+  if (const auto ands = view.node_count - view.first_and)
+    CHECK(cudaMemcpy(key.data() + view.first_and, and_key, ands * sizeof(std::uint32_t),
+                     cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(std::ranges::is_sorted(key));
+  for (NodeId id = compact.first_and(); id < compact.num_nodes(); ++id)
+    CHECK(key[lit_id(compact.fanin0[id])] < key[id] && key[lit_id(compact.fanin1[id])] < key[id]);
   return compact;
 }
 
