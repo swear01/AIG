@@ -58,6 +58,7 @@ struct Settings {
   X(rebuild, 0)              /* share of the work spent on passes over whole circuits */         \
   X(rebuild_steps, 4)        /* passes without progress before starting over */                 \
   X(polish, 0)               /* share of the work spent on area steps only */                    \
+  X(pause, 0)                /* 1: long episodes pause while these two are behind */             \
   X(rebuild_between, 0)      /* passes that aim at a depth between two of the front */           \
   X(reach, 3)                /* start from circuits up to this many levels deeper */             \
   X(cleanup, 20)             /* area steps after each depth step */                              \

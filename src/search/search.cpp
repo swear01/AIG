@@ -218,6 +218,22 @@ struct Worker {
     if (const auto it = front.find(from); it != front.end()) size = it->second.num_ands();
   }
 
+  // Whether the passes over whole circuits or the area steps are behind their share.
+  bool behind(double share, double work) const {
+    return share > 0 && work <= share * static_cast<double>(engine.clock());
+  }
+  bool behind() const {
+    return behind(options.settings.rebuild, rebuild_work) ||
+           behind(options.settings.polish, polish_work);
+  }
+  template <class Proceed>
+  void serve(Proceed proceed) {
+    if (behind(options.settings.rebuild, rebuild_work))
+      rebuild(proceed);
+    else
+      polish(proceed);
+  }
+
   // Runs until exchange() returns false.
   template <class Exchange>
   void run(Exchange exchange) {
@@ -232,12 +248,8 @@ struct Worker {
         engine.advance(next - engine.clock());
         continue;
       }
-      if (cfg.rebuild > 0 && rebuild_work <= cfg.rebuild * static_cast<double>(engine.clock())) {
-        rebuild(proceed);
-        continue;
-      }
-      if (cfg.polish > 0 && polish_work <= cfg.polish * static_cast<double>(engine.clock())) {
-        polish(proceed);
+      if (behind()) {
+        serve(proceed);
         continue;
       }
       // Choose a depth by work done against its weight, down to one below the front.
@@ -260,7 +272,7 @@ struct Worker {
       if (engine.uniform() < cfg.dive_probability) goal = 1;
       if (engine.uniform() < cfg.start_probability)
         net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
-      const std::uint64_t began = engine.clock();
+      std::uint64_t began = engine.clock();
       engine.load(*net);
       if (engine.uniform() < cfg.remap_probability) {
         engine.remap(goal);
@@ -272,6 +284,14 @@ struct Worker {
       bool ok = true;
       int retries = static_cast<int>(cfg.retries);
       while (engine.depth() > goal && proceed()) {
+        if (cfg.pause > 0 && behind()) {
+          const auto stopped = engine.clock();
+          const Aig held = engine.save();
+          while (behind() && proceed()) serve(proceed);
+          if (!going) break;
+          engine.load(held);
+          began += engine.clock() - stopped;
+        }
         const int depth = engine.depth();
         if (depth <= aim) aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
         const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate);
