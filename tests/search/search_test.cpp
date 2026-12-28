@@ -5,10 +5,13 @@
 #include <stdexcept>
 #include <vector>
 
+#include "search/balance.hpp"
+#include "search/blend.hpp"
 #include "search/engine.hpp"
 #include "search/mapper.hpp"
 #include "search/rewriter.hpp"
 #include "search/search.hpp"
+#include "search/structures.hpp"
 #include "search/sweep.hpp"
 
 namespace {
@@ -312,6 +315,47 @@ void streams() {
   }
 }
 
+// The library has the function of every class.
+void library() {
+  for (int c = 0; c < rwr::kNumClasses; ++c) {
+    const auto cls = static_cast<std::uint8_t>(c);
+    const auto all = search::structures(cls);
+    EXPECT(!all.empty());
+    for (const rwr::Subgraph& g : all) EXPECT(rwr::subgraph_truth(g) == rwr::class_truth(cls));
+  }
+}
+
+// Balancing never makes an output later; a combination is no larger than its first version, nor
+// deeper than the limit.
+void versions() {
+  std::mt19937_64 rng(4);
+  std::uint64_t work = 0;
+  for (std::uint32_t inputs : {1u, 3u, 6u, 9u, 13u}) {
+    const Aig golden = inputs == 6 ? adder(3) : random_circuit(inputs, 300, 7, inputs + 60);
+    std::vector<Aig> list{golden};
+    for (int i = 0; i < 12; ++i) {
+      search::Rewriter::Options o;
+      o.least = 0;
+      o.leaves = i % 2 ? 8 : 4;
+      o.keep_depth = i % 3 != 0;
+      Aig net = search::Rewriter().run(list.back(), 0, o, rng, work);
+      const Aig balanced = search::balance(net, rng, work);
+      EXPECT(check_topological(balanced).has_value());
+      EXPECT(search::equivalent(balanced, golden));
+      EXPECT(depth(balanced) <= depth(net));
+      list.push_back(i % 4 ? net : balanced);
+      std::vector<Aig> some(list.end() - std::min<std::ptrdiff_t>(4, std::ssize(list)), list.end());
+      std::reverse(some.begin(), some.end());
+      const int first = static_cast<int>(depth(some[0])), limit = i % 2 ? first + 2 : 0;
+      const Aig mixed = search::blend(some, limit, rng, work);
+      EXPECT(check_topological(mixed).has_value());
+      EXPECT(search::equivalent(mixed, golden));
+      EXPECT(mixed.num_ands() <= some[0].num_ands());
+      EXPECT(static_cast<int>(depth(mixed)) <= std::max(first, limit));
+    }
+  }
+}
+
 // One enumeration of cuts for several depths, and the passes that open a search.
 void several_depths() {
   std::mt19937_64 rng(9);
@@ -362,6 +406,8 @@ void several_depths() {
 
 int main() {
   streams();
+  library();
+  versions();
   several_depths();
   whole_passes();
   engine_steps();
