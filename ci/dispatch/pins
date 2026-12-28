@@ -1,0 +1,5 @@
+# Extra versions for the Colab runtime; the others are the ARG lines of ci/runner/Dockerfile.
+# ABC_BINARY is ABC at ABC_COMMIT, built by dispatch.sh abc.
+CUDA_MANIFEST_SHA256=401529e951b845788177f999c0756c520c4d0db1cd4cd05c0a295e331884b596
+ABC_BINARY_URL=https://github.com/swear01/AIG/releases/download/ci-tools/abc-ff1075f95038-linux-x86_64.gz
+ABC_BINARY_SHA256=f01e7281647d8b326b990dcd411764f5966cb3c2f7762b33f49b21ba34af4072
