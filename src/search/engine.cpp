@@ -79,7 +79,7 @@ void Settings::set(std::string_view name, double value) {
   if (next.cut_leaves < 3 || next.cut_leaves > 16 || next.pair_factors < 2 ||
       next.exchange_low <= 0 || next.exchange_high < next.exchange_low || next.growth < 1 ||
       next.kind_memory < 1 || next.frontier <= 0 || next.remap_leaves < 2 || next.remap_cuts < 1 ||
-      (next.below_growth > 0 && next.below_growth < 1) || next.charge_running > 1)
+      (next.below_growth > 0 && next.below_growth < 1) || next.charge_running > 1 || next.refactor > 1)
     throw std::invalid_argument("setting out of range: " + std::string(name));
   *this = next;
 }
@@ -1197,6 +1197,11 @@ bool Engine::shrink(int depth, int slack) {
   analyse(depth);
   const int k = g_.order[pick(area())];
   ++counts_.tried;
+  if (cfg_.refactor > 0 && uniform() < cfg_.refactor) {
+    const bool made = refactor(k, std::max(required_[k], g_.level[k]), slack);
+    counts_.taken += made;
+    return made;
+  }
   if (!resub(k, std::max(required_[k], g_.level[k]), -slack)) return false;
   // Merging with a gate that is about to disappear could keep it and everything below it.
   freed(k, nullptr, 0);
@@ -1408,6 +1413,38 @@ void Engine::patterns(const Ints& cut, std::vector<Word>& on, std::vector<Word>&
   advance(60 * sampled_words_ + (std::size_t{2} << n));
 }
 
+// Whether a sum of products over the cut, or its complement, can replace the observed gate k.
+bool Engine::holds(int k, const Ints& cut, const std::vector<Cube>& cubes, int inverted) {
+  return check(k, [&](std::size_t from, Word* value) {
+    std::fill(value, value + kBlock, 0);
+    for (const Cube& q : cubes) {
+      std::array<Word, kBlock> product;
+      product.fill(~Word{0});
+      for (unsigned left = q.pos | q.neg; left; left &= left - 1) {
+        const int i = std::countr_zero(left);
+        const Word* t = full(cut[i]) + from;
+        const Word flip = sign(static_cast<int>(q.neg >> i));
+        for (std::size_t w = 0; w < kBlock; ++w) product[w] &= t[w] ^ flip;
+      }
+      for (std::size_t w = 0; w < kBlock; ++w) value[w] |= product[w];
+    }
+    for (std::size_t w = 0; w < kBlock; ++w) value[w] ^= sign(inverted);
+  });
+}
+
+// The cut patterns on which the last check failed must keep their value from now on.
+void Engine::require_failed(int k, const Ints& cut, std::vector<Word>& on, std::vector<Word>& off) {
+  for (std::size_t w = 0; w < kBlock; ++w)
+    for (Word left = wrong_[w]; left; left &= left - 1) {
+      const int bit = std::countr_zero(left);
+      std::size_t p = 0;
+      for (std::size_t i = 0; i < cut.size(); ++i)
+        p |= (full(cut[i])[wrong_from_ + w] >> bit & 1) << i;
+      auto& side = full(k)[wrong_from_ + w] >> bit & 1 ? on : off;
+      side[p >> 6] |= Word{1} << (p & 63);
+    }
+}
+
 // Rebuilds the observed gate k as an arrival-balanced sum of products over a cut. Cut patterns
 // are don't-cares until the sample or a failed check shows that they matter.
 bool Engine::collapse(int k) {
@@ -1475,31 +1512,8 @@ bool Engine::collapse(int k) {
       }
     }
     if (chosen.empty() || checks <= 0) return false;
-    const bool valid = check(k, [&](std::size_t from, Word* value) {
-      std::fill(value, value + kBlock, 0);
-      for (const Cube& q : chosen) {
-        std::array<Word, kBlock> product;
-        product.fill(~Word{0});
-        for (unsigned left = q.pos | q.neg; left; left &= left - 1) {
-          const int i = std::countr_zero(left);
-          const Word* t = full(cut[i]) + from;
-          const Word flip = sign(static_cast<int>(q.neg >> i));
-          for (std::size_t w = 0; w < kBlock; ++w) product[w] &= t[w] ^ flip;
-        }
-        for (std::size_t w = 0; w < kBlock; ++w) value[w] |= product[w];
-      }
-      for (std::size_t w = 0; w < kBlock; ++w) value[w] ^= sign(inverted);
-    });
-    if (valid) break;
-    // The failing patterns must keep their value from now on.
-    for (std::size_t w = 0; w < kBlock; ++w)
-      for (Word left = wrong_[w]; left; left &= left - 1) {
-        const int bit = std::countr_zero(left);
-        std::size_t p = 0;
-        for (int i = 0; i < n; ++i) p |= (full(cut[i])[wrong_from_ + w] >> bit & 1) << i;
-        auto& side = full(k)[wrong_from_ + w] >> bit & 1 ? on : off;
-        side[p >> 6] |= Word{1} << (p & 63);
-      }
+    if (holds(k, cut, chosen, inverted)) break;
+    require_failed(k, cut, on, off);
   }
   mark_cone(k);
   products_.clear();
@@ -1515,6 +1529,174 @@ bool Engine::collapse(int k) {
   if (!loose_ && g_.level[lit >> 1] >= g_.level[k]) return false;
   substitute(k, lit);
   return true;
+}
+
+namespace {
+// Factors a sum of products by algebraic division. leaf(i, negated) makes a literal, and
+// join(terms, disjunction) a conjunction or disjunction.
+template <class Cube, class Leaf, class Join>
+int factored(std::vector<Cube> rest, Leaf& leaf, Join& join) {
+  const auto divides = [](const Cube& q, const Cube& c) {
+    return !(q.pos & ~c.pos) && !(q.neg & ~c.neg);
+  };
+  const auto same = [](const Cube& x, const Cube& y) { return x.pos == y.pos && x.neg == y.neg; };
+  const auto product = [&](const Cube& c, Ints terms) {
+    for (unsigned left = c.pos | c.neg; left; left &= left - 1) {
+      const int i = std::countr_zero(left);
+      terms.push_back(leaf(i, c.neg >> i & 1));
+    }
+    return join(terms, false);
+  };
+  Ints sum;
+  while (rest.size() > 1) {
+    // The most frequent literal gives the first divisor.
+    std::array<int, 64> uses{};
+    for (const Cube& c : rest)
+      for (std::uint64_t left = c.pos | std::uint64_t{c.neg} << 32; left; left &= left - 1)
+        ++uses[std::countr_zero(left)];
+    const auto best = std::max_element(uses.begin(), uses.end());
+    if (*best < 2) break;
+    const std::uint64_t literal = std::uint64_t{1} << (best - uses.begin());
+    const Cube one{static_cast<unsigned>(literal), static_cast<unsigned>(literal >> 32)};
+    std::vector<Cube> divisor, quotient, left;
+    Cube common{~0u, ~0u};
+    for (const Cube& c : rest)
+      if (divides(one, c)) {
+        divisor.push_back(c);
+        common.pos &= c.pos;
+        common.neg &= c.neg;
+      }
+    for (Cube& c : divisor) c = {c.pos & ~common.pos, c.neg & ~common.neg};
+    // Everything else that has this divisor as a factor joins the group.
+    for (const Cube& c : rest) {
+      if (!divides(divisor[0], c)) continue;
+      const Cube q{c.pos & ~divisor[0].pos, c.neg & ~divisor[0].neg};
+      if (std::all_of(divisor.begin(), divisor.end(), [&](const Cube& d) {
+            const Cube whole{q.pos | d.pos, q.neg | d.neg};
+            return !(q.pos & d.pos) && !(q.neg & d.neg) &&
+                   std::any_of(rest.begin(), rest.end(), [&](const Cube& x) { return same(x, whole); });
+          }))
+        quotient.push_back(q);
+    }
+    for (const Cube& c : rest)
+      if (std::none_of(quotient.begin(), quotient.end(), [&](const Cube& q) {
+            return std::any_of(divisor.begin(), divisor.end(), [&](const Cube& d) {
+              return same(c, Cube{q.pos | d.pos, q.neg | d.neg});
+            });
+          }))
+        left.push_back(c);
+    Ints terms{factored(divisor, leaf, join)};
+    if (quotient.size() == 1) {
+      sum.push_back(product(quotient[0], std::move(terms)));
+    } else {
+      terms.push_back(factored(quotient, leaf, join));
+      sum.push_back(join(terms, false));
+    }
+    rest = std::move(left);
+  }
+  for (const Cube& c : rest) sum.push_back(product(c, {}));
+  return join(sum, true);
+}
+}  // namespace
+
+// Rebuilds gate k from the signals of a reconvergent cut, as a factored sum of products. The
+// area grows by at most `slack`.
+bool Engine::refactor(int k, int limit, int slack) {
+  Ints& cut = cut_;
+  cut.assign(1, k);
+  const auto size = static_cast<std::size_t>(4 + pick(std::max(1, static_cast<int>(cfg_.cut_leaves) - 3)));
+  std::vector<char>& seen = seen_;
+  seen.assign(static_cast<std::size_t>(g_.nodes()), 0);
+  while (true) {
+    // Open the leaf that adds the fewest signals.
+    int at = -1, least = 3, ties = 0;
+    for (int i = 0; i < static_cast<int>(cut.size()); ++i) {
+      if (cut[i] <= inputs_) continue;
+      const int cost = !seen[g_.a[cut[i]] >> 1] + !seen[g_.b[cut[i]] >> 1];
+      if (cost > least) continue;
+      ties = cost < least ? 1 : ties + 1;
+      least = cost;
+      if (pick(ties) == 0) at = i;
+    }
+    if (at < 0 || cut.size() - 1 + static_cast<std::size_t>(least) > size) break;
+    const int x = cut[at];
+    cut.erase(cut.begin() + at);
+    for (int c : {g_.a[x] >> 1, g_.b[x] >> 1})
+      if (!seen[c]) {
+        seen[c] = 1;
+        cut.push_back(c);
+      }
+  }
+  const auto n = static_cast<int>(cut.size());
+  if (n < 3) return false;
+  std::shuffle(cut.begin(), cut.end(), rng_);
+  const int gone = freed(k, cut.data(), n);
+  advance(300);
+  if (gone + slack < 2) return false;
+  observe(k);
+  const std::size_t m = n > 6 ? std::size_t{1} << (n - 6) : 1;
+  std::vector<Word>&on = cut_on_, &off = cut_off_, &upper = upper_;
+  for (auto* v : {&on, &off, &upper, &cover_}) v->resize(m);
+  arena_.resize(4 * m);
+  std::vector<Cube>&chosen = best_cubes_, &cubes = cubes_;
+  int inverted = 0;
+  patterns(cut, on, off);
+  for (int checks = static_cast<int>(cfg_.cut_checks);; --checks) {
+    for (int s = 1 << n; n < 6 && s < 64; s *= 2) {
+      on[0] |= on[0] << s;
+      off[0] |= off[0] << s;
+    }
+    // Existing signals may take the place of a few new gates.
+    constexpr int kShared = 2;
+    int least = gone + slack + kShared + 1;
+    chosen.clear();
+    for (int phase = 0; phase < 2; ++phase) {
+      for (std::size_t i = 0; i < m; ++i) upper[i] = phase ? ~on[i] : ~off[i];
+      cubes.clear();
+      const auto most = static_cast<std::size_t>(cfg_.cubes);
+      cover((phase ? off : on).data(), upper.data(), n, cubes, most, cover_.data(), arena_.data());
+      advance(100 + cubes.size() * (100 + 2 * m));
+      if (cubes.empty() || cubes.size() > most) continue;
+      const auto leaf = [](int, unsigned) { return 0; };
+      const auto join = [](const Ints& gates, bool) {
+        int sum = std::max(0, static_cast<int>(gates.size()) - 1);
+        for (int g : gates) sum += g;
+        return sum;
+      };
+      const int gates = factored(cubes, leaf, join);
+      if (gates < least) {
+        least = gates;
+        inverted = phase;
+        chosen = cubes;
+      }
+    }
+    if (chosen.empty() || checks <= 0) return false;
+    if (holds(k, cut, chosen, inverted)) break;
+    require_failed(k, cut, on, off);
+  }
+  const int before = area();
+  copy(g_, base_);
+  mark_cone(k);
+  for (int y : gone_) keep_out_[y] = 1;
+  const auto leaf = [&](int i, unsigned negated) { return 2 * cut[i] + static_cast<int>(negated); };
+  const auto join = [&](Ints& terms, bool disjunction) {
+    if (disjunction)
+      for (int& x : terms) x ^= 1;
+    return tree(terms) ^ static_cast<int>(disjunction);
+  };
+  const int lit = factored(chosen, leaf, join) ^ inverted;
+  bool made = g_.level[lit >> 1] <= limit;
+  if (made) {
+    substitute(k, lit);
+    made = area() <= before + slack;
+  } else {
+    fresh_.clear();
+    std::fill(marks_.begin(), marks_.end(), 0);
+  }
+  if (!made) copy(base_, g_);
+  release(base_);
+  analysed_ = false;
+  return made;
 }
 
 // Applies one kind of depth move (as in Counts::deepened) to gate k.

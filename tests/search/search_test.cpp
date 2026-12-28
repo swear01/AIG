@@ -185,6 +185,7 @@ void optional_moves() {
     options.epoch_ms = 30;
     search::Settings& s = options.settings;
     s.products = 4;
+    s.refactor = 0.4;
     s.retries = 20;
     s.retry_back = 0.7;
     s.retry_critical = 0.5;

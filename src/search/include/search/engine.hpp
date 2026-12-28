@@ -60,6 +60,7 @@ struct Settings {
   X(cleanup, 20)             /* area steps after each depth step */                              \
   X(patience, 600)           /* area steps without progress before restarting */                 \
   X(uphill, 2)               /* gates an area step may add */                                    \
+  X(refactor, 0)             /* share of area steps that rebuild a whole cut */                  \
   X(uphill_probability, 0.1) /* share of area steps that may add gates */                        \
   X(start_probability, 0.1)  /* episodes that restart from an input circuit */                   \
   X(dive_probability, 0.3)   /* episodes that reduce depth until stuck */                        \
@@ -271,6 +272,10 @@ class Engine {
   bool balance(int k);
   bool expand(int k);
   bool collapse(int k);
+  bool refactor(int k, int limit, int slack);
+  bool holds(int k, const std::vector<int>& cut, const std::vector<Cube>& cubes, int inverted);
+  void require_failed(int k, const std::vector<int>& cut, std::vector<Word>& on,
+                      std::vector<Word>& off);
   void patterns(const std::vector<int>& cut, std::vector<Word>& on, std::vector<Word>& off);
   bool deepen_at(int k, int kind);
   std::array<double, 4> kind_chances() const;
