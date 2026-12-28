@@ -197,6 +197,76 @@ struct Worker {
     for (std::size_t i = results.size(); i-- > 1;) offer(results[i].net);
     return std::move(results[0].net);
   }
+  // Every kind of pass once, cheap ones first, so that a short search has the results of a fixed
+  // flow early. The threads share the starting circuits.
+  template <class Proceed>
+  void open(int index, Proceed proceed) {
+    const auto timed = [&](auto&& step) {
+      std::uint64_t work = 0;
+      step(work);
+      engine.advance(work);
+      return proceed();
+    };
+    std::vector<Aig> nets;
+    for (const auto& [depth, net] : front) nets.push_back(net);
+    const int most = static_cast<int>(options.settings.opening);
+    if (static_cast<int>(nets.size()) > most) nets.resize(static_cast<std::size_t>(most));
+    const auto rewrite = [&](Aig net, int rounds, std::uint64_t& work) {
+      Rewriter::Options o;
+      for (int i = 0; i < rounds; ++i) {
+        net = rewriter.run(net, 0, o, rng, work);
+        offer(net);
+      }
+      return net;
+    };
+    const auto polished_front = [&] {
+      std::vector<int> depths;
+      for (const auto& [depth, net] : front) depths.push_back(depth);
+      for (int depth : depths) {
+        const auto at = front.find(depth);
+        if (at == front.end()) continue;
+        engine.load(at->second);
+        int low = engine.area();
+        for (int dry = 0; dry < static_cast<int>(options.settings.opening_dry); ++dry) {
+          if (!proceed()) return false;
+          engine.shrink(depth, 0);
+          if (engine.area() < low) {
+            low = engine.area();
+            dry = 0;
+          }
+        }
+        record();
+      }
+      return true;
+    };
+    for (std::size_t n = static_cast<std::size_t>(index); n < nets.size();
+         n += static_cast<std::size_t>(options.threads)) {
+      const Aig& net = nets[n];
+      const int depth = static_cast<int>(aig::depth(net));
+      if (!timed([&](auto& work) { rewrite(net, 1, work); })) return;
+      for (const int leaves : {4, 6}) {
+        Mapper::Options o;
+        o.leaves = leaves;
+        o.exact_passes = 1;
+        o.trees = leaves == 6;
+        std::vector<int> goals{1, depth - 2, depth - 1, depth, depth + 2, depth * 5 / 4 + 2};
+        for (int& goal : goals) goal = std::max(goal, 1);
+        std::vector<Aig> results;
+        if (!timed([&](auto& work) {
+              results = mapper.run(net, goals, static_cast<int>(options.settings.ladder_points), o,
+                                   rng, work);
+              for (Aig& x : results) {
+                x = sweep(x, work);
+                offer(x);
+              }
+            }))
+          return;
+        for (const Aig& x : results)
+          if (!timed([&](auto& work) { rewrite(x, 1, work); })) return;
+      }
+      if (!polished_front()) return;
+    }
+  }
   bool offer(const Aig& net) {
     const auto after = front.upper_bound(static_cast<int>(aig::depth(net)));
     if (after != front.begin() && std::prev(after)->second.num_ands() <= net.num_ands())
@@ -299,13 +369,14 @@ struct Worker {
 
   // Runs until exchange() returns false.
   template <class Exchange>
-  void run(Exchange exchange) {
+  void run(int index, Exchange exchange) {
     const Settings& cfg = options.settings;
     bool going = true;
     const auto proceed = [&] {
       while (going && engine.clock() >= next) going = exchange();
       return going;
     };
+    if (cfg.opening >= 1 && front.begin()->second.num_ands() > 0) open(index, proceed);
     while (proceed()) {
       if (front.begin()->second.num_ands() == 0) {  // wires only: nothing to improve
         engine.advance(next - engine.clock());
@@ -456,7 +527,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     };
     w->start_epoch();
     try {
-      w->run(exchange);
+      w->run(index, exchange);
     } catch (...) {
       w->error = std::current_exception();
       barrier.arrive_and_wait();  // merge() sees the error and stops everyone
