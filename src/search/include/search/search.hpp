@@ -39,8 +39,9 @@ using Front = std::map<int, Aig>;
 // Every circuit in `starts` must compute the same function; at least one is needed.
 //
 // Threads work alone and exchange their fronts after equal amounts of estimated work, in thread
-// order. The result therefore depends only on the starts, the options and the number of
-// exchanges, not on timing. Time limits are checked at exchanges only.
+// order. A thread uses what the others found Settings::lag exchanges ago and waits only for that.
+// The result therefore depends only on the starts, the options and the number of exchanges, not
+// on timing. Time limits are checked only when all threads have reached an exchange.
 Front search(const std::vector<Aig>& starts, const Options& options, Report* report = nullptr);
 
 // Whether two circuits have the same outputs for every input, by simulation from scratch.
