@@ -84,7 +84,8 @@ void Settings::set(std::string_view name, double value) {
   *found = value;
   if (next.cut_leaves < 3 || next.cut_leaves > 16 || next.pair_factors < 2 ||
       next.exchange_low <= 0 || next.exchange_high < next.exchange_low || next.growth < 1 ||
-      next.kind_memory < 1 || next.remap_leaves < 2 || next.remap_cuts < 1)
+      next.kind_memory < 1 || next.remap_leaves < 2 || next.remap_cuts < 1 ||
+      next.rebuild_steps < 1)
     throw std::invalid_argument("setting out of range: " + std::string(name));
   *this = next;
 }

@@ -1,0 +1,548 @@
+#include "search/rewriter.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <climits>
+#include <utility>
+
+#include "refactor/factor.hpp"
+#include "rwr/rwr.hpp"
+
+namespace aig::search {
+namespace {
+
+constexpr int kGone = -2, kEmpty = -1;
+
+std::uint16_t exchange(std::uint16_t t, int x, int y) {
+  const int shift = (1 << y) - (1 << x);
+  const unsigned high = rwr::kVarTruth[static_cast<std::size_t>(x)] &
+                        ~static_cast<unsigned>(rwr::kVarTruth[static_cast<std::size_t>(y)]);
+  const unsigned moved = (t ^ static_cast<unsigned>(t) >> shift) & high;
+  return static_cast<std::uint16_t>(t ^ moved ^ moved << shift);
+}
+
+std::size_t scatter(int x, int y) {
+  return (static_cast<std::uint64_t>(x) << 32 | static_cast<unsigned>(y)) *
+             0x9e3779b97f4a7c15ull >> 32;
+}
+
+int trivial(int x, int y) {  // x <= y
+  if (x == 0 || x == (y ^ 1)) return 0;
+  return x == 1 || x == y ? y : -1;
+}
+
+}  // namespace
+
+int Rewriter::resolve(int lit) const {
+  while (moved_[lit >> 1] >= 0) lit = moved_[lit >> 1] ^ (lit & 1);
+  return lit;
+}
+
+int Rewriter::find(int x, int y) const {
+  if (x > y) std::swap(x, y);
+  const std::size_t mask = table_.size() - 1;
+  for (std::size_t at = scatter(x, y) & mask; table_[at] != kEmpty; at = (at + 1) & mask) {
+    const int k = table_[at];
+    if (k >= 0 && a_[k] == x && b_[k] == y) return k;
+  }
+  return -1;
+}
+
+void Rewriter::put(int k) {
+  if (2 * taken_ > table_.size()) {  // a search ends at an empty slot, so many must remain
+    std::vector<int> old(2 * table_.size(), kEmpty);
+    old.swap(table_);
+    taken_ = 0;
+    for (int x : old)
+      if (x >= 0) put(x);
+  }
+  const std::size_t mask = table_.size() - 1;
+  std::size_t at = scatter(a_[k], b_[k]) & mask;
+  while (table_[at] >= 0) at = (at + 1) & mask;
+  taken_ += table_[at] == kEmpty;
+  table_[at] = k;
+}
+
+void Rewriter::take_out(int k) {
+  const std::size_t mask = table_.size() - 1;
+  for (std::size_t at = scatter(a_[k], b_[k]) & mask; table_[at] != kEmpty; at = (at + 1) & mask)
+    if (table_[at] == k) {
+      table_[at] = kGone;
+      return;
+    }
+}
+
+// Gates without users after gate k is gone, k included. Lowers the counts below them.
+int Rewriter::release(int k) {
+  int n = 0;
+  stack_.assign(1, k);
+  while (!stack_.empty()) {
+    const int x = stack_.back();
+    stack_.pop_back();
+    mark_[x] = stamp_;
+    ++n;
+    for (int y : {a_[x] >> 1, b_[x] >> 1})
+      if (--refs_[y] == 0 && y > inputs_) stack_.push_back(y);
+  }
+  steps_ += static_cast<std::uint64_t>(n);
+  return n;
+}
+
+void Rewriter::restore(int k) {
+  stack_.assign(1, k);
+  while (!stack_.empty()) {
+    const int x = stack_.back();
+    stack_.pop_back();
+    for (int y : {a_[x] >> 1, b_[x] >> 1})
+      if (refs_[y]++ == 0 && y > inputs_) stack_.push_back(y);
+  }
+}
+
+// Removes a gate without users and all that only it used.
+void Rewriter::remove(int k) {
+  stack_.assign(1, k);
+  while (!stack_.empty()) {
+    const int x = stack_.back();
+    stack_.pop_back();
+    state_[x] = 2;
+    take_out(x);
+    for (int y : {a_[x] >> 1, b_[x] >> 1})
+      if (--refs_[y] == 0 && y > inputs_ && state_[y] != 2) stack_.push_back(y);
+  }
+}
+
+int Rewriter::gate(int x, int y) {
+  if (x > y) std::swap(x, y);
+  if (const int t = trivial(x, y); t >= 0) return t;
+  if (const int k = find(x, y); k >= 0 && state_[k] == 1) return 2 * k;
+  const int k = static_cast<int>(a_.size());
+  a_.push_back(x);
+  b_.push_back(y);
+  level_.push_back(1 + std::max(level_[x >> 1], level_[y >> 1]));
+  refs_.push_back(0);
+  required_.push_back(INT_MAX);
+  moved_.push_back(-1);
+  state_.push_back(1);
+  mark_.push_back(0);
+  kept_.push_back(0);
+  cuts_.resize(cuts_.size() + static_cast<std::size_t>(stride_));
+  ++refs_[x >> 1];
+  ++refs_[y >> 1];
+  put(k);
+  if (stride_ > 1) enumerate(k, stride_ - 1);
+  return 2 * k;
+}
+
+void Rewriter::enumerate(int k, int limit) {
+  found_.clear();
+  const int x = a_[k] >> 1, y = b_[k] >> 1;
+  const Cut* const p = &cuts_[static_cast<std::size_t>(x) * stride_];
+  const Cut* const q = &cuts_[static_cast<std::size_t>(y) * stride_];
+  const unsigned fx = a_[k] & 1 ? 0xffff : 0, fy = b_[k] & 1 ? 0xffff : 0;
+  for (int i = 0; i < kept_[x]; ++i)
+    for (int j = 0; j < kept_[y]; ++j) {
+      const Cut &u = p[i], &v = q[j];
+      if (std::popcount(u.signature | v.signature) > 4) continue;
+      Cut c;
+      std::array<int, 4> at_u{}, at_v{};
+      int n = 0, s = 0, t = 0;
+      bool fits = true;
+      while (s < u.size || t < v.size) {
+        if (n == 4) {
+          fits = false;
+          break;
+        }
+        const int l = s < u.size ? u.leaf[s] : INT_MAX, r = t < v.size ? v.leaf[t] : INT_MAX;
+        c.leaf[n] = std::min(l, r);
+        if (l <= r) at_u[s++] = n;
+        if (r <= l) at_v[t++] = n;
+        ++n;
+      }
+      if (!fits) continue;
+      c.size = static_cast<std::uint8_t>(n);
+      c.signature = u.signature | v.signature;
+      const auto inside = [](const Cut& d, const Cut& e) {
+        return d.size <= e.size && !(d.signature & ~e.signature) &&
+               std::includes(e.leaf.begin(), e.leaf.begin() + e.size, d.leaf.begin(),
+                             d.leaf.begin() + d.size);
+      };
+      if (std::any_of(found_.begin(), found_.end(), [&](const Cut& d) { return inside(d, c); }))
+        continue;
+      std::erase_if(found_, [&](const Cut& d) { return inside(c, d); });
+      std::uint16_t tu = u.table, tv = v.table;
+      for (int w = u.size; w-- > 0;)
+        if (at_u[w] != w) tu = exchange(tu, w, at_u[w]);
+      for (int w = v.size; w-- > 0;)
+        if (at_v[w] != w) tv = exchange(tv, w, at_v[w]);
+      c.table = static_cast<std::uint16_t>((tu ^ fx) & (tv ^ fy));
+      if (static_cast<int>(found_.size()) < limit) found_.push_back(c);
+    }
+  Cut* const to = &cuts_[static_cast<std::size_t>(k) * stride_];
+  Cut self;
+  self.size = 1;
+  self.leaf[0] = k;
+  self.table = rwr::kVarTruth[0];
+  self.signature = 1u << (k & 31);
+  to[0] = self;  // first, so that the cuts near the gate come first above
+  std::copy(found_.begin(), found_.end(), to + 1);
+  kept_[k] = static_cast<std::uint8_t>(found_.size() + 1);
+  steps_ += static_cast<std::uint64_t>(kept_[x]) * kept_[y] / 2;
+}
+
+bool Rewriter::rewrite(int k, const Options& options, std::mt19937_64& rng) {
+  const Cut* const cuts = &cuts_[static_cast<std::size_t>(k) * stride_];
+  trial_root_ = k;
+  int best = options.least - 1, ties = 0;
+  std::array<std::uint32_t, 4> best_inputs{};
+  const rwr::Subgraph* chosen = nullptr;
+  std::uint8_t best_phase = 0;
+  int direct = -1;  // a leaf or constant that equals the gate
+  for (int i = 1; i < kept_[k]; ++i) {
+    const Cut& c = cuts[i];
+    bool alive = true;
+    for (int j = 0; j < c.size; ++j) alive &= state_[c.leaf[j]] == 1;
+    if (!alive) continue;
+    rwr::NpnInfo info = rwr::npn_lookup(c.table);
+    if (info.cls == 0) {  // the library lists some functions by their complement only
+      info = rwr::npn_lookup(static_cast<std::uint16_t>(~c.table));
+      info.phase ^= 16;
+    }
+    std::array<std::uint32_t, 4> leaves{};
+    for (int j = 0; j < c.size; ++j) {
+      leaves[j] = static_cast<std::uint32_t>(2 * c.leaf[j]);
+      ++refs_[c.leaf[j]];
+    }
+    ++stamp_;
+    const int saved = release(k);
+    if (c.table == 0 || c.table == 0xffff) {
+      if (saved > best) best = saved, direct = c.table != 0, chosen = nullptr, ties = 0;
+    }
+    for (int j = 0; j < c.size; ++j) {
+      const std::uint16_t v = rwr::kVarTruth[static_cast<std::size_t>(j)];
+      if (c.table != v && c.table != static_cast<std::uint16_t>(~v)) continue;
+      if (saved > best && level_[c.leaf[j]] <= required_[k]) {
+        best = saved;
+        direct = 2 * c.leaf[j] + (c.table != v);
+        chosen = nullptr;
+        ties = 0;
+      }
+    }
+    if (saved >= options.least) {
+      const auto inputs =
+          rwr::canonical_inputs(rwr::permutation(info.perm), info.phase, leaves);
+      for (const rwr::Subgraph& g : rwr::class_subgraphs(info.cls)) {
+        trial_levels_.clear();
+        trial_failed_ = false;
+        trial_cost_ = 0;
+        trial_limit_ = saved - std::max(best, options.least);
+        const auto lit = rwr::instantiate(
+            g, info.phase, inputs,
+            [&](std::uint32_t x, std::uint32_t y) {
+              return static_cast<std::uint32_t>(
+                  try_gate(static_cast<int>(x), static_cast<int>(y)));
+            },
+            [&] { return trial_failed_; });
+        if (trial_failed_ || level(static_cast<int>(lit)) > required_[k]) continue;
+        const int gain = saved - trial_cost_;
+        if (gain == best && (chosen || direct >= 0) && rng() % static_cast<unsigned>(++ties + 1))
+          continue;
+        if (gain > best) ties = 0;
+        best = gain;
+        chosen = &g;
+        direct = -1;
+        best_inputs = inputs;
+        best_phase = info.phase;
+      }
+    }
+    restore(k);
+    for (int j = 0; j < c.size; ++j) --refs_[c.leaf[j]];
+  }
+  if (!chosen && direct < 0) return false;
+  int lit = direct;
+  if (chosen)
+    lit = static_cast<int>(rwr::instantiate(*chosen, best_phase, best_inputs,
+                                            [&](std::uint32_t x, std::uint32_t y) {
+                                              return static_cast<std::uint32_t>(
+                                                  gate(static_cast<int>(x), static_cast<int>(y)));
+                                            }));
+  return replace(k, lit);
+}
+
+bool Rewriter::replace(int k, int lit) {
+  if (lit >> 1 == k) return false;
+  moved_[k] = lit;
+  refs_[lit >> 1] += refs_[k];
+  refs_[k] = 0;
+  remove(k);
+  return true;
+}
+
+// Prices a conjunction. More than trial_limit_ gates, or the gate to be replaced, fail.
+int Rewriter::try_gate(int x, int y) {
+  if (x > y) std::swap(x, y);
+  steps_ += 4;
+  if (const int t = trivial(x, y); t >= 0) return t;
+  if (y >> 1 < kNew) {
+    const int twin = find(x, y);
+    if (twin == trial_root_) {
+      trial_failed_ = true;
+      return 0;
+    }
+    if (twin >= 0 && state_[twin] == 1) {
+      trial_cost_ += mark_[twin] == stamp_;  // it would have disappeared
+      trial_failed_ = trial_cost_ > trial_limit_;
+      return 2 * twin;
+    }
+  }
+  trial_failed_ = ++trial_cost_ > trial_limit_;
+  trial_levels_.push_back(1 + std::max(level(x), level(y)));
+  return 2 * (kNew + static_cast<int>(trial_levels_.size()) - 1);
+}
+
+// Rebuilds a gate from a reconvergent cut, as a factored sum of products.
+bool Rewriter::refactor(int k, const Options& options, std::mt19937_64& rng) {
+  using namespace refactor_detail;
+  const auto most = static_cast<std::size_t>(std::min<int>(options.leaves, kMaxLeaves));
+  where_.resize(a_.size(), -1);
+  cut_.assign(1, k);
+  cone_.clear();
+  while (true) {
+    // Open the leaf that adds the fewest signals, and the latest of these.
+    int at = -1, least = 3;
+    for (std::size_t i = 0; i < cut_.size(); ++i) {
+      const int x = cut_[i];
+      if (x <= inputs_) continue;
+      const int cost = (where_[a_[x] >> 1] < 0) + (where_[b_[x] >> 1] < 0);
+      if (cost < least ||
+          (cost == least && level_[x] > level_[cut_[static_cast<std::size_t>(at)]])) {
+        least = cost;
+        at = static_cast<int>(i);
+      }
+    }
+    if (at < 0 || cut_.size() - 1 + static_cast<std::size_t>(least) > most) break;
+    const int x = cut_[static_cast<std::size_t>(at)];
+    cut_.erase(cut_.begin() + at);
+    cone_.push_back(x);
+    for (int y : {a_[x] >> 1, b_[x] >> 1})
+      if (where_[y] < 0) {
+        where_[y] = 0;
+        cut_.push_back(y);
+      }
+  }
+  const auto leaves = static_cast<unsigned>(cut_.size());
+  steps_ += 10 * cone_.size() * leaves;
+  const auto clean = [&] {
+    for (int x : cone_) where_[x] = -1;
+    for (int x : cut_) where_[x] = -1;
+  };
+  for (int x : cut_) ++refs_[x];
+  ++stamp_;
+  const int saved = leaves < 3 ? 0 : release(k);
+  const auto done = [&] {
+    if (leaves >= 3) restore(k);
+    for (int x : cut_) --refs_[x];
+  };
+  if (saved < std::max(2, options.least)) {
+    done();
+    clean();
+    return false;
+  }
+  // Complete tables over the cut, from the leaves up.
+  const std::size_t words = leaves <= 6 ? 1 : std::size_t{1} << (leaves - 6);
+  std::shuffle(cut_.begin(), cut_.end(), rng);
+  std::sort(cone_.begin(), cone_.end(), [&](int x, int y) {
+    return level_[x] != level_[y] ? level_[x] < level_[y] : x < y;
+  });
+  words_.resize((leaves + cone_.size()) * words);
+  constexpr std::array<std::uint64_t, 6> kVar{0xaaaaaaaaaaaaaaaaull, 0xccccccccccccccccull,
+                                              0xf0f0f0f0f0f0f0f0ull, 0xff00ff00ff00ff00ull,
+                                              0xffff0000ffff0000ull, 0xffffffff00000000ull};
+  for (std::size_t i = 0; i < leaves; ++i) {
+    where_[cut_[i]] = static_cast<int>(i);
+    for (std::size_t w = 0; w < words; ++w)
+      words_[i * words + w] = i < 6 ? kVar[i] : std::uint64_t{0} - (w >> (i - 6) & 1);
+  }
+  for (std::size_t i = 0; i < cone_.size(); ++i) {
+    const int x = cone_[i];
+    where_[x] = static_cast<int>(leaves + i);
+    const std::uint64_t* p = &words_[static_cast<std::size_t>(where_[a_[x] >> 1]) * words];
+    const std::uint64_t* q = &words_[static_cast<std::size_t>(where_[b_[x] >> 1]) * words];
+    const std::uint64_t fp = std::uint64_t{0} - static_cast<std::uint64_t>(a_[x] & 1);
+    const std::uint64_t fq = std::uint64_t{0} - static_cast<std::uint64_t>(b_[x] & 1);
+    for (std::size_t w = 0; w < words; ++w)
+      words_[(leaves + i) * words + w] = (p[w] ^ fp) & (q[w] ^ fq);
+  }
+  const std::uint64_t* truth = &words_[static_cast<std::size_t>(where_[k]) * words];
+  steps_ += cone_.size() * words / 4;
+  const unsigned affine = sop::affine_support(truth, leaves);
+  std::array<std::uint64_t, kMaxWords> base{};
+  const std::uint64_t* reduced = affine_base(truth, leaves, affine, base.data());
+  static thread_local sop::FactorScratch<> scratch;
+
+  struct Builder {
+    Rewriter& r;
+    bool real;
+    Lit leaf(unsigned i, bool negated) const {
+      return static_cast<Lit>(2 * r.cut_[i] + negated);
+    }
+    Lit and_lit(Lit x, Lit y) {
+      const int p = static_cast<int>(x), q = static_cast<int>(y);
+      if (real) return static_cast<Lit>(r.gate(p, q));
+      const int lit = r.try_gate(p, q);
+      return r.trial_failed_ ? kLitInvalid : static_cast<Lit>(lit);
+    }
+    std::uint32_t level(Lit x) const {
+      return static_cast<std::uint32_t>(r.level(static_cast<int>(x)));
+    }
+  };
+  trial_root_ = k;
+  int best = options.least, phase = -1;
+  for (int inverted = 0; inverted < 2; ++inverted) {
+    trial_levels_.clear();
+    trial_failed_ = false;
+    trial_cost_ = 0;
+    trial_limit_ = saved - best;
+    Builder builder{*this, false};
+    const Lit lit = factor_truth(reduced, leaves, affine, inverted != 0, builder, scratch);
+    steps_ += 20 * scratch.cover.size;
+    if (lit == kLitInvalid || trial_failed_ || level(static_cast<int>(lit)) > required_[k])
+      continue;
+    if (static_cast<int>(lit) >> 1 == k) continue;
+    if (phase < 0 || saved - trial_cost_ > best) phase = inverted;
+    best = saved - trial_cost_;
+  }
+  done();
+  bool made = false;
+  if (phase >= 0) {
+    Builder builder{*this, true};
+    const Lit lit = factor_truth(reduced, leaves, affine, phase != 0, builder, scratch);
+    made = replace(k, static_cast<int>(lit));
+  }
+  clean();
+  return made;
+}
+
+Aig Rewriter::run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
+                  std::uint64_t& work) {
+  const auto n = static_cast<std::size_t>(net.num_nodes());
+  inputs_ = static_cast<int>(net.num_pis);
+  stride_ = options.leaves > 4 ? 1 : options.cuts + 1;
+  a_.assign(net.fanin0.begin(), net.fanin0.end());
+  b_.assign(net.fanin1.begin(), net.fanin1.end());
+  level_.assign(n, 0);
+  refs_.assign(n, 0);
+  required_.assign(n, INT_MAX);
+  moved_.assign(n, -1);
+  state_.assign(n, 0);
+  mark_.assign(n, 0);
+  stamp_ = 0;
+  kept_.assign(n, 0);
+  cuts_.assign(n * static_cast<std::size_t>(stride_), Cut{});
+  where_.assign(n, -1);
+  steps_ = 0;
+  std::size_t size = 1 << 10;
+  while (size < 8 * n) size *= 2;
+  table_.assign(size, kEmpty);
+  taken_ = 0;
+  std::vector<int> order;
+  for (std::size_t k = 0; k < n; ++k) {
+    if (k <= net.num_pis) {
+      state_[k] = 1;
+      Cut& c = cuts_[k * static_cast<std::size_t>(stride_)];
+      if (k > 0) {
+        c.size = 1;
+        c.leaf[0] = static_cast<int>(k);
+        c.table = rwr::kVarTruth[0];
+        c.signature = 1u << (k & 31);
+      }
+      kept_[k] = 1;
+      continue;
+    }
+    if (a_[k] > b_[k]) std::swap(a_[k], b_[k]);
+    level_[k] = 1 + std::max(level_[a_[k] >> 1], level_[b_[k] >> 1]);
+    ++refs_[a_[k] >> 1];
+    ++refs_[b_[k] >> 1];
+    order.push_back(static_cast<int>(k));
+  }
+  int latest = depth;
+  for (Lit x : net.pos) {
+    ++refs_[lit_id(x)];
+    latest = std::max(latest, level_[lit_id(x)]);
+  }
+  if (options.keep_depth) {
+    for (Lit x : net.pos) required_[lit_id(x)] = latest;
+    for (std::size_t k = n; k-- > net.first_and();)
+      if (required_[k] != INT_MAX)
+        for (int x : {a_[k] >> 1, b_[k] >> 1})
+          required_[x] = std::min(required_[x], required_[k] - 1);
+  }
+  std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return level_[x] < level_[y]; });
+  for (int k : order) {
+    if (state_[k] == 2 || refs_[k] == 0) {
+      if (state_[k] != 2) {  // never used
+        for (int y : {a_[k] >> 1, b_[k] >> 1})
+          if (--refs_[y] == 0 && y > inputs_ && state_[y] == 1) remove(y);
+        state_[k] = 2;
+      }
+      continue;
+    }
+    // The counts of moved operands moved with them.
+    int x = resolve(a_[k]), y = resolve(b_[k]);
+    if (x > y) std::swap(x, y);
+    a_[k] = x;
+    b_[k] = y;
+    level_[k] = 1 + std::max(level_[x >> 1], level_[y >> 1]);
+    int same = trivial(x, y);
+    if (same < 0)
+      if (const int twin = find(x, y); twin >= 0) same = 2 * twin;
+    if (same >= 0) {
+      state_[k] = 2;
+      moved_[k] = same;
+      refs_[same >> 1] += refs_[k];
+      refs_[k] = 0;
+      for (int z : {x >> 1, y >> 1})
+        if (--refs_[z] == 0 && z > inputs_) remove(z);
+      continue;
+    }
+    put(k);
+    state_[k] = 1;
+    if (options.leaves > 4) {
+      refactor(k, options, rng);
+    } else {
+      enumerate(k, options.cuts);
+      rewrite(k, options, rng);
+    }
+  }
+  // Copy what the outputs need, in topological order.
+  Aig result = Aig::with_inputs(net.num_pis);
+  std::vector<int> map(a_.size(), -1);
+  for (int i = 0; i <= inputs_; ++i) map[i] = 2 * i;
+  for (Lit x : net.pos) {
+    stack_.assign(1, resolve(static_cast<int>(x)) >> 1);
+    while (!stack_.empty()) {
+      const int k = stack_.back();
+      if (map[k] >= 0) {
+        stack_.pop_back();
+        continue;
+      }
+      const int p = a_[k] >> 1, q = b_[k] >> 1;
+      if (map[p] >= 0 && map[q] >= 0) {
+        const Lit u = static_cast<Lit>(map[p] ^ (a_[k] & 1));
+        const Lit v = static_cast<Lit>(map[q] ^ (b_[k] & 1));
+        map[k] = static_cast<int>(result.add_and(std::min(u, v), std::max(u, v)));
+        stack_.pop_back();
+      } else {
+        if (map[p] < 0) stack_.push_back(p);
+        if (map[q] < 0) stack_.push_back(q);
+      }
+    }
+  }
+  for (Lit x : net.pos) {
+    const int lit = resolve(static_cast<int>(x));
+    result.add_po(static_cast<Lit>(map[lit >> 1] ^ (lit & 1)));
+  }
+  work += 200 * n + 8 * steps_;
+  return result;
+}
+
+}  // namespace aig::search
