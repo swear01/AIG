@@ -26,6 +26,10 @@ class Mapper {
   // estimate of the nanoseconds spent.
   Aig run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
           std::uint64_t& work);
+  // One circuit per goal, from one enumeration of the cuts: every gate keeps up to `points`
+  // ways to build it that trade arrival against area, and each goal picks among them.
+  std::vector<Aig> run(const Aig& net, const std::vector<int>& goals, int points,
+                       const Options& options, std::mt19937_64& rng, std::uint64_t& work);
 
  private:
   static constexpr int kLeaves = 6;
@@ -58,6 +62,19 @@ class Mapper {
     std::int16_t arrival = 0;
   };
 
+  // A way to build a gate, when each leaf arrives as given.
+  struct Point {
+    Cut cut;  // with its phase, arrival and area
+    std::array<std::int16_t, kLeaves> leaf_arrival{};
+    float flow = 0;  // area shared among the users
+  };
+
+  void prepare(const Aig& net, const Options& options);
+  void enumerate(const Aig& net, std::size_t points, const Options& options, std::mt19937_64& rng,
+                 std::uint64_t& work);
+  void select(const Aig& net, int depth);
+  void refine(const Aig& net, std::uint64_t& work);
+  int arrival(const Cut& cut) const;
   std::uint32_t form(Table table);
   void decompose(Table table, Form& f);
   bool merge(const Cut& x, const Cut& y, int leaves, Cut& to) const;
@@ -85,6 +102,9 @@ class Mapper {
   std::vector<Cut> cuts_;              // a fixed number of places per node
   std::vector<std::uint8_t> kept_;     // places in use
   std::vector<Cut> best_, found_;
+  std::vector<Point> points_;           // a fixed number of places per node, earliest first
+  std::vector<std::uint8_t> pointed_;   // places in use
+  std::size_t point_stride_ = 0;
   std::vector<int> arrival_, required_, refs_, stack_;
   std::vector<float> flow_, users_;
   std::size_t stride_ = 0;

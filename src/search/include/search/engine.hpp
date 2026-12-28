@@ -60,6 +60,10 @@ struct Settings {
   X(rebuild, 0)              /* share of the work spent on passes over whole circuits */         \
   X(rebuild_steps, 4)        /* passes without progress before starting over */                 \
   X(rebuild_between, 0)      /* passes that aim at a depth between two of the front */           \
+  X(ladder, 0)               /* passes over whole circuits that serve several depths */         \
+  X(ladder_points, 3)        /* ways to build a gate that they keep */                          \
+  X(ladder_goals, 6)         /* depths per pass */                                              \
+  X(ladder_kept, 3)          /* results per pass that are rewritten */                          \
   X(rebuild_trees, 0)        /* mapping passes that also split functions into blocks */          \
   X(polish, 0)               /* share of the work spent on area steps only */                    \
   X(pause, 0)                /* 1: long episodes pause while rebuild or polish is behind */      \

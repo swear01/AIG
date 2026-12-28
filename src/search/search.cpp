@@ -142,6 +142,69 @@ struct Worker {
     }
     return result;
   }
+  // Maps the circuit once for several depths and rewrites the most promising results. Returns the
+  // best of them compared with the front.
+  Aig ladder(const Aig& net, std::uint64_t& work) {
+    const Settings& cfg = options.settings;
+    const int depth = static_cast<int>(aig::depth(net));
+    Mapper::Options o;
+    o.leaves = 4 + pick(3);
+    o.cuts = o.leaves == 4 ? 8 + pick(9) : 5 + pick(14);
+    o.exact_passes = pick(3);
+    o.noise = uniform() < 0.7 ? 0.3 * uniform() : 0;
+    o.trees = cfg.rebuild_trees > 0 && uniform() < cfg.rebuild_trees;
+    // This depth, one less, and others around, of the lengths that the front has.
+    std::vector<int> goals{depth, std::max(1, depth - 1)};
+    const int low = std::max(1, front.begin()->first - 1);
+    const int high = std::max(low + 1, std::min(std::prev(front.end())->first, depth * 3 / 2 + 2));
+    for (int i = static_cast<int>(cfg.ladder_goals) - 2; i > 0; --i)
+      goals.push_back(low + pick(high - low + 1));
+    std::sort(goals.begin(), goals.end());
+    goals.erase(std::unique(goals.begin(), goals.end()), goals.end());
+    struct Result {
+      double ratio;
+      Aig net;
+    };
+    std::vector<Result> results;
+    const auto ratio = [&](const Aig& x) {
+      return static_cast<double>(x.num_ands()) / area_near(static_cast<int>(aig::depth(x)));
+    };
+    for (Aig& x : mapper.run(net, goals, static_cast<int>(cfg.ladder_points), o, rng, work)) {
+      x = sweep(x, work);
+      const double r = ratio(x);
+      if (std::none_of(results.begin(), results.end(), [&](const Result& y) {
+            return y.net.num_ands() == x.num_ands() && aig::depth(y.net) == aig::depth(x);
+          }))
+        results.push_back({r, std::move(x)});
+    }
+    const auto better = [](const Result& x, const Result& y) { return x.ratio < y.ratio; };
+    std::stable_sort(results.begin(), results.end(), better);
+    if (results.size() > static_cast<std::size_t>(cfg.ladder_kept))
+      results.erase(results.begin() + static_cast<std::ptrdiff_t>(cfg.ladder_kept), results.end());
+    const int rounds = 1 + pick(4), least = pick(4) ? 0 : 1;
+    for (Result& x : results) {
+      for (int i = 0; i < rounds; ++i) {
+        Rewriter::Options r;
+        r.cuts = 6 + pick(7);
+        r.least = least;
+        if (pick(4) == 0) r.leaves = 6 + pick(6);
+        x.net = rewriter.run(x.net, 0, r, rng, work);
+      }
+      x.ratio = ratio(x.net);
+    }
+    std::stable_sort(results.begin(), results.end(), better);
+    // The caller sees the first one; the others go to the front from here.
+    for (std::size_t i = results.size(); i-- > 1;) offer(results[i].net);
+    return std::move(results[0].net);
+  }
+  bool offer(const Aig& net) {
+    const auto after = front.upper_bound(static_cast<int>(aig::depth(net)));
+    if (after != front.begin() && std::prev(after)->second.num_ands() <= net.num_ands())
+      return false;
+    engine.load(net);
+    record();
+    return true;
+  }
   // Passes from the circuit of the depth that had the least work, until nothing improves.
   template <class Proceed>
   void rebuild(Proceed proceed) {
@@ -159,12 +222,10 @@ struct Worker {
          --left) {
       const auto began = engine.clock();
       std::uint64_t work = 0;
-      net = pass(net, work);
+      const double share = options.settings.ladder;
+      net = share > 0 && uniform() < share ? ladder(net, work) : pass(net, work);
       engine.advance(work);
-      const auto after = front.upper_bound(static_cast<int>(aig::depth(net)));
-      if (after == front.begin() || std::prev(after)->second.num_ands() > net.num_ands()) {
-        engine.load(net);
-        record();
+      if (offer(net)) {
         left = static_cast<int>(options.settings.rebuild_steps) + 1;
       }
       const auto spent_now = static_cast<double>(engine.clock() - began);
