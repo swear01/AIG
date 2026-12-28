@@ -266,7 +266,6 @@ void whole_passes() {
   options.settings.rebuild = 0.6;
   options.settings.rebuild_between = 0.5;
   options.settings.rebuild_trees = 0.5;
-  options.settings.retry_share = 0.1;
   const Aig golden = random_circuit(10, 400, 6, 3);
   for (double polish : {0.0, 0.3, 1.0}) {
     options.settings.polish = polish;
