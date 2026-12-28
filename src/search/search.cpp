@@ -205,7 +205,8 @@ struct Worker {
   }
   // Passes over whole circuits, cheap ones first, so that a short search has the results of a
   // fixed flow early: maps a start for several depths and rewrites the results as long as they
-  // shrink, then does the same once more from what that left. The threads share the starts.
+  // shrink, then does the same once more from what that left. The threads share the starts. If
+  // there are more threads than starts, those of one start differ in what they do first.
   template <class Proceed>
   void open(int index, Proceed proceed) {
     const Settings& cfg = options.settings;
@@ -296,9 +297,11 @@ struct Worker {
       t.misses = t.gain < cfg.opening_least ? t.misses + 1 : 0;
       ++t.rounds;
     };
+    double noise = 0;
     const auto map = [&](const Aig& net, int leaves, std::uint64_t& work) {
       const int depth = static_cast<int>(aig::depth(net));
       Mapper::Options o;
+      o.noise = noise;
       o.leaves = leaves;
       o.cuts = leaves == 4 ? 8 : 16;
       o.exact_passes = 1;
@@ -363,13 +366,31 @@ struct Worker {
       // A second mapping of the shallowest result often saves another level.
       return rounds(12) && map(Aig(front.begin()->second), 6, work) && rounds(INT_MAX);
     };
-    for (std::size_t n = static_cast<std::size_t>(index); n < nets.size();
+    // The other ways to begin: two mappings for depth in a row, or area first.
+    const auto deep = [&](const Aig& net) {
+      std::uint64_t work = 0;
+      return map(net, 6, work) && map(Aig(front.begin()->second), 6, work) && rounds(INT_MAX);
+    };
+    const auto small = [&](const Aig& net) {
+      follow(net);
+      return rounds(INT_MAX);
+    };
+    const std::size_t own = static_cast<std::size_t>(index), role = own / nets.size();
+    if (role > 2) noise = 0.15;
+    for (std::size_t n = own % nets.size(); n < nets.size();
          n += static_cast<std::size_t>(options.threads)) {
-      if (!cycle({nets[n]})) return;
-      // Again from the smallest and the shallowest result.
+      const Aig& net = nets[n];
+      if (!(role % 4 == 1 ? deep(net) : role % 4 == 2 ? small(net) : cycle({net}))) return;
+      // Again from the smallest and the shallowest result, or from any two.
       std::vector<Aig> again{std::prev(front.end())->second};
       if (front.size() > 1) again.push_back(front.begin()->second);
+      if (role > 0) {
+        noise = 0.15;
+        for (Aig& x : again)
+          x = std::next(front.begin(), pick(static_cast<int>(front.size())))->second;
+      }
       if (!cycle(again)) return;
+      noise = 0;
     }
     for (const auto& [depth, net] : Front(front)) {
       const auto at = front.find(depth);
