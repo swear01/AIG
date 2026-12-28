@@ -247,7 +247,7 @@ int Mapper::phase_arrival(const Cut& cut, const Form& f, int phase) const {
   for (int i = 0; i < cut.size; ++i)
     weight[i] = std::uint64_t{1} << std::max(0, arrival_[cut.leaf[i]] - base);
   std::uint64_t sum = 0;
-  const Cube* q = &cubes_[f.first[phase]];
+  const Cube* q = cubes_.data() + f.first[phase];
   for (int c = 0; c < f.count[phase]; ++c) {
     std::uint64_t product = 0;
     for (unsigned left = q[c].pos | q[c].neg; left; left &= left - 1)
@@ -617,8 +617,7 @@ Aig Mapper::build(const Aig& net) const {
   return result;
 }
 
-Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
-                std::uint64_t& work) {
+void Mapper::prepare(const Aig& net, const Options& options) {
   const std::size_t nodes = net.num_nodes();
   if (forms_.size() > (1u << 20)) {
     forms_.clear();
@@ -652,6 +651,12 @@ Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_
   }
   kept_[0] = 1;  // the constant is a cut without leaves
   cuts_[0] = Cut{};
+}
+
+Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
+                std::uint64_t& work) {
+  const std::size_t nodes = net.num_nodes();
+  prepare(net, options);
   pass(net, options, 0, rng, work);
   require(net, depth);
   for (int i = 0; i < options.flow_passes + options.exact_passes; ++i) {
@@ -663,6 +668,243 @@ Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_
   }
   work += 100 * nodes;
   return build(net);
+}
+
+int Mapper::arrival(const Cut& cut) const {
+  const Form& f = forms_[cut.form];
+  return cut.phase == 2 ? tree_arrival(cut, f) : phase_arrival(cut, f, cut.phase);
+}
+
+// Finds the cuts and the points of every gate, from the inputs up.
+void Mapper::enumerate(const Aig& net, std::size_t points, const Options& options,
+                       std::mt19937_64& rng, std::uint64_t& work) {
+  const auto limit = static_cast<std::size_t>(options.cuts);
+  const int leaves = std::clamp(options.leaves, 2, kLeaves);
+  std::uint64_t merges = 0, rated = 0, timed = 0;
+  std::vector<Cut> side[2];
+  std::vector<Point> curve;
+  const auto point = [&](int k, std::size_t i) -> const Point& {
+    const auto at = static_cast<std::size_t>(k);
+    return points_[at * point_stride_ + std::min<std::size_t>(i, pointed_[at] - 1u)];
+  };
+  // Keeps the points that no other one beats, and of too many those that save the most.
+  const auto insert = [&](const Point& p) {
+    std::size_t at = 0;
+    while (at < curve.size() && curve[at].cut.arrival <= p.cut.arrival) {
+      if (curve[at].cut.area <= p.cut.area) return;
+      ++at;
+    }
+    if (at > 0 && curve[at - 1].cut.arrival == p.cut.arrival) --at;
+    std::size_t to = at;
+    while (to < curve.size() && curve[to].cut.area >= p.cut.area) ++to;
+    curve.erase(curve.begin() + static_cast<std::ptrdiff_t>(at),
+                curve.begin() + static_cast<std::ptrdiff_t>(to));
+    curve.insert(curve.begin() + static_cast<std::ptrdiff_t>(at), p);
+    if (curve.size() <= points) return;
+    std::size_t least = 1;
+    float loss = 0;
+    for (std::size_t i = 1; i + 1 < curve.size(); ++i) {
+      // Area lost at the arrivals from this point up to the next one.
+      const float lost = (curve[i - 1].cut.area - curve[i].cut.area) *
+                         static_cast<float>(curve[i + 1].cut.arrival - curve[i].cut.arrival);
+      if (i == 1 || lost < loss) {
+        least = i;
+        loss = lost;
+      }
+    }
+    curve.erase(curve.begin() + static_cast<std::ptrdiff_t>(least));
+  };
+  for (NodeId node = net.first_and(); node < net.num_nodes(); ++node) {
+    const auto k = static_cast<std::size_t>(node);
+    const std::array<Lit, 2> in{net.fanin0[k], net.fanin1[k]};
+    for (int s = 0; s < 2; ++s) {
+      const auto x = static_cast<std::size_t>(index(in[s]));
+      side[s].assign(cuts_.begin() + static_cast<std::ptrdiff_t>(x * stride_),
+                     cuts_.begin() + static_cast<std::ptrdiff_t>(x * stride_ + kept_[x]));
+      if (in[s] & 1)
+        for (Cut& c : side[s]) c.table = ~c.table;
+    }
+    found_.clear();
+    curve.clear();
+    // Cuts by the area of their cheapest version, with a price for its levels.
+    const auto worse = [](const Cut& x, const Cut& y) { return x.area < y.area; };
+    const auto price = [&](Cut& c) {
+      const double noise =
+          options.noise > 0 ? 1 + options.noise * (static_cast<double>(rng() >> 11) * 0x1p-53) : 1;
+      std::size_t most = 1;
+      for (int i = 0; i < c.size; ++i)
+        most = std::max<std::size_t>(most, pointed_[static_cast<std::size_t>(c.leaf[i])]);
+      float lowest = 0;
+      std::int16_t earliest = 0;
+      for (std::size_t j = 0; j < most; ++j) {
+        Point p;
+        for (int i = 0; i < c.size; ++i) arrival_[c.leaf[i]] = point(c.leaf[i], j).cut.arrival;
+        rate(c, -1);
+        ++rated;
+        // Leaves with time left take their cheaper points.
+        double area = forms_[c.form].gates[c.phase];
+        const int goal = c.arrival;
+        for (int i = 0; i < c.size; ++i) {
+          const int leaf = c.leaf[i];
+          const std::size_t n = pointed_[static_cast<std::size_t>(leaf)];
+          std::size_t at = std::min(j, n - 1);
+          for (std::size_t up = n - 1; up > at; --up) {
+            arrival_[leaf] = point(leaf, up).cut.arrival;
+            ++timed;
+            if (arrival_[leaf] < goal && arrival(c) <= goal) {
+              at = up;
+              break;
+            }
+          }
+          arrival_[leaf] = point(leaf, at).cut.arrival;
+          area += point(leaf, at).flow;
+          p.leaf_arrival[static_cast<std::size_t>(i)] = static_cast<std::int16_t>(arrival_[leaf]);
+        }
+        p.cut = c;
+        p.cut.area = static_cast<float>(area * noise);
+        insert(p);
+        lowest = j == 0 ? p.cut.area : std::min(lowest, p.cut.area);
+        if (j == 0) earliest = c.arrival;
+      }
+      c.area = lowest;
+      c.arrival = earliest;
+    };
+    for (const Cut& x : side[0])
+      for (const Cut& y : side[1]) {
+        ++merges;
+        Cut c;
+        if (!merge(x, y, leaves, c)) continue;
+        const auto inside = [](const Cut& p, const Cut& q) {
+          return p.size <= q.size && !(p.signature & ~q.signature) &&
+                 std::includes(q.leaf.begin(), q.leaf.begin() + q.size, p.leaf.begin(),
+                               p.leaf.begin() + p.size);
+        };
+        if (std::any_of(found_.begin(), found_.end(), [&](const Cut& d) { return inside(d, c); }))
+          continue;
+        std::erase_if(found_, [&](const Cut& d) { return inside(c, d); });
+        c.form = form(c.table);
+        price(c);
+        found_.push_back(c);
+      }
+    // The cuts of the points stay, then mostly the earliest: larger cuts above may need them to
+    // save a level. The cheapest others fill the rest.
+    for (const Point& p : curve)
+      for (Cut& c : found_)
+        if (c.signature == p.cut.signature && c.leaf == p.cut.leaf && c.size == p.cut.size)
+          c.area = -1;
+    if (found_.size() > limit) {
+      const auto early = found_.begin() + static_cast<std::ptrdiff_t>(limit * 9 / 10);
+      std::partial_sort(found_.begin(), early, found_.end(), [](const Cut& x, const Cut& y) {
+        return x.arrival != y.arrival ? x.arrival < y.arrival : x.area < y.area;
+      });
+      for (auto c = found_.begin(); c != early; ++c) c->area = std::min(c->area, -0.5f);
+    }
+    std::sort(found_.begin(), found_.end(), worse);
+    if (found_.size() > limit) found_.resize(limit);
+    std::copy(found_.begin(), found_.end(), &cuts_[k * stride_]);
+    Cut self;
+    self.size = 1;
+    self.leaf[0] = static_cast<int>(k);
+    self.table = kMasks[0];
+    self.signature = Table{1} << (k & 63);
+    cuts_[k * stride_ + found_.size()] = self;
+    kept_[k] = static_cast<std::uint8_t>(found_.size() + 1);
+    for (Point& p : curve) p.flow = p.cut.area / std::max(1.0f, users_[k]);
+    std::copy(curve.begin(), curve.end(), &points_[k * point_stride_]);
+    pointed_[k] = static_cast<std::uint8_t>(curve.size());
+  }
+  work += 15 * merges + 40 * rated + 15 * timed;
+}
+
+// Picks the cheapest point of every gate that is early enough, from the outputs down.
+void Mapper::select(const Aig& net, int depth) {
+  const auto first = [&](Lit x) {
+    return points_[static_cast<std::size_t>(index(x)) * point_stride_].cut.arrival;
+  };
+  for (Lit x : net.pos) depth = std::max<int>(depth, first(x));
+  std::fill(required_.begin(), required_.end(), SHRT_MAX);
+  std::fill(refs_.begin(), refs_.end(), 0);
+  for (Lit x : net.pos) {
+    required_[index(x)] = depth;
+    ++refs_[index(x)];
+  }
+  for (NodeId k = net.num_nodes(); k-- > net.first_and();) {
+    const Point* p = &points_[k * point_stride_];
+    for (std::size_t i = pointed_[k]; --i > 0;)
+      if (p[i].cut.arrival <= required_[k]) {
+        p += i;
+        break;
+      }
+    const Cut& c = best_[k] = p->cut;
+    if (!refs_[k]) continue;
+    for (std::size_t i = 0; i < c.size; ++i) arrival_[c.leaf[i]] = p->leaf_arrival[i];
+    const auto span = spans(c);
+    for (std::size_t i = 0; i < c.size; ++i) {
+      ++refs_[c.leaf[i]];
+      int& need = required_[c.leaf[i]];
+      need = std::min(need, required_[k] - span[i]);
+    }
+  }
+  for (NodeId k = 0; k < net.first_and(); ++k) arrival_[k] = 0;
+  for (NodeId k = net.first_and(); k < net.num_nodes(); ++k)
+    arrival_[k] = best_[k].arrival = static_cast<std::int16_t>(arrival(best_[k]));
+}
+
+// Replaces cuts of the choice by known ones that add fewer gates and are early enough.
+void Mapper::refine(const Aig& net, std::uint64_t& work) {
+  std::uint64_t rated = 0, walked = 0;
+  for (NodeId k = net.first_and(); k < net.num_nodes(); ++k) {
+    const bool used = refs_[k] > 0;
+    if (used) {
+      walked += static_cast<std::uint64_t>(drop(best_[k]));
+      Cut best = best_[k];
+      rate(best, required_[k]);
+      int least = hold(best);
+      drop(best);
+      walked += static_cast<std::uint64_t>(least);
+      for (std::size_t i = 0; i + 1 < kept_[k]; ++i) {
+        Cut c = cuts_[k * stride_ + i];
+        rate(c, required_[k]);
+        ++rated;
+        if (c.arrival > required_[k] && c.arrival >= best.arrival) continue;
+        const int gates = hold(c);
+        drop(c);
+        walked += static_cast<std::uint64_t>(gates);
+        if (best.arrival > required_[k] || gates < least ||
+            (gates == least && c.arrival < best.arrival)) {
+          best = c;
+          least = gates;
+        }
+      }
+      best_[k] = best;
+      hold(best);
+    } else {
+      best_[k].arrival = static_cast<std::int16_t>(arrival(best_[k]));
+    }
+    arrival_[k] = best_[k].arrival;
+  }
+  work += 40 * rated + 5 * walked;
+}
+
+void Mapper::run(const Aig& net, const std::vector<int>& goals, int points,
+                 const Options& options, std::mt19937_64& rng, std::uint64_t& work,
+                 const std::function<bool(Aig)>& take) {
+  const std::size_t nodes = net.num_nodes();
+  prepare(net, options);
+  point_stride_ = static_cast<std::size_t>(points);
+  points_.resize(nodes * point_stride_);
+  pointed_.assign(nodes, 1);
+  for (NodeId k = 0; k < net.first_and(); ++k) points_[k * point_stride_] = Point{};
+  enumerate(net, point_stride_, options, rng, work);
+  for (int goal : goals) {
+    select(net, goal);
+    for (int i = 0; i < options.exact_passes; ++i) {
+      refine(net, work);
+      require(net, goal);
+    }
+    work += 200 * nodes;
+    if (!take(build(net))) return;
+  }
 }
 
 }  // namespace aig::search
