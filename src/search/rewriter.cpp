@@ -305,7 +305,8 @@ bool Rewriter::refactor(int k, const Options& options, std::mt19937_64& rng) {
       const int x = cut_[i];
       if (x <= inputs_) continue;
       const int cost = (where_[a_[x] >> 1] < 0) + (where_[b_[x] >> 1] < 0);
-      if (cost < least || (cost == least && level_[x] > level_[cut_[static_cast<std::size_t>(at)]])) {
+      if (cost < least ||
+          (cost == least && level_[x] > level_[cut_[static_cast<std::size_t>(at)]])) {
         least = cost;
         at = static_cast<int>(i);
       }
@@ -396,7 +397,8 @@ bool Rewriter::refactor(int k, const Options& options, std::mt19937_64& rng) {
     Builder builder{*this, false};
     const Lit lit = factor_truth(reduced, leaves, affine, inverted != 0, builder, scratch);
     steps_ += 20 * scratch.cover.size;
-    if (lit == kLitInvalid || trial_failed_ || level(static_cast<int>(lit)) > required_[k]) continue;
+    if (lit == kLitInvalid || trial_failed_ || level(static_cast<int>(lit)) > required_[k])
+      continue;
     if (static_cast<int>(lit) >> 1 == k) continue;
     if (phase < 0 || saved - trial_cost_ > best) phase = inverted;
     best = saved - trial_cost_;
@@ -462,7 +464,8 @@ Aig Rewriter::run(const Aig& net, int depth, const Options& options, std::mt1993
     for (Lit x : net.pos) required_[lit_id(x)] = latest;
     for (std::size_t k = n; k-- > net.first_and();)
       if (required_[k] != INT_MAX)
-        for (int x : {a_[k] >> 1, b_[k] >> 1}) required_[x] = std::min(required_[x], required_[k] - 1);
+        for (int x : {a_[k] >> 1, b_[k] >> 1})
+          required_[x] = std::min(required_[x], required_[k] - 1);
   }
   std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return level_[x] < level_[y]; });
   for (int k : order) {
@@ -515,7 +518,8 @@ Aig Rewriter::run(const Aig& net, int depth, const Options& options, std::mt1993
       }
       const int p = a_[k] >> 1, q = b_[k] >> 1;
       if (map[p] >= 0 && map[q] >= 0) {
-        const Lit u = static_cast<Lit>(map[p] ^ (a_[k] & 1)), v = static_cast<Lit>(map[q] ^ (b_[k] & 1));
+        const Lit u = static_cast<Lit>(map[p] ^ (a_[k] & 1));
+        const Lit v = static_cast<Lit>(map[q] ^ (b_[k] & 1));
         map[k] = static_cast<int>(result.add_and(std::min(u, v), std::max(u, v)));
         stack_.pop_back();
       } else {
