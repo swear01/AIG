@@ -55,6 +55,9 @@ struct Worker {
   std::mt19937_64 rng;
   std::map<int, double> rebuilt;  // own work of them per starting depth
   double rebuild_work = 0;
+  // Episodes of area steps only: own work per depth, and the size that the last one left.
+  std::map<int, std::pair<double, std::uint32_t>> polished;
+  double polish_work = 0;
 
   Worker(const Options& o, Shared& s, int index, const Aig& golden)
       : options(o),
@@ -158,6 +161,53 @@ struct Worker {
     }
   }
 
+  // Area steps on the loaded circuit until they run dry, at most `goal` deep.
+  template <class Proceed>
+  void shrink(int goal, Proceed proceed) {
+    const Settings& cfg = options.settings;
+    const auto uphill = static_cast<int>(cfg.uphill);
+    int low = engine.area();
+    for (int dry = 0; dry < static_cast<int>(cfg.patience) && proceed();) {
+      int slack = engine.uniform() < cfg.uphill_probability ? engine.pick(uphill + 1) : 0;
+      if (engine.area() + slack > low + uphill) slack = 0;
+      engine.shrink(goal, slack);
+      if (engine.area() < low) {
+        low = engine.area();
+        dry = 0;
+        record();
+      } else {
+        ++dry;
+      }
+    }
+    record();
+    if (engine.uniform() < cfg.drift_probability) drift();
+  }
+  // Nothing but area steps, on the circuit of the depth that had the least work of this kind
+  // since anything else made it smaller.
+  template <class Proceed>
+  void polish(Proceed proceed) {
+    int from = 0;
+    double least = 1e300;
+    for (const auto& [depth, net] : front) {
+      auto& [work, size] = polished[depth];
+      if (net.num_ands() != size) work = 0;
+      size = net.num_ands();
+      const double t = (work + 1) * depth * (1 + 0.1 * uniform());
+      if (t < least) {
+        least = t;
+        from = depth;
+      }
+    }
+    const auto began = engine.clock();
+    engine.load(front.at(from));
+    shrink(from, proceed);
+    const auto work = static_cast<double>(engine.clock() - began);
+    polish_work += work;
+    auto& [total, size] = polished[from];
+    total += work;
+    if (const auto it = front.find(from); it != front.end()) size = it->second.num_ands();
+  }
+
   // Runs until exchange() returns false.
   template <class Exchange>
   void run(Exchange exchange) {
@@ -174,6 +224,10 @@ struct Worker {
       }
       if (cfg.rebuild > 0 && rebuild_work <= cfg.rebuild * static_cast<double>(engine.clock())) {
         rebuild(proceed);
+        continue;
+      }
+      if (cfg.polish > 0 && polish_work <= cfg.polish * static_cast<double>(engine.clock())) {
+        polish(proceed);
         continue;
       }
       // Choose a depth by work done against its weight, down to one below the front.
@@ -229,22 +283,7 @@ struct Worker {
         if (engine.depth() < depth) record();
       }
       if (ok && going) {
-        int low = engine.area();
-        for (int dry = 0; dry < static_cast<int>(cfg.patience) && proceed();) {
-          const auto uphill = static_cast<int>(cfg.uphill);
-          int slack = engine.uniform() < cfg.uphill_probability ? engine.pick(uphill + 1) : 0;
-          if (engine.area() + slack > low + uphill) slack = 0;
-          engine.shrink(goal, slack);
-          if (engine.area() < low) {
-            low = engine.area();
-            dry = 0;
-            record();
-          } else {
-            ++dry;
-          }
-        }
-        record();
-        if (engine.uniform() < cfg.drift_probability) drift();
+        shrink(goal, proceed);
       }
       const auto work = static_cast<double>(engine.clock() - began);
       spent[served_depth] += work;

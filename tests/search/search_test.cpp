@@ -264,9 +264,12 @@ void whole_passes() {
   options.epoch_ms = 30;
   options.settings.rebuild = 0.6;
   const Aig golden = random_circuit(10, 400, 6, 3);
-  const search::Front first = search::search({golden}, options);
-  EXPECT(first == search::search({golden}, options));
-  check_front(first, golden);
+  for (double polish : {0.0, 0.3, 1.0}) {
+    options.settings.polish = polish;
+    const search::Front first = search::search({golden}, options);
+    EXPECT(first == search::search({golden}, options));
+    check_front(first, golden);
+  }
 }
 
 }  // namespace
