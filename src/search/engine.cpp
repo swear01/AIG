@@ -79,7 +79,7 @@ void Settings::set(std::string_view name, double value) {
   if (next.cut_leaves < 3 || next.cut_leaves > 16 || next.pair_factors < 2 ||
       next.exchange_low <= 0 || next.exchange_high < next.exchange_low || next.growth < 1 ||
       next.kind_memory < 1 || next.frontier <= 0 || next.remap_leaves < 2 || next.remap_cuts < 1 ||
-      (next.below_growth > 0 && next.below_growth < 1) || next.charge_running > 1 || next.refactor > 1)
+      (next.below_growth > 0 && next.below_growth < 1) || next.charge_running > 1 || next.refactor > 1 || next.late_paths > 1)
     throw std::invalid_argument("setting out of range: " + std::string(name));
   *this = next;
 }
@@ -1748,10 +1748,14 @@ bool Engine::deepen(int goal, double exchange, int samples) {
   copy(g_, base_);
   int chosen_kind = -1;
   double value = 1e18;
+  const bool by_paths = cfg_.late_paths > 0 && uniform() < cfg_.late_paths;
+  const double paths = by_paths ? long_paths(goal) : 0;
   // Rates the changed circuit, keeps it if it is the best one, and goes back.
   const auto rate = [&](int kind, bool made) {
     if (made) {
-      const double cost = area() - size + exchange * (late(goal) - before) + 1e-3 * uniform();
+      // Long paths count as that many gates, so that the exchange rate keeps its meaning.
+      const double left = by_paths ? before * long_paths(goal) / paths : late(goal);
+      const double cost = area() - size + exchange * (left - before) + 1e-3 * uniform();
       if (cost < value) {
         value = cost;
         chosen_kind = kind;
@@ -1866,6 +1870,33 @@ int Engine::late(int goal) {
   }
   advance(3 * g_.order.size());
   return n;
+}
+
+double Engine::long_paths(int goal) {
+  Ints& need = levels_;
+  need.assign(static_cast<std::size_t>(g_.nodes()), goal);
+  for (std::size_t i = g_.order.size(); i-- > 0;) {
+    const int k = g_.order[i];
+    for (int x : {g_.a[k] >> 1, g_.b[k] >> 1}) need[x] = std::min(need[x], need[k] - 1);
+  }
+  // Paths from the outputs to each node on which every node is late.
+  paths_.assign(static_cast<std::size_t>(g_.nodes()), 0);
+  for (int x : g_.outs)
+    if (g_.level[x >> 1] > goal) ++paths_[x >> 1];
+  double sum = 0;
+  for (std::size_t i = g_.order.size(); i-- > 0;) {
+    const int k = g_.order[i];
+    if (paths_[k] == 0) continue;
+    for (int x : {g_.a[k] >> 1, g_.b[k] >> 1}) {
+      if (g_.level[x] <= need[x]) continue;
+      if (x <= inputs_)
+        sum += paths_[k];
+      else
+        paths_[x] += paths_[k];
+    }
+  }
+  advance(5 * g_.order.size());
+  return std::log2(1 + sum);
 }
 
 }  // namespace aig::search

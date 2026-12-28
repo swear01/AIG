@@ -67,6 +67,7 @@ struct Settings {
   X(drift_probability, 1)    /* episodes that leave an equally large circuit to the next */      \
   X(exchange_low, 0.3)       /* gates worth one late gate, drawn from this range */              \
   X(exchange_high, 5)                                                                            \
+  X(late_paths, 0)           /* share of depth steps rated by the long paths, not their gates */ \
   X(growth, 1.8)             /* area limit of a depth reduction, relative to the front */        \
   X(depth_bias, 2)           /* time per depth is proportional to depth ** -depth_bias */        \
   X(stride, 0.1)             /* largest share of the depth removed in one round */                \
@@ -198,6 +199,8 @@ class Engine {
 
   // Number of gates too deep for a depth goal.
   int late(int goal);
+  // Logarithm of the number of paths too long for it.
+  double long_paths(int goal);
   // Remembers the circuit, returns to the remembered one, or forgets it.
   void mark() { copy(g_, marked_); }
   void back();
@@ -343,6 +346,7 @@ class Engine {
   std::array<std::vector<char>, 4> pattern_marks_;
   std::unordered_map<Word, long> failed_;
   long depth_steps_ = 0;
+  std::vector<double> paths_;
   std::vector<std::pair<int, unsigned>> skipped_;  // gates and the kinds not tried there
   // By kind of depth move: recent work, and how often its result was the best of a step.
   std::array<double, 4> kind_work_{}, kind_wins_{};
