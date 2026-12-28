@@ -68,9 +68,9 @@ struct Settings {
   X(growth, 1.8)             /* area limit of a depth reduction, relative to the front */        \
   X(depth_bias, 2)           /* time per depth is proportional to depth ** -depth_bias */        \
   X(stride, 0.1)             /* largest share of the depth removed in one round */                \
-  X(retries, 60)             /* times an episode goes on after no gate can be rebuilt earlier */  \
-  X(retry_moves, 2)          /* most gates rebuilt at any cost before going on */                 \
-  X(retry_walk, 50)          /* area steps before going on */
+  X(retries, 200)            /* times an episode goes on after no gate can be rebuilt earlier */  \
+  X(retry_moves, 4)          /* most gates rebuilt at any cost before going on */                 \
+  X(retry_walk, 200)         /* area steps before going on */
 #define X(name, value) double name = value;
   AIG_SEARCH_SETTINGS(X)
 #undef X
