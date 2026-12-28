@@ -178,12 +178,16 @@ void near_miss() {
   const auto before = canonicalize(g);
   CHECK_OK(before);
   if (!before) return;
-  const auto out = run(g, {.rounds = 0});
-  if (!out.ok) return;
-  CHECK(out.merged == 0);
-  CHECK(out.graph.pos[0] != out.graph.pos[1]);
-  CHECK(out.graph.num_ands() == before->num_ands());
-  CHECK(out.refuted > 0);
+  // Also with windows that never reach the inputs: trying every assignment finds the one.
+  for (const auto window : {256u, 4u}) {
+    const auto out = run(g, {.max_window = window, .rounds = 0});
+    if (!out.ok) return;
+    CHECK(out.merged == 0);
+    CHECK(out.graph.pos[0] != out.graph.pos[1]);
+    CHECK(out.graph.num_ands() == before->num_ands());
+    CHECK(out.refuted > 0);
+    for (const auto& round : out.rounds) CHECK(round.unknown == 0 && round.sat_calls == 0);
+  }
 }
 
 // The same parity built in two orders. No frontier inside the two structures makes them
@@ -261,9 +265,16 @@ void leaf_limit() {
     CHECK(out.merged == 0);
     CHECK(out.graph.num_ands() == 6 * 7);
   }
-  // The SAT stage proves what the window cannot.
+  // With at most K inputs, trying every assignment proves what the window cannot.
   {
     const auto out = run(two_parities(8), {.max_window = 8});
+    if (!out.ok) return;
+    CHECK(out.merged == 1 && out.proved == 1 && out.sat_proved == 0);
+    CHECK(out.graph.num_ands() == 3 * 7);
+  }
+  // With more, the SAT stage does.
+  {
+    const auto out = run(two_parities(8), {.max_leaves = 7, .max_window = 8});
     if (!out.ok) return;
     CHECK(out.merged == 1 && out.sat_proved == 1);
     CHECK(out.graph.num_ands() == 3 * 7);
