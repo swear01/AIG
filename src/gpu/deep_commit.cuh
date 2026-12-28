@@ -470,23 +470,19 @@ __global__ void place_ranked(const NodeId* sorted, NodeId* order, NodeId first_a
 // Writes the graph under its new IDs, and for the next analysis its exact
 // levels and a guess of each reverse level.
 __global__ void renumber_ranked(AigView from, const NodeId* sorted, const NodeId* order,
-                                const std::uint32_t* level, const std::uint32_t* above,
-                                Lit* first, Lit* second, Lit* pos, std::uint32_t* seed_level,
-                                std::uint32_t* seed_above) {
+                                const std::uint32_t* level, Lit* first, Lit* second, Lit* pos,
+                                std::uint32_t* seed) {
   const auto i = thread_index();
   const auto translate = [&](Lit lit) { return (order[lit >> 1] << 1) | (lit & 1u); };
   if (i < from.first_and) {
     first[i] = 0;
     second[i] = 0;
-    seed_level[i] = 0;
-    seed_above[i] = above[i];
   } else if (i < from.node_count) {
     const auto old = sorted[i - from.first_and];
     const Lit a = translate(from.fanin0[old]), c = translate(from.fanin1[old]);
     first[i] = min(a, c);
     second[i] = max(a, c);
-    seed_level[i] = level[old];
-    seed_above[i] = above[old];
+    seed[i - from.first_and] = level[old];
   }
   if (i < from.po_count) pos[i] = translate(pos[i]);
 }
@@ -669,6 +665,7 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
       auto* reverse = flags + kRankFlags;
       RankView r{view, level, reverse, nullptr, links, flags};
       r.level_known = true;
+      r.rev_guess = above_guess;
       std::uint32_t rounds;
       if (auto status = rank_levels(r, nullptr, rounds, acyclic); !status) return fail(status);
       if (!acyclic) return false;
@@ -700,7 +697,7 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
   }
   const auto bits = std::max(1, static_cast<int>(std::bit_width(result.depth)));
   ranked.seed_revision = 0;
-  if (auto status = ranked.seed.reserve(2 * n); !status) return fail(status);
+  if (auto status = ranked.seed.reserve(compact_ands); !status) return fail(status);
   auto* staged = scan.data();
   auto* sort_scratch = staged + 2 * n;
   sort_scratch += (kSortAlign - (reinterpret_cast<std::uintptr_t>(sort_scratch) / sizeof(Lit)) %
@@ -742,8 +739,7 @@ std::expected<bool, std::string> parallel_commit(Build b, DepthRetry retry, Rank
       sorted, order, view.first_and, compact_ands);
   const AigView from{staged, staged + n, view.pos, view.node_count, view.first_and, view.po_count};
   renumber_ranked<<<blocks(std::max(view.node_count, view.po_count)), kBlockSize>>>(
-      from, sorted, order, level, above_guess, first, second, pos, ranked.seed.data(),
-      ranked.seed.data() + n);
+      from, sorted, order, level, first, second, pos, ranked.seed.data());
   if (b.info) {
     place_ranked_info<<<blocks(view.node_count), kBlockSize>>>(b, compact_info, order,
                                                               view.node_count, info->data());

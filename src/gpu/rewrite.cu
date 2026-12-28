@@ -241,9 +241,10 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     auto& spare = graphs_[slot];
     AigView view;
     const std::uint32_t* and_uses = nullptr;
+    RankSeed seed;
     if (auto status = rounds.finish(scan_scratch_, spare.storage_, view,
-                                    again ? &followup_info_ : nullptr, and_uses); !status)
-      return status;
+                                    again ? &followup_info_ : nullptr, and_uses,
+                                    seed.and_key); !status) return status;
     // The renumbered graph takes the place of the batch output. Every other pass
     // alternates between two slots, so the third one does not stay allocated.
     const auto bound = graph.depth();
@@ -252,8 +253,8 @@ Status RewriteEngine::follow_up(int& current, std::uint32_t base_nodes, std::uin
     auto& next = graph;
     // Levels only fell, so the old depth bounds the new one until it is measured.
     next.set_resident(view, bound);
-    if (auto status = analysis_.start_resident(view, nullptr, levels, nullptr, nullptr, ranked,
-                                               and_uses); !status) return status;
+    if (auto status = analysis_.start_resident(view, nullptr, levels, ranked ? &seed : nullptr,
+                                               nullptr, ranked, and_uses); !status) return status;
     analysis_.publish(next.revision_, ranked);
     if (auto status = detail::copy_and_wait(&next.depth_, analysis_.view().depth,
                                             sizeof(next.depth_), cudaMemcpyDeviceToHost, nullptr);
@@ -268,8 +269,7 @@ Status RewriteEngine::analyze_current(const DeviceAig& graph) {
   if (analysis_.revision_ == graph.revision_ && analysis_.view().node_count) return {};
   // A graph numbered by the ranked commit arrives with its levels.
   if (ranked_commit_.seed_revision == graph.revision_ && graph.revision_) {
-    const auto* seed = ranked_commit_.seed.data();
-    const RankSeed levels{seed, seed + graph.view().node_count};
+    const RankSeed levels{ranked_commit_.seed.data(), true};
     return analyze_resident(graph, analysis_, nullptr, ResidentLevels::measured, &levels);
   }
   return analyze_resident(graph, analysis_);

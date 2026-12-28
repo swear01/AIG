@@ -83,9 +83,11 @@ enum class CutSeedPeriod { none, one, four, five, sixteen };
 enum class ResidentLevels { measured, ranked };
 
 // Device arrays with one word per node of the graph being analyzed.
+// Its AND IDs are sorted by a key that rises along every edge, so the ANDs of one key do
+// not depend on each other.
 struct RankSeed {
-  const std::uint32_t* level = nullptr;      // exact levels
-  const std::uint32_t* rev_guess = nullptr;  // reverse levels of the graph it was built from
+  const std::uint32_t* and_key = nullptr;  // one word per AND
+  bool exact = false;                      // the keys are the levels
 };
 
 class DeviceAig;
