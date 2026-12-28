@@ -1,5 +1,7 @@
 #include "search/search.hpp"
 
+#include "search/balance.hpp"
+#include "search/blend.hpp"
 #include "search/mapper.hpp"
 #include "search/rewriter.hpp"
 #include "search/sweep.hpp"
@@ -235,14 +237,46 @@ struct Worker {
         }
       tracks.push_back({std::move(net), kGuess});
     };
-    // Zero-gain replacements change the structure, which lets later rounds save more.
+    // Zero-gain replacements change the structure, which lets later rounds save more. Once they
+    // save little, a round also balances and maps the circuit, and then combines the versions.
     const auto round = [&](Track& t, std::uint64_t& work) {
       const auto before = static_cast<double>(t.net.num_ands());
-      Rewriter::Options narrow, wide;
-      narrow.least = wide.least = 0;
-      wide.leaves = t.gain > 5 * cfg.opening_least ? 8 : 8 + 2 * pick(3);
-      for (const auto* o : {&narrow, &wide, &narrow})
-        t.net = sweep(rewriter.run(t.net, 0, *o, rng, work), work);
+      const int depth = static_cast<int>(aig::depth(t.net));
+      std::vector<Aig> versions;
+      const auto rewrite = [&](int leaves) {
+        Rewriter::Options o;
+        o.least = 0;
+        o.leaves = leaves;
+        t.net = sweep(rewriter.run(t.net, 0, o, rng, work), work);
+        versions.push_back(t.net);
+      };
+      const bool slow = t.gain < 5 * cfg.opening_least;
+      if (slow) {
+        versions.push_back(t.net);
+        t.net = balance(t.net, rng, work);
+      }
+      rewrite(4);
+      rewrite(8);
+      rewrite(4);
+      if (slow) {
+        Mapper::Options o;
+        o.trees = pick(3) == 0;
+        o.leaves = o.trees ? 6 : 4;
+        o.cuts = o.trees ? 12 : 8;
+        o.exact_passes = 1;
+        o.noise = 0.1;
+        mapper.run(t.net, {depth}, static_cast<int>(cfg.ladder_points), o, rng, work, [&](Aig x) {
+          t.net = std::move(x);
+          return true;
+        });
+        rewrite(4);
+        rewrite(8);
+        rewrite(4);
+        std::stable_sort(versions.begin(), versions.end(), [](const Aig& x, const Aig& y) {
+          return x.num_ands() < y.num_ands();
+        });
+        t.net = sweep(blend(versions, 0, rng, work), work);
+      }
       offer(t.net, true);
       t.gain = 1 - t.net.num_ands() / before;
       t.misses = t.gain < cfg.opening_least ? t.misses + 1 : 0;

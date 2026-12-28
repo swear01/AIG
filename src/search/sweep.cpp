@@ -135,7 +135,8 @@ class Simulator {
   std::vector<Word> values_;
 };
 
-// Gates that an output needs, by level or as they are numbered.
+}  // namespace
+
 std::vector<NodeId> needed_gates(const Aig& net, bool by_level) {
   const std::size_t n = net.num_nodes();
   std::vector<int> level(n, 0);
@@ -155,11 +156,8 @@ std::vector<NodeId> needed_gates(const Aig& net, bool by_level) {
   return order;
 }
 
-}  // namespace
-
-Aig sweep(const Aig& net, std::uint64_t& work) {
+std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::uint64_t& work) {
   const std::size_t n = net.num_nodes(), words = table_words(net.num_pis);
-  const std::vector<NodeId> order = needed_gates(net, true);
   std::vector<Summary> summary(n);
   std::vector<char> seen(n, 0);
   Simulator(net, order)
@@ -173,26 +171,37 @@ Aig sweep(const Aig& net, std::uint64_t& work) {
           [](std::size_t, std::size_t) { return true; });
   std::size_t size = 1 << 10;
   while (size < 2 * n) size *= 2;
-  std::vector<int> table(size, -1);  // literals of kept gates, positive if the first bit is 0
+  std::vector<int> table(size, -1);  // literals of first nodes, positive if the first bit is 0
   std::vector<Digest> digest(n);
-  // Existing literal of this function, or -1 after entering the gate.
+  std::vector<int> result(n, -1);
   const auto enter = [&](NodeId k) {
     digest[k] = summary[k].digest();
     const int inverted = static_cast<int>(summary[k].flip & 1);
     std::size_t at = digest[k][0] & (size - 1);
     for (; table[at] >= 0; at = (at + 1) & (size - 1))
-      if (digest[static_cast<std::size_t>(table[at] >> 1)] == digest[k])
-        return table[at] ^ inverted;
+      if (digest[static_cast<std::size_t>(table[at] >> 1)] == digest[k]) {
+        result[k] = table[at] ^ inverted;
+        return;
+      }
     table[at] = static_cast<int>(2 * k) + inverted;
-    return -1;
+    result[k] = static_cast<int>(2 * k);
   };
   for (NodeId k = 0; k < net.first_and(); ++k) enter(k);
+  for (NodeId k : order) enter(k);
+  work += order.size() * (100 + words / 2);
+  return result;
+}
+
+Aig sweep(const Aig& net, std::uint64_t& work) {
+  const std::size_t n = net.num_nodes();
+  const std::vector<NodeId> order = needed_gates(net, true);
+  const std::vector<int> twin = twins(net, order, work);
   Aig result = Aig::with_inputs(net.num_pis);
   std::vector<Lit> made(n, 0);
   for (NodeId k = 0; k < net.first_and(); ++k) made[k] = make_lit(k);
   for (NodeId k : order) {
     const Lit x = net.fanin0[k], y = net.fanin1[k];
-    if (const int same = enter(k); same >= 0) {
+    if (const int same = twin[k]; same >> 1 != static_cast<int>(k)) {
       made[k] = made[static_cast<std::size_t>(same >> 1)] ^ static_cast<Lit>(same & 1);
     } else {
       const Lit u = made[lit_id(x)] ^ (x & 1), v = made[lit_id(y)] ^ (y & 1);
@@ -200,7 +209,6 @@ Aig sweep(const Aig& net, std::uint64_t& work) {
     }
   }
   for (Lit x : net.pos) result.add_po(made[lit_id(x)] ^ (x & 1));
-  work += order.size() * (100 + words / 2);
   return result;
 }
 

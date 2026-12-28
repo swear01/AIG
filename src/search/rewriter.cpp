@@ -1,5 +1,7 @@
 #include "search/rewriter.hpp"
 
+#include "search/structures.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <climits>
@@ -230,7 +232,7 @@ bool Rewriter::rewrite(int k, const Options& options, std::mt19937_64& rng) {
     if (saved >= options.least) {
       const auto inputs =
           rwr::canonical_inputs(rwr::permutation(info.perm), info.phase, leaves);
-      for (const rwr::Subgraph& g : rwr::class_subgraphs(info.cls)) {
+      for (const rwr::Subgraph& g : structures(info.cls)) {
         trial_levels_.clear();
         trial_failed_ = false;
         trial_cost_ = 0;

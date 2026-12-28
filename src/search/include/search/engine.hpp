@@ -61,7 +61,7 @@ struct Settings {
   X(rebuild_steps, 4)        /* passes without progress before starting over */                 \
   X(rebuild_between, 0)      /* passes that aim at a depth between two of the front */           \
   X(opening, 0)              /* starts that first get passes over the whole circuit */          \
-  X(opening_least, 0.001)    /* share of the gates that a round of them must save */            \
+  X(opening_least, 0.0005)   /* share of the gates that a round of them must save */            \
   X(opening_dry, 60)         /* area steps without progress that end the opening */             \
   X(ladder, 0)               /* passes over whole circuits that serve several depths */         \
   X(ladder_points, 3)        /* ways to build a gate that they keep */                          \
