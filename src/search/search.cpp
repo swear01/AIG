@@ -127,8 +127,11 @@ struct Worker {
   // The depth with the least work against its weight, down to one below the front.
   int choose_depth() {
     const int least = front.begin()->first;
+    // Some threads may do nothing but look for a new level; the others leave it to them then.
+    const bool split = options.settings.below_threads > 0 && least > 1;
+    if (split && index < options.settings.below_threads) return least - 1;
     const int most = std::min(options.max_depth, std::prev(front.end())->first);
-    int goal = std::max(1, least - 1);
+    int goal = split ? least : std::max(1, least - 1);
     double lowest = 1e300;
     for (int d = goal, last = std::max(goal, most); d <= last; ++d) {
       const double t =
@@ -175,6 +178,7 @@ struct Worker {
       }
       int goal = depth_served;
       const bool below = goal < front.begin()->first;  // no circuit this shallow is known
+      const bool steady = below && cfg.below_threads > 0;  // does not pause
       const auto own = [below](double special, double general) {
         return below && special > 0 ? special : general;
       };
@@ -206,7 +210,7 @@ struct Worker {
         auto from = front.upper_bound(goal + near + engine.pick(far - near + 1));
         if (from != front.begin()) --from;
         const Aig* net = &from->second;
-        if (engine.uniform() < cfg.dive_probability && dive) goal = 1;
+        if (engine.uniform() < own(cfg.below_dive, cfg.dive_probability) && dive) goal = 1;
         if (engine.uniform() < cfg.start_probability)
           net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
         engine.load(*net);
@@ -230,6 +234,15 @@ struct Worker {
       while (engine.depth() > goal && proceed()) {
         if (interleave && exchanged) {
           exchanged = false;
+          if (steady) {
+            // Another thread was faster: look for the next level.
+            const int least = front.begin()->first;
+            if (least <= depth_served && engine.depth() > least) {
+              ok = false;
+              break;
+            }
+            continue;
+          }
           // Go on only while this depth is still the one with the least work.
           if (choose_depth() != depth_served) {
             paused.insert_or_assign(
