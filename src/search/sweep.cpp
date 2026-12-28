@@ -13,6 +13,8 @@ namespace {
 using Digest = std::array<Word, 2>;
 
 // Table of the conjunction, and its digest with the first bit normalized to 0.
+// Equal digests are taken for equal functions. So both halves of a word are multiplied: a half that
+// is only added leaves a change of one bit as it was, and the next word can cancel it.
 Digest conjunction(const Word* p, Word fp, const Word* q, Word fq, Word* t, std::size_t words) {
   constexpr std::size_t kLanes = 16;
   std::array<Word, kLanes> lane;
@@ -22,7 +24,7 @@ Digest conjunction(const Word* p, Word fp, const Word* q, Word fq, Word* t, std:
     for (std::size_t i = 0; i < kLanes; ++i) {
       t[w + i] = (p[w + i] ^ fp) & (q[w + i] ^ fq);
       const Word v = lane[i] ^ t[w + i] ^ flip;
-      lane[i] = (v & 0xffffffffull) * 0xfe5cd6a5ull + (v >> 32);
+      lane[i] = (v & 0xffffffffull) * 0xfe5cd6a5ull + (v >> 32) * 0x9e3779b1ull;
     }
   Digest d{0x9e3779b97f4a7c15ull, 0xd6e8feb86659fd93ull};
   for (Word v : lane) {

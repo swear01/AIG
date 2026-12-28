@@ -286,8 +286,32 @@ void whole_passes() {
 
 }  // namespace
 
+// Functions that are 1 on two inputs only. A digest that mixes the halves of a word too little
+// takes some of them for constant, because the second input cancels what the first one changed.
+void sparse_functions() {
+  constexpr std::uint32_t kInputs = 12;
+  Aig net = Aig::with_inputs(kInputs);
+  const auto conj = [&](Lit a, Lit b) { return net.add_and(std::min(a, b), std::max(a, b)); };
+  const auto only = [&](std::uint32_t input) {
+    Lit x = kLitTrue;
+    for (std::uint32_t i = 0; i < kInputs; ++i) {
+      const Lit y = net.pi_lit(i) ^ (~input >> i & 1);
+      x = x == kLitTrue ? y : conj(x, y);
+    }
+    return x;
+  };
+  for (const std::uint32_t apart : {16u, 32u})  // words
+    for (std::uint32_t bit = 0; bit < 64; ++bit) {
+      const std::uint32_t first = 3 * 64 + bit, second = (3 + apart) * 64 + (bit + 32) % 64;
+      net.add_po(lit_not(conj(lit_not(only(first)), lit_not(only(second)))));
+    }
+  std::uint64_t work = 0;
+  EXPECT(search::equivalent(net, search::sweep(net, work)));
+}
+
 int main() {
   whole_passes();
+  sparse_functions();
   engine_steps();
   remaps();
   shakes();
