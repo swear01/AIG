@@ -18,9 +18,11 @@ using Digest = std::array<Word, 2>;
 constexpr std::size_t kLanes = 16;
 constexpr std::size_t kPiece = 64;  // words of all tables that are simulated together
 static_assert(kPiece % kLanes == 0);
-constexpr Word kFactor = 0xfe5cd6a5;
+constexpr Word kLow = 0xfe5cd6a5, kHigh = 0x9e3779b1;
 
-// Digest of a table that arrives in pieces, with the first bit normalized to 0.
+// Digest of a table that arrives in pieces, with the first bit normalized to 0. Equal digests are
+// taken for equal functions. So both halves of a word are multiplied: a half that is only added
+// leaves a change of one bit as it was, and the next word can cancel it.
 struct Summary {
   std::array<Word, kLanes> lane;
   Word flip = 0;
@@ -34,14 +36,15 @@ struct Summary {
     constexpr std::size_t kVectors = kLanes / 4;
     __m256i l[kVectors];
     const __m256i f = _mm256_set1_epi64x(static_cast<long long>(flip));
-    const __m256i factor = _mm256_set1_epi64x(kFactor);
+    const __m256i low = _mm256_set1_epi64x(kLow), high = _mm256_set1_epi64x(kHigh);
     for (std::size_t i = 0; i < kVectors; ++i)
       l[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&lane[4 * i]));
     for (std::size_t w = 0; w < words; w += kLanes)
       for (std::size_t i = 0; i < kVectors; ++i) {
         const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + w + 4 * i));
         const __m256i v = _mm256_xor_si256(_mm256_xor_si256(l[i], x), f);
-        l[i] = _mm256_add_epi64(_mm256_mul_epu32(v, factor), _mm256_srli_epi64(v, 32));
+        l[i] = _mm256_add_epi64(_mm256_mul_epu32(v, low),
+                                _mm256_mul_epu32(_mm256_srli_epi64(v, 32), high));
       }
     for (std::size_t i = 0; i < kVectors; ++i)
       _mm256_storeu_si256(reinterpret_cast<__m256i*>(&lane[4 * i]), l[i]);
@@ -49,7 +52,7 @@ struct Summary {
     for (std::size_t w = 0; w < words; w += kLanes)
       for (std::size_t i = 0; i < kLanes; ++i) {
         const Word v = lane[i] ^ t[w + i] ^ flip;
-        lane[i] = (v & 0xffffffffull) * kFactor + (v >> 32);
+        lane[i] = (v & 0xffffffffull) * kLow + (v >> 32) * kHigh;
       }
 #endif
   }
