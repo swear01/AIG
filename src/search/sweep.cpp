@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <stdexcept>
 #include <vector>
 
 #include "search/engine.hpp"
@@ -216,6 +217,7 @@ Aig sweep(const Aig& net, std::uint64_t& work) {
 }
 
 std::vector<Word> outputs(const Aig& net) {
+  if (net.num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
   const std::size_t words = table_words(net.num_pis);
   std::vector<Word> result(net.pos.size() * words);
   Simulator sim(net, needed_gates(net, false));

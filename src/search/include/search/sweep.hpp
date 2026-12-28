@@ -20,7 +20,7 @@ std::vector<NodeId> needed_gates(const Aig& net, bool by_level);
 // complement; -1 for the others. `order` lists gates after their operands. Compares digests.
 std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::uint64_t& work);
 
-// Complete truth tables of all outputs, one after the other.
+// Complete truth tables of all outputs, one after the other; throws for more than kMaxInputs.
 std::vector<std::uint64_t> outputs(const Aig& net);
 // Whether the circuit computes these tables, by simulating every input.
 bool computes(const Aig& net, const std::vector<std::uint64_t>& tables, std::uint64_t& work);

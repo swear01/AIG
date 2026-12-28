@@ -212,6 +212,7 @@ void corner_cases() {
   EXPECT(rejects([&] { search::search({wires, hidden}, options); }));
   EXPECT(rejects([&] { search::search({adder(2), random_circuit(4, 30, 3, 1)}, options); }));
   EXPECT(rejects([&] { search::search({random_circuit(21, 5, 1, 1)}, options); }));
+  EXPECT(rejects([&] { search::Engine(1, random_circuit(40, 5, 1, 1), search::Settings{}); }));
   EXPECT(rejects([&] { search::search({wires}, search::Options{}); }));
   search::Settings settings;
   EXPECT(rejects([&] { settings.set("no_such_setting", 1); }));
