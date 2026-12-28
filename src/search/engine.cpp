@@ -13,6 +13,7 @@
 #include <cstring>
 #include <new>
 
+#include "search/sweep.hpp"
 #include "sop.hpp"
 
 #ifndef __clang__
@@ -490,13 +491,21 @@ void Engine::substitute(int k, int lit) {
 }
 
 Engine::Engine(std::uint64_t seed, const Aig& golden, const Settings& settings)
+    : Engine(seed, golden.num_pis, std::make_shared<const std::vector<Word>>(outputs(golden)),
+             settings) {
+  load(golden);
+}
+
+Engine::Engine(std::uint64_t seed, std::uint32_t inputs,
+               std::shared_ptr<const std::vector<Word>> functions, const Settings& settings)
     : cfg_(settings),
-      inputs_(static_cast<int>(golden.num_pis)),
-      outputs_(static_cast<int>(golden.num_pos())),
-      words_(table_words(golden.num_pis)),
+      inputs_(static_cast<int>(inputs)),
+      outputs_(static_cast<int>(functions->size() / table_words(inputs))),
+      words_(table_words(inputs)),
       tables_(words_),
-      rng_(seed) {
-  if (golden.num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
+      rng_(seed),
+      spec_(std::move(functions)) {
+  if (inputs > kMaxInputs) throw std::invalid_argument("too many inputs");
   for (int i = 0; i <= inputs_; ++i) {
     const int s = tables_.get();
     Word* t = tables_.full(s);
@@ -509,9 +518,6 @@ Engine::Engine(std::uint64_t seed, const Aig& golden, const Settings& settings)
   copy(g_, base_);  // without gates, for load()
   std::swap(empty_, base_);
   take_sample(kLeastSample);
-  load(golden);
-  for (int x : g_.outs)
-    for (std::size_t w = 0; w < words_; ++w) spec_.push_back(full(x >> 1)[w] ^ sign(x));
 }
 
 void Engine::load(const Aig& net) {
@@ -553,7 +559,7 @@ void Engine::remap(int goal) {
 
 bool Engine::correct() const {
   for (int o = 0; o < outputs_; ++o)
-    if (!same_table(full(g_.outs[o] >> 1), &spec_[o * words_], sign(g_.outs[o]), words_))
+    if (!same_table(full(g_.outs[o] >> 1), spec_->data() + static_cast<std::size_t>(o) * words_, sign(g_.outs[o]), words_))
       return false;
   return true;
 }

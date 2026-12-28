@@ -735,6 +735,7 @@ void Mapper::enumerate(const Aig& net, std::size_t points, const Options& option
       for (int i = 0; i < c.size; ++i)
         most = std::max<std::size_t>(most, pointed_[static_cast<std::size_t>(c.leaf[i])]);
       float lowest = 0;
+      std::int16_t earliest = 0;
       for (std::size_t j = 0; j < most; ++j) {
         Point p;
         for (int i = 0; i < c.size; ++i) arrival_[c.leaf[i]] = point(c.leaf[i], j).cut.arrival;
@@ -763,8 +764,10 @@ void Mapper::enumerate(const Aig& net, std::size_t points, const Options& option
         p.cut.area = static_cast<float>(area * noise);
         insert(p);
         lowest = j == 0 ? p.cut.area : std::min(lowest, p.cut.area);
+        if (j == 0) earliest = c.arrival;
       }
       c.area = lowest;
+      c.arrival = earliest;
     };
     for (const Cut& x : side[0])
       for (const Cut& y : side[1]) {
@@ -783,11 +786,19 @@ void Mapper::enumerate(const Aig& net, std::size_t points, const Options& option
         price(c);
         found_.push_back(c);
       }
-    // The cuts of the points stay, then the cheapest others.
+    // The cuts of the points stay, then mostly the earliest: larger cuts above may need them to
+    // save a level. The cheapest others fill the rest.
     for (const Point& p : curve)
       for (Cut& c : found_)
         if (c.signature == p.cut.signature && c.leaf == p.cut.leaf && c.size == p.cut.size)
           c.area = -1;
+    if (found_.size() > limit) {
+      const auto early = found_.begin() + static_cast<std::ptrdiff_t>(limit * 9 / 10);
+      std::partial_sort(found_.begin(), early, found_.end(), [](const Cut& x, const Cut& y) {
+        return x.arrival != y.arrival ? x.arrival < y.arrival : x.area < y.area;
+      });
+      for (auto c = found_.begin(); c != early; ++c) c->area = std::min(c->area, -0.5f);
+    }
     std::sort(found_.begin(), found_.end(), worse);
     if (found_.size() > limit) found_.resize(limit);
     std::copy(found_.begin(), found_.end(), &cuts_[k * stride_]);
@@ -875,8 +886,9 @@ void Mapper::refine(const Aig& net, std::uint64_t& work) {
   work += 40 * rated + 5 * walked;
 }
 
-std::vector<Aig> Mapper::run(const Aig& net, const std::vector<int>& goals, int points,
-                             const Options& options, std::mt19937_64& rng, std::uint64_t& work) {
+void Mapper::run(const Aig& net, const std::vector<int>& goals, int points,
+                 const Options& options, std::mt19937_64& rng, std::uint64_t& work,
+                 const std::function<bool(Aig)>& take) {
   const std::size_t nodes = net.num_nodes();
   prepare(net, options);
   point_stride_ = static_cast<std::size_t>(points);
@@ -884,17 +896,15 @@ std::vector<Aig> Mapper::run(const Aig& net, const std::vector<int>& goals, int 
   pointed_.assign(nodes, 1);
   for (NodeId k = 0; k < net.first_and(); ++k) points_[k * point_stride_] = Point{};
   enumerate(net, point_stride_, options, rng, work);
-  std::vector<Aig> results;
   for (int goal : goals) {
     select(net, goal);
     for (int i = 0; i < options.exact_passes; ++i) {
       refine(net, work);
       require(net, goal);
     }
-    results.push_back(build(net));
     work += 200 * nodes;
+    if (!take(build(net))) return;
   }
-  return results;
 }
 
 }  // namespace aig::search

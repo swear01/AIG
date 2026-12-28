@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <random>
 #include <vector>
 
@@ -27,9 +28,10 @@ class Mapper {
   Aig run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
           std::uint64_t& work);
   // One circuit per goal, from one enumeration of the cuts: every gate keeps up to `points`
-  // ways to build it that trade arrival against area, and each goal picks among them.
-  std::vector<Aig> run(const Aig& net, const std::vector<int>& goals, int points,
-                       const Options& options, std::mt19937_64& rng, std::uint64_t& work);
+  // ways to build it that trade arrival against area, and each goal picks among them. Passes on
+  // each result as soon as it is there, until `take` returns false.
+  void run(const Aig& net, const std::vector<int>& goals, int points, const Options& options,
+           std::mt19937_64& rng, std::uint64_t& work, const std::function<bool(Aig)>& take);
 
  private:
   static constexpr int kLeaves = 6;

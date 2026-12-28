@@ -60,8 +60,9 @@ struct Settings {
   X(rebuild, 0)              /* share of the work spent on passes over whole circuits */         \
   X(rebuild_steps, 4)        /* passes without progress before starting over */                 \
   X(rebuild_between, 0)      /* passes that aim at a depth between two of the front */           \
-  X(opening, 0)              /* starting circuits that first get every kind of pass once */     \
-  X(opening_dry, 60)         /* area steps without progress that end an area phase there */     \
+  X(opening, 0)              /* starts that first get passes over the whole circuit */          \
+  X(opening_least, 0.001)    /* share of the gates that a round of them must save */            \
+  X(opening_dry, 60)         /* area steps without progress that end the opening */             \
   X(ladder, 0)               /* passes over whole circuits that serve several depths */         \
   X(ladder_points, 3)        /* ways to build a gate that they keep */                          \
   X(ladder_goals, 6)         /* depths per pass */                                              \
@@ -185,8 +186,11 @@ struct Counts {
 
 class Engine {
  public:
-  // All later circuits must compute the function of `golden`.
+  // Starts from `golden`; all later circuits must compute its function.
   Engine(std::uint64_t seed, const Aig& golden, const Settings& settings);
+  // Without a circuit until load(). `functions` holds the complete tables of all outputs.
+  Engine(std::uint64_t seed, std::uint32_t inputs,
+         std::shared_ptr<const std::vector<Word>> functions, const Settings& settings);
 
   void load(const Aig& net);
   Aig save() const;
@@ -286,7 +290,7 @@ class Engine {
   Remapper remapper_;
   Graph g_, base_, chosen_, empty_;
   std::vector<Word> input_hash_;
-  std::vector<Word> spec_;
+  std::shared_ptr<const std::vector<Word>> spec_;
   std::vector<std::uint32_t> sampled_;  // pattern behind each sample bit
   std::size_t next_sample_ = 0;
   int judged_ = 0, failed_checks_ = 0;  // since the sample size was last reviewed
