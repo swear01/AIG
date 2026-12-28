@@ -1195,11 +1195,11 @@ void Engine::two_products(int k, int floor) {
   }
 }
 
-bool Engine::shrink(int depth, int slack) {
+bool Engine::shrink(int depth, int slack, bool joint_too) {
   if (area() == 0) return false;
   adapt_sample();
   analyse(depth);
-  if (cfg_.joint > 0) {
+  if (cfg_.joint > 0 && joint_too) {
     const auto began = clock_;
     const bool turn = static_cast<double>(joint_work_) <=
                       cfg_.joint * static_cast<double>(area_work_);

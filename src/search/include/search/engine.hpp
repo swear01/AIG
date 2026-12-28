@@ -62,6 +62,7 @@ struct Settings {
   X(uphill, 2)               /* gates an area step may add */                                    \
   X(refactor, 0)             /* share of area steps that rebuild a whole cut */                  \
   X(joint, 0)                /* share of area work that rebuilds several gates at once */         \
+  X(joint_walks, 1)          /* 0: not between depth steps, only at the final depth */           \
   X(joint_leaves, 10)        /* leaves of the window they are taken from */                      \
   X(joint_roots, 6)          /* most gates rebuilt at once */                                    \
   X(joint_least, 4)          /* least gates that only they use, themselves included */           \
@@ -196,7 +197,8 @@ class Engine {
 
   // Replaces one random gate, within the depth limit, with zero to three gates over existing
   // signals. The area grows by at most `slack`. Equal-size changes are kept.
-  bool shrink(int depth, int slack);
+  // `joint`: joint moves may take their share of the work.
+  bool shrink(int depth, int slack, bool joint = true);
   // Makes some gates on paths longer than `goal` shallower. `exchange` is the area worth one
   // gate that is no longer late. `samples` rebuildable gates are compared.
   bool deepen(int goal, double exchange, int samples);

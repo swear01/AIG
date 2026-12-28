@@ -175,6 +175,32 @@ void repeats() {
   check_front(first, golden);
 }
 
+void joint_moves() {
+  std::uint64_t taken = 0;
+  for (const Aig& golden : {adder(4), random_circuit(9, 200, 8, 9), random_circuit(13, 300, 8, 13)}) {
+    search::Options options;
+    options.threads = 2;
+    options.epochs = 3;
+    options.epoch_ms = 30;
+    options.settings.joint = 0.5;
+    const search::Front first = search::search({golden}, options);
+    EXPECT(first == search::search({golden}, options));
+    check_front(first, golden);
+
+    options.settings.joint = 1;  // nothing else
+    search::Engine e(7, golden, options.settings);
+    for (int i = 0; i < 600; ++i) {
+      const int area = e.area(), depth = e.depth(), slack = i % 3;
+      e.shrink(depth, slack);
+      EXPECT(e.area() <= area + slack);
+      EXPECT(e.depth() <= depth);
+      EXPECT(e.correct());
+    }
+    taken += e.counts().joint[6];
+  }
+  EXPECT(taken > 0);
+}
+
 void optional_moves() {
   // The switches that are off by default also keep the function and repeat for a seed.
   for (std::uint32_t inputs : {4u, 8u, 12u}) {
@@ -271,6 +297,7 @@ int main() {
   shakes();
   improves_adder();
   repeats();
+  joint_moves();
   optional_moves();
   corner_cases();
   if (failures) std::fprintf(stderr, "%d failures\n", failures);

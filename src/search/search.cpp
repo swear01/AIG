@@ -196,7 +196,7 @@ struct Worker {
             if (cfg.retry_moves >= 1)
               engine.shake(1 + engine.pick(static_cast<int>(cfg.retry_moves)));
             for (int i = static_cast<int>(cfg.retry_walk); i > 0; --i)
-              engine.shrink(engine.depth(), engine.pick(static_cast<int>(cfg.uphill) + 1));
+              engine.shrink(engine.depth(), engine.pick(static_cast<int>(cfg.uphill) + 1), cfg.joint_walks > 0);
             if (engine.depth() < depth) record();
             continue;
           }
@@ -205,7 +205,7 @@ struct Worker {
             break;
           }
           for (int i = static_cast<int>(cfg.cleanup); i > 0; --i)
-            engine.shrink(std::max(goal, aim), 0);
+            engine.shrink(std::max(goal, aim), 0, cfg.joint_walks > 0);
           if (engine.depth() < depth) record();
         }
         engine.forget();
