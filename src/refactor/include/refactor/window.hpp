@@ -87,11 +87,14 @@ struct Window {
   std::uint8_t missing[kMaxLeaves];  // Zero, one or two fanins outside the window.
   // Uses of each leaf outside the window; only kept up to date by grow_mffc().
   unsigned refs[kMaxLeaves];
+  // A clear bit rules out a node; collisions still need the full ID check.
+  std::uint32_t present = 0;
   unsigned n_nodes = 0;
   unsigned n_leaves = 0;
   bool mffc = false;
 
   AIG_RF_HD unsigned find(NodeId id) const {
+    if (!(present & (1u << (id & 31)))) return n_nodes;
     unsigned i = 0;
     while (i < n_nodes && nodes[i] != id) ++i;
     return i;
@@ -117,6 +120,7 @@ struct Window {
     missing[n_leaves] = unsigned(a && find(a) == n_nodes) + unsigned(b && find(b) == n_nodes);
     refs[n_leaves] = g.fanout[id] - 1;
     leaves[n_leaves++] = n_nodes;
+    present |= 1u << (id & 31);
     nodes[n_nodes] = id;
     return n_nodes++;
   }
@@ -130,6 +134,7 @@ struct Window {
   }
 
   AIG_RF_HD void start(const View& g, NodeId root) {
+    present = 1u << (root & 31);
     nodes[n_nodes++] = root;
     expand(g, 0);
   }
@@ -553,26 +558,26 @@ AIG_RF_HD bool evaluate_root(const View& g, NodeId root, unsigned max_leaves,
                              bool mffc_cut = false) {
   if (g.fanout[root] == 0) return false;
   Window window;
-  if (mffc_cut) {
-    window.mffc = true;
-    window.start(g, root);
-    window.grow_mffc(g, max_leaves);
-    return evaluate_window(g, window, ws, root, max_depth, zero_gain,
-                                                         max_local, lookup, out, false);
-  }
+  window.mffc = mffc_cut;
   window.start(g, root);
-  window.grow(g, max_leaves < first_cut_leaves ? max_leaves : first_cut_leaves);
-  bool covered = false;
-  const bool found = evaluate_window(g, window, ws, root, max_depth, zero_gain,
-                                     max_local, lookup, out, false, &covered);
-  if (max_leaves <= first_cut_leaves) return found;
-  // The first window already holds the whole MFFC, so a wider cut cannot own more nodes.
-  if (covered) return found;
-  const unsigned size = window.n_nodes - window.n_leaves;
-  window.grow(g, max_leaves);
-  if (window.n_nodes - window.n_leaves == size) return found;
-  return evaluate_window(g, window, ws, root, max_depth, zero_gain,
-                                                       max_local, lookup, out, found);
+  bool found = false;
+  // Share the large ISOP and factoring code across both cuts and the MFFC path.
+#ifdef __CUDA_ARCH__
+#pragma unroll 1
+#endif
+  for (unsigned pass = 0; pass < 2; ++pass) {
+    const bool widen = !mffc_cut && pass == 0 && first_cut_leaves < max_leaves;
+    const unsigned size = window.n_nodes - window.n_leaves;
+    if (mffc_cut) window.grow_mffc(g, max_leaves);
+    else window.grow(g, widen ? first_cut_leaves : max_leaves);
+    if (pass != 0 && window.n_nodes - window.n_leaves == size) break;
+    bool covered = false;
+    found = evaluate_window(g, window, ws, root, max_depth, zero_gain, max_local, lookup,
+                            out, found, widen ? &covered : nullptr);
+    // A wider cut cannot own more nodes once the window holds the whole MFFC.
+    if (!widen || covered) break;
+  }
+  return found;
 }
 
 }  // namespace aig::refactor_detail

@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 #include "commit.cuh"
 #include "fraig.cuh"
@@ -318,6 +319,9 @@ struct ProofInput {
   const Lit* representative;
   const NodeId* candidates;
   std::uint32_t count;
+  // Every assignment of the graph's inputs is tried on the candidates that the windows leave
+  // open (enumerate_inputs).
+  bool enumerated;
 };
 
 // The joint window of a candidate and its representative, worked on by one warp. It grows
@@ -799,6 +803,9 @@ __device__ std::uint8_t prove_by_window(ProofInput in, Layout layout, std::uint8
                                  0xf0f0f0f0f0f0f0f0ULL, 0xff00ff00ff00ff00ULL,
                                  0xffff0000ffff0000ULL, 0xffffffff00000000ULL};
   const std::uint32_t words = variables <= 6 ? 1u : 1u << (variables - 6);
+  // enumerate_inputs also settles a pair whose leaves are all inputs, on many blocks instead of
+  // this one warp. Only what a single round covers is done here.
+  if (words > 32 && global && in.enumerated) return kUnknown;
   for (std::uint32_t round = 0; round < words; round += 32) {
     const auto word = round + lane;
     const Word differ = word < words ? evaluate([&](std::uint32_t v) {
@@ -871,6 +878,118 @@ __global__ void prove_candidates(ProofInput in, Layout layout, std::uint8_t* scr
   if (tally[kProved]) atomicAdd(&counts->proved, tally[kProved]);
   if (tally[kRefuted]) atomicAdd(&counts->refuted, tally[kRefuted]);
   if (tally[kUnknown]) atomicAdd(&counts->unknown, tally[kUnknown]);
+}
+
+// The logic below the open candidates and their representatives, renumbered: constant and
+// inputs keep their IDs, the ANDs follow level by level.
+struct OpenCone {
+  std::uint32_t* counts;     // open candidates, ANDs, levels with ANDs
+  std::uint32_t* open;       // the open candidates, as indices into the candidate list
+  std::uint32_t* found;      // per open candidate an assignment that separates it, or kNone
+  std::uint32_t* slot;       // per node its new ID; 0 if the cone leaves it out
+  std::uint32_t *fanin0, *fanin1;  // literals of new IDs
+  std::uint32_t* level_end;  // of ANDs, from 0
+
+  static constexpr std::uint32_t kNone = ~0u;
+};
+
+// One block walks the levels down to mark the cone, then up to number it.
+__global__ void gather_cone(ProofInput in, const std::uint8_t* status, const NodeId* order,
+                            const std::uint32_t* order_end, std::uint32_t levels, OpenCone cone) {
+  __shared__ std::uint32_t open, ands;
+  const auto g = in.graph;
+  const auto lane = threadIdx.x;
+  if (lane == 0) open = ands = 0;
+  for (std::size_t n = lane; n < g.node_count; n += blockDim.x) cone.slot[n] = 0;
+  __syncthreads();
+  for (std::size_t i = lane; i < in.count; i += blockDim.x) {
+    if (status[i] != kUnknown) continue;
+    const auto k = atomicAdd(&open, 1u);
+    cone.open[k] = static_cast<std::uint32_t>(i);
+    cone.found[k] = OpenCone::kNone;
+    cone.slot[in.candidates[i]] = 1;
+    cone.slot[in.representative[in.candidates[i]] >> 1] = 1;
+  }
+  __syncthreads();
+  for (auto level = levels; --level;) {
+    for (std::size_t j = std::size_t{order_end[level - 1]} + lane; j < order_end[level];
+         j += blockDim.x) {
+      if (!cone.slot[order[j]]) continue;
+      cone.slot[g.fanin0[order[j]] >> 1] = 1;
+      cone.slot[g.fanin1[order[j]] >> 1] = 1;
+    }
+    __syncthreads();
+  }
+  for (std::size_t n = lane; n < g.first_and; n += blockDim.x)
+    cone.slot[n] = static_cast<std::uint32_t>(n);
+  __syncthreads();
+  const auto renamed = [&](Lit x) { return (cone.slot[x >> 1] << 1) | (x & 1u); };
+  std::uint32_t used = 0, end = 0;
+  if (lane == 0) cone.level_end[0] = 0;
+  for (std::uint32_t level = 1; level < levels; ++level) {
+    for (std::size_t j = std::size_t{order_end[level - 1]} + lane; j < order_end[level];
+         j += blockDim.x) {
+      const auto n = order[j];
+      if (!cone.slot[n]) continue;
+      const auto k = atomicAdd(&ands, 1u);
+      cone.fanin0[k] = renamed(g.fanin0[n]);
+      cone.fanin1[k] = renamed(g.fanin1[n]);
+      cone.slot[n] = g.first_and + k;
+    }
+    __syncthreads();
+    if (ands != end) {
+      end = ands;
+      if (lane == 0) cone.level_end[used + 1] = end;
+      ++used;
+    }
+    __syncthreads();
+  }
+  if (lane == 0) {
+    cone.counts[0] = open;
+    cone.counts[1] = ands;
+    cone.counts[2] = used;
+  }
+}
+
+// Evaluates the cone under every assignment of the inputs, 64 per block at a time in a row of
+// its own, and keeps the lowest assignment that separates each open pair. Assignment k gives
+// input i the value of bit i - 1 of k.
+__global__ void enumerate_inputs(ProofInput in, OpenCone cone, std::uint32_t open,
+                                 std::uint32_t ands, std::uint32_t levels, std::uint32_t words,
+                                 Word* rows) {
+  const auto first_and = in.graph.first_and;
+  const auto lane = threadIdx.x;
+  auto* row = rows + std::size_t{blockIdx.x} * (std::size_t{first_and} + ands);
+  const auto read = [&](Lit x) { return row[x >> 1] ^ ((x & 1u) ? ~Word{0} : Word{0}); };
+  for (auto w = blockIdx.x; w < words; w += gridDim.x) {
+    for (std::size_t n = lane; n < first_and; n += blockDim.x) {
+      Word bits = 0;
+      for (std::uint32_t b = 0; n && b < 64; ++b)
+        bits |= Word{((w * 64 + b) >> (n - 1)) & 1u} << b;
+      row[n] = bits;
+    }
+    __syncthreads();
+    for (std::uint32_t level = 0; level < levels; ++level) {
+      for (std::size_t k = std::size_t{cone.level_end[level]} + lane; k < cone.level_end[level + 1];
+           k += blockDim.x)
+        row[first_and + k] = read(cone.fanin0[k]) & read(cone.fanin1[k]);
+      __syncthreads();
+    }
+    for (std::size_t i = lane; i < open; i += blockDim.x) {
+      const auto n = in.candidates[cone.open[i]];
+      const auto target = in.representative[n];
+      const auto differ = row[cone.slot[n]] ^ read((cone.slot[target >> 1] << 1) | (target & 1u));
+      if (differ)
+        atomicMin(cone.found + i,
+                  w * 64 + static_cast<std::uint32_t>(__ffsll(static_cast<long long>(differ)) - 1));
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void settle_open(OpenCone cone, std::uint32_t open, std::uint8_t* status) {
+  const auto i = thread_index();
+  if (i < open) status[cone.open[i]] = cone.found[i] == OpenCone::kNone ? kProved : kRefuted;
 }
 
 // A proved candidate becomes a replacement without ANDs: its users read the representative.
@@ -2123,7 +2242,11 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
   if (auto status = detail::check(
           cudaMemsetAsync(owners, 0xff, owner_count * sizeof(std::uint32_t)),
           "clear pattern owners"); !status) return status;
-  const ProofInput proof{g, a.level, representative, work.candidates.data(), candidates};
+  // Few enough inputs for a window are a cut of every pair.
+  const auto inputs = g.first_and - 1;
+  const bool enumerate = options.conflicts && inputs <= options.max_leaves;
+  const ProofInput proof{g, a.level, representative, work.candidates.data(), candidates,
+                         enumerate};
   // ---- refutation first: one sweep of new random patterns, then one justification attempt
   // per candidate. Only the candidates both leave open go to the window proof.
   auto* pre_counts = reinterpret_cast<OpenCounts*>(owners + owner_count);
@@ -2214,6 +2337,46 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
                                    work.pack_rows, work.pack_state, work.sat_patterns,
                                    window_slots);
       !status) return status;
+  // ---- few inputs: every assignment of them settles what the windows leave open.
+  std::vector<std::uint32_t> separating;
+  if (enumerate && stats.unknown) {
+    // The simulation words, 16 per node here, are free: the next user fills them again.
+    auto* space = shared.data();
+    const auto take = [&](std::size_t count) { return std::exchange(space, space + count); };
+    const OpenCone cone{take(3),    take(candidates), take(candidates), take(nodes),
+                        take(ands), take(ands),       take(level_end.size() + 1)};
+    const auto levels = static_cast<std::uint32_t>(level_end.size());
+    gather_cone<<<1, kBlockSize>>>(proof, proof_status, graph.and_by_level_,
+                                   graph.device_level_begin_, levels, cone);
+    if (auto status = launched("gather_cone"); !status) return status;
+    std::uint32_t sizes[3];
+    if (auto status = detail::copy_and_wait(sizes, cone.counts, sizeof(sizes),
+                                            cudaMemcpyDeviceToHost, nullptr); !status)
+      return status;
+    const auto [open, cone_ands, cone_levels] = sizes;
+    const auto words = inputs <= 6 ? 1u : 1u << (inputs - 6);
+    const auto row_bytes = (std::size_t{g.first_and} + cone_ands) * sizeof(Word);
+    if (auto status = reserve_scratch(std::max(justify_bytes, row_bytes)); !status) return status;
+    const auto grid = std::clamp<std::size_t>(justify_bytes / row_bytes, 1, words);
+    enumerate_inputs<<<static_cast<std::uint32_t>(grid), kBlockSize>>>(
+        proof, cone, open, cone_ands, cone_levels, words, reinterpret_cast<Word*>(scratch));
+    if (auto status = launched("enumerate_inputs"); !status) return status;
+    settle_open<<<blocks(open), kBlockSize>>>(cone, open, proof_status);
+    if (auto status = launched("settle_open"); !status) return status;
+    separating.resize(open);
+    if (auto status = detail::copy_and_wait(separating.data(), cone.found, open * sizeof(std::uint32_t),
+                                            cudaMemcpyDeviceToHost, nullptr); !status) return status;
+    std::erase(separating, OpenCone::kNone);
+    stats.refuted += static_cast<std::uint32_t>(separating.size());
+    stats.proved += open - static_cast<std::uint32_t>(separating.size());
+    stats.unknown = 0;
+    // The commit takes its count of merges from the proof counters.
+    if (auto status = detail::copy_and_wait(&counts->proved, &stats.proved, sizeof(stats.proved),
+                                            cudaMemcpyHostToDevice, nullptr); !status) return status;
+    std::ranges::sort(separating);
+    const auto repeated = std::ranges::unique(separating);
+    separating.erase(repeated.begin(), repeated.end());
+  }
   if (auto status = lap(stats.prove_ns, "GPU proof"); !status) return status;
 
   // ---- refinement and SAT, for the candidates the window proof leaves open.
@@ -2637,6 +2800,13 @@ Status RewriteEngine::fraig_round(DeviceAig& graph, const FraigOptions& options,
                                             work.sat_patterns.data() + window_slots + 1,
                                             work.sat_literals.size() * 4, cudaMemcpyDeviceToHost,
                                             nullptr); !status) return status;
+  }
+  // The assignments that separated pairs join them.
+  for (const auto assignment : separating) {
+    if (work.sat_offsets.size() > kRoundPatterns) break;
+    for (NodeId n = 1; n <= inputs; ++n)
+      work.sat_literals.push_back((n << 1) | ((assignment >> (n - 1)) & 1u));
+    work.sat_offsets.push_back(static_cast<std::uint32_t>(work.sat_literals.size()));
   }
 
   // ---- the proved candidates, as a selection for the commit.
