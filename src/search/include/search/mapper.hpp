@@ -45,6 +45,7 @@ class Mapper {
     // The tree: steps over the leaves (0-5) and earlier steps (6 and up), and its root literal.
     std::uint32_t steps = 0;
     std::uint8_t step_count = 0, root = 0;
+    bool split = false;  // the tree was looked for
   };
   // A conjunction or parity of literals 2 * signal + inverted.
   struct Step {
@@ -77,7 +78,9 @@ class Mapper {
   int arrival(const Cut& cut) const;
   std::uint32_t form(Table table);
   void decompose(Table table, Form& f);
-  bool merge(const Cut& x, const Cut& y, int leaves, Cut& to) const;
+  using Places = std::array<std::array<std::uint8_t, kLeaves + 1>, 2>;
+  static bool join(const Cut& x, const Cut& y, int leaves, Cut& to, Places& at);
+  static Table conjunction(const Cut& x, const Cut& y, unsigned inverted, const Places& at);
   int phase_arrival(const Cut& cut, const Form& f, int phase) const;
   int tree_arrival(const Cut& cut, const Form& f) const;
   // Earliest way to build a cut, or the smallest one that is early enough. Phase 0 and 1 are the

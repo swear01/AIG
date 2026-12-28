@@ -602,6 +602,7 @@ struct Worker {
 
 Front search(const std::vector<Aig>& starts, const Options& options, Report* report) {
   if (starts.empty()) throw std::invalid_argument("no starting circuit");
+  if (starts[0].num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
   if (options.threads < 1 || !(options.epoch_ms > 0 && options.epoch_ms < 1e9))
     throw std::invalid_argument("threads and epoch must be positive");
   if (!options.epochs && !(options.cpu_seconds > 0) && !(options.wall_seconds > 0))
@@ -613,13 +614,16 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
   };
 
   Shared shared;
-  {
+  const auto start = [&](const Engine& e) {
+    shared.starts.emplace_back(e.depth(), e.save());
+    add(shared.front, e.depth(), shared.starts.back().second);
+  };
+  if (starts.size() > 1) {
     Engine e(options.seed, starts[0], options.settings);
     for (const Aig& net : starts) {
       e.load(net);
       if (!e.correct()) throw std::invalid_argument("starting circuits differ in function");
-      shared.starts.emplace_back(e.depth(), e.save());
-      add(shared.front, e.depth(), shared.starts.back().second);
+      start(e);
     }
   }
   std::vector<std::optional<Worker>> workers(static_cast<std::size_t>(options.threads));
@@ -656,6 +660,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     std::exception_ptr failed;
     try {
       w.emplace(options, shared, index, starts[0]);
+      if (index == 0 && starts.size() == 1) start(w->engine);  // it holds this circuit already
     } catch (...) {
       failed = std::current_exception();
     }
