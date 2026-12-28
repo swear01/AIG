@@ -117,7 +117,17 @@ struct Worker {
       o.exact_passes = pick(3);
       o.noise = uniform() < 0.7 ? 0.3 * uniform() : 0;
       const int kind = pick(3);  // as shallow as possible, one level less, or for area only
-      result = mapper.run(result, kind == 0 ? 0 : depth - (kind == 1), o, rng, work);
+      int goal = kind == 0 ? 0 : depth - (kind == 1);
+      const double between = options.settings.rebuild_between;
+      if (kind != 1 && between > 0 && uniform() < between) {
+        // Any depth from the shallowest circuit to this one, or from here to the next one.
+        const auto after = front.upper_bound(depth);
+        const int low = kind == 0 ? front.begin()->first : depth;
+        const int next_depth = after == front.end() ? depth * 5 / 4 + 2 : after->first;
+        const int high = kind == 0 ? depth : next_depth;
+        goal = low + pick(std::max(1, high - low));
+      }
+      result = mapper.run(result, goal, o, rng, work);
     }
     result = sweep(result, work);
     const int rounds = 1 + pick(4), least = pick(4) ? 0 : 1;
@@ -265,7 +275,10 @@ struct Worker {
         const int depth = engine.depth();
         if (depth <= aim) aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
         const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate);
-        if (stuck && retries-- > 0) {
+        const auto used = static_cast<double>(engine.clock() - began);
+        const bool more = cfg.retry_share <= 0 ||
+                          used <= cfg.retry_share * static_cast<double>(engine.clock());
+        if (stuck && more && retries-- > 0) {
           // Change the structure and go on from there.
           if (cfg.retry_moves >= 1)
             engine.shake(1 + engine.pick(static_cast<int>(cfg.retry_moves)));

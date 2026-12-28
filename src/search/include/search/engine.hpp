@@ -58,6 +58,7 @@ struct Settings {
   X(rebuild, 0)              /* share of the work spent on passes over whole circuits */         \
   X(rebuild_steps, 4)        /* passes without progress before starting over */                 \
   X(polish, 0)               /* share of the work spent on area steps only */                    \
+  X(rebuild_between, 0)      /* passes that aim at a depth between two of the front */           \
   X(reach, 3)                /* start from circuits up to this many levels deeper */             \
   X(cleanup, 20)             /* area steps after each depth step */                              \
   X(patience, 600)           /* area steps without progress before restarting */                 \
@@ -73,6 +74,7 @@ struct Settings {
   X(stride, 0.1)             /* largest share of the depth removed in one round */                \
   X(retries, 200)            /* times an episode goes on after no gate can be rebuilt earlier */  \
   X(retry_moves, 4)          /* most gates rebuilt at any cost before going on */                 \
+  X(retry_share, 0)          /* no more retries after this share of all work, 0: no limit */     \
   X(retry_walk, 200)         /* area steps before going on */
 #define X(name, value) double name = value;
   AIG_SEARCH_SETTINGS(X)
