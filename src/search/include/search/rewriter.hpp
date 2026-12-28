@@ -1,5 +1,6 @@
 // Rewrites a whole circuit for area: every gate may be replaced by a library structure over a
-// cut of four signals when that saves gates, counting those that exist already.
+// cut of four signals when that saves gates, counting those that exist already. Other passes use
+// one larger cut per gate: they factor its function anew, or build it from signals nearby.
 #pragma once
 
 #include <array>
@@ -16,6 +17,7 @@ class Rewriter {
   struct Options {
     int cuts = 8;           // kept per gate
     int leaves = 4;         // more: one reconvergent cut of this size, as a factored form
+    int added = -1;         // from 0: at most so many new gates over other signals of the cut
     int least = 1;          // gates that a replacement must save; 0 also takes equal ones
     bool keep_depth = true; // no output gets later than `depth`
   };
@@ -33,13 +35,17 @@ class Rewriter {
   int find(int x, int y) const;  // gate with these operands, or -1
   void put(int k);
   void take_out(int k);
+  void note_users(int k);
   int gate(int x, int y);  // literal of a conjunction
   int release(int k);      // gates that disappear without gate k
   void restore(int k);
   void remove(int k);
   void enumerate(int k, int limit);
   bool rewrite(int k, const Options& options, std::mt19937_64& rng);
+  void open_cut(int k, std::size_t most);
+  std::size_t tables(std::size_t leaves);  // of the cone over the cut; the words per signal
   bool refactor(int k, const Options& options, std::mt19937_64& rng);
+  bool resubstitute(int k, const Options& options, std::mt19937_64& rng);
   bool replace(int k, int lit);
   // A structure that is not built, only priced. Its new gates get numbers from kNew.
   static constexpr int kNew = 1 << 28;
@@ -54,6 +60,19 @@ class Rewriter {
   std::vector<int> trial_levels_;
   std::vector<int> cut_, cone_, where_;
   std::vector<std::uint64_t> words_;
+  // Users of each gate in the order in which they were reached, for resubstitution.
+  struct User {
+    int gate, next;
+  };
+  std::vector<User> users_;
+  std::vector<int> first_user_;
+  struct Side {  // a signal, maybe inverted
+    int lit;
+    const std::uint64_t* table;
+    std::uint64_t flip;
+  };
+  std::vector<Side> covers_, parts_;
+  std::vector<std::uint64_t> target_, rest_;
 
   std::vector<int> a_, b_, level_, refs_, required_, moved_, table_;
   std::size_t taken_ = 0;  // slots of table_ that are not empty

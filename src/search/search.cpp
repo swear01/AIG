@@ -1,5 +1,6 @@
 #include "search/search.hpp"
 
+#include "search/balance.hpp"
 #include "search/mapper.hpp"
 #include "search/rewriter.hpp"
 #include "search/sweep.hpp"
@@ -244,6 +245,8 @@ struct Worker {
       const Aig& net = nets[n];
       const int depth = static_cast<int>(aig::depth(net));
       if (!timed([&](auto& work) { rewrite(net, 1, work); })) return;
+      const bool resub = options.settings.opening_resub > 0;
+      std::vector<Aig> mapped;
       for (const int leaves : {4, 6}) {
         Mapper::Options o;
         o.leaves = leaves;
@@ -261,11 +264,45 @@ struct Worker {
               }
             }))
           return;
+        if (resub) {
+          mapped.insert(mapped.end(), results.begin(), results.end());
+          continue;
+        }
         for (const Aig& x : results)
           if (!timed([&](auto& work) { rewrite(x, 1, work); })) return;
       }
+      if (resub) {
+        Aig own = net;
+        if (!squeeze(own, timed)) return;
+        for (Aig& x : mapped)
+          if (!squeeze(x, timed)) return;
+      }
       if (!polished_front()) return;
     }
+  }
+  // Area passes of every kind over one circuit, offered to the front one by one.
+  template <class Timed>
+  bool squeeze(Aig& net, Timed timed) {
+    struct Step {
+      int leaves, added, least;  // no leaves: balance
+    };
+    constexpr Step kSteps[] = {{4, -1, 1}, {8, 2, 1}, {4, -1, 0}, {8, 3, 0},  {4, -1, 0}, {8, 3, 0},
+                               {0, 0, 0},  {10, -1, 0}, {8, 3, 0}, {4, -1, 0}, {10, 3, 0}};
+    for (const Step& s : kSteps)
+      if (!timed([&](auto& work) {
+            if (s.leaves == 0) {
+              net = balance(net, work);
+            } else {
+              Rewriter::Options o;
+              o.leaves = s.leaves;
+              o.added = s.added;
+              o.least = s.least;
+              net = rewriter.run(net, 0, o, rng, work);
+            }
+            offer(net);
+          }))
+        return false;
+    return true;
   }
   bool offer(const Aig& net) {
     const auto after = front.upper_bound(static_cast<int>(aig::depth(net)));

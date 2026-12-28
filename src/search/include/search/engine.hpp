@@ -62,6 +62,7 @@ struct Settings {
   X(rebuild_between, 0)      /* passes that aim at a depth between two of the front */           \
   X(opening, 0)              /* starting circuits that first get every kind of pass once */     \
   X(opening_dry, 60)         /* area steps without progress that end an area phase there */     \
+  X(opening_resub, 0)        /* 1: several area passes there, with resubstitution */            \
   X(ladder, 0)               /* passes over whole circuits that serve several depths */         \
   X(ladder_points, 3)        /* ways to build a gate that they keep */                          \
   X(ladder_goals, 6)         /* depths per pass */                                              \

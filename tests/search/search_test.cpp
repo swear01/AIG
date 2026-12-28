@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "search/balance.hpp"
 #include "search/engine.hpp"
 #include "search/mapper.hpp"
 #include "search/rewriter.hpp"
@@ -246,13 +247,16 @@ void whole_passes() {
         o.leaves = i % 4 == 1 ? 4 : 5 + i % 8;
         o.least = i % 3 != 0;
         o.keep_depth = i % 5 != 0;
+        if (i % 8 > 4) o.added = i / 8 % 4;
         net = rewriter.run(net, 0, o, rng, work);
         EXPECT(static_cast<int>(net.num_ands()) <= area);
         if (o.keep_depth) EXPECT(static_cast<int>(depth(net)) <= before);
         const Aig swept = search::sweep(net, work);
         EXPECT(swept.num_ands() <= net.num_ands());
         EXPECT(depth(swept) <= depth(net));
-        net = swept;
+        net = search::balance(swept, work);
+        EXPECT(net.num_ands() <= swept.num_ands());
+        EXPECT(depth(net) <= depth(swept));
       }
       EXPECT(check_topological(net).has_value());
       EXPECT(search::equivalent(net, golden));
