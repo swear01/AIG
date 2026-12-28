@@ -189,6 +189,7 @@ void repeats() {
   check_front(other, golden);
   // And threads of their own for new levels.
   options.settings.below_threads = 1;
+  options.settings.cut_factor = 1;
   options.settings.below_dive = 0.5;
   options.settings.dive_probability = 0;
   const search::Front divided = search::search({golden}, options);

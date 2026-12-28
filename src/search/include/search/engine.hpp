@@ -47,6 +47,7 @@ struct Settings {
   X(cut_leaves, 10)          /* leaves of a collapsed cut, at most 16 */                         \
   X(cubes, 40)               /* products of a collapsed cut */                                   \
   X(cut_checks, 12)          /* checks of a collapsed cut on all patterns */                     \
+  X(cut_factor, 0)           /* 1: signals that arrive late are taken out of its products */     \
   X(depth_memory, 8)         /* depth steps before retrying a gate that failed */                \
   X(critical_samples, 3)     /* rebuildable gates compared per depth step */                     \
   X(kind_power, 1)           /* how strongly depth moves are tried by their yield; 0: always */  \
@@ -214,6 +215,9 @@ class Engine {
   struct Cube {
     unsigned pos, neg;
   };
+  struct Shape {
+    int level, lit, gates;
+  };
   using Sample = std::array<Word, kMostSample>;
   // Up to 128 observable patterns with value 1 and as many with value 0, side by side.
   using Pack = std::array<Word, 4>;
@@ -266,6 +270,7 @@ class Engine {
   bool balance(int k);
   bool expand(int k);
   bool collapse(int k);
+  Shape sum(std::vector<Cube> cubes, const std::vector<int>& cut, int from, bool make);
   void patterns(const std::vector<int>& cut, std::vector<Word>& on, std::vector<Word>& off);
   int late(int goal);
   bool deepen_at(int k, int kind);

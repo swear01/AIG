@@ -79,7 +79,8 @@ void Settings::set(std::string_view name, double value) {
   if (next.cut_leaves < 3 || next.cut_leaves > 16 || next.pair_factors < 2 ||
       next.exchange_low <= 0 || next.exchange_high < next.exchange_low || next.growth < 1 ||
       next.kind_memory < 1 || next.remap_leaves < 2 || next.remap_cuts < 1 ||
-      (next.below_growth > 0 && next.below_growth < 1) || next.charge_running > 1)
+      (next.below_growth > 0 && next.below_growth < 1) || next.charge_running > 1 ||
+      next.cut_factor > 1)
     throw std::invalid_argument("setting out of range: " + std::string(name));
   *this = next;
 }
@@ -1364,6 +1365,62 @@ void Engine::patterns(const Ints& cut, std::vector<Word>& on, std::vector<Word>&
   advance(60 * sampled_words_ + (std::size_t{2} << n));
 }
 
+// Shape of a sum of products over the cut: a literal that arrives at level `from` or later and is
+// in several products is factored out, the latest first. `make` builds it; else lit is unused.
+Engine::Shape Engine::sum(std::vector<Cube> cubes, const Ints& cut, int from, bool make) {
+  int gates = 0;
+  Ints terms, parts;  // complemented terms, or their levels
+  const auto literal = [&](int i, unsigned inv) {
+    return make ? 2 * cut[i] + static_cast<int>(inv) : g_.level[cut[i]];
+  };
+  // Joins `parts` to a term.
+  const auto finish = [&] {
+    gates += std::max(0, static_cast<int>(parts.size()) - 1);
+    terms.push_back(make ? tree(parts) ^ 1 : tree_level(parts));
+    parts.clear();
+  };
+  while (from < INT_MAX && cubes.size() > 1) {
+    int best = -1, count = 1;
+    unsigned inv = 0;
+    for (int i = 0; i < static_cast<int>(cut.size()); ++i) {
+      if (g_.level[cut[i]] < from) continue;
+      if (best >= 0 && g_.level[cut[i]] < g_.level[cut[best]]) continue;
+      for (unsigned side = 0; side < 2; ++side) {
+        int uses = 0;
+        for (const Cube& q : cubes) uses += static_cast<int>((side ? q.neg : q.pos) >> i & 1);
+        const bool later = best >= 0 && g_.level[cut[i]] > g_.level[cut[best]];
+        if (uses > count || (uses > 1 && later)) best = i, inv = side, count = uses;
+      }
+    }
+    if (best < 0) break;
+    std::vector<Cube> inner, rest;
+    for (Cube q : cubes) {
+      unsigned& side = inv ? q.neg : q.pos;
+      if (side >> best & 1) {
+        side &= ~(1u << best);
+        inner.push_back(q);
+      } else {
+        rest.push_back(q);
+      }
+    }
+    const Shape shape = sum(std::move(inner), cut, from, make);
+    gates += shape.gates;
+    parts = {literal(best, inv), make ? shape.lit : shape.level};
+    finish();
+    cubes = std::move(rest);
+  }
+  for (const Cube& q : cubes) {
+    for (unsigned left = q.pos | q.neg; left; left &= left - 1) {
+      const int i = std::countr_zero(left);
+      parts.push_back(literal(i, q.neg >> i & 1));
+    }
+    finish();
+  }
+  gates += std::max(0, static_cast<int>(terms.size()) - 1);
+  if (make) return {0, tree(terms) ^ 1, gates};
+  return {tree_level(terms), 0, gates};
+}
+
 // Rebuilds the observed gate k as an arrival-balanced sum of products over a cut. Cut patterns
 // are don't-cares until the sample or a failed check shows that they matter.
 bool Engine::collapse(int k) {
@@ -1399,6 +1456,7 @@ bool Engine::collapse(int k) {
   arena_.resize(4 * m);
   std::vector<Cube>&chosen = best_cubes_, &cubes = cubes_;
   int inverted = 0;
+  int late_from = INT_MAX;  // signals from this level on are factored out
   patterns(cut, on, off);
   for (int checks = static_cast<int>(cfg_.cut_checks);; --checks) {
     for (int s = 1 << n; n < 6 && s < 64; s *= 2) {
@@ -1408,6 +1466,7 @@ bool Engine::collapse(int k) {
     // Estimate the depth of both phases and build only the shallower one, if it helps.
     chosen.clear();
     int least = loose_ ? INT_MAX : g_.level[k];
+    int gates = INT_MAX;
     const auto limit = static_cast<std::size_t>(cfg_.cubes);
     for (int phase = 0; phase < 2; ++phase) {
       for (std::size_t i = 0; i < m; ++i) upper[i] = phase ? ~on[i] : ~off[i];
@@ -1424,7 +1483,28 @@ bool Engine::collapse(int k) {
         products_.push_back(tree_level(levels_));
       }
       const int level = tree_level(products_);
-      if (level < least || (!chosen.empty() && level == least && cubes.size() < chosen.size())) {
+      if (cfg_.cut_factor > 0) {
+        const auto offer = [&](Shape shape, int from) {
+          if (shape.level > least) return;
+          if (shape.level == least && (chosen.empty() || shape.gates >= gates)) return;
+          least = shape.level;
+          gates = shape.gates;
+          late_from = from;
+          inverted = phase;
+          chosen = cubes;
+        };
+        int flat = static_cast<int>(cubes.size()) - 1;
+        for (const Cube& q : cubes) flat += std::max(0, std::popcount(q.pos | q.neg) - 1);
+        offer({level, 0, flat}, INT_MAX);
+        // Take out the signals from each arrival time on.
+        for (int i = 0; i < n && cubes.size() > 1; ++i) {
+          const int from = g_.level[cut[i]];
+          if (i && from == g_.level[cut[i - 1]]) continue;
+          offer(sum(cubes, cut, from, false), from);
+          advance(100 + 60 * cubes.size());
+        }
+      } else if (level < least ||
+                 (!chosen.empty() && level == least && cubes.size() < chosen.size())) {
         least = level;
         inverted = phase;
         chosen = cubes;
@@ -1458,16 +1538,7 @@ bool Engine::collapse(int k) {
       }
   }
   mark_cone(k);
-  products_.clear();
-  for (const Cube& q : chosen) {
-    leaves_.clear();
-    for (unsigned left = q.pos | q.neg; left; left &= left - 1) {
-      const int i = std::countr_zero(left);
-      leaves_.push_back(2 * cut[i] + static_cast<int>(q.neg >> i & 1));
-    }
-    products_.push_back(tree(leaves_) ^ 1);
-  }
-  const int lit = tree(products_) ^ 1 ^ inverted;
+  const int lit = sum(chosen, cut, late_from, true).lit ^ inverted;
   if (!loose_ && g_.level[lit >> 1] >= g_.level[k]) return false;
   substitute(k, lit);
   return true;
