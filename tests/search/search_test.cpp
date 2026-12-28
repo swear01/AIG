@@ -276,6 +276,7 @@ void whole_passes() {
     options.settings.polish = polish;
     options.settings.rebuild_resub = polish;
     options.settings.opening_rounds = polish > 0 ? 3 : 0;
+    options.settings.opening_flows = 20 * polish;
     options.settings.pause = polish > 0;
     const search::Front first = search::search({golden}, options);
     EXPECT(first == search::search({golden}, options));

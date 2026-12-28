@@ -63,6 +63,7 @@ struct Settings {
   X(opening, 0)              /* starting circuits that first get every kind of pass once */     \
   X(opening_dry, 60)         /* area steps without progress that end an area phase there */     \
   X(opening_rounds, 0)       /* first this many mappings of the front with area passes */       \
+  X(opening_flows, 0)        /* microseconds per gate for the fixed flows, one per thread */    \
   X(rebuild_resub, 0)        /* passes over whole circuits that use resubstitution */           \
   X(ladder, 0)               /* passes over whole circuits that serve several depths */         \
   X(ladder_points, 3)        /* ways to build a gate that they keep */                          \

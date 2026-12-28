@@ -1,6 +1,7 @@
 #include "search/search.hpp"
 
 #include "search/balance.hpp"
+#include "search/flows.hpp"
 #include "search/mapper.hpp"
 #include "search/rewriter.hpp"
 #include "search/sweep.hpp"
@@ -13,6 +14,8 @@
 #include <exception>
 #include <mutex>
 #include <optional>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <tuple>
 
@@ -334,6 +337,75 @@ struct Worker {
       if (!squeeze(net, timed)) return;
     }
   }
+  // One of the fixed flows, from one of the starting circuits, for a time that grows with its size.
+  template <class Proceed>
+  void open_flow(int index, Proceed proceed) {
+    const auto which = static_cast<std::size_t>(index);
+    const std::size_t from = which / flows().size() % front.size();
+    const Aig start = std::next(front.begin(), static_cast<std::ptrdiff_t>(from))->second;
+    const int deep = static_cast<int>(aig::depth(start));
+    int low = deep;
+    std::istringstream line(flows()[which % flows().size()]);
+    std::vector<std::string> steps;
+    std::size_t again = 0;
+    for (std::string x; line >> x;) {
+      if (x == "|") again = steps.size();
+      else steps.push_back(x);
+    }
+    const auto share = [&](const char* x) {
+      return low + static_cast<int>(std::lround((deep - low) * std::strtod(x, nullptr)));
+    };
+    const auto end = engine.clock() + static_cast<std::uint64_t>(
+        1000.0 * options.settings.opening_flows * start.num_ands());
+    Aig net = start;
+    for (std::size_t at = 0; engine.clock() < end; ++at) {
+      if (at == steps.size()) {
+        if (again == 0) return;
+        at = again;
+      }
+      const std::string& step = steps[at];
+      const auto has = [&](char x) { return step.find(x) != std::string::npos; };
+      std::uint64_t work = 0;
+      if (step[0] == 'R') {
+        net = start;
+      } else if (step[0] == 'X') {
+        net = std::next(front.begin(), pick(static_cast<int>(front.size())))->second;
+      } else if (step[0] == 'F') {
+        const auto after = front.upper_bound(share(step.c_str() + 1));
+        net = (after == front.begin() ? after : std::prev(after))->second;
+      } else if (step[0] == 'b') {
+        net = balance(net, work);
+      } else if (step[0] == 'M') {
+        Mapper::Options o;
+        const std::string goal = step.substr(3, step.rfind(',') - 3);
+        o.leaves = step[1] - '0';
+        o.cuts = o.leaves == 4 ? 12 : 10;
+        o.exact_passes = step[step.rfind(',') + 1] - '0';
+        o.trees = has('t');
+        o.noise = has('n') ? 0.15 : 0;
+        const int depth = goal[0] == 'd'   ? static_cast<int>(aig::depth(net)) +
+                                                 std::atoi(goal.c_str() + 1)
+                          : goal[0] == 'y' ? share(goal.c_str() + 1)
+                          : goal[0] == 'a' ? 1 << 20
+                                           : 0;
+        net = sweep(mapper.run(net, depth, o, rng, work), work);
+      } else {
+        Rewriter::Options o;
+        o.least = has('z') ? 0 : 1;
+        o.keep_depth = !has('k');
+        if (step[0] == 'f') o.leaves = 10;
+        if (step[0] == 's') {
+          o.leaves = std::atoi(step.c_str() + 1);
+          o.added = step[step.find(',') + 1] - '0';
+        }
+        net = rewriter.run(net, 0, o, rng, work);
+      }
+      low = std::min(low, static_cast<int>(aig::depth(net)));
+      if (work > 0) offer(net);
+      engine.advance(work);
+      if (!proceed()) return;
+    }
+  }
   bool offer(const Aig& net) {
     const auto after = front.upper_bound(static_cast<int>(aig::depth(net)));
     if (after != front.begin() && std::prev(after)->second.num_ands() <= net.num_ands())
@@ -444,6 +516,7 @@ struct Worker {
       return going;
     };
     if (cfg.opening >= 1 && front.begin()->second.num_ands() > 0) open(index, proceed);
+    if (cfg.opening_flows > 0 && front.begin()->second.num_ands() > 0) open_flow(index, proceed);
     if (cfg.opening_rounds >= 1 && front.begin()->second.num_ands() > 0)
       open_rounds(index, proceed);
     while (proceed()) {
