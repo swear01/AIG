@@ -56,8 +56,8 @@ std::vector<std::array<std::uint16_t, 3>> signature(const Aig& g) {
   for (NodeId k = g.first_and(); k < g.num_nodes(); ++k) {
     const std::uint16_t a = value(g.fanin0[k]), b = value(g.fanin1[k]);
     table[k] = a & b;
-    const auto [low, high] = std::minmax(positive(a), positive(b));
-    result.push_back({positive(table[k]), low, high});
+    const std::uint16_t p = positive(a), q = positive(b);
+    result.push_back({positive(table[k]), std::min(p, q), std::max(p, q)});
   }
   std::sort(result.begin(), result.end());
   return result;

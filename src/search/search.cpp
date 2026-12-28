@@ -247,7 +247,9 @@ struct Worker {
         Rewriter::Options o;
         o.least = 0;
         o.leaves = leaves;
-        t.net = sweep(rewriter.run(t.net, 0, o, rng, work), work);
+        t.net = rewriter.run(t.net, 0, o, rng, work);
+        // Large tables make this slower than the rewriting, so only once per round.
+        if (leaves > 4) t.net = sweep(t.net, work);
         versions.push_back(t.net);
       };
       const bool slow = t.gain < 5 * cfg.opening_least;
@@ -275,7 +277,7 @@ struct Worker {
         std::stable_sort(versions.begin(), versions.end(), [](const Aig& x, const Aig& y) {
           return x.num_ands() < y.num_ands();
         });
-        t.net = sweep(blend(versions, 0, rng, work), work);
+        t.net = blend(versions, 0, rng, work);
       }
       offer(t.net, true);
       t.gain = 1 - t.net.num_ands() / before;
@@ -295,7 +297,7 @@ struct Worker {
       goals.erase(std::unique(goals.begin(), goals.end()), goals.end());
       bool going = true;
       mapper.run(net, goals, static_cast<int>(cfg.ladder_points), o, rng, work, [&](Aig x) {
-        offer(x);
+        offer(x, true);
         follow(std::move(x));
         return going = spend(work);
       });
@@ -374,11 +376,11 @@ struct Worker {
     }
   }
   // Checks a circuit that a pass left and adds it to the front if it is better.
-  bool offer(const Aig& candidate, bool swept = false) {
+  bool offer(const Aig& candidate, bool as_it_is = false) {
     if (!improves(candidate)) return false;
     // The area steps load it when its turn comes.
     std::uint64_t work = 0;
-    const Aig net = swept ? candidate : sweep(candidate, work);
+    const Aig net = as_it_is ? candidate : sweep(candidate, work);
     if (!computes(net, *shared.functions, work))
       throw std::logic_error("a pass changed the function");
     engine.advance(work);
