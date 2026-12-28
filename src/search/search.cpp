@@ -58,6 +58,7 @@ struct Worker {
   // Episodes of area steps only: own work per depth, and the size that the last one left.
   std::map<int, std::pair<double, std::uint32_t>> polished;
   double polish_work = 0;
+  double fresh_work = 0;  // the part of it on rebuilt circuits
 
   Worker(const Options& o, Shared& s, int index, const Aig& golden)
       : options(o),
@@ -211,10 +212,25 @@ struct Worker {
       }
     }
     const auto began = engine.clock();
-    engine.load(front.at(from));
-    shrink(from, proceed);
+    const double share = options.settings.polish_fresh;
+    const bool fresh = share > 0 && fresh_work <= share * polish_work;
+    if (fresh) {
+      // Another structure, even if larger at first: area steps rarely leave the one they are in.
+      std::uint64_t passes = 0;
+      const Aig net = pass(front.at(from), passes);
+      engine.advance(passes);
+      engine.load(net);
+      record();
+      // A few steps per gate, so that a large circuit does not take over.
+      auto left = static_cast<std::uint64_t>(options.settings.fresh_steps * engine.area());
+      shrink(std::max(from, engine.depth()), [&] { return left > 0 && left-- && proceed(); });
+    } else {
+      engine.load(front.at(from));
+      shrink(from, proceed);
+    }
     const auto work = static_cast<double>(engine.clock() - began);
     polish_work += work;
+    if (fresh) fresh_work += work;
     auto& [total, size] = polished[from];
     total += work;
     if (const auto it = front.find(from); it != front.end()) size = it->second.num_ands();

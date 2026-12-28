@@ -62,6 +62,8 @@ struct Settings {
   X(rebuild_between, 0)      /* passes that aim at a depth between two of the front */           \
   X(rebuild_trees, 0)        /* mapping passes that also split functions into blocks */          \
   X(polish, 0)               /* share of the work spent on area steps only */                    \
+  X(polish_fresh, 0)         /* share of that which starts from a rebuilt circuit */             \
+  X(fresh_steps, 100)        /* area steps per gate there, at most */                            \
   X(pause, 0)                /* 1: long episodes pause while rebuild or polish is behind */      \
   X(reach, 3)                /* start from circuits up to this many levels deeper */             \
   X(cleanup, 20)             /* area steps after each depth step */                              \

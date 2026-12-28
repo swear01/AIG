@@ -271,9 +271,12 @@ void whole_passes() {
   for (double polish : {0.0, 0.3, 1.0}) {
     options.settings.polish = polish;
     options.settings.pause = polish > 0;
-    const search::Front first = search::search({golden}, options);
-    EXPECT(first == search::search({golden}, options));
-    check_front(first, golden);
+    for (double fresh : {0.0, 0.5}) {
+      options.settings.polish_fresh = fresh;
+      const search::Front first = search::search({golden}, options);
+      EXPECT(first == search::search({golden}, options));
+      check_front(first, golden);
+    }
   }
 }
 
