@@ -268,9 +268,12 @@ void whole_passes() {
   options.settings.rebuild_trees = 0.5;
   options.settings.retry_share = 0.1;
   const Aig golden = random_circuit(10, 400, 6, 3);
-  const search::Front first = search::search({golden}, options);
-  EXPECT(first == search::search({golden}, options));
-  check_front(first, golden);
+  for (double polish : {0.0, 0.3, 1.0}) {
+    options.settings.polish = polish;
+    const search::Front first = search::search({golden}, options);
+    EXPECT(first == search::search({golden}, options));
+    check_front(first, golden);
+  }
 }
 
 }  // namespace
