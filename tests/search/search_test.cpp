@@ -215,6 +215,8 @@ void corner_cases() {
   EXPECT(rejects([&] { settings.set("cut_leaves", 17); }));
   EXPECT(rejects([&] { settings.set("kind_memory", 0); }));
   EXPECT(rejects([&] { settings.set("rebuild_steps", 0); }));
+  EXPECT(rejects([&] { settings.set("ladder_points", 0); }));
+  EXPECT(rejects([&] { settings.set("ladder_kept", 0); }));
   EXPECT(settings.cut_leaves == search::Settings{}.cut_leaves);
   EXPECT(!search::equivalent(adder(2), random_circuit(4, 30, 3, 1)));
 }
@@ -277,9 +279,90 @@ void whole_passes() {
   }
 }
 
+// Simulation in pieces finds the outputs and any difference, also in the last piece.
+void streams() {
+  std::uint64_t work = 0;
+  for (std::uint32_t inputs : {1u, 5u, 10u, 12u, 13u, 15u}) {
+    const Aig golden = random_circuit(inputs, 200, 5, inputs + 40);
+    const std::vector<std::uint64_t> tables = search::outputs(golden);
+    const std::size_t words = search::table_words(inputs);
+    EXPECT(tables.size() == words * golden.num_pos());
+    EXPECT(search::computes(golden, tables, work));
+    EXPECT(search::computes(search::sweep(golden, work), tables, work));
+    for (std::size_t at : {std::size_t{0}, words - 1, tables.size() - 1}) {
+      std::vector<std::uint64_t> other = tables;
+      other[at] ^= std::uint64_t{1} << 63;
+      EXPECT(!search::computes(golden, other, work));
+    }
+    Aig more = golden;
+    more.add_po(kLitTrue);
+    EXPECT(!search::computes(more, tables, work));
+    // One gate more that is 1 for a single pattern.
+    Aig wrong = golden;
+    Lit all = kLitTrue;
+    for (std::uint32_t i = 0; i < inputs; ++i)
+      all = all == kLitTrue ? wrong.pi_lit(i) : wrong.add_and(std::min(all, wrong.pi_lit(i)),
+                                                             std::max(all, wrong.pi_lit(i)));
+    const Lit out = wrong.pos[0];
+    const Lit x = wrong.add_and(std::min(out, all), std::max(out, all));
+    const Lit y = lit_not(wrong.add_and(std::min(lit_not(out), lit_not(all)),
+                                        std::max(lit_not(out), lit_not(all))));
+    wrong.pos[0] = lit_not(wrong.add_and(std::min(y, lit_not(x)), std::max(y, lit_not(x))));
+    EXPECT(!search::computes(wrong, tables, work));  // the inverse of out ^ all
+  }
+}
+
+// One enumeration of cuts for several depths, and the passes that open a search.
+void several_depths() {
+  std::mt19937_64 rng(9);
+  search::Mapper mapper;
+  std::uint64_t work = 0;
+  for (std::uint32_t inputs : {1u, 6u, 9u, 13u}) {
+    const Aig golden = inputs == 6 ? adder(3) : random_circuit(inputs, 300, 7, inputs);
+    const int before = static_cast<int>(depth(golden));
+    const std::vector<int> goals{1, before, before + 3};
+    for (int i = 0; i < 20; ++i) {
+      search::Mapper::Options o;
+      o.leaves = 2 + i % 5;
+      o.cuts = 1 + i % 9;
+      o.exact_passes = i % 3;
+      o.noise = 0.1 * (i % 3);
+      o.trees = i % 2;
+      int results = 0;
+      mapper.run(golden, goals, 1 + i % 4, o, rng, work, [&](Aig net) {
+        EXPECT(check_topological(net).has_value());
+        EXPECT(search::equivalent(net, golden));
+        ++results;
+        return true;
+      });
+      EXPECT(results == 3);
+      mapper.run(golden, goals, 2, o, rng, work, [&](Aig) { return --results > 1; });
+      EXPECT(results == 1);
+    }
+  }
+  search::Options options;
+  options.epochs = 4;
+  options.epoch_ms = 30;
+  options.settings.rebuild = 0.6;
+  options.settings.opening = 2;
+  options.settings.ladder = 0.7;
+  options.settings.retries = 5;
+  const Aig golden = random_circuit(10, 400, 6, 3);
+  std::uint64_t ignored = 0;
+  const std::vector<Aig> starts{golden, search::Rewriter().run(golden, 0, {}, rng, ignored)};
+  for (int threads : {1, 3}) {
+    options.threads = threads;
+    const search::Front first = search::search(starts, options);
+    EXPECT(first == search::search(starts, options));
+    check_front(first, golden);
+  }
+}
+
 }  // namespace
 
 int main() {
+  streams();
+  several_depths();
   whole_passes();
   engine_steps();
   remaps();

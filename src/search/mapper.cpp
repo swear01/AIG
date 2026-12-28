@@ -247,7 +247,7 @@ int Mapper::phase_arrival(const Cut& cut, const Form& f, int phase) const {
   for (int i = 0; i < cut.size; ++i)
     weight[i] = std::uint64_t{1} << std::max(0, arrival_[cut.leaf[i]] - base);
   std::uint64_t sum = 0;
-  const Cube* q = &cubes_[f.first[phase]];
+  const Cube* q = cubes_.data() + f.first[phase];
   for (int c = 0; c < f.count[phase]; ++c) {
     std::uint64_t product = 0;
     for (unsigned left = q[c].pos | q[c].neg; left; left &= left - 1)
