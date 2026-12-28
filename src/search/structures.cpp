@@ -30,7 +30,8 @@ constexpr std::array<rwr::Subgraph, kCount> kGraphs = [] {
 constexpr std::array<std::uint16_t, rwr::kNumClasses + 1> kFirst = [] {
   std::array<std::uint16_t, rwr::kNumClasses + 1> out{};
   for (const Record& r : kRecords) ++out[r.cls + 1u];
-  for (std::size_t c = 1; c < out.size(); ++c) out[c] = static_cast<std::uint16_t>(out[c] + out[c - 1]);
+  for (std::size_t c = 1; c < out.size(); ++c)
+    out[c] = static_cast<std::uint16_t>(out[c] + out[c - 1]);
   return out;
 }();
 

@@ -560,7 +560,8 @@ void Engine::remap(int goal) {
 
 bool Engine::correct() const {
   for (int o = 0; o < outputs_; ++o)
-    if (!same_table(full(g_.outs[o] >> 1), spec_->data() + static_cast<std::size_t>(o) * words_, sign(g_.outs[o]), words_))
+    if (!same_table(full(g_.outs[o] >> 1), spec_->data() + static_cast<std::size_t>(o) * words_,
+                    sign(g_.outs[o]), words_))
       return false;
   return true;
 }

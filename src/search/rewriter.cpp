@@ -65,6 +65,13 @@ void Rewriter::put(int k) {
   table_[at] = k;
 }
 
+void Rewriter::note_users(int k) {
+  for (int x : {a_[k] >> 1, b_[k] >> 1}) {
+    users_.push_back({k, first_user_[x]});
+    first_user_[x] = static_cast<int>(users_.size()) - 1;
+  }
+}
+
 void Rewriter::take_out(int k) {
   const std::size_t mask = table_.size() - 1;
   for (std::size_t at = scatter(a_[k], b_[k]) & mask; table_[at] != kEmpty; at = (at + 1) & mask)
@@ -132,6 +139,10 @@ int Rewriter::gate(int x, int y) {
   ++refs_[y >> 1];
   put(k);
   if (stride_ > 1) enumerate(k, stride_ - 1);
+  if (!first_user_.empty()) {
+    first_user_.push_back(-1);
+    note_users(k);
+  }
   return 2 * k;
 }
 
@@ -301,10 +312,8 @@ int Rewriter::try_gate(int x, int y) {
   return 2 * (kNew + static_cast<int>(trial_levels_.size()) - 1);
 }
 
-// Rebuilds a gate from a reconvergent cut, as a factored sum of products.
-bool Rewriter::refactor(int k, const Options& options, std::mt19937_64& rng) {
-  using namespace refactor_detail;
-  const auto most = static_cast<std::size_t>(std::min<int>(options.leaves, kMaxLeaves));
+// Finds a reconvergent cut of gate k with at most so many signals, and the cone above it.
+void Rewriter::open_cut(int k, std::size_t most) {
   where_.resize(a_.size(), -1);
   cut_.assign(1, k);
   cone_.clear();
@@ -331,27 +340,11 @@ bool Rewriter::refactor(int k, const Options& options, std::mt19937_64& rng) {
         cut_.push_back(y);
       }
   }
-  const auto leaves = static_cast<unsigned>(cut_.size());
-  steps_ += 10 * cone_.size() * leaves;
-  const auto clean = [&] {
-    for (int x : cone_) where_[x] = -1;
-    for (int x : cut_) where_[x] = -1;
-  };
-  for (int x : cut_) ++refs_[x];
-  ++stamp_;
-  const int saved = leaves < 3 ? 0 : release(k);
-  const auto done = [&] {
-    if (leaves >= 3) restore(k);
-    for (int x : cut_) --refs_[x];
-  };
-  if (saved < std::max(2, options.least)) {
-    done();
-    clean();
-    return false;
-  }
-  // Complete tables over the cut, from the leaves up.
+}
+
+// Complete tables of the cut and its cone, from the leaves up. where_ is their place.
+std::size_t Rewriter::tables(std::size_t leaves) {
   const std::size_t words = leaves <= 6 ? 1 : std::size_t{1} << (leaves - 6);
-  std::shuffle(cut_.begin(), cut_.end(), rng);
   std::sort(cone_.begin(), cone_.end(), [&](int x, int y) {
     return level_[x] != level_[y] ? level_[x] < level_[y] : x < y;
   });
@@ -374,6 +367,33 @@ bool Rewriter::refactor(int k, const Options& options, std::mt19937_64& rng) {
     for (std::size_t w = 0; w < words; ++w)
       words_[(leaves + i) * words + w] = (p[w] ^ fp) & (q[w] ^ fq);
   }
+  return words;
+}
+
+// Rebuilds a gate from a reconvergent cut, as a factored sum of products.
+bool Rewriter::refactor(int k, const Options& options, std::mt19937_64& rng) {
+  using namespace refactor_detail;
+  open_cut(k, static_cast<std::size_t>(std::min<int>(options.leaves, kMaxLeaves)));
+  const auto leaves = static_cast<unsigned>(cut_.size());
+  steps_ += 10 * cone_.size() * leaves;
+  const auto clean = [&] {
+    for (int x : cone_) where_[x] = -1;
+    for (int x : cut_) where_[x] = -1;
+  };
+  for (int x : cut_) ++refs_[x];
+  ++stamp_;
+  const int saved = leaves < 3 ? 0 : release(k);
+  const auto done = [&] {
+    if (leaves >= 3) restore(k);
+    for (int x : cut_) --refs_[x];
+  };
+  if (saved < std::max(2, options.least)) {
+    done();
+    clean();
+    return false;
+  }
+  std::shuffle(cut_.begin(), cut_.end(), rng);
+  const std::size_t words = tables(leaves);
   const std::uint64_t* truth = &words_[static_cast<std::size_t>(where_[k]) * words];
   steps_ += cone_.size() * words / 4;
   const unsigned affine = sop::affine_support(truth, leaves);
@@ -424,11 +444,184 @@ bool Rewriter::refactor(int k, const Options& options, std::mt19937_64& rng) {
   return made;
 }
 
+// Builds a gate from other signals over a reconvergent cut: from the cut itself, its cone, and the
+// gates reached so far whose operands all lie among these. The gates that only k uses do not
+// count, as they are what this saves.
+bool Rewriter::resubstitute(int k, const Options& options, std::mt19937_64& rng) {
+  open_cut(k, static_cast<std::size_t>(std::clamp(options.leaves, 4, 12)));
+  const std::size_t leaves = cut_.size(), own = cone_.size();
+  steps_ += 20 + own * leaves;
+  for (int x : cut_) ++refs_[x];
+  ++stamp_;
+  const int saved = leaves < 2 ? 0 : release(k);
+  int best = std::max(options.least, 0) - 1, ties = 0;
+  // A choice: up to three signals, and how they are joined.
+  enum Join { kOne, kTwo, kThree, kMixed, kXor };
+  struct Choice {
+    Join join = kOne;
+    int x = 0, y = 0, z = 0;
+    bool inverted = false;
+  } choice;
+  bool chosen = false;
+  if (saved >= std::max(1, options.least)) {
+    constexpr std::size_t kMost = 100;
+    const auto add = [&](int x) {
+      for (int at = first_user_[x]; at >= 0; at = users_[at].next) {
+        const int g = users_[at].gate;
+        if (cone_.size() >= own + kMost) return;
+        if (state_[g] != 1 || g == k || where_[g] >= 0 || level_[g] >= required_[k]) continue;
+        if (where_[a_[g] >> 1] < 0 || where_[b_[g] >> 1] < 0) continue;
+        if (a_[g] >> 1 == k || b_[g] >> 1 == k) continue;
+        where_[g] = 0;
+        cone_.push_back(g);
+      }
+    };
+    for (std::size_t i = 0; i < leaves; ++i) add(cut_[i]);
+    for (std::size_t i = 0; i < cone_.size(); ++i)
+      if (cone_[i] != k) add(cone_[i]);
+    const std::size_t words = tables(leaves);
+    const auto table = [&](int x) {
+      return &words_[static_cast<std::size_t>(where_[x]) * words];
+    };
+    const auto take = [&](int gain, Choice c) {
+      if (gain < best || gain < options.least) return;
+      if (gain == best && rng() % static_cast<unsigned>(++ties + 1)) return;
+      if (gain > best) ties = 0;
+      best = gain;
+      choice = c;
+      chosen = true;
+    };
+    std::vector<int>& near = stack_;
+    near.clear();
+    for (int x : cut_)
+      if (level_[x] <= required_[k]) near.push_back(x);
+    for (int x : cone_)
+      if (x != k && mark_[x] != stamp_ && level_[x] <= required_[k]) near.push_back(x);
+    const std::uint64_t* f = table(k);
+    for (int x : near) {
+      const std::uint64_t* t = table(x);
+      const std::uint64_t flip = (t[0] ^ f[0]) & 1 ? ~std::uint64_t{0} : 0;
+      std::size_t w = 0;
+      while (w < words && t[w] == (f[w] ^ flip)) ++w;
+      if (w == words) take(saved, {kOne, 2 * x + (flip != 0)});
+    }
+    std::uint64_t pairs = near.size();
+    const int late = required_[k];
+    const auto early = [&](int lit, int gates) { return level_[lit >> 1] <= late - gates; };
+    const bool two = options.added >= 1 && saved - 1 >= std::max(best, options.least);
+    for (int phase = 0; two && phase < 2; ++phase) {
+      // The gate or its complement as a conjunction: each operand covers it.
+      target_.resize(words);
+      for (std::size_t w = 0; w < words; ++w) target_[w] = phase ? ~f[w] : f[w];
+      covers_.clear();
+      for (int x : near) {
+        const std::uint64_t* t = table(x);
+        for (int inverted = 0; inverted < 2; ++inverted) {
+          const std::uint64_t flip = inverted ? ~std::uint64_t{0} : 0;
+          std::size_t w = 0;
+          while (w < words && !(target_[w] & ~(t[w] ^ flip))) ++w;
+          if (w == words && early(2 * x, 1)) covers_.push_back({2 * x + inverted, t, flip});
+        }
+      }
+      const auto rest = [&](const Side& c) {  // what a partner must keep out
+        rest_.resize(words);
+        for (std::size_t w = 0; w < words; ++w) rest_[w] = (c.table[w] ^ c.flip) & ~target_[w];
+      };
+      for (std::size_t i = 0; i < covers_.size(); ++i) {
+        rest(covers_[i]);
+        for (std::size_t j = i + 1; j < covers_.size(); ++j) {
+          const Side& d = covers_[j];
+          std::size_t w = 0;
+          while (w < words && !((d.table[w] ^ d.flip) & rest_[w])) ++w;
+          if (w == words) take(saved - 1, {kTwo, covers_[i].lit, d.lit, 0, phase != 0});
+        }
+        pairs += covers_.size() - i;
+      }
+      if (options.added < 2 || saved - 2 < std::max(best, options.least)) continue;
+      const std::uint64_t cap = pairs + 10000;
+      for (std::size_t i = 0; i < covers_.size() && pairs < cap; ++i) {
+        rest(covers_[i]);
+        for (std::size_t j = i + 1; j < covers_.size(); ++j)
+          for (std::size_t l = j + 1; l < covers_.size() && pairs < cap; ++l, ++pairs) {
+            const Side &d = covers_[j], &e = covers_[l];
+            std::size_t w = 0;
+            while (w < words && !((d.table[w] ^ d.flip) & (e.table[w] ^ e.flip) & rest_[w])) ++w;
+            if (w == words && early(e.lit, 2) + early(d.lit, 2) + early(covers_[i].lit, 2) >= 2)
+              take(saved - 2, {kThree, covers_[i].lit, d.lit, e.lit, phase != 0});
+          }
+        // A disjunction as the partner: both parts avoid the rest, together they cover the gate.
+        parts_.clear();
+        for (int x : near) {
+          const std::uint64_t* t = table(x);
+          for (int inverted = 0; inverted < 2; ++inverted) {
+            const std::uint64_t flip = inverted ? ~std::uint64_t{0} : 0;
+            std::size_t w = 0;
+            while (w < words && !((t[w] ^ flip) & rest_[w])) ++w;
+            if (w == words && early(2 * x, 2)) parts_.push_back({2 * x + inverted, t, flip});
+          }
+        }
+        pairs += near.size();
+        for (std::size_t j = 0; j < parts_.size(); ++j)
+          for (std::size_t l = j + 1; l < parts_.size() && pairs < cap; ++l, ++pairs) {
+            const Side &d = parts_[j], &e = parts_[l];
+            std::size_t w = 0;
+            while (w < words && !(target_[w] & ~(d.table[w] ^ d.flip) & ~(e.table[w] ^ e.flip)))
+              ++w;
+            if (w == words) take(saved - 2, {kMixed, covers_[i].lit, d.lit, e.lit, phase != 0});
+          }
+      }
+    }
+    if (options.added >= 3 && saved - 3 >= std::max(best, options.least))
+      for (std::size_t i = 0; i < near.size(); ++i)
+        for (std::size_t j = i + 1; j < near.size(); ++j, ++pairs) {
+          const std::uint64_t *t = table(near[i]), *u = table(near[j]);
+          const std::uint64_t flip = (t[0] ^ u[0] ^ f[0]) & 1 ? ~std::uint64_t{0} : 0;
+          std::size_t w = 0;
+          while (w < words && (t[w] ^ u[w]) == (f[w] ^ flip)) ++w;
+          if (w == words && early(2 * near[i], 2) && early(2 * near[j], 2))
+            take(saved - 3, {kXor, 2 * near[i], 2 * near[j], 0, flip != 0});
+        }
+    steps_ += pairs / 4 + near.size() * (4 + words / 2);
+  }
+  if (leaves >= 2) restore(k);
+  for (int x : cut_) --refs_[x];
+  for (int x : cone_) where_[x] = -1;
+  for (int x : cut_) where_[x] = -1;
+  if (!chosen) return false;
+  int lit = choice.x;
+  const auto late_last = [&] {  // the latest operand enters at the top
+    if (level_[choice.x >> 1] < level_[choice.y >> 1]) std::swap(choice.x, choice.y);
+    if (level_[choice.x >> 1] < level_[choice.z >> 1]) std::swap(choice.x, choice.z);
+  };
+  // An inner gate must not be the replaced one.
+  const auto meets = [&](int x, int y) { return find(x, y) == k; };
+  switch (choice.join) {
+    case kOne: break;
+    case kTwo: lit = gate(choice.x, choice.y); break;
+    case kThree:
+      late_last();
+      if (meets(choice.y, choice.z)) return false;
+      lit = gate(choice.x, gate(choice.y, choice.z));
+      break;
+    case kMixed:
+      if (meets(choice.y ^ 1, choice.z ^ 1)) return false;
+      lit = gate(choice.x, gate(choice.y ^ 1, choice.z ^ 1) ^ 1);
+      break;
+    case kXor: {
+      if (meets(choice.x, choice.y ^ 1) || meets(choice.x ^ 1, choice.y)) return false;
+      const int p = gate(choice.x, choice.y ^ 1), q = gate(choice.x ^ 1, choice.y);
+      lit = gate(p ^ 1, q ^ 1) ^ 1;
+      break;
+    }
+  }
+  return replace(k, lit ^ static_cast<int>(choice.inverted));
+}
+
 Aig Rewriter::run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
                   std::uint64_t& work) {
   const auto n = static_cast<std::size_t>(net.num_nodes());
   inputs_ = static_cast<int>(net.num_pis);
-  stride_ = options.leaves > 4 ? 1 : options.cuts + 1;
+  stride_ = options.leaves > 4 || options.added >= 0 ? 1 : options.cuts + 1;
   a_.assign(net.fanin0.begin(), net.fanin0.end());
   b_.assign(net.fanin1.begin(), net.fanin1.end());
   level_.assign(n, 0);
@@ -441,6 +634,8 @@ Aig Rewriter::run(const Aig& net, int depth, const Options& options, std::mt1993
   kept_.assign(n, 0);
   cuts_.assign(n * static_cast<std::size_t>(stride_), Cut{});
   where_.assign(n, -1);
+  users_.clear();
+  first_user_.assign(options.added >= 0 ? n : 0, -1);
   steps_ = 0;
   std::size_t size = 1 << 10;
   while (size < 8 * n) size *= 2;
@@ -508,7 +703,10 @@ Aig Rewriter::run(const Aig& net, int depth, const Options& options, std::mt1993
     }
     put(k);
     state_[k] = 1;
-    if (options.leaves > 4) {
+    if (options.added >= 0) {
+      note_users(k);
+      resubstitute(k, options, rng);
+    } else if (options.leaves > 4) {
       refactor(k, options, rng);
     } else {
       enumerate(k, options.cuts);

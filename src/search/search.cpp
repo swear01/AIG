@@ -238,7 +238,7 @@ struct Worker {
       tracks.push_back({std::move(net), kGuess});
     };
     // Zero-gain replacements change the structure, which lets later rounds save more. Once they
-    // save little, a round also balances and maps the circuit, and then combines the versions.
+    // save little, a round also resubstitutes, balances and maps, and then combines the versions.
     const auto round = [&](Track& t, std::uint64_t& work) {
       const auto before = static_cast<double>(t.net.num_ands());
       const int depth = static_cast<int>(aig::depth(t.net));
@@ -253,13 +253,27 @@ struct Worker {
         versions.push_back(t.net);
       };
       const bool slow = t.gain < 5 * cfg.opening_least;
+      // Resubstitution saves gates that the others miss, but takes longer.
+      const auto resubstitute = [&] {
+        Rewriter::Options o;
+        o.least = 0;
+        o.leaves = 8;
+        o.added = 3;
+        t.net = rewriter.run(t.net, 0, o, rng, work);
+        versions.push_back(t.net);
+      };
+      const auto steps = [&] {
+        rewrite(4);
+        if (slow) resubstitute();
+        rewrite(8);
+        if (slow) resubstitute();
+        rewrite(4);
+      };
       if (slow) {
         versions.push_back(t.net);
         t.net = balance(t.net, rng, work);
       }
-      rewrite(4);
-      rewrite(8);
-      rewrite(4);
+      steps();
       if (slow) {
         Mapper::Options o;
         o.trees = pick(3) == 0;
@@ -271,9 +285,7 @@ struct Worker {
           t.net = std::move(x);
           return true;
         });
-        rewrite(4);
-        rewrite(8);
-        rewrite(4);
+        steps();
         std::stable_sort(versions.begin(), versions.end(), [](const Aig& x, const Aig& y) {
           return x.num_ands() < y.num_ands();
         });

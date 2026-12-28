@@ -251,6 +251,7 @@ void whole_passes() {
         o.leaves = i % 4 == 1 ? 4 : 5 + i % 8;
         o.least = i % 3 != 0;
         o.keep_depth = i % 5 != 0;
+        if (i % 8 > 4) o.added = i / 8 % 4;
         net = rewriter.run(net, 0, o, rng, work);
         EXPECT(static_cast<int>(net.num_ands()) <= area);
         if (o.keep_depth) EXPECT(static_cast<int>(depth(net)) <= before);
@@ -402,8 +403,6 @@ void several_depths() {
   }
 }
 
-}  // namespace
-
 // Functions that are 1 on two inputs only. A digest that mixes the halves of a word too little
 // takes some of them for constant, because the second input cancels what the first one changed.
 void sparse_functions() {
@@ -426,6 +425,8 @@ void sparse_functions() {
   std::uint64_t work = 0;
   EXPECT(search::equivalent(net, search::sweep(net, work)));
 }
+
+}  // namespace
 
 int main() {
   streams();

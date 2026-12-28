@@ -243,7 +243,8 @@ bool computes(const Aig& net, const std::vector<Word>& tables, std::uint64_t& wo
             for (std::size_t o = 0; o < net.pos.size(); ++o) {
               const Word* t = sim.table(lit_id(net.pos[o]));
               const Word flip = Word{0} - (net.pos[o] & 1);
-              for (std::size_t w = 0; w < piece; ++w) wrong |= t[w] ^ flip ^ tables[o * words + from + w];
+              for (std::size_t w = 0; w < piece; ++w)
+                wrong |= t[w] ^ flip ^ tables[o * words + from + w];
             }
             return wrong == 0;
           });
