@@ -65,12 +65,18 @@ struct Settings {
   X(drift_probability, 1)    /* episodes that leave an equally large circuit to the next */      \
   X(exchange_low, 0.3)       /* gates worth one late gate, drawn from this range */              \
   X(exchange_high, 5)                                                                            \
+  X(late_paths, 0)           /* share of depth steps rated by the long paths, not their gates */ \
   X(growth, 1.8)             /* area limit of a depth reduction, relative to the front */        \
   X(depth_bias, 2)           /* time per depth is proportional to depth ** -depth_bias */        \
   X(stride, 0.1)             /* largest share of the depth removed in one round */                \
   X(retries, 200)            /* times an episode goes on after no gate can be rebuilt earlier */  \
   X(retry_moves, 4)          /* most gates rebuilt at any cost before going on */                 \
-  X(retry_walk, 200)         /* area steps before going on */
+  X(retry_walk, 200)         /* area steps before going on */                                    \
+  X(below_near, 0)           /* episodes for a new shallowest level start this much deeper */    \
+  X(below_reach, 0)          /* to this much deeper; 0: reach */                                 \
+  X(below_growth, 0)         /* their area limit; 0: growth */                                   \
+  X(below_samples, 0)        /* their gates compared per depth step; 0: critical_samples */      \
+  X(charge_running, 0)       /* 1: unfinished episodes count in the work per depth */
 #define X(name, value) double name = value;
   AIG_SEARCH_SETTINGS(X)
 #undef X
@@ -178,8 +184,8 @@ class Engine {
   // signals. The area grows by at most `slack`. Equal-size changes are kept.
   bool shrink(int depth, int slack);
   // Makes some gates on paths longer than `goal` shallower. `exchange` is the area worth one
-  // gate that is no longer late.
-  bool deepen(int goal, double exchange);
+  // gate that is no longer late. `samples` rebuildable gates are compared.
+  bool deepen(int goal, double exchange, int samples);
 
   // Rebuilds random gates regardless of depth and area, to get away from a dead end.
   void shake(int moves);
@@ -224,6 +230,7 @@ class Engine {
   void sort_gates();
 
   void analyse(int depth);
+  double long_paths(int goal);
   int freed(int k, const int* keep, int count);
   void observe(int k);
   template <class F>
@@ -320,6 +327,7 @@ class Engine {
   std::array<std::vector<char>, 4> pattern_marks_;
   std::unordered_map<Word, long> failed_;
   long depth_steps_ = 0;
+  std::vector<double> paths_;
   std::vector<std::pair<int, unsigned>> skipped_;  // gates and the kinds not tried there
   // By kind of depth move: recent work, and how often its result was the best of a step.
   std::array<double, 4> kind_work_{}, kind_wins_{};

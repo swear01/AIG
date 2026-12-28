@@ -86,7 +86,7 @@ void engine_steps() {
         EXPECT(search::equivalent(net, golden));
       }
     }
-    for (int i = 0; i < 10 && e.deepen(1, 1); ++i) {
+    for (int i = 0; i < 10 && e.deepen(1, 1, 3); ++i) {
       EXPECT(e.correct());
       EXPECT(search::equivalent(e.save(), golden));
     }
@@ -141,7 +141,7 @@ void shakes() {
       EXPECT(static_cast<int>(depth(net)) == e.depth());
       EXPECT(search::equivalent(net, golden));
       for (int j = 0; j < 20; ++j) e.shrink(e.depth(), 0);
-      e.deepen(1, 1);
+      e.deepen(1, 1, 3);
       EXPECT(e.correct());
     }
   }
@@ -173,6 +173,17 @@ void repeats() {
   const search::Front first = search::search({golden}, options);
   EXPECT(first == search::search({golden}, options));
   check_front(first, golden);
+  // So do the settings that are off by default.
+  options.settings.late_paths = 0.5;
+  options.settings.below_near = 3;
+  options.settings.below_reach = 7;
+  options.settings.below_growth = 3;
+  options.settings.below_samples = 2;
+  options.settings.charge_running = 1;
+  const search::Front other = search::search({golden}, options);
+  EXPECT(other == search::search({golden}, options));
+  EXPECT(other != first);
+  check_front(other, golden);
 }
 
 void corner_cases() {
@@ -211,6 +222,8 @@ void corner_cases() {
   EXPECT(rejects([&] { settings.set("no_such_setting", 1); }));
   EXPECT(rejects([&] { settings.set("cut_leaves", 17); }));
   EXPECT(rejects([&] { settings.set("kind_memory", 0); }));
+  EXPECT(rejects([&] { settings.set("below_growth", 0.5); }));
+  EXPECT(rejects([&] { settings.set("late_paths", 2); }));
   EXPECT(settings.cut_leaves == search::Settings{}.cut_leaves);
   EXPECT(!search::equivalent(adder(2), random_circuit(4, 30, 3, 1)));
 }

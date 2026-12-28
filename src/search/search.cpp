@@ -43,13 +43,16 @@ struct Worker {
   Front front;  // the shared front of the last exchange and own finds since
   std::vector<std::pair<int, Aig>> found;
   std::map<int, double> spent, served;  // own view of all work; own work since the exchange
+  int index, serving = 0;               // depth of the running episode, or 0
+  std::uint64_t charged = 0;            // clock up to which that episode is in served
   std::uint64_t next;                   // clock of the next exchange
   std::exception_ptr error;
 
-  Worker(const Options& o, Shared& s, int index, const Aig& golden)
+  Worker(const Options& o, Shared& s, int i, const Aig& golden)
       : options(o),
         shared(s),
-        engine(o.seed * 1000003 + static_cast<std::uint64_t>(index), golden, o.settings),
+        engine(o.seed * 1000003 + static_cast<std::uint64_t>(i), golden, o.settings),
+        index(i),
         next(0) {}
 
   void start_epoch() {
@@ -89,41 +92,75 @@ struct Worker {
     return static_cast<int>(it->second.num_ands());
   }
 
+  // Counts the work of the running episode so far.
+  void charge() {
+    const auto work = static_cast<double>(engine.clock() - charged);
+    spent[serving] += work;
+    served[serving] += work;
+    charged = engine.clock();
+  }
+  // The depth with the least work against its weight, down to one below the front.
+  int choose_depth() {
+    const Settings& cfg = options.settings;
+    const int least = front.begin()->first;
+    const int most = std::min(options.max_depth, std::prev(front.end())->first);
+    int goal = std::max(1, least - 1);
+    double lowest = 1e300;
+    for (int d = goal, last = std::max(goal, most); d <= last; ++d) {
+      const double t = spent[d] * std::pow(d, cfg.depth_bias) * (1 + 0.1 * engine.uniform());
+      if (t < lowest) {
+        lowest = t;
+        goal = d;
+      }
+    }
+    return goal;
+  }
+
   // Runs until exchange() returns false.
   template <class Exchange>
   void run(Exchange exchange) {
     const Settings& cfg = options.settings;
     bool going = true;
     const auto proceed = [&] {
-      while (going && engine.clock() >= next) going = exchange();
+      while (going && engine.clock() >= next) {
+        if (cfg.charge_running > 0 && serving) charge();
+        going = exchange();
+      }
       return going;
     };
+    bool first = cfg.charge_running > 0;
     while (proceed()) {
       if (front.begin()->second.num_ands() == 0) {  // wires only: nothing to improve
         engine.advance(next - engine.clock());
         continue;
       }
-      // Choose a depth by work done against its weight, down to one below the front.
-      const int least = front.begin()->first;
-      const int most = std::min(options.max_depth, std::prev(front.end())->first);
-      int goal = std::max(1, least - 1);
-      double lowest = 1e300;
-      for (int d = goal, last = std::max(goal, most); d <= last; ++d) {
-        const double t = spent[d] * std::pow(d, cfg.depth_bias) * (1 + 0.1 * engine.uniform());
-        if (t < lowest) {
-          lowest = t;
-          goal = d;
-        }
+      if (first) {
+        // Nothing is known of the others yet: leave the first choices to the threads before.
+        const auto before = spent;
+        for (int i = 0; i < index; ++i) spent[choose_depth()] += 1;
+        serving = choose_depth();
+        spent = before;
+        first = false;
+      } else {
+        serving = choose_depth();
       }
-      const int served_depth = goal;
+      int goal = serving;
+      const bool below = goal < front.begin()->first;  // no circuit this shallow is known
+      const auto own = [below](double special, double general) {
+        return below && special > 0 ? special : general;
+      };
+      const double growth = own(cfg.below_growth, cfg.growth);
+      const int samples = static_cast<int>(own(cfg.below_samples, cfg.critical_samples));
       // Start from this depth, or push down a circuit that is a few levels deeper.
-      auto from = front.upper_bound(goal + engine.pick(static_cast<int>(cfg.reach) + 1));
+      const int far = static_cast<int>(own(cfg.below_reach, cfg.reach));
+      const int near = below ? std::min(far, static_cast<int>(cfg.below_near)) : 0;
+      auto from = front.upper_bound(goal + near + engine.pick(far - near + 1));
       if (from != front.begin()) --from;
       const Aig* net = &from->second;
       if (engine.uniform() < cfg.dive_probability) goal = 1;
       if (engine.uniform() < cfg.start_probability)
         net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
-      const std::uint64_t began = engine.clock();
+      charged = engine.clock();
       engine.load(*net);
       if (engine.uniform() < cfg.remap_probability) {
         engine.remap(goal);
@@ -137,7 +174,7 @@ struct Worker {
       while (engine.depth() > goal && proceed()) {
         const int depth = engine.depth();
         if (depth <= aim) aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
-        const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate);
+        const bool stuck = !engine.deepen(std::max(goal, aim), exchange_rate, samples);
         if (stuck && retries-- > 0) {
           // Change the structure and go on from there.
           if (cfg.retry_moves >= 1)
@@ -147,7 +184,7 @@ struct Worker {
           if (engine.depth() < depth) record();
           continue;
         }
-        if (stuck || engine.area() > cfg.growth * std::max(1, area_near(depth - 1))) {
+        if (stuck || engine.area() > growth * std::max(1, area_near(depth - 1))) {
           ok = false;
           break;
         }
@@ -173,9 +210,8 @@ struct Worker {
         record();
         if (engine.uniform() < cfg.drift_probability) drift();
       }
-      const auto work = static_cast<double>(engine.clock() - began);
-      spent[served_depth] += work;
-      served[served_depth] += work;
+      charge();
+      serving = 0;
     }
   }
 };
