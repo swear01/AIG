@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -13,6 +14,7 @@
 #include <cerrno>
 #include <cmath>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -88,11 +90,10 @@ void confine(bool restrict_io, const fs::path& build, const fs::path& library, c
 
 struct Group {
   pid_t pid;
-  int pipe, pidfd = -1;
+  int pipe;
   bool reaped = false;
   ~Group() {
     close(pipe);
-    if (pidfd >= 0) close(pidfd);
     if (!reaped) {
       kill(-pid, SIGKILL);
       kill(pid, SIGKILL);
@@ -104,13 +105,29 @@ struct Group {
     }
   }
 };
+// A lowered RLIMIT_NOFILE does not rule out inherited high descriptors.
+void close_inherited() {
+  auto* dir = opendir("/proc/self/fd");
+  if (!dir) check(-1, "open descriptor list");
+  for (;;) {
+    errno = 0;
+    auto* entry = readdir(dir);
+    if (!entry) {
+      if (errno) check(-1, "read descriptor list");
+      break;
+    }
+    int fd = std::atoi(entry->d_name);
+    if (fd > channel && fd != dirfd(dir)) check(close(fd), "close inherited descriptor");
+  }
+  check(closedir(dir), "close descriptor list");
+}
 void limit(int kind, rlim_t n) {
   rlimit l{n, n};
   check(setrlimit(kind, &l), "setrlimit");
 }
 }  // namespace
 
-// pidfd signals leader exit even when a grandchild holds the pipe open.
+// waitid detects leader exit even when a grandchild holds the pipe open.
 // Leave the leader waitable until the last read so its CPU clock and PGID
 // still belong to this child. Never perform a blocking read of a frame.
 Usage supervise(const Options& o, const fs::path& build, const std::function<int()>& child,
@@ -130,7 +147,7 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
       check(prctl(PR_SET_PDEATHSIG, SIGKILL), "pdeathsig");
       close(fds[0]);
       check(dup2(fds[1], channel), "dup channel");
-      check(close_range(channel + 1, ~0u, 0), "close inherited descriptors");
+      close_inherited();
       check(dup2(STDERR_FILENO, STDOUT_FILENO), "redirect stdout");
       check(dup2(check(open("/dev/null", O_RDONLY | O_CLOEXEC), "null input"), 0),
             "redirect stdin");
@@ -163,7 +180,6 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
   }
   close(fds[1]);
   Group group{pid, fds[0]};
-  group.pidfd = check(syscall(SYS_pidfd_open, pid, 0), "pidfd_open");
   check(fcntl(group.pipe, F_SETFL, O_NONBLOCK), "nonblocking pipe");
   clockid_t id;
   if (int e = clock_getcpuclockid(pid, &id))
@@ -191,15 +207,20 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
     if (expired && (!o.searching() || o.epochs)) throw TimeLimit{};
     return Usage{cpu, expired, service_cpu};
   };
-  pollfd pollers[] = {{group.pipe, POLLIN, 0}, {group.pidfd, POLLIN, 0}};
+  pollfd output{group.pipe, POLLIN, 0};
   Usage usage{};
   for (;;) {
     if (auto t = budget(); t.expired) return t;
-    if (poll(pollers, 2, 10) < 0) {
+    if (poll(&output, 1, 10) < 0) {
       if (errno == EINTR) continue;
       check(-1, "poll");
     }
-    bool exited = pollers[1].revents;
+    siginfo_t info{};
+    if (waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) < 0) {
+      if (errno == EINTR) continue;
+      check(-1, "waitid");
+    }
+    bool exited = info.si_pid == pid;
     if (exited) kill(-pid, SIGKILL);
     char buffer[16384];
     if (gpu && !service) {
@@ -223,7 +244,7 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
     if (n < 0 && errno == EINTR) continue;
     if (n < 0 && errno != EAGAIN) check(n, "read child");
     if (exited) break;
-    if (!n) pollers[0].fd = -1;
+    if (!n) output.fd = -1;
   }
   int status;
   check(waitpid(pid, &status, 0), "waitpid");

@@ -16,3 +16,8 @@ if(TARGET aig_gpu_cli)
   target_compile_definitions(aig_flow PRIVATE AIG_FLOW_GPU)
   target_link_libraries(aig_flow PRIVATE aig_gpu_cli)
 endif()
+
+set(manual "${PROJECT_SOURCE_DIR}/docs/cpu-run.md")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${manual}")
+file(READ "${manual}" reference)
+file(CONFIGURE OUTPUT manual.inc CONTENT "R\"MANUAL(@reference@)MANUAL\"" @ONLY)
