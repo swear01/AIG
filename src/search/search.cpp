@@ -2,7 +2,7 @@
 
 #include "cpu/balance.hpp"
 #include "search/blend.hpp"
-#include "search/mapper.hpp"
+#include "cpu/mapper.hpp"
 #include "cpu/rewriter.hpp"
 #include "search/sweep.hpp"
 
@@ -137,7 +137,7 @@ struct Worker {
   Batch batch;                   // of this epoch
   std::uint64_t epoch, next;     // work per epoch, and the clock at the end of this one
   // Passes over whole circuits.
-  Mapper mapper;
+  cpu::Mapper mapper;
   cpu::Rewriter rewriter;
   std::mt19937_64 rng;
   std::map<int, double> rebuilt;  // own work of them per starting depth
@@ -205,7 +205,7 @@ struct Worker {
     const int depth = static_cast<int>(aig::depth(net));
     Aig result = net;
     if (pick(4)) {
-      Mapper::Options o;
+      cpu::Mapper::Options o;
       o.leaves = 4 + pick(3);
       o.cuts = o.leaves == 4 ? 8 + pick(9) : 5 + pick(14);
       o.flow_passes = 1 + pick(2);
@@ -242,7 +242,7 @@ struct Worker {
   Aig ladder(const Aig& net, std::uint64_t& work) {
     const Settings& cfg = options.settings;
     const int depth = static_cast<int>(aig::depth(net));
-    Mapper::Options o;
+    cpu::Mapper::Options o;
     o.leaves = 4 + pick(3);
     o.cuts = o.leaves == 4 ? 8 + pick(9) : 5 + pick(14);
     o.exact_passes = pick(3);
@@ -366,7 +366,7 @@ struct Worker {
       }
       steps();
       if (slow) {
-        Mapper::Options o;
+        cpu::Mapper::Options o;
         o.trees = pick(3) == 0;
         o.leaves = o.trees ? 6 : 4;
         o.cuts = o.trees ? 12 : 8;
@@ -391,7 +391,7 @@ struct Worker {
     double noise = 0;
     const auto map = [&](const Aig& net, int leaves, std::uint64_t& work) {
       const int depth = static_cast<int>(aig::depth(net));
-      Mapper::Options o;
+      cpu::Mapper::Options o;
       o.noise = noise;
       o.leaves = leaves;
       o.cuts = leaves == 4 ? 8 : 16;

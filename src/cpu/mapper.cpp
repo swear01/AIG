@@ -1,4 +1,4 @@
-#include "search/mapper.hpp"
+#include "cpu/mapper.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -6,9 +6,9 @@
 #include <span>
 #include <utility>
 
-#include "sop.hpp"
+#include "cpu/sop.hpp"
 
-namespace aig::search {
+namespace aig::cpu {
 namespace {
 
 // Exchanges variables x < y of a table.
@@ -956,4 +956,4 @@ void Mapper::run(const Aig& net, const std::vector<int>& goals, int points,
   }
 }
 
-}  // namespace aig::search
+}  // namespace aig::cpu

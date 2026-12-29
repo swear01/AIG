@@ -7,7 +7,7 @@
 #include <functional>
 #include <vector>
 
-namespace aig::search {
+namespace aig::cpu {
 
 inline constexpr std::array<std::uint64_t, 6> kMasks{0xaaaaaaaaaaaaaaaaull, 0xccccccccccccccccull,
                                      0xf0f0f0f0f0f0f0f0ull, 0xff00ff00ff00ff00ull,
@@ -52,4 +52,4 @@ std::uint64_t cover(std::uint64_t on, std::uint64_t upper, int n, std::vector<Cu
   return ((c0 | c2) & ~kMasks[v]) | ((c1 | c2) & kMasks[v]);
 }
 
-}  // namespace aig::search
+}  // namespace aig::cpu

@@ -8,7 +8,7 @@
 #include "cpu/balance.hpp"
 #include "search/blend.hpp"
 #include "search/engine.hpp"
-#include "search/mapper.hpp"
+#include "cpu/mapper.hpp"
 #include "search/nh.hpp"
 #include "cpu/rewriter.hpp"
 #include "search/search.hpp"
@@ -289,7 +289,7 @@ void corner_cases() {
 void whole_passes() {
   // Every pass keeps the function; mapping reaches its depth and rewriting never adds gates.
   std::mt19937_64 rng(5);
-  search::Mapper mapper;
+  cpu::Mapper mapper;
   cpu::Rewriter rewriter;
   std::uint64_t work = 0;
   for (std::uint32_t inputs : {1u, 3u, 6u, 9u, 13u}) {
@@ -298,7 +298,7 @@ void whole_passes() {
     for (int i = 0; i < 40; ++i) {
       const int before = static_cast<int>(depth(net)), area = static_cast<int>(net.num_ands());
       if (i % 2 == 0) {
-        search::Mapper::Options o;
+        cpu::Mapper::Options o;
         o.leaves = 2 + i / 2 % 5;
         o.cuts = 1 + i % 7;
         o.flow_passes = i % 3;
@@ -422,14 +422,14 @@ void versions() {
 // One enumeration of cuts for several depths, and the passes that open a search.
 void several_depths() {
   std::mt19937_64 rng(9);
-  search::Mapper mapper;
+  cpu::Mapper mapper;
   std::uint64_t work = 0;
   for (std::uint32_t inputs : {1u, 6u, 9u, 13u}) {
     const Aig golden = inputs == 6 ? adder(3) : random_circuit(inputs, 300, 7, inputs);
     const int before = static_cast<int>(depth(golden));
     const std::vector<int> goals{1, before, before + 3};
     for (int i = 0; i < 20; ++i) {
-      search::Mapper::Options o;
+      cpu::Mapper::Options o;
       o.leaves = 2 + i % 5;
       o.cuts = 1 + i % 9;
       o.exact_passes = i % 3;
