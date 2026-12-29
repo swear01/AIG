@@ -535,6 +535,20 @@ struct Worker {
         net = (after == front.begin() ? after : std::prev(after))->second;
       } else if (step[0] == 'b') {
         net = balance(net, rng, work);
+      } else if (step[0] == 'e') {
+        // Gate by gate, at this depth. Each circuit that is better than the front counts at once.
+        engine.load(net);
+        const int depth = has('k') ? 1 << 20 : engine.depth();
+        const int steps = std::atoi(step.c_str() + 1) * engine.area();
+        const int often = std::max(1, engine.area() / 8);
+        for (int i = 1; i <= steps && engine.clock() < end; ++i) {
+          engine.shrink(depth, 0);
+          if (i % often) continue;
+          record();
+          if (!proceed()) return;
+        }
+        record();
+        net = engine.save();
       } else if (step[0] == 'M') {
         Mapper::Options o;
         const std::string goal = step.substr(3, step.rfind(',') - 3);

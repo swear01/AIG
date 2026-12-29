@@ -8,6 +8,7 @@
 //   s<leaves>,<added>  resubstitution with at most so many new gates
 //     z after these also takes replacements that save nothing, k lets outputs get later
 //   b          balance
+//   e<K>       K area steps of the engine per gate, k as above
 //   R, X, F.K  go back to the start, to any circuit of the front, or to that of a depth as for y
 #pragma once
 
