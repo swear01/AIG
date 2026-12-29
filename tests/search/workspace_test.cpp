@@ -46,4 +46,15 @@ int main() {
   } catch (const cpu::Interrupted&) {
     if (!w.loaded() || !search::equivalent(w.save(), chain)) return 10;
   }
+  Aig wire = Aig::with_inputs(1);
+  wire.add_po(wire.pi_lit(0));
+  search::Workspace trivial(wire, 1);
+  checks = 0;
+  if (trivial.shrink(0, 100, 0, 3, {[&] { return ++checks > 3; }}) || checks != 3) return 11;
+  if (!trivial.deepen(0, 1, 1) || trivial.save() != wire) return 12;
+  search::Starts starts{{9, chain}};
+  std::map<int, double> spent;
+  const auto before_pick = w.save();
+  const auto selected = w.pick(front, starts, spent, 9);
+  if (!search::equivalent(selected.net, chain) || w.save() != before_pick) return 13;
 }
