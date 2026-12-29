@@ -10,6 +10,22 @@ cd "$work"
   seq 2 2 96
   printf '102\n98 2 4\n100 98 6\n102 100 8\n'
 } >chain.aag
+if [[ $2 == gpu ]]; then
+  command -v "${AIG_ABC:-abc}" >/dev/null || exit 77
+  cat >balance.cpp <<'CPP'
+#include <aig/flow.hpp>
+AIG_FLOW(reduce) {
+  flow.keep(flow.worker(flow.seed).run(flow.starts()[0],"balance"));
+}
+CPP
+  for cmd in balance balance.cpp; do
+    "$binary" run "$cmd" chain.aag --gpu --out "$cmd.out"
+    grep -q '"device":"gpu"' "$cmd.out/summary.json"
+    grep -q '"depth":2,"ands":3,.*"verified":true' "$cmd.out/summary.json"
+    test -f "$cmd.out/d2.aig"
+  done
+  exit 0
+fi
 if [[ $2 == proof ]]; then
   command -v "${AIG_ABC:-abc}" >/dev/null || exit 77
   "$binary" run balance chain.aag --cpu --out proven
