@@ -32,7 +32,7 @@ endif()
 # ---- CUDA --------------------------------------------------------------------
 # The batch and interactive modes need CUDA. Linux also has a CPU-only run entry.
 if(AIG_CPU_ONLY)
-  message(STATUS "AIG: CPU only, building host tools and the Linux run trial")
+  message(STATUS "AIG: CPU only, building host tools and the Linux run entry")
   return()
 endif()
 if(NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX})

@@ -8,7 +8,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 ## 首版指令
 
-主要執行檔是 `aig`。小型電路另有獨立的 CPU 執行檔 `aig-search`，見[下文](#cpu-小型電路搜尋)；本節只談 `aig`。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。這兩種模式只支援 CUDA：沒有 CPU 版本，也沒有 `--backend` 選項，所有指令（`balance`、`rewrite`、`rewrite -d`、`cover`、`refactor`、`dcrefactor`、`resub`、`rewire`、`resyn2rs`、`fraig` 與檢查點）都在 GPU 上執行。`-t N` 或 `--threads N` 只限制 `fraig` 的 SAT 階段使用的 CPU 執行緒數，N 為正整數，省略時用程序可用的所有 CPU，也就是程序 CPU affinity 遮罩裡的 CPU 數（`taskset`、cgroup cpuset 會縮小它），而不是機器上線的 CPU 總數；給的 N 超過遮罩時也只用遮罩的數目。主機端負責 AIGER 編解碼、`fraig` 的 SAT 求解，以及 `rewire` 的 window 選取與重建。`rewire` 的鏈搜尋、讀入後的規範化和深度計算都在 GPU 上。`-t` 不限制 `rewire`。各指令依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步；`tools/explore/` 提供這個流程的 driver 與 MCP 工具（不含呼叫 LLM 的 runner）。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
+`aig run` 執行批次流程，見[下文](#cpu-流程)；不帶參數則從 stdin 逐行讀指令。兩者共用指令表。本節介紹互動模式，只支援 CUDA，沒有 `--backend` 選項，所有指令（`balance`、`rewrite`、`rewrite -d`、`cover`、`refactor`、`dcrefactor`、`resub`、`rewire`、`resyn2rs`、`fraig` 與檢查點）都在 GPU 上執行。`-t N` 或 `--threads N` 只限制 `fraig` 的 SAT 階段使用的 CPU 執行緒數，N 為正整數，省略時用程序可用的所有 CPU，也就是程序 CPU affinity 遮罩裡的 CPU 數（`taskset`、cgroup cpuset 會縮小它），而不是機器上線的 CPU 總數；給的 N 超過遮罩時也只用遮罩的數目。主機端負責 AIGER 編解碼、`fraig` 的 SAT 求解，以及 `rewire` 的 window 選取與重建。`rewire` 的鏈搜尋、讀入後的規範化和深度計算都在 GPU 上。`-t` 不限制 `rewire`。各指令依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步；`tools/explore/` 提供這個流程的 driver 與 MCP 工具（不含呼叫 LLM 的 runner）。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
 
 命令迴圈約百行，自行撰寫：讀一行、切 token、查指令表，再交給該指令的 CLI11 `CLI::App` 解析參數。CLI11 固定在 v2.7.2，只用 header。 [CLI11](https://github.com/CLIUtils/CLI11)
 
@@ -69,7 +69,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 引擎把改寫請求放入佇列，收到 `run`、`stats`、`write` 或抵達批次腳本結尾時執行排隊的工作。Planner 自動決定哪些搜尋排在同一輪、哪些分析可共用、哪些操作可在同一個 kernel 執行。`stats` 和 `write` 讀取提交後的快照。執行改寫失敗時，觸發執行的 `run`、`stats` 或 `write` 回報錯誤，本身不執行，並清除當批剩餘請求；圖維持在最後一次成功提交的快照。
 
-批次腳本或 stdin 結束時，`aig` 先執行尚待提交的工作再退出。只有 `-f` 是批次模式：指令或提交失敗時停止該批次，並以非零狀態退出。不帶參數一律是互動模式，不論 stdin 是終端機還是管線，所以 AI 可以用管線維持同一個程序。互動模式回報錯誤後繼續等待下一條指令；讀到 EOF 時，若曾有指令失敗就以非零狀態退出。EOF 觸發的收尾執行不在 stdout 額外印出結束標記，以維持每條指令對應一行標記；若收尾失敗則將錯誤寫到 stderr 並以非零狀態退出。自動化要在第一個錯誤就停下時用 `-f`。
+stdin 結束時，`aig` 先執行尚待提交的工作再退出。不帶參數一律是互動模式，不論 stdin 是終端機還是管線，所以 AI 可以用管線維持同一個程序。互動模式回報錯誤後繼續等待下一條指令；讀到 EOF 時，若曾有指令失敗就以非零狀態退出。EOF 觸發的收尾執行不在 stdout 額外印出結束標記，以維持每條指令對應一行標記；若收尾失敗則將錯誤寫到 stderr 並以非零狀態退出。自動化需要遇錯即停時，收到 error 就不再送下一條。
 
 第一階段每個請求自成一輪（`rewrite --rounds N` 例外：同一請求內連做多輪，見「首版指令」；它在第二階段如何與 `rewrite_pair` 配對尚未決定）。第二階段加入 `rewrite_pair` 後，`rewrite` 與 `rewrite_pair` 分別把單輸出與雙輸出候選搜尋排入佇列。一個 `rewrite` 與一個 `rewrite_pair` 相鄰，且深度上限在語法上相同（兩者都未指定，或都明確指定相同的 N）時，planner 自動排到同一輪；兩個同類指令相鄰不配對。配對由左至右進行，配過的請求不再參與，例如 `rewrite; rewrite_pair; rewrite` 是前兩條一輪、第三條自成一輪。未指定的深度上限在該輪開始時以當下快照解析。兩者讀同一份快照，`rewrite_pair` 保留自己的候選預算，候選交給同一套衝突規則。若要讓 `rewrite_pair` 讀取 `rewrite` 提交後的圖，依序下達 `rewrite`、`run`、`rewrite_pair`、`run`。輪次由指令語意與設定決定，效能估計用於選擇該輪的執行方式。
 
@@ -492,11 +492,11 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 `run::Summary` 收集版本、種子、設定、要求與選用的裝置、各步驟實作和執行緒數、程序 CPU 時間及牆鐘時間。呼叫端先驗證電路，再將驗證結果交給寫檔函式。只把成功寫出的檔案列入結果，檔名相對於摘要所在目錄。一般檔案和 JSON 都在同一目錄寫完暫存檔才改名，寫入失敗保留舊檔。
 
-## CPU 流程試用版
+## CPU 流程
 
-Linux 下的 [`aig run`](run.md) 是獨立入口，早於 GPU 引擎初始化，不加入互動或 `-f` 指令表。執行策略用 `run::choose`，只有 CPU。最多 20 個 PI；以 `parse_aiger_file` 保留第一份原圖。依 `search::estimate_memory` 與 `run::resources` 預估一個 worker，拒絕超過上限的要求。預設 2048 MiB，不超過可用空間的一半。
+Linux 下的 [`aig run`](run.md) 是獨立入口，早於 GPU 引擎初始化，首個位置參數以 `.cpp` 結尾時編譯流程檔，否則是指令字串。`search` 啟動內建的長時間搜尋。執行策略用 `run::choose`，只有 CPU。最多 20 個 PI；以 `parse_aiger_file` 保留第一份原圖。依 `search::estimate_memory` 與 `run::resources` 依執行緒數預估記憶體，拒絕超過上限的要求。預設 2048 MiB，不超過可用空間的一半。
 
-`-c` 和 C++ 都透過同一張有型別的 C 函式表。C++20 標頭嵌在執行檔，內容 SHA-256 為版本；動態載入前先限制子程序，執行入口前先對版本。不可變的 Circuit 共用控制代碼，逐閘操作沿用 `search::Workspace`。兩種入口共用指令解析，常數另用同一解析器在編譯時檢查。全圖操作用 CPU balance、Rewriter、Mapper、sweep；resub 用共用的 search_root 和 canonicalize，一次提交一個根，重建索引後才搜尋下一個，避免同時套用重疊的 don't-care 視窗。resyn2rs 透過 Worker 跑同樣 13 步、依第一次 resub 與 rewrite 的收益選後三次的 -F。CPU 和 GPU 不保證相同閘數。
+指令字串和 C++ 都透過同一張有型別的 C 函式表。C++20 標頭嵌在執行檔，內容 SHA-256 為版本；動態載入前先限制子程序，執行入口前先對版本。不可變的 Circuit 共用控制代碼，逐閘操作沿用 `search::Workspace`。兩種入口共用指令解析，常數另用同一解析器在編譯時檢查。全圖操作用 CPU balance、Rewriter、Mapper、sweep；resub 用共用的 search_root 和 canonicalize，一次提交一個根，重建索引後才搜尋下一個，避免同時套用重疊的 don't-care 視窗。resyn2rs 透過 Worker 跑同樣 13 步、依第一次 resub 與 rewrite 的收益選後三次的 -F。CPU 和 GPU 不保證相同閘數。
 
 編譯和執行分別 fork，各有獨立程序群組、位址空間上限和截止時間。預設 Landlock ABI 3 只放行系統讀取、編譯暫存目錄或載入的函式庫，seccomp 禁止開 socket；`--no-sandbox` 不解除程序群組限制。主程序用 pidfd 監看子程序，離開時殺掉整組並回收，不依賴管線 EOF。預設執行限 60 秒實際時間，另可限執行程序 CPU 秒數。這些限制不等於不可信程式的完整隔離。
 
@@ -504,7 +504,7 @@ keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的
 
 ## CPU 小型電路搜尋
 
-`aig-search` 處理 `aig` 不適合的情況：沒有 GPU、最多 20 個輸入、幾十到幾千個 AND，而且要連續試非常多次小修改。輸入是一張以上功能相同的 AIGER，輸出是整條深度對 AND 數的前緣。排程在 `src/search`，整張電路的平衡、映射、改寫、等價合併和版本合成直接呼叫 `src/cpu` 的 `cpu::balance`、`cpu::Mapper`、`cpu::Rewriter`、`cpu::sweep` 和 `cpu::blend`，沿用執行緒的亂數產生器和工作量計數，不呼叫 ABC，也不寫中間檔。
+`aig run search` 適合這樣的情況：沒有 GPU、最多 20 個輸入、幾十到幾千個 AND，而且要連續試非常多次小修改。輸入是一張以上功能相同的 AIGER，輸出是整條深度對 AND 數的前緣。排程在 `src/search`，整張電路的平衡、映射、改寫、等價合併和版本合成直接呼叫 `src/cpu` 的 `cpu::balance`、`cpu::Mapper`、`cpu::Rewriter`、`cpu::sweep` 和 `cpu::blend`，沿用執行緒的亂數產生器和工作量計數，不呼叫 ABC，也不寫中間檔。
 
 `engine.hpp` 是單一執行緒的引擎，`search.hpp` 負責多執行緒與前緣。
 
@@ -530,7 +530,7 @@ keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的
 
 步驟之間的電路不載入引擎。模擬把真值表切成 64 個字的小段，一段算完所有閘再算下一段，記憶體只需容納同時還會用到的閘。合併與混搭以第一個位元為 0 的極性比對兩個 64 位元 NH 和。每字的高低半部分別加上該位置的金鑰（各取低 32 位元），相乘後加到 64 位元和。兩組金鑰由固定種子產生，所有執行緒共用；小段沿用整張表的絕對位置。摘要相同不保證等價。
 
-結果能改善前緣時才重新模擬，逐段與完整的輸出真值表核對。失敗時丟掉該候選，不再沿用它進行重組或開場搜尋；起點合併失敗時，原圖通過同樣的核對才退回原圖。每次失敗都警告，報告與 stderr 摘要的 `rejected_passes` 累計次數，正常應為零。未改善的中間電路仍可用來產生候選，不直接加入前緣。逐閘引擎的內部檢查與寫檔前的獨立等價檢查失敗仍報錯。
+結果能改善前緣時才重新模擬，逐段與完整的輸出真值表核對。失敗時丟掉該候選，不再沿用它進行重組或開場搜尋；起點合併失敗時，原圖通過同樣的核對才退回原圖。每次失敗都警告，搜尋引擎內部報告的 `rejected_passes` 累計次數，正常應為零。未改善的中間電路仍可用來產生候選，不直接加入前緣。逐閘引擎的內部檢查與寫檔前的獨立等價檢查失敗仍報錯。
 
 四輸入改寫用的結構由 `tools/gen_structures` 以本引擎產生，涵蓋全部 222 類函數，每類有最小的幾種和多一個閘的幾種。
 
@@ -546,9 +546,9 @@ keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的
 
 **記憶體預檢。** 搜尋先以最大起點、輸入數、輸出數和 `growth` 估算共用表、每執行緒真值表和暫存空間。若超過主機、cgroup 祖先或位址空間餘額的一半，在建立工作執行緒前報錯並列出估計可容納的數量。這是預估，不能保證後續競用或電路成長不會超出。明確的執行緒數決定搜尋軌跡，不能自動改小；不影響固定種子與交換次數的可重現性。
 
-**可重現。** 引擎用估計的工作量計時，不看實際時間。每個執行緒做完等量的工作就交換一次前緣，依執行緒順序合併。`lag` 是落後幾次才用別人的結果：第 *e* 段工作只用到所有執行緒第 *e* − `lag` 段為止的發現，執行緒只在別人連那一段都還沒做完時才等。預設 1，也就是每次都等齊；一個步驟要好幾秒的大電路上，4 個執行緒因此常只用到兩顆核，設成 8 可以用到三到四顆。結果只由起點、選項、種子和交換次數決定。`--cpu` 與 `--wall` 會跑到超過上限為止，跨過上限的那一段不算入結果。用 `--epochs` 指定 stderr 印出的交換次數即可重現；印出 0 表示第一次交換前就超過上限，輸出只有起點。
+**可重現。** 引擎用估計的工作量計時，不看實際時間。每個執行緒做完等量的工作就交換一次前緣，依執行緒順序合併。`lag` 是落後幾次才用別人的結果：第 *e* 段工作只用到所有執行緒第 *e* − `lag` 段為止的發現，執行緒只在別人連那一段都還沒做完時才等。預設 1，也就是每次都等齊；一個步驟要好幾秒的大電路上，4 個執行緒因此常只用到兩顆核，設成 8 可以用到三到四顆。結果只由起點、選項、種子和交換次數決定。搜尋的 `--cpu-seconds` 計主程序和搜尋子程序，`--seconds` 限實際時間，跨過上限的那一段不算入結果。用 `--epochs` 指定摘要 settings.epochs_done 的交換次數即可重現；印出 0 表示第一次交換前就超過上限，輸出只有起點。
 
-搜尋執行緒啟動失敗或執行中出錯時，其他執行緒不再等待交換。全部結束後，程式仍會重新驗證並寫出起點和已交換結果構成的前緣，stdout 列出成功寫出的檔案，stderr 回報數量和錯誤，結束碼非零。尚未交換的發現不在其中。
+搜尋執行緒啟動失敗或執行中出錯時，其他執行緒不再等待交換。全部結束後，程式仍會重新驗證並寫出起點和已交換結果構成的前緣，摘要列出成功寫出的檔案，stderr 回報錯誤，結束碼非零。尚未交換的發現不在其中。
 
 `search::Workspace` 保存一個工作執行緒的電路。第一次逐閘操作才載入引擎，之後 `shrink`、`deepen` 和不限制深度或面積的擾動 `shake` 沿用真值表、索引、取樣和亂數。讀出快照或存入前緣不會重載；換成另一張電路時先檢查等價，下一次逐閘操作才重建圖。中斷保留已完成的步驟，不把未經驗證的結果加入前緣。
 
@@ -583,13 +583,13 @@ keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的
 
 ## Linux 工具鏈
 
-引擎、CLI 與自動化介接統一用 C++，批次流程使用 `aig` 指令腳本。專案禁止使用 Python 程式、bindings 或執行期依賴，適用範圍包含測試、benchmark 與 CI 腳本。
+引擎、CLI 與自動化介接統一用 C++，批次流程使用指令字串或 C++20。專案禁止使用 Python 程式、bindings 或執行期依賴，適用範圍包含測試、benchmark 與 CI 腳本。
 
 建置用 CMake，測試用 CTest。每個測試是一支小型 C++ 執行檔，失敗時回傳非零值，不引入測試框架。工具鏈 smoke test 仍需 GCC 的 OpenMP 支援。CLI11 以 FetchContent 固定在 v2.7.2 的 tag 與雜湊。另以 FetchContent 取得 CaDiCaL rel-3.1.0（MIT，固定雜湊），編譯 `fraig` SAT 階段用的 `citten.c` 與 CaDiCaL 本體（類別頭用完整 CaDiCaL，其餘的對用 citten），`cmake/PatchCitten.cmake` 為 citten 補上 conflict 上限；啟用 C 語言時一併指定 gcc-16 為 C 編譯器。ABC 是選用工具，不是建置輸入，CMake 沒有對應的變數。CEC 測試在執行期呼叫外部 `abc`，先查環境變數 `AIG_ABC`，沒有就查 PATH 上的 `abc`，版本固定在第一次接入時記錄的 commit。找不到 ABC 時測試以結束碼 77 退出，CTest 報告為略過（`SKIP_RETURN_CODE`）。需要 CUDA 裝置的測試在沒有裝置時同樣以 77 退出並報告為略過，所以沒有 GPU 的建置機器仍可執行不需裝置的測試；`aig_binary_test` 先做不需裝置的檢查，再在沒有裝置時略過其餘部分。
 
 開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。所有 C++ 程式與 CUDA host code 都用 GCC 16.2，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。主機與 GPU 共用候選格式，kernel 介面使用定寬索引、長度及可直接搬運的資料。
 
-完整的 `aig`（含批次與互動）只有 CUDA 建置。必須有 nvcc，找不到時 CMake 設定階段即報錯，沒有 `AIG_ENABLE_CUDA` 選項。這種建置一律取得 CaDiCaL。`-DAIG_CPU_ONLY=ON` 建立僅支援 `run` 的 Linux 試用版 `aig`、`aig-search`、逐步等價檢查 `tools/step_check` 與主機端測試，不需要 nvcc，也不取得任何依賴。
+完整的 `aig`（含批次與互動）只有 CUDA 建置。必須有 nvcc，找不到時 CMake 設定階段即報錯，沒有 `AIG_ENABLE_CUDA` 選項。這種建置一律取得 CaDiCaL。`-DAIG_CPU_ONLY=ON` 建立僅支援 `run` 的 Linux 版 `aig`、逐步等價檢查 `tools/step_check` 與主機端測試，不需要 nvcc，也不取得任何依賴。
 
 - **工具鏈**採用 GCC 16.2、C++23 + CUDA Toolkit 13.5。開發用 GPU 機器上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在主機和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/) · [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 

@@ -108,6 +108,9 @@ help_of() {
 top=$("$binary" --help) || fail "'--help' exited with an error"
 [[ -n $top ]] || fail "'--help' printed nothing"
 
+run_help=$("$binary" run --help) || fail "'run --help' exited with an error"
+[[ -n $run_help ]] || fail "'run --help' printed nothing"
+
 commands=()
 sequences=()
 short_rows=()
@@ -142,6 +145,12 @@ page=$(
   echo
   echo '```text'
   strip_trailing_blanks <<<"$top"
+  echo '```'
+  echo
+  echo "## aig run"
+  echo
+  echo '```text'
+  strip_trailing_blanks <<<"$run_help"
   echo '```'
   for main in "${commands[@]}"; do
     echo

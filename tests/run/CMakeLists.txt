@@ -10,11 +10,15 @@ add_test(NAME run_summary_test COMMAND ${CMAKE_COMMAND}
   -Dexe=$<TARGET_FILE:run_summary_fixture> -P ${CMAKE_CURRENT_SOURCE_DIR}/summary_test.cmake)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  find_package(Python3 COMPONENTS Interpreter)
-  if(Python3_Interpreter_FOUND)
-    add_test(NAME run_flow_test COMMAND ${Python3_EXECUTABLE}
-      ${CMAKE_CURRENT_SOURCE_DIR}/flow_test.py $<TARGET_FILE:aig>)
-  endif()
+  add_test(NAME run_flow_test COMMAND ${CMAKE_COMMAND} -Dexe=$<TARGET_FILE:aig>
+    -Dsource=${PROJECT_SOURCE_DIR} -P ${CMAKE_CURRENT_SOURCE_DIR}/flow_test.cmake)
 endif()
 aig_add_test(run_commands_test commands_test.cpp)
 target_link_libraries(run_commands_test PRIVATE aig_run)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME run_search_launch_failure
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/search_launch_failure.sh $<TARGET_FILE:aig>
+      ${PROJECT_SOURCE_DIR}/tests/fixtures/aiger/and2.aig)
+  set_tests_properties(run_search_launch_failure PROPERTIES TIMEOUT 10)
+endif()
