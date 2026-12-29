@@ -1150,8 +1150,11 @@ Status CandidateEvaluator::rewrite_followup(const FollowupInput& in, const detai
   if (auto status = detail::device_fill(fill); !status) return status;
   using detail::blocks;
   using detail::kBlockSize;
+  if (!fill.resident_threads || fill.resident_threads > UINT32_MAX / 4)
+    return std::unexpected("Invalid GPU rewrite follow-up batch size");
+  const auto batch = 4u * fill.resident_threads;
   for (std::uint32_t first = 0; first < n;) {
-    const auto width = std::min(n - first, 4u * fill.resident_threads);
+    const auto width = std::min(n - first, batch);
     const auto* roots = in.roots + first;
     CutView cuts;
     if (auto status = enumerate_listed(g, in.analysis.fanout, roots, width, kernel_scratch_, cuts);
