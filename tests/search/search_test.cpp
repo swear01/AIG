@@ -27,6 +27,15 @@ void expect(bool ok, const char* what, int line) {
 }
 #define EXPECT(x) expect((x), #x, __LINE__)
 
+search::Front checked_search(const std::vector<Aig>& starts, const search::Options& options,
+                             search::Report* report = nullptr) {
+  search::Report local;
+  if (!report) report = &local;
+  auto front = search::search(starts, options, report);
+  EXPECT(report->rejected_passes == 0);
+  return front;
+}
+
 Aig random_circuit(std::uint32_t inputs, int gates, int outputs, std::uint64_t seed) {
   std::mt19937_64 rng(seed);
   Aig g = Aig::with_inputs(inputs);
@@ -161,7 +170,7 @@ void improves_adder() {
   options.epochs = 4;
   options.epoch_ms = 100;
   search::Report report;
-  const search::Front front = search::search({golden}, options, &report);
+  const search::Front front = checked_search({golden}, options, &report);
   check_front(front, golden);
   EXPECT(front.begin()->first < static_cast<int>(depth(golden)));
   // A full adder takes at least 7 gates, the first position 3 of them.
@@ -182,9 +191,9 @@ void repeats() {
     options.settings.lag = lag;
     options.settings.opening = lag > 1;
     search::Report report;
-    const search::Front first = search::search({golden}, options, &report);
+    const search::Front first = checked_search({golden}, options, &report);
     EXPECT(report.epochs == options.epochs);
-    EXPECT(first == search::search({golden}, options));
+    EXPECT(first == checked_search({golden}, options));
     check_front(first, golden);
   }
 }
@@ -196,7 +205,7 @@ void corner_cases() {
   // Constants, wires, repeated and complemented outputs, unused inputs.
   Aig wires = Aig::with_inputs(2);
   for (Lit x : {kLitFalse, kLitTrue, wires.pi_lit(0), lit_not(wires.pi_lit(1))}) wires.add_po(x);
-  search::Front front = search::search({wires}, options);
+  search::Front front = checked_search({wires}, options);
   EXPECT(front.size() == 1 && front.begin()->second.num_ands() == 0);
   check_front(front, wires);
   // A gate that is constant, and one that equals an input.
@@ -204,7 +213,7 @@ void corner_cases() {
   const Lit a = hidden.pi_lit(0);
   hidden.add_po(hidden.add_and(a, lit_not(a)));
   hidden.add_po(hidden.add_and(a, a));
-  front = search::search({hidden}, options);
+  front = checked_search({hidden}, options);
   EXPECT(front.size() == 1 && front.begin()->second.num_ands() == 0);
   check_front(front, hidden);
 
@@ -216,12 +225,12 @@ void corner_cases() {
     }
     return false;
   };
-  EXPECT(rejects([&] { search::search({}, options); }));
-  EXPECT(rejects([&] { search::search({wires, hidden}, options); }));
-  EXPECT(rejects([&] { search::search({adder(2), random_circuit(4, 30, 3, 1)}, options); }));
-  EXPECT(rejects([&] { search::search({random_circuit(21, 5, 1, 1)}, options); }));
+  EXPECT(rejects([&] { checked_search({}, options); }));
+  EXPECT(rejects([&] { checked_search({wires, hidden}, options); }));
+  EXPECT(rejects([&] { checked_search({adder(2), random_circuit(4, 30, 3, 1)}, options); }));
+  EXPECT(rejects([&] { checked_search({random_circuit(21, 5, 1, 1)}, options); }));
   EXPECT(rejects([&] { search::Engine(1, random_circuit(40, 5, 1, 1), search::Settings{}); }));
-  EXPECT(rejects([&] { search::search({wires}, search::Options{}); }));
+  EXPECT(rejects([&] { checked_search({wires}, search::Options{}); }));
   search::Settings settings;
   EXPECT(rejects([&] { settings.set("no_such_setting", 1); }));
   EXPECT(rejects([&] { settings.set("cut_leaves", 17); }));
@@ -287,8 +296,8 @@ void whole_passes() {
   for (double polish : {0.0, 0.3, 1.0}) {
     options.settings.polish = polish;
     options.settings.pause = polish > 0;
-    const search::Front first = search::search({golden}, options);
-    EXPECT(first == search::search({golden}, options));
+    const search::Front first = checked_search({golden}, options);
+    EXPECT(first == checked_search({golden}, options));
     check_front(first, golden);
   }
 }
@@ -407,8 +416,8 @@ void several_depths() {
   const std::vector<Aig> starts{golden, search::Rewriter().run(golden, 0, {}, rng, ignored)};
   for (int threads : {1, 3}) {
     options.threads = threads;
-    const search::Front first = search::search(starts, options);
-    EXPECT(first == search::search(starts, options));
+    const search::Front first = checked_search(starts, options);
+    EXPECT(first == checked_search(starts, options));
     check_front(first, golden);
   }
 }
