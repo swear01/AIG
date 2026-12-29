@@ -26,6 +26,8 @@ class Workspace {
   // Success means at least one replacement. dry counts consecutive steps without a new area minimum (0 disables).
   bool shrink(int depth, unsigned steps, int slack = 0, unsigned dry = 0,
               const cpu::Stop& stop = {});
+  // Perturb the active graph without a depth or area bound.
+  void shake(int moves);
   // Success means the goal was reached. A stuck step can shake before retrying.
   // Unsuccessful runs still leave their current graph available for further edits.
   bool deepen(int goal, unsigned steps, double exchange, unsigned retries = 0,
