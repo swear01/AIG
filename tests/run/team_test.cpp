@@ -2,6 +2,7 @@
 
 #include "aig/canon.hpp"
 #include "cpu/team.hpp"
+#include "cpu/mapper.hpp"
 #include "internal.hpp"
 #include "search/search.hpp"
 
@@ -32,6 +33,21 @@ int main() {
     auto parallel = run::resub(input, 0, opts, &team, &used);
     if (used != 4 || single != parallel || depth(parallel) > depth(input) ||
         !search::equivalent(g, parallel)) return 1;
+  }
+  cpu::Mapper serial_map, parallel_map;
+  for (int exact : {0, 2}) {
+    std::uint64_t w0 = 0, w1 = 0;
+    std::mt19937_64 a(42), b(42);
+    cpu::Mapper::Options opts;
+    opts.exact_passes = exact;
+    auto single = serial_map.run(input, 0, opts, a, w0);
+    cpu::Mapper::Parallel plan{team, 24, 2800, 2};
+    auto parallel = parallel_map.run(input, 0, opts, b, w1, &plan);
+    if (!plan.used || single != parallel || a != b || w0 != w1 ||
+        !search::equivalent(g, parallel)) return 5;
+    opts.noise = 0.1;
+    parallel_map.run(input, 0, opts, b, w1, &plan);
+    if (plan.used) return 6;
   }
   unsigned used = 0;
   auto small = Aig::with_inputs(2);
