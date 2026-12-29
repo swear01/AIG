@@ -22,3 +22,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
       ${PROJECT_SOURCE_DIR}/tests/fixtures/aiger/and2.aig)
   set_tests_properties(run_search_launch_failure PROPERTIES TIMEOUT 10)
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  foreach(kind IN ITEMS proof unknown)
+    add_test(NAME run_wide_${kind} COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/wide_test.sh
+      $<TARGET_FILE:aig> ${kind})
+    set_tests_properties(run_wide_${kind} PROPERTIES TIMEOUT 90)
+  endforeach()
+  set_tests_properties(run_wide_proof PROPERTIES SKIP_RETURN_CODE 77 LABELS cec)
+endif()
