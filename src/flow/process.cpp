@@ -163,18 +163,28 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
   clockid_t id;
   if (int e = clock_getcpuclockid(pid, &id))
     throw std::system_error(e, std::generic_category(), "child CPU clock");
+  // The GPU service is a child of the worker. As the subreaper, leave
+  // both clocks readable until all submitted circuits have been handled.
+  const bool gpu = o.gpu && build.empty();
+  pid_t service = 0;
+  clockid_t service_id{};
   auto budget = [&] {
     if (interrupted) throw std::runtime_error("interrupted");
     timespec now{};
     check(clock_gettime(id, &now), "child CPU time");
     double cpu = now.tv_sec + 1e-9 * now.tv_nsec;
     // Charge the supervising process as well for the built-in search.
-    double total = cpu;
+    double service_cpu = 0;
+    if (service) {
+      check(clock_gettime(service_id, &now), "GPU service CPU time");
+      service_cpu = now.tv_sec + 1e-9 * now.tv_nsec;
+    }
+    double total = cpu + service_cpu;
     if (o.searching()) total += double(std::clock()) / CLOCKS_PER_SEC;
     bool expired = (o.cpu && total >= o.cpu) ||
                    std::chrono::duration<double>(Clock::now() - begin).count() >= o.seconds;
     if (expired && (!o.searching() || o.epochs)) throw std::runtime_error("time limit");
-    return Usage{cpu, expired};
+    return Usage{cpu, expired, service_cpu};
   };
   pollfd pollers[] = {{group.pipe, POLLIN, 0}, {group.pidfd, POLLIN, 0}};
   Usage usage{};
@@ -187,6 +197,17 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
     bool exited = pollers[1].revents;
     if (exited) kill(-pid, SIGKILL);
     char buffer[16384];
+    if (gpu && !service) {
+      pid_t reported;
+      auto bytes = read(group.pipe, &reported, sizeof reported);
+      if (bytes < 0 && (errno == EINTR || (errno == EAGAIN && !exited))) continue;
+      if (bytes != sizeof reported || reported <= 0)
+        throw std::runtime_error("GPU service failed to start");
+      service = reported;
+      if (int e = clock_getcpuclockid(service, &service_id))
+        throw std::system_error(e, std::generic_category(), "GPU service CPU clock");
+      continue;
+    }
     auto n = read(group.pipe, buffer, sizeof buffer);
     usage = budget();
     if (usage.expired) return usage;

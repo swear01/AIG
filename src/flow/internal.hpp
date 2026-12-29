@@ -34,6 +34,7 @@ int execute(const Options&, const std::vector<Aig>&);
 struct Usage {
   double cpu;
   bool expired;
+  double service_cpu = 0;
 };
 Usage supervise(const Options&, const fs::path& build_dir, const std::function<int()>& child,
                 const std::function<void(std::span<const char>)>& consume);

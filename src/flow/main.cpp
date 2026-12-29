@@ -279,6 +279,7 @@ void run_flow(Options o, Summary& summary) {
     auto usage = supervise(
         o, {}, [&] { return execute(o, starts); }, [&](auto bytes) { receiver.feed(bytes); });
     summary.settings["worker_cpu_seconds"] = usage.cpu;
+    if (o.gpu) summary.settings["gpu_service_cpu_seconds"] = usage.service_cpu;
     if (!usage.expired) receiver.finish();
   } catch (const std::exception& e) {
     summary.error = e.what();

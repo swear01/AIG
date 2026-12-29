@@ -144,6 +144,9 @@ void start_gpu(const Options& options) {
     _exit(1);
   }
   close(fds[1]);
+  // Trusted prelude, sent atomically before any flow code is loaded.
+  if (write(channel, &pid, sizeof pid) != sizeof pid)
+    throw std::runtime_error("cannot report GPU service pid");
   worker_socket = fds[0];
 }
 
