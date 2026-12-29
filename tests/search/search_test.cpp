@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "cpu/balance.hpp"
-#include "search/blend.hpp"
+#include "cpu/blend.hpp"
 #include "search/engine.hpp"
 #include "cpu/mapper.hpp"
 #include "cpu/nh.hpp"
@@ -410,7 +410,7 @@ void versions() {
       std::vector<Aig> some(list.end() - std::min<std::ptrdiff_t>(4, std::ssize(list)), list.end());
       std::reverse(some.begin(), some.end());
       const int first = static_cast<int>(depth(some[0])), limit = i % 2 ? first + 2 : 0;
-      const Aig mixed = search::blend(some, limit, rng, work);
+      const Aig mixed = cpu::blend(some, limit, rng, work);
       EXPECT(check_topological(mixed).has_value());
       EXPECT(search::equivalent(mixed, golden));
       EXPECT(mixed.num_ands() <= some[0].num_ands());
