@@ -1,0 +1,46 @@
+cmake_minimum_required(VERSION 3.28)
+string(RANDOM suffix)
+set(dir "${CMAKE_CURRENT_BINARY_DIR}/device-${suffix}")
+file(MAKE_DIRECTORY "${dir}")
+file(WRITE "${dir}/flow.cpp" [=[
+#include <aig/flow.hpp>
+AIG_FLOW(gpu) {
+  auto w = flow.worker(1);
+  auto c = flow.starts().at(0);
+  flow.keep(w.run(c, "rewrite; balance"));
+}
+]=])
+function(run expected cmd)
+  string(RANDOM tag)
+  execute_process(COMMAND "${exe}" run "${cmd}" "${fixture}" --out "${tag}" ${ARGN}
+    WORKING_DIRECTORY "${dir}" RESULT_VARIABLE code ERROR_VARIABLE error TIMEOUT 45)
+  if(expected STREQUAL "error")
+    if(NOT code STREQUAL "1")
+      message(FATAL_ERROR "expected failure: ${cmd} ${ARGN} returned ${code}")
+    endif()
+    return()
+  endif()
+  file(READ "${dir}/${tag}/summary.json" json)
+  string(JSON device GET "${json}" device)
+  string(JSON verified GET "${json}" results 0 verified)
+  string(JSON received GET "${json}" settings received)
+  if(NOT code STREQUAL "0" OR NOT device STREQUAL expected OR NOT verified OR NOT received)
+    message(FATAL_ERROR "device mismatch or unverified: ${json} ${error}")
+  endif()
+endfunction()
+if(gpu)
+  run(gpu "rewrite; resub -K 8")
+  run(gpu "restructure -K 4; fraig" --gpu)
+  run(gpu "flow.cpp" --gpu)
+  run(cpu "rewrite -C 8")
+  run(error "rewrite -C 8" --gpu)
+  run(error "rewrite; resub -K 99" --gpu)
+else()
+  set(ENV{CUDA_VISIBLE_DEVICES} "")
+  run(error "rewrite" --gpu --cpu)
+  run(error "search" --gpu)
+  run(error "balance" --gpu)
+  run(error "rewire")
+  run(cpu "balance; rewrite")
+endif()
+file(REMOVE_RECURSE "${dir}")

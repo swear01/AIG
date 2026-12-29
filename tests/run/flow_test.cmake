@@ -1,4 +1,5 @@
 # Each invocation gets a fresh output directory. Fail on a signal or timeout
+set(ENV{CUDA_VISIBLE_DEVICES} "")
 # in the supervisor itself, even when the test expects a flow failure.
 cmake_minimum_required(VERSION 3.28)
 string(RANDOM suffix)
