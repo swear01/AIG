@@ -46,86 +46,26 @@ T checked_flow(T value) {
   return value;
 }
 
-inline constexpr size_t command_limit = 4096;
+
 __attribute__((format(printf, 1, 2))) inline std::string text(const char* fmt, ...) {
-  char buf[command_limit + 1];
+  char buf[commands::command_limit + 1];
   va_list args;
   va_start(args, fmt);
   int n = vsnprintf(buf, sizeof buf, fmt, args);
   va_end(args);
-  if (n < 0 || n > static_cast<int>(command_limit))
+  if (n < 0 || n > static_cast<int>(commands::command_limit))
     throw std::runtime_error("command too long or invalid");
   return {buf, static_cast<size_t>(n)};
 }
 
 namespace commands {
-using View = std::string_view;
-constexpr View word(View& s) {
-  auto pos = s.find_first_not_of(" \t\r\n");
-  if (pos == s.npos) {
-    s = {};
-    return {};
-  }
-  s.remove_prefix(pos);
-  auto w = s.substr(0, s.find_first_of(" \t\r\n"));
-  s.remove_prefix(w.size());
-  return w;
-}
-constexpr bool contains(View list, View w) {
-  while (!list.empty())
-    if (word(list) == w) return true;
-  return false;
-}
-// The same grammar is used for literal and dynamically composed commands.
-template <class F>
-constexpr void parse(View s, F visit) {
-  if (s.size() > command_limit) throw "command too long";
-  if (s.find('\0') != s.npos) throw "invalid NUL in command";
-  for (;;) {
-    auto sep = s.find(';');
-    auto part = s.substr(0, sep);
-    auto name = word(part);
-    View keys, switches;
-    if (name == "rewrite" || name == "refactor" || name == "resub") {
-      switches = "-z --zero-gain";
-      keys = name == "rewrite" ? "-C --max-depth" : "-N --max-depth";
-      if (name == "resub") {
-        keys = "-K -N -F --max-depth";
-        switches = "-l -z --zero-gain";
-      }
-    } else if (name == "restructure") {
-      keys = "-K -C --goal --noise --flow --exact";
-      switches = "--trees";
-    } else if (name != "balance" && name != "fraig" && name != "resyn2rs") {
-      if (std::is_constant_evaluated()) throw "unknown or unavailable CPU command";
-      throw std::invalid_argument("unknown or unavailable CPU command: " + std::string(name));
-    }
-    visit(name, View{}, View{});
-    while (!part.empty()) {
-      auto k = word(part);
-      if (k.empty()) break;
-      View v;
-      if (contains(keys, k)) {
-        v = word(part);
-        if (v.empty() || v.front() == '-') throw "flag needs a value";
-      } else if (!contains(switches, k)) {
-        if (std::is_constant_evaluated()) throw "unknown or unsupported CPU flag";
-        throw std::invalid_argument(std::string(name) + ": unknown or unsupported CPU flag " +
-                                    std::string(k));
-      }
-      visit(name, k, v);
-    }
-    if (sep == s.npos) break;
-    s.remove_prefix(sep + 1);
-  }
-}
-struct Command {
+struct Literal {
   View value;
   template <size_t N>
-  consteval Command(const char (&s)[N]) : value(s, N - 1) {
+  consteval Literal(const char (&s)[N]) : value(s, N - 1) {
     parse(value, [](View, View, View) {});
   }
-  Command(const std::string& s) : value(s) {}
+  Literal(const std::string& s) : value(s) {}
 };
 }  // namespace commands
 
@@ -169,8 +109,8 @@ class Worker {
 
  public:
   explicit Worker(uint64_t seed) : p(checked_flow(api->worker(seed)), api->destroy) {}
-  [[nodiscard]] Circuit run(const Circuit& c, commands::Command cmd) {
-    if (cmd.value.size() > command_limit) throw std::length_error("command too long");
+  [[nodiscard]] Circuit run(const Circuit& c, commands::Literal cmd) {
+    if (cmd.value.size() > commands::command_limit) throw std::length_error("command too long");
     if (cmd.value.find('\0') != cmd.value.npos)
       throw std::invalid_argument("invalid NUL in command");
     return Circuit(api->run(p.get(), c.get(), std::string(cmd.value).c_str()));

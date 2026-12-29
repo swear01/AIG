@@ -29,8 +29,10 @@ struct aig_worker {
 namespace aig::run {
 namespace {
 using commands::View;
+using commands::Cpu;
 struct Step {
   View name;
+  Cpu cpu;
   std::map<View, View> flags;
   bool has(View k) const { return flags.contains(k); }
   template <class T>
@@ -57,9 +59,9 @@ Circuit resyn2rs(Worker& w, const Circuit& c) {
 }
 
 Aig step(aig_worker& w, Aig g, const Step& s) {
-  if (s.name == "balance") return cpu::balance(g, w.rng, w.work);
-  if (s.name == "fraig") return cpu::sweep(g, w.work);
-  if (s.name == "restructure") {
+  if (s.cpu == Cpu::balance) return cpu::balance(g, w.rng, w.work);
+  if (s.cpu == Cpu::fraig) return cpu::sweep(g, w.work);
+  if (s.cpu == Cpu::restructure) {
     cpu::Mapper::Options o;
     o.leaves = s.number("-K", 6, 3, 6);
     o.cuts = s.number("-C", 8, 1, 64);
@@ -71,21 +73,21 @@ Aig step(aig_worker& w, Aig g, const Step& s) {
   }
   int limit = s.number("--max-depth", 0, 0, 1000000);
   bool zero = s.has("-z") || s.has("--zero-gain");
-  if (s.name == "resub")
+  if (s.cpu == Cpu::resub)
     return resub(std::move(g), limit,
                  {s.number("-K", 8u, 4, 12), s.number("-N", 1u, 0, 2), zero, s.has("-l"),
                   s.number("-F", 0u, 0, 9)});
   cpu::Rewriter::Options o;
   o.least = zero ? 0 : 1;
   o.cuts = s.number("-C", 8, 1, 64);
-  if (s.name == "refactor")
+  if (s.cpu == Cpu::refactor)
     o.leaves = s.number("-N", 10, 5, 12);
-  else if (s.name != "rewrite")
+  else if (s.cpu != Cpu::rewrite)
     throw std::invalid_argument("no CPU implementation");
   return w.rewriter.run(g, limit, o, w.rng, w.work);
 }
 
-// Child-local only. The trial has one executing thread and a single writer.
+// Child-local only. Parallel search invokes the publisher under the exchange lock.
 const std::vector<Aig>* inputs;
 const Options* options;
 Clock::time_point started;
@@ -113,8 +115,7 @@ auto guard(F fn) noexcept -> decltype(fn()) {
     return fn();
   } catch (const std::exception& e) {
     snprintf(error, sizeof error, "%s", e.what());
-  } catch (const char* e) {
-    snprintf(error, sizeof error, "%s", e);
+
   } catch (...) {
     snprintf(error, sizeof error, "flow API error");
   }
@@ -124,14 +125,14 @@ aig_circuit* run_steps(aig_worker* w, const aig_circuit* c, const char* cmd) {
   std::vector<Step> steps;
   commands::parse(cmd, [&](View name, View key, View value) {
     if (key.empty())
-      steps.push_back({name, {}});
+      steps.push_back({name,commands::find(name)->cpu, {}});
     else if (!steps.back().flags.emplace(key, value).second)
       throw std::invalid_argument("duplicate flag");
   });
   auto g = canonicalize(c->net);
   if (!g) throw std::invalid_argument(g.error().message);
   for (auto& s : steps) {
-    if (s.name == "resyn2rs") {
+    if (s.cpu == Cpu::resyn2rs) {
       Worker worker = Worker::borrow(w);
       *g = resyn2rs(worker, Circuit(new aig_circuit{std::move(*g)})).get()->net;
     } else

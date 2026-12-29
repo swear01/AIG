@@ -4,7 +4,7 @@ Each command is written to the process's stdin; the driver reads stdout up to
 the end marker (`ok` or `error: ...`).  Every graph-changing command is
 followed by `stats`, timed, logged to a JSONL trace and appended to the
 current flow, so any state the driver has seen can be replayed as a plain
-`aig -f` script.
+stdin command stream.
 
 GPU commands run under an flock on a shared lock file, taken per command, so
 a long exploration does not block other users of the GPU between commands.
@@ -24,7 +24,6 @@ import os
 import re
 import select
 import subprocess
-import tempfile
 import time
 from dataclasses import dataclass, field
 
@@ -424,7 +423,7 @@ class Session:
 
 
 def flow_script(graph: str, flow: list[str], out: str | None = None) -> str:
-    """A plain `aig -f` script that replays `flow` on `graph`."""
+    """A plain stdin command stream that replays `flow` on `graph`."""
     lines = [f"read {fmt_path(graph)}"] + flow + ["stats"]
     if out:
         lines.append(f"write {fmt_path(out)}")
@@ -433,26 +432,28 @@ def flow_script(graph: str, flow: list[str], out: str | None = None) -> str:
 
 def replay(binary: str, graph: str, flow: list[str], out: str | None, lock_path: str | None,
            timeout_s: float = 600.0, workdir: str | None = None) -> dict:
-    """Replay a flow with `aig -f` in a fresh process; return final stats and wall time."""
-    fd, script = tempfile.mkstemp(suffix=".aigs", dir=workdir)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(flow_script(graph, flow, out))
-        argv = [binary, "-f", script]
-        with GpuLock(lock_path):
-            t = time.perf_counter()
-            try:
-                p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
-            except subprocess.TimeoutExpired as e:
-                raise AigError(f"replay timed out after {timeout_s} s") from e
-            wall = time.perf_counter() - t
-    finally:
-        os.remove(script)
-    if p.returncode != 0:
-        raise AigError(f"replay failed ({p.returncode}): {p.stdout[-400:]} {p.stderr[-400:]}")
-    st = [l for l in p.stdout.splitlines() if l.startswith("ands=")]
-    if not st:
-        raise AigError("replay output has no stats line")
-    s = Stats.parse(st[-1])
-    return {"ands": s.ands, "depth": s.depth, "wall_s": round(wall, 3), "script": flow_script(graph, flow, out)}
-
+    """Replay interactively, stopping before write if any step fails."""
+    script = flow_script(graph, flow, out)
+    with GpuLock(lock_path):
+        t = time.monotonic()
+        proc = AigProcess([binary])
+        try:
+            stats = None
+            for line in script.splitlines():
+                proc.timeout_s = timeout_s - (time.monotonic() - t)
+                if proc.timeout_s <= 0:
+                    raise AigError(f"replay timed out after {timeout_s} s")
+                reply = proc.send(line, locked=False)
+                if not reply.ok:
+                    raise AigError(f"replay failed at {line}: {reply.error}")
+                if line == "stats":
+                    stats = Stats.parse(reply.lines[-1])
+        except AigCrash as e:
+            raise AigError(f"replay failed: {e}") from e
+        finally:
+            proc.close()
+            proc.proc.stdout.close()
+        if proc.proc.returncode or stats is None:
+            raise AigError(f"replay failed (exit {proc.proc.returncode})")
+        return {"ands": stats.ands, "depth": stats.depth,
+                "wall_s": round(time.monotonic() - t, 3), "script": script}

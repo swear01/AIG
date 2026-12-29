@@ -1,8 +1,7 @@
-// aig: `aig -f <script>` runs a batch script, `aig` reads commands from stdin.
+// aig run executes a flow. With no subcommand, read from stdin.
 #include <CLI/CLI.hpp>
 
 #include <cstdint>
-#include <fstream>
 #include <iostream>
 #include <optional>
 #include <poll.h>
@@ -38,9 +37,7 @@ int main(int argc, char** argv) {
   if (argc > 1 && std::string_view(argv[1]) == "run")
     return aig::run::command(argc - 2, argv + 2);
 #endif
-  CLI::App app("AIG optimizer", "aig");
-  std::string script;
-  auto* file_option = app.add_option("-f,--file", script, "Run commands from a script (batch mode)");
+  CLI::App app("AIG optimizer. For batch flows see: aig run --help", "aig");
   std::uint32_t threads = 0;
   app.add_option("-t,--threads", threads,
                  "Maximum CPU threads of the fraig SAT stage (default: all available)")
@@ -230,20 +227,10 @@ int main(int argc, char** argv) {
       return list;
     },
   });
-  if (file_option->count() > 0) {
-    std::ifstream file(script);
-    if (!file) {
-      std::cerr << "aig: error: cannot open script '" << script << "'\n";
-      return 1;
-    }
-    return aig::cli::run_command_loop(engine, file, std::cout, std::cerr,
-                                      {.mode = aig::cli::Mode::batch, .prompt = false});
-  }
   // Without the shared stdio buffer, std::cin knows which lines it has already read ahead.
   std::ios::sync_with_stdio(false);
   return aig::cli::run_command_loop(engine, std::cin, std::cout, std::cerr,
-                                    {.mode = aig::cli::Mode::interactive,
-                                     .prompt = ::isatty(STDIN_FILENO) == 1,
+                                    {.prompt = ::isatty(STDIN_FILENO) == 1,
                                      // While no command is waiting, other processes can use
                                      // the device memory the last pass freed.
                                      .before_read = [&] {

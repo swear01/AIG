@@ -1,6 +1,6 @@
 # LLM 流程探索
 
-提供讓 LLM 開著一個互動 `aig` 程序，逐條下單輪指令、讀統計、用 checkpoint 分支，組出比固定腳本（resyn2）更好的流程。找到的流程可以用 `aig -f` 原樣重播。AIG repo 只提供給 LLM 用的介面，不含任何呼叫 LLM 的程式；啟動 LLM、續跑與評估的 runner 在 repo 外的另一個專案。LLM 要知道的指令、成本與提示文字見 [LLM_GUIDE.md](LLM_GUIDE.md)。
+提供讓 LLM 開著一個互動 `aig` 程序，逐條下單輪指令、讀統計、用 checkpoint 分支，組出比固定腳本（resyn2）更好的流程。找到的流程可以透過 `aig` 的 stdin 逐行重播，第一個錯誤就停止。AIG repo 只提供給 LLM 用的介面，不含任何呼叫 LLM 的程式；啟動 LLM、續跑與評估的 runner 在 repo 外的另一個專案。LLM 要知道的指令、成本與提示文字見 [LLM_GUIDE.md](LLM_GUIDE.md)。
 
 `aig` 本身是一般的 CLI，自己寫腳本或互動操作都不需要這個目錄。MCP server 是包在外面的一層，解決 LLM 直接用 shell 時的三個問題：每次呼叫都重開程序，圖和檢查點就沒了；沒有人替它守預算和深度上限；最佳結果要自己記得存。`run` 接受所有會改圖的最佳化指令，其他操作由各自的工具提供。
 
