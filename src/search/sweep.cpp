@@ -200,19 +200,28 @@ Aig sweep(const Aig& net, std::uint64_t& work) {
   const std::size_t n = net.num_nodes();
   const std::vector<NodeId> order = needed_gates(net, true);
   const std::vector<int> twin = twins(net, order, work);
+  // Gates that only merged gates used are not needed any more.
+  std::vector<char> used(n, 0);
+  const auto use = [&](Lit x) { used[static_cast<std::size_t>(twin[lit_id(x)] >> 1)] = 1; };
+  for (Lit x : net.pos) use(x);
+  for (std::size_t i = order.size(); i-- > 0;)
+    if (const NodeId k = order[i]; used[k]) {
+      use(net.fanin0[k]);
+      use(net.fanin1[k]);
+    }
   Aig result = Aig::with_inputs(net.num_pis);
   std::vector<Lit> made(n, 0);
   for (NodeId k = 0; k < net.first_and(); ++k) made[k] = make_lit(k);
+  const auto literal = [&](Lit x) {
+    const auto same = static_cast<Lit>(twin[lit_id(x)]);
+    return made[lit_id(same)] ^ (same & 1) ^ (x & 1);
+  };
   for (NodeId k : order) {
-    const Lit x = net.fanin0[k], y = net.fanin1[k];
-    if (const int same = twin[k]; same >> 1 != static_cast<int>(k)) {
-      made[k] = made[static_cast<std::size_t>(same >> 1)] ^ static_cast<Lit>(same & 1);
-    } else {
-      const Lit u = made[lit_id(x)] ^ (x & 1), v = made[lit_id(y)] ^ (y & 1);
-      made[k] = result.add_and(std::min(u, v), std::max(u, v));
-    }
+    if (!used[k]) continue;
+    const Lit u = literal(net.fanin0[k]), v = literal(net.fanin1[k]);
+    made[k] = result.add_and(std::min(u, v), std::max(u, v));
   }
-  for (Lit x : net.pos) result.add_po(made[lit_id(x)] ^ (x & 1));
+  for (Lit x : net.pos) result.add_po(literal(x));
   return result;
 }
 
