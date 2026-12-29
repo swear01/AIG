@@ -1,0 +1,2 @@
+execute_process(COMMAND bash "${CMAKE_CURRENT_LIST_DIR}/sandbox.sh" "${exe}" "${fixture}"
+  OUTPUT_VARIABLE sandbox_arg OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)

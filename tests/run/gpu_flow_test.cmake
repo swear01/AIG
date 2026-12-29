@@ -19,9 +19,10 @@ AIG_FLOW(fail) {
   try { flow.keep(w.run(c, "resub -K 99")); } catch (...) {}
 }
 ]=])
+include("${CMAKE_CURRENT_LIST_DIR}/sandbox.cmake")
 function(run expected cmd)
   string(RANDOM tag)
-  execute_process(COMMAND "${exe}" run "${cmd}" "${fixture}" --out "${tag}" ${ARGN}
+  execute_process(COMMAND "${exe}" run "${cmd}" ${sandbox_arg} "${fixture}" --out "${tag}" ${ARGN}
     WORKING_DIRECTORY "${dir}" RESULT_VARIABLE code ERROR_VARIABLE error TIMEOUT 45)
   if(expected STREQUAL "error")
     if(NOT code STREQUAL "1")

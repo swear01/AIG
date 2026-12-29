@@ -13,6 +13,7 @@ int main() {
   rlimit inherited{};
   if (getrlimit(RLIMIT_CPU, &inherited)) return 1;
   Options options;
+  options.restrict_io = false;  // Exercise CPU accounting independently of Landlock.
   options.commands = "search";
   options.seconds = 10;
   options.cpu = 0.1;

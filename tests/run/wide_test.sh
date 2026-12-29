@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -eu
 binary=$1
+probe=$(dirname "$(realpath "$0")")/sandbox.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -10,6 +11,8 @@ cd "$work"
   seq 2 2 96
   printf '102\n98 2 4\n100 98 6\n102 100 8\n'
 } >chain.aag
+sandbox=$(bash "$probe" "$binary" chain.aag)
+run() { "$binary" run ${sandbox:+"$sandbox"} "$@"; }
 if [[ $2 == gpu ]]; then
   command -v "${AIG_ABC:-abc}" >/dev/null || exit 77
   cat >balance.cpp <<'CPP'
@@ -19,7 +22,7 @@ AIG_FLOW(reduce) {
 }
 CPP
   for cmd in balance balance.cpp; do
-    "$binary" run "$cmd" chain.aag --gpu --out "$cmd.out"
+    run "$cmd" chain.aag --gpu --out "$cmd.out"
     grep -q '"device":"gpu"' "$cmd.out/summary.json"
     grep -q '"depth":2,"ands":3,.*"verified":true' "$cmd.out/summary.json"
     test -f "$cmd.out/d2.aig"
@@ -28,7 +31,7 @@ CPP
 fi
 if [[ $2 == proof ]]; then
   command -v "${AIG_ABC:-abc}" >/dev/null || exit 77
-  "$binary" run balance chain.aag --cpu --out proven
+  run balance chain.aag --cpu --out proven
   grep -q '"depth":2,"ands":3,.*"verified":true' proven/summary.json
   test -f proven/d2.aig
   # A one-row discrepancy passes the random screen but not SAT.
@@ -47,7 +50,7 @@ AIG_FLOW(rare) {
   flow.keep(b.build());
 }
 CPP
-  if "$binary" run rare.cpp zero.aag --out wrong 2>err; then exit 1; fi
+  if run rare.cpp zero.aag --out wrong 2>err; then exit 1; fi
   grep -q 'SAT.*differs' err
   test ! -e wrong/d47.aig
   test ! -e wrong/unproven
@@ -56,22 +59,22 @@ fi
 
 # A failed proof must not displace the proven reference or enter results.
 export AIG_ABC=/bin/false
-"$binary" run balance chain.aag --cpu --out unknown
+run balance chain.aag --cpu --out unknown
 grep -q '"results":\[{"depth":3,.*"verified":true}\],"unproven":\[{"depth":2,.*"verified":false}' unknown/summary.json
 test -f unknown/d3.aig
 test -f unknown/unproven/d2-0.aig
 test ! -e unknown/d2.aig
-if "$binary" run balance chain.aag --out unknown 2>err; then exit 1; fi
+if run balance chain.aag --out unknown 2>err; then exit 1; fi
 grep -q 'already' err
 for cmd in search fraig; do
-  if "$binary" run "$cmd" chain.aag --cpu --out "$cmd" 2>err; then exit 1; fi
+  if run "$cmd" chain.aag --cpu --out "$cmd" 2>err; then exit 1; fi
   grep -q '20 inputs' err
 done
 cat >small.cpp <<'CPP'
 #include <aig/flow.hpp>
 AIG_FLOW(small) { flow.worker(1).load(flow.starts()[0]); }
 CPP
-if "$binary" run small.cpp chain.aag --cpu --out small 2>err; then exit 1; fi
+if run small.cpp chain.aag --cpu --out small 2>err; then exit 1; fi
 grep -q '20 inputs' err
 
 cat >two.cpp <<'CPP'
@@ -83,6 +86,6 @@ AIG_FLOW(two) {
   abort();
 }
 CPP
-if "$binary" run two.cpp chain.aag --epochs 2 --cpu --out aborted 2>err; then exit 1; fi
+if run two.cpp chain.aag --epochs 2 --cpu --out aborted 2>err; then exit 1; fi
 grep -q 'signal' err
 test ! -e aborted/unproven
