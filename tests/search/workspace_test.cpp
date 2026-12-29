@@ -32,6 +32,15 @@ int main() {
   direct.load(reversed);
   direct.deepen(8, 1);
   if (w.deepen(8, 1, 1) != (direct.depth() <= 8) || w.save() != direct.save()) return 6;
+  w.shake(3);
+  direct.shake(3);
+  if (!w.loaded() || w.save() != direct.save() || !search::equivalent(chain, w.save())) return 17;
+  try {
+    w.shake(-1);
+    return 18;
+  } catch (const std::invalid_argument&) {
+    if (w.save() != direct.save()) return 19;
+  }
   const auto held = w.save();
   reversed.pos[0] ^= 1;
   try {

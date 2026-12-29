@@ -61,6 +61,14 @@ bool Workspace::shrink(int depth, unsigned steps, int slack, unsigned dry, const
   return changed;
 }
 
+void Workspace::shake(int moves) {
+  if (moves < 0) throw std::invalid_argument("negative shake count");
+  if (!moves) return;
+  auto& engine = prepare();
+  snapshot_.reset();
+  engine.shake(moves);
+}
+
 bool Workspace::deepen(int goal, unsigned steps, double exchange, unsigned retries,
                        int shake_moves, const cpu::Stop& stop) {
   if (goal < 0 || !(exchange > 0) || !std::isfinite(exchange) || shake_moves < 0)
@@ -73,7 +81,7 @@ bool Workspace::deepen(int goal, unsigned steps, double exchange, unsigned retri
     if (engine.deepen(goal, exchange)) continue;
     if (!retries || i + 1 == steps) break;
     --retries;
-    if (shake_moves) engine.shake(shake_moves);
+    shake(shake_moves);
   }
   return engine.depth() <= goal;
 }
