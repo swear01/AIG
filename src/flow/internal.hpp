@@ -6,6 +6,7 @@
 
 #include "aig/aig.hpp"
 #include "resub/search.hpp"
+#include "search/search.hpp"
 
 namespace aig::run {
 using Clock = std::chrono::steady_clock;
@@ -18,6 +19,8 @@ struct Options {
   uint64_t seed = 1, memory = 2048 * MiB;
   unsigned epochs = 0;
   double seconds = 60, cpu = 0;
+  search::Options search;
+  bool searching() const { return commands == "search"; }
   bool restrict_io = true;
 };
 struct Header {
@@ -27,7 +30,11 @@ constexpr unsigned candidate = 1, commit = 2;
 constexpr int channel = 3;
 Aig resub(Aig g, unsigned bound, ResubSearchOptions opts);
 int execute(const Options&, const std::vector<Aig>&);
-double supervise(const Options&, const fs::path& build_dir, const std::function<int()>& child,
-                 const std::function<void(std::span<const char>)>& consume);
+struct Usage {
+  double cpu;
+  bool expired;
+};
+Usage supervise(const Options&, const fs::path& build_dir, const std::function<int()>& child,
+                const std::function<void(std::span<const char>)>& consume);
 void compile(const Options&, const fs::path&);
 }  // namespace aig::run

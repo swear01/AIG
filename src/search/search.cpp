@@ -42,6 +42,7 @@ struct Batch {
 // others did up to epoch e - lag, no matter how far they are, so that timing changes nothing.
 class Shared {
  public:
+  decltype(Options::publish) publish;
   Starts starts;
   std::shared_ptr<const std::vector<Word>> functions;  // tables of the outputs
   Front front;                                         // of the starts and the counted epochs
@@ -71,6 +72,7 @@ class Shared {
           if (!next) next.emplace(front);
           for (const auto& [depth, net] : b->found) add_verified(*next, depth, net);
         }
+      if (publish) publish(front, next ? &*next : nullptr);
       if (next) front.swap(*next);
       stop_ = most_ && epochs + 1 >= most_;
     }
@@ -699,7 +701,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     throw std::invalid_argument("threads and epoch must be positive");
   if (!options.epochs && !(options.cpu_seconds > 0) && !(options.wall_seconds > 0))
     throw std::invalid_argument("the search needs a limit");
-  check_memory(starts, options.settings, options.threads);
+  check_memory(starts, options.settings, options.threads, options.available_bytes);
   const double cpu_start = process_cpu();
   const auto wall_start = std::chrono::steady_clock::now();
   const auto wall = [&] {
@@ -715,6 +717,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
                   return over(process_cpu(), options.cpu_seconds) ||
                          over(wall(), options.wall_seconds);
                 });
+  shared.publish = options.publish;
   {
     if (starts[0].num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
     shared.functions = std::make_shared<const std::vector<Word>>(cpu::outputs(starts[0]));

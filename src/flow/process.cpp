@@ -111,8 +111,8 @@ void limit(int kind, rlim_t n) {
 // pidfd signals leader exit even when a grandchild holds the pipe open.
 // Leave the leader waitable until the last read so its CPU clock and PGID
 // still belong to this child. Never perform a blocking read of a frame.
-double supervise(const Options& o, const fs::path& build, const std::function<int()>& child,
-                 const std::function<void(std::span<const char>)>& consume) {
+Usage supervise(const Options& o, const fs::path& build, const std::function<int()>& child,
+                const std::function<void(std::span<const char>)>& consume) {
   check(prctl(PR_SET_CHILD_SUBREAPER, 1), "subreaper");
   signal(SIGTERM, stop);
   signal(SIGINT, stop);
@@ -164,15 +164,18 @@ double supervise(const Options& o, const fs::path& build, const std::function<in
     timespec now{};
     check(clock_gettime(id, &now), "child CPU time");
     double cpu = now.tv_sec + 1e-9 * now.tv_nsec;
-    if ((o.cpu && cpu >= o.cpu) ||
-        std::chrono::duration<double>(Clock::now() - begin).count() >= o.seconds)
-      throw std::runtime_error("time limit");
-    return cpu;
+    // Charge the supervising process as well for the built-in search.
+    double total = cpu;
+    if (o.searching()) total += double(std::clock()) / CLOCKS_PER_SEC;
+    bool expired = (o.cpu && total >= o.cpu) ||
+                   std::chrono::duration<double>(Clock::now() - begin).count() >= o.seconds;
+    if (expired && (!o.searching() || o.epochs)) throw std::runtime_error("time limit");
+    return Usage{cpu, expired};
   };
   pollfd pollers[] = {{group.pipe, POLLIN, 0}, {group.pidfd, POLLIN, 0}};
-  double cpu = 0;
+  Usage usage{};
   for (;;) {
-    budget();
+    if (auto t = budget(); t.expired) return t;
     if (poll(pollers, 2, 10) < 0) {
       if (errno == EINTR) continue;
       check(-1, "poll");
@@ -181,7 +184,8 @@ double supervise(const Options& o, const fs::path& build, const std::function<in
     if (exited) kill(-pid, SIGKILL);
     char buffer[16384];
     auto n = read(group.pipe, buffer, sizeof buffer);
-    cpu = budget();
+    usage = budget();
+    if (usage.expired) return usage;
     if (n > 0) {
       consume({buffer, size_t(n)});
       continue;
@@ -198,7 +202,7 @@ double supervise(const Options& o, const fs::path& build, const std::function<in
     throw std::runtime_error(std::format("child signal {}", WTERMSIG(status)));
   if (!WIFEXITED(status) || WEXITSTATUS(status))
     throw std::runtime_error(build.empty() ? "flow failed" : "compile failed");
-  return cpu;
+  return usage;
 }
 
 void compile(const Options& o, const fs::path& dir) {

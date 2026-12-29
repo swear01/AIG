@@ -215,6 +215,23 @@ int execute(const Options& o, const std::vector<Aig>& starts) {
   started = Clock::now();
   // Built-ins called by a plugin use the host SDK, not the plugin inline variable.
   api = &table;
+  if (o.searching()) {
+    // Reuse the parallel scheduler. Publish only changed points and an
+    // exchange marker, not a second copy of every depth on every exchange.
+    auto opts = o.search;
+    opts.publish = [](const search::Front& old, const search::Front* next) {
+      if (next)
+        for (auto& [d, g] : *next) {
+          auto it = old.find(d);
+          if (it != old.end() && it->second.num_ands() <= g.num_ands()) continue;
+          aig_circuit c{g};
+          checked_flow(table.keep(&c));
+        }
+      header({commit, 0, 0, 0});
+    };
+    search::search(starts, opts);
+    return 0;
+  }
   if (!o.source.empty()) {
     auto lib = dlopen(o.library.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!lib) throw std::runtime_error(dlerror());

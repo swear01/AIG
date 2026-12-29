@@ -42,9 +42,9 @@ MemoryEstimate estimate_memory(std::span<const Aig> starts, const Settings& sett
   return {bytes(shared), bytes(50 * mib + local + nodes * (2.5 * row + 8192))};
 }
 
-void check_memory(std::span<const Aig> starts, const Settings& settings, int threads) {
+void check_memory(std::span<const Aig> starts, const Settings& settings, int threads, std::uint64_t available) {
   const auto estimate = estimate_memory(starts, settings);
-  const auto limits = run::resources();
+  const auto limits = available ? run::Resources{1, available} : run::resources();
   const auto fit = limits.memory_workers(estimate.shared, estimate.per_worker);
   if (static_cast<std::uint64_t>(threads) > fit)
     throw std::runtime_error(std::format(

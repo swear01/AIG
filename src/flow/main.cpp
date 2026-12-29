@@ -29,6 +29,7 @@ T number(std::string_view s, T max, bool zero = false) {
 
 Options parse(int argc, char** argv, Summary& summary) {
   Options o;
+  bool search_option = false;
   for (int i = 0; i < argc; ++i) {
     std::string_view arg = argv[i];
     auto next = [&]() -> std::string_view {
@@ -53,16 +54,34 @@ Options parse(int argc, char** argv, Summary& summary) {
       summary.requested = Device::gpu;
     else if (arg == "--no-sandbox")
       o.restrict_io = false;
-    else if (arg == "-c" && o.commands.empty() && o.source.empty()) {
-      o.commands = next();
-      if (o.commands.empty()) throw std::invalid_argument("empty command");
+    else if (arg == "--threads" || arg == "--max-depth" || arg == "--epoch-ms" || arg == "--set") {
+      search_option = true;
+      if (arg == "--threads") o.search.threads = number(next(), 1024);
+      if (arg == "--max-depth") o.search.max_depth = number(next(), 1000000);
+      if (arg == "--epoch-ms") o.search.epoch_ms = number(next(), 1e8);
+      if (arg == "--set") {
+        auto item = next();
+        auto split = item.find('=');
+        if (split == item.npos) throw std::invalid_argument("--set expects NAME=VALUE");
+        o.search.settings.set(item.substr(0, split), number(item.substr(split + 1), 1e9, true));
+      }
     } else if (arg.starts_with("-"))
       throw std::invalid_argument("unknown option: " + std::string(arg));
-    else if (o.commands.empty() && o.source.empty())
-      o.source = arg;
-    else
+    else if (o.commands.empty() && o.source.empty()) {
+      if (arg.empty()) throw std::invalid_argument("empty command");
+      if (arg.ends_with(".cpp"))
+        o.source = arg;
+      else
+        o.commands = arg;
+    } else
       summary.inputs.emplace_back(arg);
   }
+  if (search_option && !o.searching())
+    throw std::invalid_argument("search options require aig run search");
+  o.search.seed = o.seed;
+  o.search.epochs = o.epochs;
+  o.search.wall_seconds = o.seconds;
+  o.search.cpu_seconds = o.cpu;
   if (summary.inputs.empty() || (o.source.empty() && o.commands.empty()))
     throw std::invalid_argument("expected flow and input file; see aig run --help");
   summary.seed = o.seed;
@@ -98,6 +117,7 @@ class Receiver {
   const Aig& reference;
   uint64_t cap;
   unsigned target;
+  bool searching;
   Header h{};
   std::vector<Lit> payload;
   size_t offset = 0;
@@ -106,7 +126,8 @@ class Receiver {
   void receive() {
     if (target && epochs == target) throw std::runtime_error("too many epochs");
     if (h.kind == commit) {
-      if (!target || h.ands || h.inputs || h.outputs) throw std::runtime_error("invalid epoch");
+      if ((!target && !searching) || h.ands || h.inputs || h.outputs)
+        throw std::runtime_error("invalid epoch");
       if (staged) front.swap(pending);
       received += staged;
       staged = 0;
@@ -122,13 +143,13 @@ class Receiver {
     if (!check_topological(g)) throw std::runtime_error("invalid circuit");
     if (!search::equivalent(reference, g))
       throw std::runtime_error("received circuit differs from original input");
-    if (target && !staged) pending = front;
-    auto& dest = target ? pending : front;
+    if ((target || searching) && !staged) pending = front;
+    auto& dest = (target || searching) ? pending : front;
     uint64_t used = payload.size() * sizeof(Lit);
     for (auto& [d, n] : dest) used += sizeof(Lit) * (2ULL * n.num_nodes() + n.num_pos());
     if (used > cap) throw std::runtime_error("front memory limit");
     search::add_verified(dest, depth(g), g);
-    if (target)
+    if (target || searching)
       ++staged;
     else
       ++received;
@@ -138,7 +159,10 @@ class Receiver {
   search::Front front;
   uint64_t received = 0, epochs = 0;
   Receiver(const Aig& g, const Options& o)
-      : reference(g), cap(std::min(o.memory / 16, 32 * MiB)), target(o.epochs) {}
+      : reference(g),
+        cap(std::min(o.memory / 16, 32 * MiB)),
+        target(o.epochs),
+        searching(o.searching()) {}
   void feed(std::span<const char> bytes) {
     while (!bytes.empty()) {
       bool header = offset < sizeof h;
@@ -165,8 +189,8 @@ class Receiver {
   }
   void finish() const {
     if (offset) throw std::runtime_error("truncated result");
-    if (epochs != target || staged) throw std::runtime_error("incomplete epoch");
-    if (!received) throw std::runtime_error("flow did not keep any circuits");
+    if ((target && epochs != target) || staged) throw std::runtime_error("incomplete epoch");
+    if (!searching && !received) throw std::runtime_error("flow did not keep any circuits");
   }
 };
 
@@ -184,19 +208,31 @@ void run_flow(Options o, Summary& summary) {
   auto choice = choose(summary.requested, {true, false}, {raw.num_ands(), raw.num_pis, {}}, {}, {});
   if (!choice) throw std::runtime_error(choice.error());
   summary.decision = *choice;
-  auto estimate = search::estimate_memory(starts);
+  auto estimate = search::estimate_memory(starts, o.search.settings);
+  auto threads = unsigned(o.search.threads);
   auto available = resources();
   o.memory = std::min(o.memory, available.available / 2);
   summary.settings["effective_bytes"] = o.memory;
-  if (!available.workers(1, estimate.shared, estimate.per_worker) ||
-      estimate.shared + estimate.per_worker > o.memory)
-    throw std::runtime_error(
-        std::format("insufficient memory: estimated {} MiB for one worker, limit {} MiB; truth "
-                    "tables grow exponentially with inputs",
-                    (estimate.shared + estimate.per_worker + MiB - 1) / MiB, o.memory / MiB));
+  o.search.available_bytes = available.available;
+  if (!available.workers(threads, estimate.shared, estimate.per_worker) ||
+      estimate.shared > o.memory || estimate.per_worker > (o.memory - estimate.shared) / threads)
+    throw std::runtime_error(std::format(
+        "insufficient memory: {} threads need {} MiB shared and {} MiB each, limit {} MiB; truth "
+        "tables grow exponentially with inputs",
+        threads, (estimate.shared + MiB - 1) / MiB, (estimate.per_worker + MiB - 1) / MiB,
+        o.memory / MiB));
   Receiver receiver(raw, o);
   for (auto& g : starts) search::keep(receiver.front, raw, g);
-  summary.steps.push_back({o.source.empty() ? o.commands : o.source, "cpu", 1, {}});
+  Settings settings;
+  if (o.searching()) {
+#define X(name, unused) settings[#name] = o.search.settings.name;
+    AIG_SEARCH_SETTINGS(X)
+#undef X
+    settings["max_depth"] = int64_t(o.search.max_depth);
+    settings["epoch_ms"] = o.search.epoch_ms;
+  }
+  summary.steps.push_back(
+      {o.source.empty() ? o.commands : o.source, "cpu", threads, std::move(settings)});
   try {
     std::optional<Temp> tmp;
     if (!o.source.empty()) {
@@ -206,10 +242,10 @@ void run_flow(Options o, Summary& summary) {
       compile(o, tmp->path);
       o.library = tmp->path / "flow.so";
     }
-    double cpu = supervise(
+    auto usage = supervise(
         o, {}, [&] { return execute(o, starts); }, [&](auto bytes) { receiver.feed(bytes); });
-    summary.settings["worker_cpu_seconds"] = cpu;
-    receiver.finish();
+    summary.settings["worker_cpu_seconds"] = usage.cpu;
+    if (!usage.expired) receiver.finish();
   } catch (const std::exception& e) {
     summary.error = e.what();
   }
@@ -221,10 +257,19 @@ void run_flow(Options o, Summary& summary) {
 }  // namespace
 
 int command(int argc, char** argv) try {
+  if (argc == 2 && std::string_view(argv[0]) == "search" &&
+      std::string_view(argv[1]) == "--settings") {
+    search::Settings settings;
+#define X(name, unused) std::cout << #name << '=' << settings.name << '\n';
+    AIG_SEARCH_SETTINGS(X)
+#undef X
+    return 0;
+  }
   if (argc == 0 || std::string_view(argv[0]) == "--help") {
-    std::cout << "aig run (flow.cpp | -c 'resyn2rs') INPUT... [--out front] [--cpu]\n"
+    std::cout << "aig run (flow.cpp | 'resyn2rs' | search) INPUT... [--out front] [--cpu]\n"
                  "[--seconds 60] [--cpu-seconds N] [--memory-mib 2048] [--seed 1] [--epochs N] "
-                 "[--no-sandbox]\n";
+                 "[--no-sandbox]\nsearch: [--threads N] [--epoch-ms N] [--max-depth N] [--set "
+                 "NAME=VALUE] [--settings]\n";
     return argc ? 0 : 1;
   }
   Summary summary;
