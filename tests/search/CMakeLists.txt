@@ -25,3 +25,6 @@ target_link_libraries(search_recovery_test PRIVATE aig_search)
 # By hand: cmake --build BUILD --target search_stress && BUILD/tests/search/search_stress 1000
 add_executable(search_stress EXCLUDE_FROM_ALL stress.cpp)
 target_link_libraries(search_stress PRIVATE aig_search aig_warnings)
+
+aig_add_test(search_front_test front_test.cpp)
+target_link_libraries(search_front_test PRIVATE aig_search)
