@@ -107,7 +107,7 @@ struct FraigStats {
 struct SopBalanceOptions {
   std::uint32_t relax = 0;
   std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
-  bool area = false;         // `cover`: as few 4-input cuts as possible, one round
+  bool area = false;         // `restructure --area`: as few 4-input cuts as possible, one round
   std::uint32_t leaves = 4;  // leaves of a cut: 4 (table driven) to 6 (sopbalance6.cu)
   std::uint32_t cuts = 8;    // with leaves > 4: cuts a node keeps, its own AND included (2 to 16)
 };
@@ -119,7 +119,7 @@ struct SopBalanceStats {
   // ANDs of the two covers before structural hashing; the cheaper one is committed.
   // cover: 0 = none (the target is the input depth), 1 = keep-or-restructure from the
   // outputs, 2 = area recovery under the required times of the fastest cover, 3 = the cut
-  // cover of `cover` (cost_required then counts its cuts).
+  // cover of `restructure --area` (cost_required then counts its cuts).
   std::uint64_t cost_required = 0, cost_recovered = 0;
   std::uint32_t cover = 0;
   std::uint32_t rebuilt = 0;  // nodes replaced by a balanced sum of products
@@ -136,7 +136,7 @@ struct SopBalance;
 // number whose built tree differs from the predicted arrival, ANDs or function.
 Result<std::uint64_t> check_sop_trees(std::uint32_t samples, std::uint32_t seed);
 
-// The same for functions of up to six variables (`rewrite -d -K 5|6`).
+// The same for functions of up to six variables (`restructure -K 5|6`).
 Result<std::uint64_t> check_sop_trees6(std::uint32_t samples, std::uint32_t seed);
 
 class BalanceUpload {

@@ -68,12 +68,12 @@ struct FakeEngine final : aig::cli::Engine {
     return {};
   }
   Result<> sop_balance(const aig::cli::SopBalanceOptions& o, std::string* report) override {
-    calls.push_back((o.area ? "cover " : "sopbalance ") +
+    calls.push_back((o.area ? "restructure --area " : "sopbalance ") +
                     (o.max_depth ? std::to_string(*o.max_depth) : "-") + " " +
                     std::to_string(o.relax) + " " + std::to_string(o.rounds) +
                     (o.leaves != 4 ? " K" + std::to_string(o.leaves) : "") +
                     (o.cuts != 8 ? " C" + std::to_string(o.cuts) : ""));
-    if (report) *report = o.area ? "cover: ands=1->1\n" : "rewrite -d: round=1\n";
+    if (report) *report = o.area ? "restructure --area: ands=1->1\n" : "restructure: round=1\n";
     return {};
   }
   Result<> rewrite_pair(const aig::cli::RewritePairOptions& o) override {
@@ -277,7 +277,7 @@ int main() {
   }
   {
     auto r = run("resub -K 10 -N 2 -F 3 -l -z --max-depth 9\nresub --zero-gain\n"
-                 "fraig -C 500\nfraig -C 0\nrewrite --zero-gain\nrewrite --depth\n");
+                 "fraig -C 500\nfraig -C 0\nrewrite --zero-gain\nrestructure\n");
     expect_eq(r.status, 0, "options succeed");
     expect_eq(join(r.calls),
               std::string("resub 9 10 2 F3 l z;resub - 8 1 z;fraig - 16 256 64 0 C500;"
@@ -342,7 +342,7 @@ int main() {
     auto partial = run("qualrs --max-depth 7\n", failing);
     expect_eq(partial.out, std::string("committed resyn2rs --max-depth 7\n"
                                        "committed fraig --max-depth 7\n"
-                                       "committed rewrite -d --relax 1 --max-depth 7\n"
+                                       "committed restructure --relax 1 --max-depth 7\n"
                                        "committed balance --max-depth 7\n"
                                        "error: qualrs: resyn2rs: resub failed\n"),
               "a named flow lists its committed steps, then those of the failed step");
@@ -364,32 +364,32 @@ int main() {
     }
   }
   {
-    auto r = run("rewrite -d\nrewrite -d --relax 2 --rounds 0 --max-depth 9 -v\n");
-    expect_eq(r.status, 0, "rewrite -d succeeds");
-    expect_eq(r.out, std::string("ok\nrewrite -d: round=1\nok\n"),
-              "rewrite -d -v prints the report before the marker");
+    auto r = run("restructure\nrestructure --relax 2 --rounds 0 --max-depth 9 -v\n");
+    expect_eq(r.status, 0, "restructure succeeds");
+    expect_eq(r.out, std::string("ok\nrestructure: round=1\nok\n"),
+              "restructure -v prints the report before the marker");
     expect_eq(join(r.calls), std::string("sopbalance - 0 1;sopbalance 9 2 0;finish;"),
-              "rewrite -d forwards its options to the depth pass");
-    auto wide = run("rewrite -d -K 6 -C 12\nrewrite -d -K 5\n");
-    expect_eq(wide.status, 0, "rewrite -d -K succeeds");
+              "restructure forwards its options to the depth pass");
+    auto wide = run("restructure -K 6 -C 12\nrestructure -K 5\n");
+    expect_eq(wide.status, 0, "restructure -K succeeds");
     expect_eq(join(wide.calls), std::string("sopbalance - 0 1 K6 C12;sopbalance - 0 1 K5;finish;"),
-              "rewrite -d forwards -K and -C");
-    for (const auto* bad : {"rewrite -d -K 3\n", "rewrite -d -K 7\n", "rewrite -d -C 1\n",
-                            "rewrite -d -C 17\n", "rewrite -K 6\n", "rewrite -C 8\n",
-                            "rewrite -d --relax -1\n", "rewrite -d -z\n", "rewrite --relax 1\n",
-                            "rewrite -v\n", "sopbalance\n"}) {
+              "restructure forwards -K and -C");
+    for (const auto* bad : {"restructure -K 3\n", "restructure -K 7\n", "restructure -C 1\n",
+                            "restructure -C 17\n", "rewrite -K 6\n", "rewrite -C 8\n",
+                            "restructure --relax -1\n", "restructure -z\n", "rewrite --relax 1\n",
+                            "rewrite -v\n", "sopbalance\n", "cover\n", "rewrite -d\n", "rewrite --depth\n"}) {
       auto rejected = run(bad);
       expect_eq(rejected.status, 1, (std::string("rejected: ") + bad).c_str());
       expect_eq(join(rejected.calls), std::string("finish;"), (std::string("no engine call: ") + bad).c_str());
     }
   }
   {
-    auto r = run("cover\ncover --max-depth 9 -v\n");
-    expect_eq(r.status, 0, "cover succeeds");
-    expect_eq(r.out, std::string("ok\ncover: ands=1->1\nok\n"), "cover -v prints its report");
-    expect_eq(join(r.calls), std::string("cover - 0 1;cover 9 0 1;finish;"),
-              "cover forwards its depth limit");
-    for (const auto* bad : {"cover --relax 1\n", "cover --rounds 2\n", "cover -z\n"}) {
+    auto r = run("restructure --area\nrestructure --area --max-depth 9 -v\n");
+    expect_eq(r.status, 0, "restructure --area succeeds");
+    expect_eq(r.out, std::string("ok\nrestructure --area: ands=1->1\nok\n"), "restructure --area -v prints its report");
+    expect_eq(join(r.calls), std::string("restructure --area - 0 1;restructure --area 9 0 1;finish;"),
+              "restructure --area forwards its depth limit");
+    for (const auto* bad : {"restructure --area -K 5\n", "restructure --area --relax 1\n", "restructure --area --rounds 2\n", "restructure --area -z\n"}) {
       auto rejected = run(bad);
       expect_eq(rejected.status, 1, (std::string("rejected: ") + bad).c_str());
       expect_eq(join(rejected.calls), std::string("finish;"), (std::string("no engine call: ") + bad).c_str());

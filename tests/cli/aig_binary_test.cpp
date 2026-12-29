@@ -196,7 +196,7 @@ void gpu_snapshot_commands() {
             true, "rewrite and fraig use the snapshot the fraig published");
   expect_eq(fraig.exit_code.value_or(-1), 0, "GPU fraig pipeline exit");
 
-  // An AND chain of eight inputs: rewrite -d takes it to depth 4, then 3, and rewrite continues
+  // An AND chain of eight inputs: restructure takes it to depth 4, then 3, and rewrite continues
   // from that snapshot.
   std::string chain_text = "aag 15 8 0 1 7\n";
   for (std::uint32_t i = 1; i <= 8; ++i) chain_text += std::format("{}\n", 2 * i);
@@ -205,21 +205,21 @@ void gpu_snapshot_commands() {
     chain_text += std::format("{} {} {}\n", 20 + 2 * i, 18 + 2 * i, 6 + 2 * i);
   const auto chain = write_script("aig_binary_test_chain.aag", chain_text);
   auto sop = aig_run({"-t", "1"},
-                     "read \"" + chain.string() + "\"\nrewrite -d -v --rounds 0\nstats\n"
-                     "rewrite\nstats\nrewrite -d --max-depth 2\nstats\n");
+                     "read \"" + chain.string() + "\"\nrestructure -v --rounds 0\nstats\n"
+                     "rewrite\nstats\nrestructure --max-depth 2\nstats\n");
   constexpr auto balanced_chain = "ands=7 depth=3 pis=8 pos=1\nok\n";
-  expect_eq(sop.out.starts_with("ok\nrewrite -d: round=1 ands=7->7 depth=7->4 "), true,
-            "GPU rewrite -d reports its rounds");
+  expect_eq(sop.out.starts_with("ok\nrestructure: round=1 ands=7->7 depth=7->4 "), true,
+            "GPU restructure reports its rounds");
   expect_eq(sop.out.ends_with(std::string("ok\n") + balanced_chain + "ok\n" + balanced_chain +
                               "error: --max-depth 2 is below the current depth 3\n" +
                               balanced_chain),
-            true, "rewrite uses the snapshot rewrite -d published");
-  expect_eq(sop.exit_code.value_or(-1), 1, "GPU rewrite -d pipeline exit");
+            true, "rewrite uses the snapshot restructure published");
+  expect_eq(sop.exit_code.value_or(-1), 1, "GPU restructure pipeline exit");
 
   // A checkpoint of the graph just read is taken on the device; restore returns to it and
   // later passes continue from there.
   auto cp = aig_run({"-t", "1"},
-                    "read \"" + chain.string() + "\"\ncheckpoint start\nrewrite -d --rounds 0\n"
+                    "read \"" + chain.string() + "\"\ncheckpoint start\nrestructure --rounds 0\n"
                     "checkpoint low\nstats\nrestore start\nstats\nrestore low\nstats\n"
                     "restore nope\ndiscard start\nrestore start\ncheckpoints\n");
   constexpr auto chain_stats = "ands=7 depth=7 pis=8 pos=1\nok\n";

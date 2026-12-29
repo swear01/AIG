@@ -47,7 +47,7 @@ endforeach()
 
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp AND TARGET aig_cli)
   add_executable(aig src/main.cpp)
-  target_link_libraries(aig PRIVATE aig_cli aig_gpu aig_warnings)
+  target_link_libraries(aig PRIVATE aig_gpu_cli aig_warnings)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

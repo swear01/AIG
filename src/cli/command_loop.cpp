@@ -59,53 +59,33 @@ Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::
              [[maybe_unused]] const CommandContext& context) {
   CLI::App app("One round of single-output rewriting", "rewrite");
   RewriteOptions options;
-  SopBalanceOptions depth_options;
-  bool depth = false;
-  bool verbose = false;
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
-  app.add_option("--rounds", options.rounds,
-                 "Rounds in this command (default 1; 0 = until no AND is removed, or with -d until\n"
-                 "the depth no longer drops)");
-  auto* zero = app.add_flag("-z,--zero-gain", options.zero_gain,
-                            "Also accept replacements that remove no AND (ABC rewrite -z)");
-  auto* depth_flag = app.add_flag(
-      "-d,--depth", depth,
-      "Lower the depth instead: balanced sums of products over 4- to 6-input cuts (ABC if -g)");
-  depth_flag->excludes(zero);
-  app.add_option("--relax", depth_options.relax,
-                 "With -d: levels allowed above the best depth the restructuring reaches (default 0)")
-      ->needs(depth_flag);
-  app.add_option("-K", depth_options.leaves, "With -d: leaves of a cut, 4 to 6 (default 4; ABC if -g -K)")
-      ->needs(depth_flag)
-      ->check(CLI::Range(4u, 6u));
-  app.add_option("-C", depth_options.cuts,
-                 "With -d -K 5|6: cuts a node keeps, its own AND included, 2 to 16 (default 8; ABC if -C)")
-      ->needs(depth_flag)
-      ->check(CLI::Range(2u, 16u));
-  app.add_flag("-v", verbose, "With -d: print the counts and times of every round when the command ends")
-      ->needs(depth_flag);
+  app.add_option("--rounds", options.rounds, "Rounds (default 1; 0 = until no AND is removed)");
+  app.add_flag("-z,--zero-gain", options.zero_gain,
+               "Also accept replacements that remove no AND (ABC rewrite -z)");
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};
-  if (!depth) return engine.rewrite(options);
-  depth_options.max_depth = options.max_depth;
-  depth_options.rounds = options.rounds;
-  std::string report;
-  auto result = engine.sop_balance(depth_options, verbose ? &report : nullptr);
-  out << report;
-  return result;
+  return engine.rewrite(options);
 }
 
-Result<> cmd_cover(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
-             [[maybe_unused]] const CommandContext& context) {
-  CLI::App app(
-      "Rebuild the graph from a 4-input cut cover with the fewest cuts under the depth limit",
-      "cover");
+Result<> cmd_restructure(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+                         [[maybe_unused]] const CommandContext& context) {
+  CLI::App app("Rebuild from cuts for depth or a smaller cut cover", "restructure");
   SopBalanceOptions options;
-  options.area = true;
   bool verbose = false;
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
-  app.add_flag("-v", verbose, "Print the counts and times when the command ends");
+  auto* area = app.add_flag("--area", options.area,
+                            "Use a single four-input cut cover targeting fewer cuts");
+  app.add_option("--rounds", options.rounds, "Rounds (default 1; 0 = until depth stops dropping)")
+      ->excludes(area);
+  app.add_option("--relax", options.relax, "Levels allowed above best depth (default 0)")
+      ->excludes(area);
+  app.add_option("-K", options.leaves, "Leaves per cut, 4 to 6 (default 4)")
+      ->excludes(area)->check(CLI::Range(4u, 6u));
+  app.add_option("-C", options.cuts, "Cuts kept with -K 5 or 6, 2 to 16 (default 8)")
+      ->excludes(area)->check(CLI::Range(2u, 16u));
+  app.add_flag("-v", verbose, "Report counts and times at the end of the command");
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};

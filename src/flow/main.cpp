@@ -12,6 +12,8 @@
 #include "entry.hpp"
 #include "internal.hpp"
 #include "proof.hpp"
+#include "gpu.hpp"
+#include "run/commands.hpp"
 #include "run/resources.hpp"
 #include "run/summary.hpp"
 #include "search/memory.hpp"
@@ -49,11 +51,11 @@ Options parse(int argc, char** argv, Summary& summary) {
       o.seed = number(next(), UINT64_MAX, true);
     else if (arg == "--out")
       o.out = next();
-    else if (arg == "--cpu")
-      summary.requested = Device::cpu;
-    else if (arg == "--gpu")
-      summary.requested = Device::gpu;
-    else if (arg == "--no-sandbox")
+    else if (arg == "--cpu" || arg == "--gpu") {
+      if (summary.requested != Device::automatic)
+        throw std::invalid_argument("choose only one of --cpu and --gpu");
+      summary.requested = arg == "--cpu" ? Device::cpu : Device::gpu;
+    } else if (arg == "--no-sandbox")
       o.restrict_io = false;
     else if (arg == "--threads" || arg == "--max-depth" || arg == "--epoch-ms" || arg == "--set") {
       search_option = true;
@@ -225,19 +227,33 @@ void run_flow(Options o, Summary& summary) {
     starts.push_back(std::move(*g));
   }
   auto& raw = starts.front();
-  auto choice = choose(summary.requested, {true, false}, {raw.num_ands(), raw.num_pis, {}}, {}, {});
-  if (!choice) throw std::runtime_error(choice.error());
+  // A dynamic C++ program need not declare its future commands. Keep it
+  // on CPU unless GPU execution was explicitly requested, then enforce that
+  // choice for all literal and dynamically constructed calls.
+  Capabilities supported{true, false};
+  if (!o.source.empty()) {
+    supported.gpu = summary.requested == Device::gpu;
+  } else if (!o.searching()) {
+    const auto target = commands::parse(o.commands, [](auto, auto, auto) {},
+                                        commands::Target::any);
+    supported = {target != commands::Target::gpu, target != commands::Target::cpu};
+  }
+  auto choice = choose(summary.requested, supported, {raw.num_ands(), raw.num_pis, {}}, {}, probe_gpu);
+  if (!choice) throw std::runtime_error(choice.error() + ": " + o.commands);
+  o.gpu = choice->device == Device::gpu;
+  if (!o.source.empty() && summary.requested == Device::automatic)
+    choice->reason = "dynamic C++ command set unknown at startup";
   summary.decision = *choice;
   bool wide = raw.num_pis > search::kMaxInputs;
   search::MemoryEstimate estimate{};
-  if (!wide)
+  if (!wide && !o.gpu)
     estimate = search::estimate_memory(starts, o.search.settings);
-  else {
+  else if(wide) {
     // Wide graphs only use whole passes. Reserve linear scratch for cuts
     // and mapping, not the incremental engine's exponential truth tables.
     for (auto& g : starts)
       estimate.per_worker = std::max<uint64_t>(
-          estimate.per_worker, 64 * MiB + 1024ULL * g.num_nodes() + 16ULL * g.num_pos());
+          estimate.per_worker, 64 * MiB + (o.gpu ? 64ULL : 1024ULL) * g.num_nodes() + 16ULL * g.num_pos());
   }
   auto threads = unsigned(o.search.threads);
   auto available = resources();
@@ -271,8 +287,23 @@ void run_flow(Options o, Summary& summary) {
     settings["max_depth"] = int64_t(o.search.max_depth);
     settings["epoch_ms"] = o.search.epoch_ms;
   }
-  summary.steps.push_back(
-      {o.source.empty() ? o.commands : o.source, "cpu", threads, std::move(settings)});
+  if (o.searching() || !o.source.empty()) {
+    summary.steps.push_back({o.searching() ? "search" : o.source,
+                             o.searching() ? "cpu::search" : o.gpu ? "gpu::flow" : "cpu::flow",
+                             threads, std::move(settings)});
+  } else {
+    commands::parse(o.commands, [&](auto name, auto key, auto value) {
+      if (key.empty()) {
+        const std::string implementation = o.gpu ? "gpu::" : "cpu::";
+        summary.steps.push_back({std::string(name), implementation + std::string(name), 1, {}});
+      } else {
+        auto& flags = summary.steps.back().settings;
+        auto arg = value.empty() ? Setting(true) : Setting(std::string(value));
+        if (!flags.emplace(std::string(key), std::move(arg)).second)
+          throw std::invalid_argument("duplicate flag: " + std::string(key));
+      }
+    }, o.gpu ? commands::Target::gpu : commands::Target::cpu);
+  }
   try {
     std::optional<Temp> tmp;
     if (!o.source.empty()) {
@@ -285,6 +316,7 @@ void run_flow(Options o, Summary& summary) {
     auto usage = supervise(
         o, {}, [&] { return execute(o, starts); }, [&](auto bytes) { receiver.feed(bytes); });
     summary.settings["worker_cpu_seconds"] = usage.cpu;
+    if (o.gpu) summary.settings["gpu_service_cpu_seconds"] = usage.service_cpu;
     if (!usage.expired) receiver.finish();
   } catch (const std::exception& e) {
     summary.error = e.what();
@@ -310,10 +342,12 @@ int command(int argc, char** argv) try {
     return 0;
   }
   if (argc == 0 || std::string_view(argv[0]) == "--help") {
-    std::cout << "aig run (flow.cpp | 'resyn2rs' | search) INPUT... [--out front] [--cpu]\n"
+    std::cout << "aig run (flow.cpp | 'resyn2rs' | search) INPUT... [--out front] [--cpu|--gpu]\n"
                  "[--seconds 60] [--cpu-seconds N] [--memory-mib 4096] [--seed 1] [--epochs N] "
                  "[--no-sandbox]\nsearch: [--threads N] [--epoch-ms N] [--max-depth N] [--set "
-                 "NAME=VALUE] [--settings]\n";
+                 "NAME=VALUE] [--settings]\n"
+                 "Example: aig run \"rewrite -z; resub -K 8\" in.aig --out front\n"
+                 "Verified circuits and summary.json go in the output directory.\n";
     return argc ? 0 : 1;
   }
   Summary summary;
@@ -340,7 +374,8 @@ int command(int argc, char** argv) try {
     summary.error = e.what();
   }
   require(summary.write(o.out / "summary.json"));
-  if (!summary.error.empty()) throw std::runtime_error(summary.error);
+  if (!summary.error.empty())
+    throw std::runtime_error(summary.error + "; saved results: " + (o.out / "summary.json").string());
   std::cout << (o.out / "summary.json").string() << '\n';
   return 0;
 } catch (const std::exception& e) {

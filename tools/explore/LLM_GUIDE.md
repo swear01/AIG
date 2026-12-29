@@ -22,17 +22,17 @@
 | --- | --- |
 | `balance [-l]` | 重建 AND 樹降深度。最便宜，通常不增加 AND。 |
 | `rewrite [-z] [--rounds N]` | 4 輸入 cut 改寫（預算好的函式庫）；`-z` 接受零增益改寫，擾動結構給後續 pass 空間。 |
-| `rewrite -d [-K 4..6] [-C 2..16] [--relax L] [--rounds N]` | 深度導向 SOP balancing（類似 ABC `&if -g`）；降深度，通常多花 AND。`-K 5`、`-K 6` 用更寬的 cut，通常更淺也更慢；`-C` 是每個節點保留的 cut 數，只搭配 `-K 5`、`-K 6`。 |
-| `cover` | 把圖映射成 cut 數最少的 4 輸入 cut 覆蓋並整張重建（深度不超過上限）；單獨用會增加 AND，是擾動步驟，接著 `resyn2rs; fraig; resyn2rs`，AND 較少才保留。 |
+| `restructure [-K 4..6] [-C 2..16] [--relax L] [--rounds N]` | 深度導向 SOP balancing（類似 ABC `&if -g`）；降深度，通常多花 AND。`-K 5`、`-K 6` 用更寬的 cut，通常更淺也更慢；`-C` 是每個節點保留的 cut 數，只搭配 `-K 5`、`-K 6`。 |
+| `restructure --area` | 把圖映射成 cut 數最少的 4 輸入 cut 覆蓋並整張重建（深度不超過上限）；單獨用會增加 AND，是擾動步驟，接著 `resyn2rs; fraig; resyn2rs`，AND 較少才保留。 |
 | `refactor [-z] [-N 2..12]` | 錐收合加 ISOP 分解（預設 10 個葉）。 |
 | `dcrefactor [-z] [-N 2..12] [-S 6..16]` | 同 `refactor`，但 cut 葉子不會出現的取值組合當 don't-care（由連同 cut 葉子共 S 個葉子的窗口窮舉模擬證明；葉數不小於 S 的 cut 照精確函數分解）。可以與 `resyn2rs` 交替使用。 |
 | `resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]` | Boolean resubstitution，最多 N 個新 AND；`-F` 加入可觀察性 don't-care。 |
 | `rewire [-K 6..16] [-N 3..2048] [-I I] [-M M] [-C 1..64] [-S S] [-T SEC]` | 在 window 內加入再移除冗餘 fanin，減少 AND，不增加任何節點的層數。`-I` 是回合數（預設 10），第一回合收益最大；通常比單一 `resub` 慢很多，可先用 `-I 1` 試。`-T` 秒後不再開始新回合。 |
 | `fraig [-K K] [-N N] [-W W] [-C N] [--rounds N]` | 合併已證明功能等價的節點；`-C` 是裝置留下的配對交給 CPU SAT 時每次的衝突上限（0 = 不跑 SAT）。 |
 | `resyn2rs [-F 0..9]` | 執行 13 步，包含四次 `resub -N 2`。第一次看兩層扇出。若它比緊接的 `rewrite` 省下更多 AND，後三次改看三層，否則維持兩層。明訂 `-F` 時四次都用該值，0 關閉可觀察性 don't-care 搜尋。 |
-| `kick3` | `resyn2rs -F 3` 後接三輪擾動（`rewrite -d`、`refactor -z`、`resub -z`、`fraig`）和回收。 |
-| `qualrs` | `resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs`。 |
-| `depthrs` | `resyn2rs; rewrite -d --rounds 0; resyn2rs`。 |
+| `kick3` | `resyn2rs -F 3` 後接三輪擾動（`restructure`、`refactor -z`、`resub -z`、`fraig`）和回收。 |
+| `qualrs` | `resyn2rs; fraig; restructure --relax 1; resyn2rs; resyn2rs`。 |
+| `depthrs` | `resyn2rs; restructure --rounds 0; resyn2rs`。 |
 | `cleanrs` | `resyn2rs; refactor; rewrite -z; balance`。 |
 | `polish` | `resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z`。可在目標深度內反覆執行，直到 AND 數不再減少。 |
 
@@ -49,7 +49,7 @@
 | balance | 1.4 | 3.5 | 8.2 | 25.7 |
 | rewrite | 2.7 | 8.7 | 30.9 | 15.4 |
 | rewrite -z | 2.1 | 6.7 | 27.4 | 18.4 |
-| rewrite -d | 3.8 | 25.2 | 66.7 | 20.3 |
+| restructure | 3.8 | 25.2 | 66.7 | 20.3 |
 | refactor | 4.3 | 15.5 | 40.1 | 21.8 |
 | refactor -z | 3.2 | 8.0 | 26.0 | 15.1 |
 | resub | 22.3 | 43.3 | 59.1 | 222.8 |
@@ -72,8 +72,8 @@ Each `run` call executes individual passes or complete flows on the current grap
 Commands (every command accepts --max-depth N, default = the engine cap; a pass never exceeds it):
 - balance [-l]: rebuild AND trees for depth.
 - rewrite [-z] [--rounds N]: 4-input cut rewriting with a precomputed library; -z accepts zero-gain moves (perturbs structure for later passes).
-- rewrite -d [-K 4..6] [-C 2..16] [--relax L] [--rounds N]: depth-oriented SOP balancing (like ABC &if -g); lowers depth, usually costs ANDs. -K 5 or 6 uses wider cuts (often shallower, slower); -C, only with -K 5 or 6, is the number of cuts kept per node.
-- cover: rebuild the whole graph from a 4-input cut cover with the fewest cuts (within the depth limit); grows the graph on its own, a kick: follow with resyn2rs; fraig; resyn2rs and keep it only if ANDs drop.
+- restructure [-K 4..6] [-C 2..16] [--relax L] [--rounds N]: depth-oriented SOP balancing (like ABC &if -g); lowers depth, usually costs ANDs. -K 5 or 6 uses wider cuts (often shallower, slower); -C, only with -K 5 or 6, is the number of cuts kept per node.
+- restructure --area: rebuild the whole graph from a 4-input cut cover with the fewest cuts (within the depth limit); grows the graph on its own, a kick: follow with resyn2rs; fraig; resyn2rs and keep it only if ANDs drop.
 - refactor [-z] [-N 2..12]: cone collapse + ISOP factoring (default 10 leaves).
 - dcrefactor [-z] [-N 2..12] [-S 6..16]: refactor that treats leaf-value combinations the graph never produces as don't-cares (proven by exhaustively simulating a window of S leaves, cut leaves included; a cut with S or more leaves is factored exactly). Try alternating it with resyn2rs.
 - resub [-K 4..12] [-N 0..2] [-F 0..9] [-z]: Boolean resubstitution with up to N new ANDs; -F adds observability don't-cares.
@@ -85,8 +85,8 @@ Commands (every command accepts --max-depth N, default = the engine cap; a pass 
   passes. Use -F 0 to disable observability don't-cares.
 - Each named flow runs as one command. Every resyn2rs without -F adapts to its current input.
   kick3 begins with resyn2rs -F 3 and runs three rounds of depth restructuring and area recovery.
-  qualrs runs resyn2rs, fraig, rewrite -d --relax 1 and two more resyn2rs.
-  depthrs runs resyn2rs, rewrite -d --rounds 0 and resyn2rs.
+  qualrs runs resyn2rs, fraig, restructure --relax 1 and two more resyn2rs.
+  depthrs runs resyn2rs, restructure --rounds 0 and resyn2rs.
   cleanrs runs resyn2rs, refactor, rewrite -z and balance.
   polish runs resyn2rs -F 2, resub -K 12 -N 2 -F 4, rewrite -z, refactor -z -N 12 and
   resub -K 10 -N 2 -F 2 -z. Repeat while ANDs fall.

@@ -22,6 +22,7 @@ struct Options {
   double seconds = 60, cpu = 0;
   search::Options search;
   bool searching() const { return commands == "search"; }
+  bool gpu = false;
   bool restrict_io = true;
   bool cgroup_memory = false;
   void set_memory_budget(uint64_t cgroup_limit, uint64_t available_budget) {
@@ -41,6 +42,7 @@ int execute(const Options&, const std::vector<Aig>&);
 struct Usage {
   double cpu;
   bool expired;
+  double service_cpu = 0;
 };
 Usage supervise(const Options&, const fs::path& build_dir, const std::function<int()>& child,
                 const std::function<void(std::span<const char>)>& consume);
