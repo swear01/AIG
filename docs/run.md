@@ -32,7 +32,7 @@ AIG_FLOW(my_flow) {
 
 **長時間搜尋。** `./aig run search demo.aig --threads 4 --cpu-seconds 300 --seconds 510 --seed 7 --set patience=600 --out long`。預設 1 個執行緒、`--epoch-ms 500`（每輪的估計工作量）、`--max-depth 64`。每次交換才計入一整輪；`--epochs N` 可固定交換次數。用 `./aig run search --settings` 列出所有可用設定。搜尋跑完時間預算是正常結束，設定固定輪數卻未跑完則報錯。
 
-**限制。** 可給多個同功能、同 PI/PO 順序的組合 AIGER，以第一個原檔為準。最多 20 個輸入時比對所有輸入組合。除了 search，流程使用單執行緒，`--cpu` 指裝置。預設 `--seconds 60` 實際秒，可另限 `--cpu-seconds N`，先到先停。只計截止前主程序收齊的結果。預設 `--memory-mib 2048`，還受機器與 cgroup 可用記憶體限制；20 輸入的單份真值表每閘約 128 KiB，啟動前會連同暫存空間一起估算。
+**限制。** 可給多個同功能、同 PI/PO 順序的組合 AIGER，以第一個原檔為準。最多 20 個輸入時比對所有輸入組合。除了 search，流程使用單執行緒，`--cpu` 指裝置。預設 `--seconds 60` 實際秒，可另限 `--cpu-seconds N`，先到先停。只計截止前主程序收齊的結果。預設 `--memory-mib 4096`，還受機器與 cgroup 可用記憶體限制；20 輸入的單份真值表每閘約 128 KiB，啟動前會連同暫存空間一起估算。
 
 **超過 20 個輸入。** 全圖指令先用隨機模擬找反例，再由 ABC 以 SAT 對照原圖（設 `AIG_ABC` 或讓 PATH 找到 `abc`，另限 30 秒）。找不到工具或未完成證明時，看 `unproven/` 和摘要的 `unproven`，這些電路不在正式前緣。CPU fraig、逐閘修改、search 只接受最多 20 個輸入。
 

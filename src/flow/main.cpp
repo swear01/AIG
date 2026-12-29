@@ -241,7 +241,8 @@ void run_flow(Options o, Summary& summary) {
   }
   auto threads = unsigned(o.search.threads);
   auto available = resources();
-  o.memory = std::min(o.memory, available.available / 2);
+  o.set_memory_budget(available.cgroup_limit, available.memory_budget());
+  summary.settings["cgroup_memory"] = o.cgroup_memory;
   summary.settings["effective_bytes"] = o.memory;
   o.search.available_bytes = available.available;
   if (!available.workers(threads, estimate.shared, estimate.per_worker) ||
@@ -310,7 +311,7 @@ int command(int argc, char** argv) try {
   }
   if (argc == 0 || std::string_view(argv[0]) == "--help") {
     std::cout << "aig run (flow.cpp | 'resyn2rs' | search) INPUT... [--out front] [--cpu]\n"
-                 "[--seconds 60] [--cpu-seconds N] [--memory-mib 2048] [--seed 1] [--epochs N] "
+                 "[--seconds 60] [--cpu-seconds N] [--memory-mib 4096] [--seed 1] [--epochs N] "
                  "[--no-sandbox]\nsearch: [--threads N] [--epoch-ms N] [--max-depth N] [--set "
                  "NAME=VALUE] [--settings]\n";
     return argc ? 0 : 1;

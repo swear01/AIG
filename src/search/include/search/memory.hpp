@@ -8,7 +8,7 @@
 namespace aig::search {
 
 // Estimated additional bytes after parsing. Pass these counts to
-// run::Resources::workers to reserve half of current headroom for growth.
+// run::Resources::workers; growth and scratch are already included.
 struct MemoryEstimate {
   std::uint64_t shared;
   std::uint64_t per_worker;
