@@ -1,4 +1,4 @@
-#include "search/sweep.hpp"
+#include "cpu/sweep.hpp"
 
 #ifdef __AVX2__
 #include <immintrin.h>
@@ -10,11 +10,15 @@
 #include <stdexcept>
 #include <vector>
 
-#include "search/engine.hpp"
-#include "search/nh.hpp"
+#include "cpu/nh.hpp"
 #include "cpu/sop.hpp"
 
-namespace aig::search {
+namespace aig::cpu {
+
+std::size_t table_words(std::uint32_t inputs) {
+  return std::max(kLeastSample, inputs > 6 ? std::size_t{1} << (inputs - 6) : 1);
+}
+
 namespace detail {
 namespace {
 
@@ -123,7 +127,7 @@ class Simulator {
       for (NodeId k = 0; k < net_.first_and(); ++k) {
         Word* t = row(slot_[k]);
         for (std::size_t w = 0; w < piece; ++w)
-          t[w] = k == 0 ? 0 : k <= 6 ? cpu::kMasks[k - 1] : Word{0} - ((from + w) >> (k - 7) & 1);
+          t[w] = k == 0 ? 0 : k <= 6 ? kMasks[k - 1] : Word{0} - ((from + w) >> (k - 7) & 1);
         gate(k, t, piece);
       }
       for (const Step& s : steps_) {
@@ -277,4 +281,4 @@ bool computes(const Aig& net, const std::vector<Word>& tables, std::uint64_t& wo
   return wrong == 0;
 }
 
-}  // namespace aig::search
+}  // namespace aig::cpu

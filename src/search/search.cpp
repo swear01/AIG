@@ -4,7 +4,7 @@
 #include "search/blend.hpp"
 #include "cpu/mapper.hpp"
 #include "cpu/rewriter.hpp"
-#include "search/sweep.hpp"
+#include "cpu/sweep.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -226,7 +226,7 @@ struct Worker {
       }
       result = mapper.run(result, goal, o, rng, work);
     }
-    result = sweep(result, work);
+    result = cpu::sweep(result, work);
     const int rounds = 1 + pick(4), least = pick(4) ? 0 : 1;
     for (int i = 0; i < rounds; ++i) {
       cpu::Rewriter::Options o;
@@ -265,7 +265,7 @@ struct Worker {
       return static_cast<double>(x.num_ands()) / area_near(static_cast<int>(aig::depth(x)));
     };
     mapper.run(net, goals, static_cast<int>(cfg.ladder_points), o, rng, work, [&](Aig x) {
-      x = sweep(x, work);
+      x = cpu::sweep(x, work);
       const double r = ratio(x);
       if (std::none_of(results.begin(), results.end(), [&](const Result& y) {
             return y.net.num_ands() == x.num_ands() && aig::depth(y.net) == aig::depth(x);
@@ -340,7 +340,7 @@ struct Worker {
         o.leaves = leaves;
         t.net = rewriter.run(t.net, 0, o, rng, work);
         // Large tables make this slower than the rewriting, so only once per round.
-        if (leaves > 4) t.net = sweep(t.net, work);
+        if (leaves > 4) t.net = cpu::sweep(t.net, work);
         versions.push_back(t.net);
       };
       const bool slow = t.gain < 5 * cfg.opening_least;
@@ -505,8 +505,8 @@ struct Worker {
     if (!improves(candidate)) return Offer::skipped;
     // The area steps load it when its turn comes.
     std::uint64_t work = 0;
-    const Aig net = as_it_is ? candidate : sweep(candidate, work);
-    const bool valid = computes(net, *shared.functions, work);
+    const Aig net = as_it_is ? candidate : cpu::sweep(candidate, work);
+    const bool valid = cpu::computes(net, *shared.functions, work);
     engine.advance(work);
     if (!valid) {
       std::fprintf(stderr, "warning: worker %zu discarded invalid pass (total %llu)\n", index,
@@ -728,14 +728,14 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
                 });
   {
     if (starts[0].num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
-    shared.functions = std::make_shared<const std::vector<Word>>(outputs(starts[0]));
+    shared.functions = std::make_shared<const std::vector<Word>>(cpu::outputs(starts[0]));
     std::uint64_t work = 0;
     for (const Aig& start : starts) {
       if (start.num_pis != starts[0].num_pis || start.num_pos() != starts[0].num_pos())
         throw std::invalid_argument("circuits differ in inputs or outputs");
-      Aig net = sweep(start, work);
-      if (!computes(net, *shared.functions, work)) {
-        if (!computes(start, *shared.functions, work))
+      Aig net = cpu::sweep(start, work);
+      if (!cpu::computes(net, *shared.functions, work)) {
+        if (!cpu::computes(start, *shared.functions, work))
           throw std::invalid_argument("starting circuits differ in function");
         net = start;
         std::fprintf(stderr, "warning: discarded invalid initial sweep (total %llu)\n",

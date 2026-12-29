@@ -13,7 +13,7 @@
 #include <cstring>
 #include <new>
 
-#include "search/sweep.hpp"
+#include "cpu/sweep.hpp"
 #include "cpu/sop.hpp"
 
 #ifndef __clang__
@@ -67,10 +67,6 @@ bool same_table(const Word* p, const Word* q, Word flip, std::size_t words) {
 }
 
 }  // namespace
-
-std::size_t table_words(std::uint32_t inputs) {
-  return std::max(kLeastSample, inputs > 6 ? std::size_t{1} << (inputs - 6) : 1);
-}
 
 void Settings::set(std::string_view name, double value) {
   Settings next = *this;  // a rejected value changes nothing
@@ -503,7 +499,7 @@ void Engine::substitute(int k, int lit) {
 }
 
 Engine::Engine(std::uint64_t seed, const Aig& golden, const Settings& settings)
-    : Engine(seed, golden.num_pis, std::make_shared<const std::vector<Word>>(outputs(golden)),
+    : Engine(seed, golden.num_pis, std::make_shared<const std::vector<Word>>(cpu::outputs(golden)),
              settings) {
   load(golden);
 }
