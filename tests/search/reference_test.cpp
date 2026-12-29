@@ -7,10 +7,10 @@
 #include <random>
 #include <vector>
 
+#include "cpu/sweep.hpp"
 #include "reference.hpp"
 #include "search/engine.hpp"
 #include "search/search.hpp"
-#include "search/sweep.hpp"
 
 namespace {
 
@@ -80,8 +80,8 @@ Aig near_misses(std::uint32_t inputs, int bases, std::uint64_t seed) {
 // Equal functions are found, and only those.
 void twins(const Aig& net, std::uint64_t seed) {
   std::uint64_t work = 0;
-  const std::vector<NodeId> order = search::needed_gates(net, true);
-  const std::vector<int> found = search::twins(net, order, work);
+  const std::vector<NodeId> order = cpu::needed_gates(net, true);
+  const std::vector<int> found = cpu::twins(net, order, work);
   const std::vector<reference::Bits> value = reference::values(net);
   std::map<reference::Bits, NodeId> first;
   int wrong = 0;
@@ -102,19 +102,19 @@ void passes() {
   for (std::uint32_t inputs = 1; inputs <= 12; ++inputs) {
     const Aig net = near_misses(inputs, inputs < 10 ? 4 : 2, inputs);
     twins(net, inputs);
-    const Aig swept = search::sweep(net, work);
+    const Aig swept = cpu::sweep(net, work);
     EXPECT(reference::same_function(swept, net), inputs);
     EXPECT(reference::used_gates(swept) == swept.num_ands(), inputs);
     // One wrong pattern is enough to refuse a circuit.
-    const std::vector<std::uint64_t> tables = search::outputs(net);
-    EXPECT(search::computes(swept, tables, work), inputs);
+    const std::vector<std::uint64_t> tables = cpu::outputs(net);
+    EXPECT(cpu::computes(swept, tables, work), inputs);
     std::mt19937_64 rng(inputs);
     Builder b{net};
     const auto o = static_cast<std::size_t>(rng() % net.pos.size());
     const auto row = static_cast<std::uint32_t>(rng());
     const Lit x = b.differ(net.pos[o], b.only(row, rng));
     b.net.pos[o] = x;
-    EXPECT(!search::computes(b.net, tables, work), inputs);
+    EXPECT(!cpu::computes(b.net, tables, work), inputs);
     EXPECT(!search::equivalent(b.net, net), inputs);
   }
 }
