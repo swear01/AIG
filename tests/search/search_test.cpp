@@ -509,6 +509,36 @@ void sparse_functions() {
   EXPECT(search::equivalent(net, search::sweep(net, work)));
 }
 
+// Every gate of a result is used. Merging a gate frees the gates that only it used.
+void unused_gates() {
+  std::uint64_t work = 0;
+  // Two ways to build x & y & z. After the merge nothing uses the first gate of the second way.
+  Aig two = Aig::with_inputs(3);
+  const Lit x = two.pi_lit(0), y = two.pi_lit(1), z = two.pi_lit(2);
+  two.add_po(two.add_and(z, two.add_and(x, y)));
+  two.add_po(two.add_and(x, two.add_and(y, z)));
+  EXPECT(search::sweep(two, work).num_ands() == 2);
+
+  const auto all_used = [](const Aig& net) {
+    return search::needed_gates(net, false).size() == net.num_ands();
+  };
+  for (std::uint64_t seed = 0; seed < 200; ++seed) {
+    const auto inputs = static_cast<std::uint32_t>(1 + seed % 12);
+    const Aig golden = random_circuit(inputs, 200, 5, seed + 500);
+    const Aig swept = search::sweep(golden, work);
+    EXPECT(all_used(swept));
+    EXPECT(depth(swept) <= depth(golden));
+    EXPECT(search::equivalent(swept, golden));
+  }
+  // A search that ends before its first exchange returns the starts, which it swept.
+  search::Options options;
+  options.cpu_seconds = 1e-9;
+  options.epoch_ms = 1;
+  search::Report report;
+  const search::Front front = search::search({two}, options, &report);
+  EXPECT(report.epochs == 0 && front.size() == 1 && front.begin()->second.num_ands() == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -520,6 +550,7 @@ int main() {
   sparse_functions();
   digest_collision();
   keyed_sums();
+  unused_gates();
   engine_steps();
   remaps();
   shakes();
