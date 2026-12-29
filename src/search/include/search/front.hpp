@@ -13,8 +13,14 @@ namespace aig::search {
 using Front = std::map<int, Aig>;
 using Starts = std::vector<std::pair<int, Aig>>;
 
+struct KeepStats {
+  std::uint64_t work = 0;
+  std::uint64_t rejected = 0;
+};
+
 // Verify even a dominated candidate. A mismatch throws without changing the front.
-bool keep(Front& front, const Aig& reference, const Aig& candidate);
+bool keep(Front& front, const Aig& reference, const Aig& candidate,
+          KeepStats* stats = nullptr);
 // Fast path for candidates already checked against the same reference.
 bool add_verified(Front& front, int depth, const Aig& candidate);
 

@@ -20,7 +20,8 @@ class Workspace {
   const Aig& save();  // borrowed until the next edit or load
   bool keep(Front& front);
   bool loaded() const { return loaded_; }
-  std::uint64_t work() const { return engine_ ? engine_->clock() : 0; }
+  std::uint64_t work() const { return kept_.work + (engine_ ? engine_->clock() : 0); }
+  std::uint64_t rejected_passes() const { return kept_.rejected; }
 
   // Success means at least one replacement. dry counts consecutive steps without a new area minimum (0 disables).
   bool shrink(int depth, unsigned steps, int slack = 0, unsigned dry = 0,
@@ -34,6 +35,7 @@ class Workspace {
 
  private:
   Engine& prepare();
+  KeepStats kept_;
   Aig reference_;
   std::uint64_t seed_;
   Settings settings_;

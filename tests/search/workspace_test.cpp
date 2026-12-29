@@ -12,12 +12,13 @@ int main() {
   if (w.loaded() || w.save() != chain) return 1;
   search::Front front;
   if (!w.keep(front) || w.loaded()) return 2;
+  const auto kept = w.work();
   search::Engine direct(17, chain, {});
   for (int round = 0; round < 2; ++round) {
     bool changed = false;
     for (int i = 0; i < 25; ++i) changed |= direct.shrink(9, 1);
     if (w.shrink(9, 25, 1) != changed || !w.loaded() || w.save() != direct.save() ||
-        w.work() != direct.clock()) return 3;
+        w.work() != kept + direct.clock()) return 3;
     w.load(w.save());
     if (!w.loaded()) return 4;
   }
@@ -93,5 +94,10 @@ int main() {
   search::Front compact;
   if (!duplicates.keep(compact) || compact.at(2).num_ands() != 2 ||
       !search::equivalent(dup, compact.at(2)) || duplicates.loaded() ||
-      duplicates.save() != dup) return 15;
+      duplicates.save() != dup || !duplicates.work() || duplicates.rejected_passes()) return 15;
+  duplicates.shrink(2, 1);
+  const auto active = duplicates.save();
+  search::Front edited;
+  if (!duplicates.keep(edited) || !duplicates.loaded() || duplicates.save() != active ||
+      !search::equivalent(dup, edited.begin()->second)) return 16;
 }
