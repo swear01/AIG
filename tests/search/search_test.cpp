@@ -69,6 +69,24 @@ Aig adder(std::uint32_t bits) {
   return g;
 }
 
+// Number of ones among the inputs: many equal functions that meet while gates change.
+Aig ones(std::uint32_t inputs) {
+  Aig g = Aig::with_inputs(inputs);
+  const auto conj = [&](Lit a, Lit b) { return g.add_and(std::min(a, b), std::max(a, b)); };
+  std::vector<Lit> sum(5, kLitFalse);
+  for (std::uint32_t i = 0; i < inputs; ++i) {
+    Lit carry = g.pi_lit(i);
+    for (Lit& bit : sum) {
+      const Lit neither = conj(lit_not(bit), lit_not(carry));
+      const Lit both = conj(bit, carry);
+      bit = conj(lit_not(both), lit_not(neither));
+      carry = both;
+    }
+  }
+  for (Lit bit : sum) g.add_po(bit);
+  return g;
+}
+
 void check_front(const search::Front& front, const Aig& golden) {
   EXPECT(!front.empty());
   std::uint32_t last = ~0u;
@@ -107,6 +125,31 @@ void engine_steps() {
       EXPECT(search::equivalent(e.save(), golden));
     }
   }
+}
+
+void consistency() {
+  // The engine updates only what a step changes. Compare all of it with the gates: levels, use
+  // counts, order, tables and samples.
+  const auto walk = [](const Aig& golden, std::uint64_t seed, int steps) {
+    search::Engine e(seed, golden, {});
+    EXPECT(e.consistent());
+    for (int i = 0; i < steps; ++i) {
+      if (i % 5 == 0) e.shake(3);
+      e.shrink(e.depth(), 2);
+      if (!e.consistent() || e.depth() != static_cast<int>(depth(e.save()))) {
+        std::fprintf(stderr, "seed %llu, step %d\n", static_cast<unsigned long long>(seed), i);
+        EXPECT(!"the engine disagrees with its gates");
+        return;
+      }
+    }
+    for (int i = 0; i < 5 && e.deepen(std::max(1, e.depth() - 1), 1); ++i) EXPECT(e.consistent());
+    EXPECT(search::equivalent(e.save(), golden));
+  };
+  // These walks replace an operand of a new gate by a shallower equal gate in the same step.
+  for (std::uint64_t seed : {1000800ull, 3000473ull}) walk(ones(6), seed, 500);
+  for (std::uint32_t inputs : {1u, 4u, 7u, 10u, 12u})
+    walk(random_circuit(inputs, 150, 6, inputs), 3, 100);
+  walk(adder(5), 1, 200);
 }
 
 void remaps() {
@@ -552,6 +595,7 @@ int main() {
   keyed_sums();
   unused_gates();
   engine_steps();
+  consistency();
   remaps();
   shakes();
   improves_adder();
