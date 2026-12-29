@@ -498,7 +498,7 @@ Linux 下的 [`aig run`](run.md) 是獨立入口，早於 GPU 引擎初始化，
 
 指令字串和 C++ 都透過同一張有型別的 C 函式表。C++20 標頭嵌在執行檔，內容 SHA-256 為版本；動態載入前先限制子程序，執行入口前先對版本。不可變的 Circuit 共用控制代碼，逐閘操作沿用 `search::Workspace`。兩種入口共用指令解析，常數另用同一解析器在編譯時檢查。全圖操作用 CPU balance、Rewriter、Mapper、sweep；resub 用共用的 search_root 和 canonicalize，一次提交一個根，重建索引後才搜尋下一個，避免同時套用重疊的 don't-care 視窗。resyn2rs 透過 Worker 跑同樣 13 步、依第一次 resub 與 rewrite 的收益選後三次的 -F。CPU 和 GPU 不保證相同閘數。
 
-編譯和執行分別 fork，各有獨立程序群組、位址空間上限和截止時間。預設 Landlock ABI 3 只放行系統讀取、編譯暫存目錄或載入的函式庫，seccomp 禁止開 socket；`--no-sandbox` 不解除程序群組限制。主程序用 pidfd 監看子程序，離開時殺掉整組並回收，不依賴管線 EOF。預設執行限 60 秒實際時間，另可限執行程序 CPU 秒數。這些限制不等於不可信程式的完整隔離。
+編譯和執行分別 fork，各有獨立程序群組、位址空間上限和截止時間。預設 Landlock ABI 3 只放行系統讀取、編譯暫存目錄或載入的函式庫，seccomp 禁止開 socket；`--no-sandbox` 不解除程序群組限制。主程序用 pidfd 監看子程序，離開時殺掉整組並回收，不依賴管線 EOF。預設執行限 60 秒實際時間，另可限執行程序 CPU 秒數。主程序透過 Linux 的程序 CPU 時鐘負責截止；只有編譯器、外部流程與一般指令再加 RLIMIT_CPU，受信任的內建 search 由主程序和排程器都用程序 CPU 時鐘計費，避免兩種 CPU 計帳在多執行緒限流時不同步。非預期的終止訊號仍算錯誤。這些限制不等於不可信程式的完整隔離。
 
 keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的種類、PI、PO、總長和驗證暫存上限，再配置 payload。只接受截止前收齊的資料；檢查拓樸，對原圖全真值表比對，重算深度與面積。起點也須通過原圖驗證。固定 epoch 時先暫存整輪前緣，收齊結束標記才一次換入。成功或子程序出錯都以 `run::Summary` 原子寫各張前緣圖和最後的 summary.json。摘要頂層 CPU 時間是主程序，成功執行的子程序另列在 settings.worker_cpu_seconds。
 

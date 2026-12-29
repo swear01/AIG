@@ -137,7 +137,11 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
       limit(RLIMIT_CORE, 0);
       limit(RLIMIT_AS, o.memory);
       limit(RLIMIT_FSIZE, 64 * MiB);
-      if (o.cpu) limit(RLIMIT_CPU, rlim_t(std::ceil(o.cpu)) + 1);
+      // The trusted scheduler and this supervisor both enforce process CPU
+      // time. RLIMIT_CPU uses separate kernel accounting and can kill a
+      // throttled multi-threaded search before its measured budget expires.
+      // Keep that extra hard stop for the compiler and native plugins.
+      if (o.cpu && !o.searching()) limit(RLIMIT_CPU, rlim_t(std::ceil(o.cpu)) + 1);
       if (!build.empty()) {
         close(channel);
         check(chdir(build.c_str()), "compiler working directory");
@@ -199,7 +203,8 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
   check(waitpid(pid, &status, 0), "waitpid");
   group.reaped = true;
   if (WIFSIGNALED(status))
-    throw std::runtime_error(std::format("child signal {}", WTERMSIG(status)));
+    throw std::runtime_error(std::format("child signal {} after {:.3f} CPU seconds",
+                                         WTERMSIG(status),usage.cpu));
   if (!WIFEXITED(status) || WEXITSTATUS(status))
     throw std::runtime_error(build.empty() ? "flow failed" : "compile failed");
   return usage;
