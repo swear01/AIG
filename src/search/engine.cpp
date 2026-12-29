@@ -892,10 +892,11 @@ std::size_t rounded(std::size_t n) { return (n + 3) / 4 * 4; }
 }  // namespace
 
 // Sorts literals of the pool up to this level into up_, those that are 1 on every on-pattern,
-// and down_, those that are 0 on every off-pattern.
+// down_, those that are 0 on every off-pattern, and equal_, those that are both.
 void Engine::classify(int level) {
   up_.clear();
   down_.clear();
+  equal_.clear();
   // Most nodes show all four combinations early. Those that do not go on to the next words; the
   // list is kept without branches, because which ones they are is hard to predict.
   constexpr std::uint8_t kAll = 15;
@@ -934,6 +935,8 @@ void Engine::classify(int level) {
     if (!(seen & 2)) up_.push_back({2 * d + 1, 0});
     if (!(seen & 4)) down_.push_back({2 * d, 0});
     if (!(seen & 8)) down_.push_back({2 * d + 1, 0});
+    if (!(seen & 5)) equal_.push_back(2 * d);
+    if (!(seen & 10)) equal_.push_back(2 * d + 1);
   }
   advance(pool_.size() * (4 + sampled_words_ / 8));
 }
@@ -1046,16 +1049,11 @@ bool Engine::resub(int k, int limit, int floor) {
   }
 
   classify(limit);
-  // Both lists follow the pool, so equal literals are close to each other.
-  for (std::size_t i = 0, from = 0; i < up_.size(); ++i)
-    for (std::size_t j = from; j < down_.size(); ++j)
-      if (up_[i].lit == down_[j].lit) {
-        Move m;
-        m.root = up_[i].lit;
-        offer(m, k, floor);
-        from = j;
-        break;
-      }
+  for (int lit : equal_) {
+    Move m;
+    m.root = lit;
+    offer(m, k, floor);
+  }
   if (!found_.empty() && settle_candidates(k)) return true;
   if (limit < 1) return false;
 
