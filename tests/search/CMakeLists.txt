@@ -31,3 +31,10 @@ target_link_libraries(search_front_test PRIVATE aig_search)
 
 aig_add_test(search_workspace_test workspace_test.cpp)
 target_link_libraries(search_workspace_test PRIVATE aig_search)
+
+# Count explicit huge-page requests, not kernel-dependent page faults or timings.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  aig_add_test(search_pages_test pages_test.cpp)
+  target_link_libraries(search_pages_test PRIVATE aig_search)
+  target_link_options(search_pages_test PRIVATE -Wl,--wrap=madvise)
+endif()
