@@ -8,9 +8,10 @@
 
 namespace aig::search {
 
-// The gate reached first by level stays. Functions are compared by a 128-bit digest of their
-// complete truth tables, so callers check the result against the function they need. At most
-// kMaxInputs inputs. `work` grows by an estimate of the nanoseconds spent.
+// The gate reached first by level stays, and gates that no output needs any more go. Functions
+// are compared by a 128-bit digest of their complete truth tables, so callers check the result
+// against the function they need. At most kMaxInputs inputs. `work` grows by an estimate of the
+// nanoseconds spent.
 Aig sweep(const Aig& net, std::uint64_t& work);
 
 // Gates that an output needs, by level or as they are numbered.

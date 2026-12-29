@@ -29,6 +29,7 @@ set(_aig_modules
     src/eval
     src/refactor
     src/resub
+    src/cpu
     src/search
     tools/gen_structures
     tools/step_check)

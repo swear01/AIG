@@ -83,6 +83,13 @@ class Mapper {
   using Places = std::array<std::array<std::uint8_t, kLeaves + 1>, 2>;
   static bool join(const Cut& x, const Cut& y, int leaves, Cut& to, Places& at);
   static Table conjunction(const Cut& x, const Cut& y, unsigned inverted, const Places& at);
+  // For each set of the first and of the last three leaves, the sum of 2^arrival above a base.
+  struct Weights {
+    std::array<std::array<std::uint64_t, 8>, 2> sums;
+    int base;
+  };
+  Weights weigh(const Cut& cut) const;
+  int cover_arrival(const Weights& w, const Form& f, int phase) const;
   int phase_arrival(const Cut& cut, const Form& f, int phase) const;
   int tree_arrival(const Cut& cut, const Form& f) const;
   // Earliest way to build a cut, or the smallest one that is early enough. Phase 0 and 1 are the

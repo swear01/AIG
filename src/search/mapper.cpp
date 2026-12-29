@@ -251,22 +251,33 @@ inline Mapper::Table Mapper::conjunction(const Cut& x, const Cut& y, unsigned in
 }
 
 int Mapper::phase_arrival(const Cut& cut, const Form& f, int phase) const {
-  // Levels relative to a base, so that their powers of two fit; much earlier signals round up.
+  return cover_arrival(weigh(cut), f, phase);
+}
+
+// Levels relative to a base, so that their powers of two fit; much earlier signals round up.
+Mapper::Weights Mapper::weigh(const Cut& cut) const {
   int last = 0;
   for (int i = 0; i < cut.size; ++i) last = std::max(last, arrival_[cut.leaf[i]]);
-  const int base = std::max(0, last - 40);
+  Weights w;
+  w.base = std::max(0, last - 40);
   std::array<std::uint64_t, kLeaves> weight{};
   for (int i = 0; i < cut.size; ++i)
-    weight[i] = std::uint64_t{1} << std::max(0, arrival_[cut.leaf[i]] - base);
+    weight[i] = std::uint64_t{1} << std::max(0, arrival_[cut.leaf[i]] - w.base);
+  for (std::size_t half = 0; half < 2; ++half) {
+    const std::uint64_t* x = &weight[3 * half];
+    w.sums[half] = {0, x[0], x[1], x[0] + x[1], x[2], x[0] + x[2], x[1] + x[2], x[0] + x[1] + x[2]};
+  }
+  return w;
+}
+
+int Mapper::cover_arrival(const Weights& w, const Form& f, int phase) const {
   std::uint64_t sum = 0;
   const Cube* q = cubes_.data() + f.first[phase];
   for (int c = 0; c < f.count[phase]; ++c) {
-    std::uint64_t product = 0;
-    for (unsigned left = q[c].pos | q[c].neg; left; left &= left - 1)
-      product += weight[std::countr_zero(left)];
-    sum += std::uint64_t{1} << levels(product);
+    const unsigned used = q[c].pos | q[c].neg;
+    sum += std::uint64_t{1} << levels(w.sums[0][used & 7] + w.sums[1][used >> 3]);
   }
-  return base + levels(sum);
+  return w.base + levels(sum);
 }
 
 int Mapper::tree_arrival(const Cut& cut, const Form& f) const {
@@ -298,9 +309,10 @@ void Mapper::rate(Cut& cut, int required) const {
   // A smaller cover that is early enough needs no comparison.
   int phase = f.gates[1] < f.gates[0];
   std::array<int, 2> at;
-  at[phase] = phase_arrival(cut, f, phase);
+  const Weights w = weigh(cut);
+  at[phase] = cover_arrival(w, f, phase);
   if (at[phase] > required || f.gates[0] == f.gates[1]) {
-    at[phase ^ 1] = phase_arrival(cut, f, phase ^ 1);
+    at[phase ^ 1] = cover_arrival(w, f, phase ^ 1);
     if (at[phase ^ 1] < at[phase]) phase ^= 1;
   }
   int arrival = at[phase];
@@ -698,7 +710,7 @@ void Mapper::enumerate(const Aig& net, std::size_t points, const Options& option
   const auto limit = static_cast<std::size_t>(options.cuts);
   const int leaves = std::clamp(options.leaves, 2, kLeaves);
   std::uint64_t merges = 0, rated = 0, timed = 0;
-  std::vector<Cut> side[2];
+  std::vector<Table> signatures;  // of the cuts found
   std::vector<Point> curve;
   const auto point = [&](int k, std::size_t i) -> const Point& {
     const auto at = static_cast<std::size_t>(k);
@@ -734,14 +746,13 @@ void Mapper::enumerate(const Aig& net, std::size_t points, const Options& option
   for (NodeId node = net.first_and(); node < net.num_nodes(); ++node) {
     const auto k = static_cast<std::size_t>(node);
     const std::array<Lit, 2> in{net.fanin0[k], net.fanin1[k]};
-    for (int s = 0; s < 2; ++s) {
-      const auto x = static_cast<std::size_t>(index(in[s]));
-      side[s].assign(cuts_.begin() + static_cast<std::ptrdiff_t>(x * stride_),
-                     cuts_.begin() + static_cast<std::ptrdiff_t>(x * stride_ + kept_[x]));
-      if (in[s] & 1)
-        for (Cut& c : side[s]) c.table = ~c.table;
-    }
+    const auto cuts = [&](Lit x) {
+      const auto at = static_cast<std::size_t>(index(x));
+      return std::span<const Cut>(&cuts_[at * stride_], kept_[at]);
+    };
+    const unsigned inverted = (in[0] & 1) | (in[1] & 1) << 1;
     found_.clear();
+    signatures.clear();
     curve.clear();
     // Cuts by the area of their cheapest version, with a price for its levels.
     const auto worse = [](const Cut& x, const Cut& y) { return x.area < y.area; };
@@ -786,25 +797,43 @@ void Mapper::enumerate(const Aig& net, std::size_t points, const Options& option
       c.area = lowest;
       c.arrival = earliest;
     };
-    for (const Cut& x : side[0])
-      for (const Cut& y : side[1]) {
-        ++merges;
+    merges += cuts(in[0]).size() * cuts(in[1]).size();
+    for (const Cut& x : cuts(in[0]))
+      for (const Cut& y : cuts(in[1])) {
+        if (std::popcount(x.signature | y.signature) > leaves) continue;
         Cut c;
         Places at;
-        if (std::popcount(x.signature | y.signature) > leaves) continue;
         if (!join(x, y, leaves, c, at)) continue;
-        c.table = conjunction(x, y, 0, at);
+        // Signatures rule out most pairs, so they lie together.
         const auto inside = [](const Cut& p, const Cut& q) {
-          return p.size <= q.size && !(p.signature & ~q.signature) &&
-                 std::includes(q.leaf.begin(), q.leaf.begin() + q.size, p.leaf.begin(),
-                               p.leaf.begin() + p.size);
+          return p.size <= q.size && std::includes(q.leaf.begin(), q.leaf.begin() + q.size,
+                                                   p.leaf.begin(), p.leaf.begin() + p.size);
         };
-        if (std::any_of(found_.begin(), found_.end(), [&](const Cut& d) { return inside(d, c); }))
-          continue;
-        std::erase_if(found_, [&](const Cut& d) { return inside(c, d); });
+        const std::size_t count = found_.size();
+        bool useless = false, better = false;
+        for (std::size_t i = 0; i < count && !useless; ++i) {
+          useless = !(signatures[i] & ~c.signature) && inside(found_[i], c);
+          better |= !(c.signature & ~signatures[i]);
+        }
+        if (useless) continue;
+        if (better) {
+          std::size_t to = 0;
+          for (std::size_t i = 0; i < count; ++i) {
+            if (!(c.signature & ~signatures[i]) && inside(c, found_[i])) continue;
+            if (to != i) {
+              found_[to] = found_[i];
+              signatures[to] = signatures[i];
+            }
+            ++to;
+          }
+          found_.resize(to);
+          signatures.resize(to);
+        }
+        c.table = conjunction(x, y, inverted, at);
         c.form = form(c.table);
         price(c);
         found_.push_back(c);
+        signatures.push_back(c.signature);
       }
     // The cuts of the points stay, then mostly the earliest: larger cuts above may need them to
     // save a level. The cheapest others fill the rest.

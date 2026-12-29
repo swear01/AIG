@@ -6,7 +6,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 for run in 1 2; do
   "$binary" --out "$work/$run" --epochs 2 --epoch-ms 20 --threads 2 --seed 3 --set patience=50 \
-    "$fixtures/shared_dup.aag" "$fixtures/shared_dup.aig" >"$work/$run.txt" 2>/dev/null
+    "$fixtures/shared_dup.aag" "$fixtures/shared_dup.aig" >"$work/$run.txt" 2>"$work/$run.err"
+  grep -Eq "^epochs .* rejected_passes 0$" "$work/$run.err"
 done
 cmp "$work/1.txt" "$work/2.txt"
 while read -r depth ands file; do

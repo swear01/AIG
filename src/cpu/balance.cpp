@@ -1,10 +1,10 @@
-#include "search/balance.hpp"
+#include "cpu/balance.hpp"
 
 #include <algorithm>
 #include <unordered_map>
 #include <vector>
 
-namespace aig::search {
+namespace aig::cpu {
 
 Aig balance(const Aig& net, std::mt19937_64& rng, std::uint64_t& work) {
   const std::size_t n = net.num_nodes();
@@ -98,4 +98,4 @@ Aig balance(const Aig& net, std::mt19937_64& rng, std::uint64_t& work) {
   return result;
 }
 
-}  // namespace aig::search
+}  // namespace aig::cpu

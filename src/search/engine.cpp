@@ -486,10 +486,21 @@ void Engine::substitute(int k, int lit) {
       if (--g_.refs[old] == 0) dead_.push_back(old);
     }
   }
+  // A gate outside the fanout of k may have become shallower by taking over a new gate. Another
+  // new gate that uses it was not in the order yet, so it and its users have too high a level.
+  const bool late = std::any_of(fresh_.begin(), fresh_.end(), [&](int j) {
+    return (marks_[g_.a[j] >> 1] | marks_[g_.b[j] >> 1]) & kAffectsUsers;
+  });
   kill_unused();
   std::fill(marks_.begin(), marks_.end(), 0);
   std::fill(moved_.begin(), moved_.end(), -1);
   sort_gates();
+  if (late) {
+    // Levels only fall here, so the order still lists operands first.
+    for (int j : g_.order)
+      g_.level[j] = 1 + std::max(g_.level[g_.a[j] >> 1], g_.level[g_.b[j] >> 1]);
+    sort_gates();
+  }
 }
 
 Engine::Engine(std::uint64_t seed, const Aig& golden, const Settings& settings)
@@ -569,6 +580,29 @@ bool Engine::correct() const {
     if (!same_table(full(g_.outs[o] >> 1), spec_->data() + static_cast<std::size_t>(o) * words_,
                     sign(g_.outs[o]), words_))
       return false;
+  return true;
+}
+
+bool Engine::consistent() const {
+  Ints refs(static_cast<std::size_t>(g_.nodes()), 0);
+  for (int x : g_.outs) ++refs[x >> 1];
+  for (std::size_t i = 0; i < g_.order.size(); ++i) {
+    const int k = g_.order[i], x = g_.a[k], y = g_.b[k], p = x >> 1, q = y >> 1;
+    if (g_.slot[k] < 0 || g_.slot[p] < 0 || g_.slot[q] < 0) return false;
+    if (g_.place[k] != static_cast<int>(i) || g_.place[p] >= g_.place[k] ||
+        g_.place[q] >= g_.place[k])
+      return false;
+    if (g_.level[k] != 1 + std::max(g_.level[p], g_.level[q])) return false;
+    ++refs[p];
+    ++refs[q];
+    for (std::size_t w = 0; w < words_; ++w)
+      if (full(k)[w] != ((full(p)[w] ^ sign(x)) & (full(q)[w] ^ sign(y)))) return false;
+    for (std::size_t j = 0; j < sampled_.size(); ++j)
+      if ((sample(k)[j >> 6] >> (j & 63) ^ full(k)[sampled_[j] >> 6] >> (sampled_[j] & 63)) & 1)
+        return false;
+  }
+  for (int k = 0; k < g_.nodes(); ++k)
+    if (g_.slot[k] >= 0 && (refs[k] != g_.refs[k] || (k > inputs_ && refs[k] == 0))) return false;
   return true;
 }
 
@@ -898,10 +932,11 @@ std::size_t rounded(std::size_t n) { return (n + 3) / 4 * 4; }
 }  // namespace
 
 // Sorts literals of the pool up to this level into up_, those that are 1 on every on-pattern,
-// and down_, those that are 0 on every off-pattern.
+// down_, those that are 0 on every off-pattern, and equal_, those that are both.
 void Engine::classify(int level) {
   up_.clear();
   down_.clear();
+  equal_.clear();
   // Most nodes show all four combinations early. Those that do not go on to the next words; the
   // list is kept without branches, because which ones they are is hard to predict.
   constexpr std::uint8_t kAll = 15;
@@ -940,6 +975,8 @@ void Engine::classify(int level) {
     if (!(seen & 2)) up_.push_back({2 * d + 1, 0});
     if (!(seen & 4)) down_.push_back({2 * d, 0});
     if (!(seen & 8)) down_.push_back({2 * d + 1, 0});
+    if (!(seen & 5)) equal_.push_back(2 * d);
+    if (!(seen & 10)) equal_.push_back(2 * d + 1);
   }
   advance(pool_.size() * (4 + sampled_words_ / 8));
 }
@@ -1052,16 +1089,11 @@ bool Engine::resub(int k, int limit, int floor) {
   }
 
   classify(limit);
-  // Both lists follow the pool, so equal literals are close to each other.
-  for (std::size_t i = 0, from = 0; i < up_.size(); ++i)
-    for (std::size_t j = from; j < down_.size(); ++j)
-      if (up_[i].lit == down_[j].lit) {
-        Move m;
-        m.root = up_[i].lit;
-        offer(m, k, floor);
-        from = j;
-        break;
-      }
+  for (int lit : equal_) {
+    Move m;
+    m.root = lit;
+    offer(m, k, floor);
+  }
   if (!found_.empty() && settle_candidates(k)) return true;
   if (limit < 1) return false;
 

@@ -102,18 +102,41 @@ int main(int argc, char** argv) try {
     starts.push_back(std::move(*net));
   }
   search::Report report;
-  const search::Front front = search::search(starts, options, &report);
-  std::filesystem::create_directories(out);
-  for (const auto& [depth, net] : front) {
-    if (!search::equivalent(net, starts[0])) throw std::logic_error("wrong result");
-    const std::string name = std::to_string(depth) + ".aig";
-    if (auto done = write_aiger_file(net, out / name); !done)
-      throw std::runtime_error(done.error().message);
-    std::cout << depth << ' ' << net.num_ands() << ' ' << name << '\n';
+  search::Front front;
+  options.partial = &front;
+  bool failed = false;
+  try {
+    front = search::search(starts, options, &report);
+  } catch (const std::exception& e) {
+    std::cerr << "aig-search: " << e.what() << '\n';
+    failed = true;
+  } catch (...) {
+    std::cerr << "aig-search: unknown search failure\n";
+    failed = true;
   }
-  std::fprintf(stderr, "epochs %llu cpu %.2f wall %.2f\n",
+  if (failed && front.empty()) return 1;
+  std::size_t saved = 0;
+  try {
+    std::filesystem::create_directories(out);
+    for (const auto& [depth, net] : front) {
+      if (!search::equivalent(net, starts[0])) throw std::logic_error("wrong result");
+      const std::string name = std::to_string(depth) + ".aig";
+      if (auto done = write_aiger_file(net, out / name); !done)
+        throw std::runtime_error(done.error().message);
+      ++saved;
+      std::cout << depth << ' ' << net.num_ands() << ' ' << name << '\n';
+    }
+  } catch (...) {
+    std::cerr << "aig-search: saved " << saved << " verified circuit(s) in " << out << '\n';
+    throw;
+  }
+  if (failed) {
+    std::cerr << "aig-search: saved " << saved << " verified circuit(s) in " << out << '\n';
+    return 1;
+  }
+  std::fprintf(stderr, "epochs %llu cpu %.2f wall %.2f rejected_passes %llu\n",
                static_cast<unsigned long long>(report.epochs), report.cpu_seconds,
-               report.wall_seconds);
+               report.wall_seconds, static_cast<unsigned long long>(report.rejected_passes));
   for (const search::Counts& c : report.threads)
     std::fprintf(stderr,
                  "tried %llu taken %llu checked %llu refuted %llu balance %llu expand %llu "
@@ -128,5 +151,8 @@ int main(int argc, char** argv) try {
   return 0;
 } catch (const std::exception& e) {
   std::cerr << "aig-search: " << e.what() << '\n';
+  return 1;
+} catch (...) {
+  std::cerr << "aig-search: unknown failure\n";
   return 1;
 }

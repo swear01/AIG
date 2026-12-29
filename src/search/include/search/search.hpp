@@ -10,6 +10,9 @@
 
 namespace aig::search {
 
+// Non-dominated circuits, keyed by depth.
+using Front = std::map<int, Aig>;
+
 struct Options {
   Settings settings;
   std::uint64_t seed = 1;
@@ -22,6 +25,7 @@ struct Options {
   // found since the last exchange before that is dropped.
   double cpu_seconds = 0;
   double wall_seconds = 0;
+  Front* partial = nullptr;  // receives counted results on worker or launch failure
 };
 
 struct Report {
@@ -31,10 +35,8 @@ struct Report {
   double cpu_seconds = 0;
   double wall_seconds = 0;
   std::vector<Counts> threads;
+  std::uint64_t rejected_passes = 0;  // invalid whole-circuit transformations, including starts
 };
-
-// The smallest circuit found per depth, without those that a shallower one matches in area.
-using Front = std::map<int, Aig>;
 
 // Every circuit in `starts` must compute the same function; at least one is needed.
 //
