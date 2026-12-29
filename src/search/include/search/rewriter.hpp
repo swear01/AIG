@@ -43,7 +43,8 @@ class Rewriter {
   void enumerate(int k, int limit);
   bool rewrite(int k, const Options& options, std::mt19937_64& rng);
   void open_cut(int k, std::size_t most);
-  std::size_t tables(std::size_t leaves);  // of the cone over the cut; the words per signal
+  // Of the cone over the cut. Returns the words per signal, which repeat if fewer would do.
+  std::size_t tables(std::size_t leaves, std::size_t least_words = 1);
   bool refactor(int k, const Options& options, std::mt19937_64& rng);
   bool resubstitute(int k, const Options& options, std::mt19937_64& rng);
   bool replace(int k, int lit);
@@ -62,7 +63,7 @@ class Rewriter {
   std::vector<std::uint64_t> words_;
   // Users of each gate in the order in which they were reached, for resubstitution.
   struct User {
-    int gate, next;
+    int gate, other, next;
   };
   std::vector<User> users_;
   std::vector<int> first_user_;
@@ -71,8 +72,9 @@ class Rewriter {
     const std::uint64_t* table;
     std::uint64_t flip;
   };
-  std::vector<Side> covers_, parts_;
-  std::vector<std::uint64_t> target_, rest_;
+  std::array<std::vector<Side>, 2> covers_;  // of a gate and of its complement
+  std::vector<Side> parts_;
+  std::vector<std::uint64_t> target_, rest_, order_;
 
   std::vector<int> a_, b_, level_, refs_, required_, moved_, table_;
   std::size_t taken_ = 0;  // slots of table_ that are not empty

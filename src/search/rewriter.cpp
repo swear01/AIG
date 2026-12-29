@@ -5,13 +5,43 @@
 #include <algorithm>
 #include <bit>
 #include <climits>
+#include <cstring>
 #include <utility>
+
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #include "refactor/factor.hpp"
 #include "rwr/rwr.hpp"
 
+#ifdef __GNUC__
+#pragma GCC diagnostic ignored "-Wpsabi"  // vectors only pass between functions that are inlined
+#endif
+
 namespace aig::search {
 namespace {
+
+using Four [[gnu::vector_size(32)]] = std::uint64_t;
+[[gnu::always_inline]] inline Four four(const std::uint64_t* p) {
+  Four v;
+  std::memcpy(&v, p, sizeof v);
+  return v;
+}
+[[gnu::always_inline]] inline bool none(Four v) {
+#ifdef __AVX2__
+  return _mm256_testz_si256(reinterpret_cast<__m256i>(v), reinterpret_cast<__m256i>(v));
+#else
+  return !(v[0] | v[1] | v[2] | v[3]);
+#endif
+}
+// Whether a difference, given four words at a time, is zero everywhere.
+template <class Difference>
+[[gnu::always_inline]] inline bool none(std::size_t words, Difference difference) {
+  for (std::size_t w = 0; w < words; w += 4)
+    if (!none(difference(w))) return false;
+  return true;
+}
 
 constexpr int kGone = -2, kEmpty = -1;
 
@@ -66,8 +96,9 @@ void Rewriter::put(int k) {
 }
 
 void Rewriter::note_users(int k) {
-  for (int x : {a_[k] >> 1, b_[k] >> 1}) {
-    users_.push_back({k, first_user_[x]});
+  const int p = a_[k] >> 1, q = b_[k] >> 1;
+  for (int x : {p, q}) {
+    users_.push_back({k, p ^ q ^ x, first_user_[x]});
     first_user_[x] = static_cast<int>(users_.size()) - 1;
   }
 }
@@ -343,11 +374,20 @@ void Rewriter::open_cut(int k, std::size_t most) {
 }
 
 // Complete tables of the cut and its cone, from the leaves up. where_ is their place.
-std::size_t Rewriter::tables(std::size_t leaves) {
-  const std::size_t words = leaves <= 6 ? 1 : std::size_t{1} << (leaves - 6);
-  std::sort(cone_.begin(), cone_.end(), [&](int x, int y) {
-    return level_[x] != level_[y] ? level_[x] < level_[y] : x < y;
-  });
+std::size_t Rewriter::tables(std::size_t leaves, std::size_t least_words) {
+  const std::size_t words =
+      std::max(least_words, leaves <= 6 ? 1 : std::size_t{1} << (leaves - 6));
+  // By level, then by number: short lists, sorted by insertion.
+  order_.clear();
+  for (int x : cone_) {
+    const auto key = static_cast<std::uint64_t>(level_[x]) << 32 | static_cast<unsigned>(x);
+    std::size_t at = order_.size();
+    order_.push_back(key);
+    for (; at > 0 && order_[at - 1] > key; --at) order_[at] = order_[at - 1];
+    order_[at] = key;
+  }
+  for (std::size_t i = 0; i < cone_.size(); ++i)
+    cone_[i] = static_cast<int>(order_[i] & 0xffffffff);
   words_.resize((leaves + cone_.size()) * words);
   constexpr std::array<std::uint64_t, 6> kVar{0xaaaaaaaaaaaaaaaaull, 0xccccccccccccccccull,
                                               0xf0f0f0f0f0f0f0f0ull, 0xff00ff00ff00ff00ull,
@@ -467,11 +507,11 @@ bool Rewriter::resubstitute(int k, const Options& options, std::mt19937_64& rng)
     constexpr std::size_t kMost = 100;
     const auto add = [&](int x) {
       for (int at = first_user_[x]; at >= 0; at = users_[at].next) {
-        const int g = users_[at].gate;
+        const auto [g, other, next] = users_[at];
+        if (where_[other] < 0) continue;  // most of them
+        if (where_[g] >= 0 || state_[g] != 1 || level_[g] >= required_[k]) continue;
+        if (g == k || other == k) continue;
         if (cone_.size() >= own + kMost) return;
-        if (state_[g] != 1 || g == k || where_[g] >= 0 || level_[g] >= required_[k]) continue;
-        if (where_[a_[g] >> 1] < 0 || where_[b_[g] >> 1] < 0) continue;
-        if (a_[g] >> 1 == k || b_[g] >> 1 == k) continue;
         where_[g] = 0;
         cone_.push_back(g);
       }
@@ -479,7 +519,7 @@ bool Rewriter::resubstitute(int k, const Options& options, std::mt19937_64& rng)
     for (std::size_t i = 0; i < leaves; ++i) add(cut_[i]);
     for (std::size_t i = 0; i < cone_.size(); ++i)
       if (cone_[i] != k) add(cone_[i]);
-    const std::size_t words = tables(leaves);
+    const std::size_t words = tables(leaves, 4);
     const auto table = [&](int x) {
       return &words_[static_cast<std::size_t>(where_[x]) * words];
     };
@@ -501,53 +541,66 @@ bool Rewriter::resubstitute(int k, const Options& options, std::mt19937_64& rng)
     for (int x : near) {
       const std::uint64_t* t = table(x);
       const std::uint64_t flip = (t[0] ^ f[0]) & 1 ? ~std::uint64_t{0} : 0;
-      std::size_t w = 0;
-      while (w < words && t[w] == (f[w] ^ flip)) ++w;
-      if (w == words) take(saved, {kOne, 2 * x + (flip != 0)});
+      if (none(words, [&](std::size_t w) { return four(t + w) ^ four(f + w) ^ flip; }))
+        take(saved, {kOne, 2 * x + (flip != 0)});
     }
     std::uint64_t pairs = near.size();
     const int late = required_[k];
     const auto early = [&](int lit, int gates) { return level_[lit >> 1] <= late - gates; };
     const bool two = options.added >= 1 && saved - 1 >= std::max(best, options.least);
-    for (int phase = 0; two && phase < 2; ++phase) {
-      // The gate or its complement as a conjunction: each operand covers it.
-      target_.resize(words);
-      for (std::size_t w = 0; w < words; ++w) target_[w] = phase ? ~f[w] : f[w];
-      covers_.clear();
+    // The signals that cover the gate, and those that cover its complement.
+    for (auto& side : covers_) side.clear();
+    if (two)
       for (int x : near) {
+        if (!early(2 * x, 1)) continue;
         const std::uint64_t* t = table(x);
-        for (int inverted = 0; inverted < 2; ++inverted) {
-          const std::uint64_t flip = inverted ? ~std::uint64_t{0} : 0;
-          std::size_t w = 0;
-          while (w < words && !(target_[w] & ~(t[w] ^ flip))) ++w;
-          if (w == words && early(2 * x, 1)) covers_.push_back({2 * x + inverted, t, flip});
+        for (int phase = 0; phase < 2; ++phase) {
+          const std::uint64_t other = std::uint64_t{0} - static_cast<std::uint64_t>(phase);
+          const auto outside = [&](std::uint64_t flip) {
+            return none(words, [&](std::size_t w) {
+              return (four(f + w) ^ other) & ~(four(t + w) ^ flip);
+            });
+          };
+          if (outside(0)) covers_[static_cast<std::size_t>(phase)].push_back({2 * x, t, 0});
+          if (outside(~std::uint64_t{0}))
+            covers_[static_cast<std::size_t>(phase)].push_back({2 * x + 1, t, ~std::uint64_t{0}});
         }
       }
+    for (int phase = 0; two && phase < 2; ++phase) {
+      // The gate or its complement as a conjunction: each operand covers it.
+      const std::vector<Side>& sides = covers_[static_cast<std::size_t>(phase)];
+      if (sides.empty()) continue;
+      target_.resize(words);
+      for (std::size_t w = 0; w < words; ++w) target_[w] = phase ? ~f[w] : f[w];
       const auto rest = [&](const Side& c) {  // what a partner must keep out
         rest_.resize(words);
         for (std::size_t w = 0; w < words; ++w) rest_[w] = (c.table[w] ^ c.flip) & ~target_[w];
       };
-      for (std::size_t i = 0; i < covers_.size(); ++i) {
-        rest(covers_[i]);
-        for (std::size_t j = i + 1; j < covers_.size(); ++j) {
-          const Side& d = covers_[j];
-          std::size_t w = 0;
-          while (w < words && !((d.table[w] ^ d.flip) & rest_[w])) ++w;
-          if (w == words) take(saved - 1, {kTwo, covers_[i].lit, d.lit, 0, phase != 0});
+      for (std::size_t i = 0; i < sides.size(); ++i) {
+        rest(sides[i]);
+        for (std::size_t j = i + 1; j < sides.size(); ++j) {
+          const Side& d = sides[j];
+          if (none(words, [&](std::size_t w) {
+                return (four(d.table + w) ^ d.flip) & four(&rest_[w]);
+              }))
+            take(saved - 1, {kTwo, sides[i].lit, d.lit, 0, phase != 0});
         }
-        pairs += covers_.size() - i;
+        pairs += sides.size() - i;
       }
       if (options.added < 2 || saved - 2 < std::max(best, options.least)) continue;
       const std::uint64_t cap = pairs + 10000;
-      for (std::size_t i = 0; i < covers_.size() && pairs < cap; ++i) {
-        rest(covers_[i]);
-        for (std::size_t j = i + 1; j < covers_.size(); ++j)
-          for (std::size_t l = j + 1; l < covers_.size() && pairs < cap; ++l, ++pairs) {
-            const Side &d = covers_[j], &e = covers_[l];
-            std::size_t w = 0;
-            while (w < words && !((d.table[w] ^ d.flip) & (e.table[w] ^ e.flip) & rest_[w])) ++w;
-            if (w == words && early(e.lit, 2) + early(d.lit, 2) + early(covers_[i].lit, 2) >= 2)
-              take(saved - 2, {kThree, covers_[i].lit, d.lit, e.lit, phase != 0});
+      for (std::size_t i = 0; i < sides.size() && pairs < cap; ++i) {
+        rest(sides[i]);
+        for (std::size_t j = i + 1; j < sides.size(); ++j)
+          for (std::size_t l = j + 1; l < sides.size() && pairs < cap; ++l, ++pairs) {
+            const Side &d = sides[j], &e = sides[l];
+            if (none(words,
+                     [&](std::size_t w) {
+                       return (four(d.table + w) ^ d.flip) & (four(e.table + w) ^ e.flip) &
+                              four(&rest_[w]);
+                     }) &&
+                early(e.lit, 2) + early(d.lit, 2) + early(sides[i].lit, 2) >= 2)
+              take(saved - 2, {kThree, sides[i].lit, d.lit, e.lit, phase != 0});
           }
         // A disjunction as the partner: both parts avoid the rest, together they cover the gate.
         parts_.clear();
@@ -555,33 +608,58 @@ bool Rewriter::resubstitute(int k, const Options& options, std::mt19937_64& rng)
           const std::uint64_t* t = table(x);
           for (int inverted = 0; inverted < 2; ++inverted) {
             const std::uint64_t flip = inverted ? ~std::uint64_t{0} : 0;
-            std::size_t w = 0;
-            while (w < words && !((t[w] ^ flip) & rest_[w])) ++w;
-            if (w == words && early(2 * x, 2)) parts_.push_back({2 * x + inverted, t, flip});
+            if (none(words,
+                     [&](std::size_t w) { return (four(t + w) ^ flip) & four(&rest_[w]); }) &&
+                early(2 * x, 2))
+              parts_.push_back({2 * x + inverted, t, flip});
           }
         }
         pairs += near.size();
         for (std::size_t j = 0; j < parts_.size(); ++j)
           for (std::size_t l = j + 1; l < parts_.size() && pairs < cap; ++l, ++pairs) {
             const Side &d = parts_[j], &e = parts_[l];
-            std::size_t w = 0;
-            while (w < words && !(target_[w] & ~(d.table[w] ^ d.flip) & ~(e.table[w] ^ e.flip)))
-              ++w;
-            if (w == words) take(saved - 2, {kMixed, covers_[i].lit, d.lit, e.lit, phase != 0});
+            if (none(words, [&](std::size_t w) {
+                  return four(&target_[w]) & ~(four(d.table + w) ^ d.flip) &
+                         ~(four(e.table + w) ^ e.flip);
+                }))
+              take(saved - 2, {kMixed, sides[i].lit, d.lit, e.lit, phase != 0});
           }
       }
     }
-    if (options.added >= 3 && saved - 3 >= std::max(best, options.least))
-      for (std::size_t i = 0; i < near.size(); ++i)
-        for (std::size_t j = i + 1; j < near.size(); ++j, ++pairs) {
-          const std::uint64_t *t = table(near[i]), *u = table(near[j]);
-          const std::uint64_t flip = (t[0] ^ u[0] ^ f[0]) & 1 ? ~std::uint64_t{0} : 0;
-          std::size_t w = 0;
-          while (w < words && (t[w] ^ u[w]) == (f[w] ^ flip)) ++w;
-          if (w == words && early(2 * near[i], 2) && early(2 * near[j], 2))
-            take(saved - 3, {kXor, 2 * near[i], 2 * near[j], 0, flip != 0});
+    if (options.added >= 3 && saved - 3 >= std::max(best, options.least)) {
+      // Pairs whose first words differ like that of the gate; of a table and its complement the
+      // one that is 0 on the first pattern counts.
+      const auto even = [](std::uint64_t t) { return t ^ (std::uint64_t{0} - (t & 1)); };
+      const std::size_t n = near.size();
+      rest_.assign(n + 3, 0);
+      for (std::size_t i = 0; i < n; ++i) rest_[i] = even(table(near[i])[0]);
+      for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t need = rest_[i] ^ even(f[0]);
+        const std::uint64_t* t = table(near[i]);
+        for (std::size_t from = i + 1; from < n; from += 4) {
+          const Four differs = four(&rest_[from]) ^ need;
+#ifdef __AVX2__
+          const __m256i same =
+              _mm256_cmpeq_epi64(reinterpret_cast<__m256i>(differs), _mm256_setzero_si256());
+          if (_mm256_testz_si256(same, same)) continue;
+#endif
+          for (std::size_t j = from; j < std::min(n, from + 4); ++j) {
+            if (differs[j - from]) continue;
+            const std::uint64_t* u = table(near[j]);
+            const std::uint64_t flip = (t[0] ^ u[0] ^ f[0]) & 1 ? ~std::uint64_t{0} : 0;
+            if (none(words,
+                     [&](std::size_t w) {
+                       return four(t + w) ^ four(u + w) ^ four(f + w) ^ flip;
+                     }) &&
+                early(2 * near[i], 2) && early(2 * near[j], 2))
+              take(saved - 3, {kXor, 2 * near[i], 2 * near[j], 0, flip != 0});
+          }
         }
-    steps_ += pairs / 4 + near.size() * (4 + words / 2);
+      }
+      pairs += n * (n - std::min<std::size_t>(n, 1)) / 2;
+    }
+    const std::size_t distinct = leaves <= 6 ? 1 : std::size_t{1} << (leaves - 6);
+    steps_ += pairs / 4 + near.size() * (4 + distinct / 2);
   }
   if (leaves >= 2) restore(k);
   for (int x : cut_) --refs_[x];
