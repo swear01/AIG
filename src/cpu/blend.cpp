@@ -1,11 +1,11 @@
-#include "search/blend.hpp"
+#include "cpu/blend.hpp"
 
 #include <algorithm>
 #include <climits>
 
 #include "cpu/sweep.hpp"
 
-namespace aig::search {
+namespace aig::cpu {
 namespace {
 
 // One way to build a function: x & y, or its complement.
@@ -16,17 +16,18 @@ struct Way {
 
 class Blend {
  public:
-  Blend(const std::vector<Aig>& versions, std::uint64_t& work) {
+  Blend(const std::vector<Aig>& versions, std::uint64_t& work, const Stop& stop) {
     // All versions side by side over the same inputs.
     const Aig& first = versions.front();
     Aig all = Aig::with_inputs(first.num_pis);
     std::vector<NodeId> order;
     std::vector<Lit> map;
     for (const Aig& v : versions) {
+      stop.check();
       map.assign(v.num_nodes(), 0);
       for (NodeId k = 0; k < v.first_and(); ++k) map[k] = make_lit(k);
       // By level, so that the shallowest gate of a function comes first.
-      for (NodeId k : cpu::needed_gates(v, true)) {
+      for (NodeId k : needed_gates(v, true)) {
         const Lit x = map[lit_id(v.fanin0[k])] ^ (v.fanin0[k] & 1);
         const Lit y = map[lit_id(v.fanin1[k])] ^ (v.fanin1[k] & 1);
         map[k] = all.add_and(std::min(x, y), std::max(x, y));
@@ -36,7 +37,7 @@ class Blend {
         for (Lit x : v.pos) all.add_po(map[lit_id(x)] ^ (x & 1));
     }
     inputs_ = static_cast<int>(first.num_pis);
-    const std::vector<int> twin = cpu::twins(all, order, work);
+    const std::vector<int> twin = twins(all, order, work, stop);
     const std::size_t n = all.num_nodes();
     // A function goes by the number of its first node. The ways of that node come first; their
     // operands have lower numbers, so the circuit of all first ways has no cycle.
@@ -74,10 +75,11 @@ class Blend {
     work += 150 * n;
   }
 
-  Aig run(int limit, std::mt19937_64& rng, std::uint64_t& work) {
+  Aig run(int limit, std::mt19937_64& rng, std::uint64_t& work, const Stop& stop) {
     for (int x : outs_) limit = std::max(limit, level_[x >> 1]);
     std::vector<int> open;
     for (int round = 0; round < 8; ++round) {
+      stop.check();
       require(limit);
       open.clear();
       for (int k = inputs_ + 1; k < static_cast<int>(level_.size()); ++k)
@@ -261,8 +263,8 @@ class Blend {
 }  // namespace
 
 Aig blend(const std::vector<Aig>& versions, int depth, std::mt19937_64& rng,
-          std::uint64_t& work) {
-  return Blend(versions, work).run(depth, rng, work);
+          std::uint64_t& work, const Stop& stop) {
+  return Blend(versions, work, stop).run(depth, rng, work, stop);
 }
 
-}  // namespace aig::search
+}  // namespace aig::cpu

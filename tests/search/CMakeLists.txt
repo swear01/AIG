@@ -1,5 +1,14 @@
+aig_add_test(wide_balance_test wide_balance.cpp)
+target_link_libraries(wide_balance_test PRIVATE aig_cpu)
+set_tests_properties(wide_balance_test PROPERTIES TIMEOUT 15)
+
+aig_add_test(interrupt_test interrupt_test.cpp)
+target_link_libraries(interrupt_test PRIVATE aig_search)
+
 aig_add_test(search_test search_test.cpp)
 target_link_libraries(search_test PRIVATE aig_search aig_rwr)
+aig_add_test(search_reference_test reference_test.cpp)
+target_link_libraries(search_reference_test PRIVATE aig_search)
 add_test(NAME search_cli_test
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/cli_test.sh $<TARGET_FILE:aig-search>
     ${PROJECT_SOURCE_DIR}/tests/fixtures/aiger)
@@ -12,3 +21,7 @@ set_tests_properties(search_launch_failure PROPERTIES TIMEOUT 10)
 aig_add_test(search_recovery_test recovery_test.cpp ${PROJECT_SOURCE_DIR}/src/search/search.cpp)
 target_compile_definitions(search_recovery_test PRIVATE computes=check_with_fault)
 target_link_libraries(search_recovery_test PRIVATE aig_search)
+
+# By hand: cmake --build BUILD --target search_stress && BUILD/tests/search/search_stress 1000
+add_executable(search_stress EXCLUDE_FROM_ALL stress.cpp)
+target_link_libraries(search_stress PRIVATE aig_search aig_warnings)
