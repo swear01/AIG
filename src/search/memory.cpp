@@ -1,6 +1,7 @@
 #include "search/memory.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <stdexcept>
 
@@ -34,12 +35,16 @@ MemoryEstimate estimate_memory(std::span<const Aig> starts, const Settings& sett
     local += graph;
     largest = std::max(largest, g.num_nodes() + static_cast<double>(g.num_pos()));
   }
-  // Tables::get pads each row by 24 words. Allow for a second live graph,
-  // temporary replacements, samples, cuts, indices and per-thread scratch.
-  // The graph can grow during depth reduction; use the largest start.
+  // One full row per live slot (Tables::get), rounded to its 2 MiB
+  // allocation chunks. The other fronts hold graphs, not copies of these
+  // rows. Charge growth once, then allow for the bounded sample, indices
+  // and per-worker fixed scratch. This estimates RSS, not virtual mappings.
+  constexpr double chunk = 2 * mib;
   const double row = (words + 24) * sizeof(Word);
   const double nodes = largest * std::max(1., settings.growth);
-  return {bytes(shared), bytes(50 * mib + local + nodes * (2.5 * row + 8192))};
+  const double tables = std::ceil(nodes / std::floor(chunk / row)) * chunk;
+  const double sample = (std::min<double>(words, kMostSample) + 8) * sizeof(Word);
+  return {bytes(shared), bytes(56 * mib + local + tables + nodes * (sample + 1024))};
 }
 
 void check_memory(std::span<const Aig> starts, const Settings& settings, int threads) {
