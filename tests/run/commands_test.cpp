@@ -22,6 +22,12 @@ int main() {
       return 1;
     } catch (const std::invalid_argument&) {}
   }
+  for (View line : {"rewrite -d", "rewrite --depth", "cover", "restructure --area -K 6"}) {
+    try {
+      parse(line, noop, Target::any);
+      return 3;
+    } catch (const std::invalid_argument&) {}
+  }
   try {
     parse("rewrite -C 8; rewire", noop, Target::any);
     return 2;
