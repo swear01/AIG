@@ -24,7 +24,7 @@ void Workspace::load(Aig next) {
   loaded_ = false;
 }
 
-bool Workspace::keep(Front& front) { return search::keep(front, reference_, save()); }
+bool Workspace::keep(Front& front) { return search::keep(front, reference_, save(), &kept_); }
 
 Engine& Workspace::prepare() {
   if (!loaded_) {

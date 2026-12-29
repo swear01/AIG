@@ -5,13 +5,25 @@
 #include <iterator>
 #include <stdexcept>
 
+#include "cpu/sweep.hpp"
 #include "search/search.hpp"
 
 namespace aig::search {
 
-bool keep(Front& front, const Aig& reference, const Aig& candidate) {
+bool keep(Front& front, const Aig& reference, const Aig& candidate,
+          KeepStats* stats) {
   if (!equivalent(reference, candidate))
     throw std::invalid_argument("front candidate differs from the reference");
+  // Sweep a copy, never the live graph. Keep the verified original if a
+  // digest match would change the function. Preserve ordering on equal area.
+  std::uint64_t work = 0;
+  const Aig compact = cpu::sweep(candidate, work);
+  if (stats) stats->work += work;
+  if (compact.num_ands() < candidate.num_ands()) {
+    if (equivalent(reference, compact))
+      return add_verified(front, static_cast<int>(aig::depth(compact)), compact);
+    if (stats) ++stats->rejected;
+  }
   return add_verified(front, static_cast<int>(aig::depth(candidate)), candidate);
 }
 

@@ -12,12 +12,13 @@ int main() {
   if (w.loaded() || w.save() != chain) return 1;
   search::Front front;
   if (!w.keep(front) || w.loaded()) return 2;
+  const auto kept = w.work();
   search::Engine direct(17, chain, {});
   for (int round = 0; round < 2; ++round) {
     bool changed = false;
     for (int i = 0; i < 25; ++i) changed |= direct.shrink(9, 1);
     if (w.shrink(9, 25, 1) != changed || !w.loaded() || w.save() != direct.save() ||
-        w.work() != direct.clock()) return 3;
+        w.work() != kept + direct.clock()) return 3;
     w.load(w.save());
     if (!w.loaded()) return 4;
   }
@@ -81,4 +82,22 @@ int main() {
   }
   uphill.shrink(12, 100, 2, 8);
   if (uphill.work() != expected.clock() || uphill.save() != expected.save()) return 14;
+
+  // Two outputs implement (a & b) & c and a & (b & c). Both roots are
+  // observable; merging them also makes one of the inner gates unused.
+  Aig dup = Aig::with_inputs(3);
+  const auto ab = dup.add_and(2, 4);
+  const auto bc = dup.add_and(4, 6);
+  dup.add_po(dup.add_and(6, ab));
+  dup.add_po(dup.add_and(2, bc));
+  search::Workspace duplicates(dup, 1);
+  search::Front compact;
+  if (!duplicates.keep(compact) || compact.at(2).num_ands() != 2 ||
+      !search::equivalent(dup, compact.at(2)) || duplicates.loaded() ||
+      duplicates.save() != dup || !duplicates.work() || duplicates.rejected_passes()) return 15;
+  duplicates.shrink(2, 1);
+  const auto active = duplicates.save();
+  search::Front edited;
+  if (!duplicates.keep(edited) || !duplicates.loaded() || duplicates.save() != active ||
+      !search::equivalent(dup, edited.begin()->second)) return 16;
 }
