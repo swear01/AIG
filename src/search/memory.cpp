@@ -1,6 +1,7 @@
 #include "search/memory.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <format>
 #include <stdexcept>
 
@@ -34,12 +35,21 @@ MemoryEstimate estimate_memory(std::span<const Aig> starts, const Settings& sett
     local += graph;
     largest = std::max(largest, g.num_nodes() + static_cast<double>(g.num_pos()));
   }
-  // Tables::get pads each row by 24 words. Allow for a second live graph,
-  // temporary replacements, samples, cuts, indices and per-thread scratch.
-  // The graph can grow during depth reduction; use the largest start.
+  // One full row per live slot (Tables::get), rounded to its 2 MiB
+  // allocation chunks. The other fronts hold graphs, not copies of these
+  // rows. Charge growth once, then allow for the bounded sample, indices
+  // and per-worker fixed scratch. This estimates RSS, not virtual mappings.
+  constexpr double chunk = 2 * mib;
   const double row = (words + 24) * sizeof(Word);
   const double nodes = largest * std::max(1., settings.growth);
-  return {bytes(shared), bytes(50 * mib + local + nodes * (2.5 * row + 8192))};
+  const double slots = std::max(1., std::floor(chunk / row));
+  const double tables = std::ceil(nodes / slots) * std::ceil(row / chunk) * chunk;
+  const double sample = (std::min<double>(words, kMostSample) + 8) * sizeof(Word);
+  // On small inputs, long searches can retain more allocator arenas
+  // and replacement scratch than the graph itself. Keep a working-set
+  // floor, rather than charging another full pool on larger inputs.
+  const double worker = 56 * mib + local + tables + nodes * (sample + 1024);
+  return {bytes(shared), bytes(std::max(100. * mib, worker))};
 }
 
 void check_memory(std::span<const Aig> starts, const Settings& settings, int threads) {
@@ -49,7 +59,7 @@ void check_memory(std::span<const Aig> starts, const Settings& settings, int thr
   if (static_cast<std::uint64_t>(threads) > fit)
     throw std::runtime_error(std::format(
         "insufficient memory for {} threads: {} MiB shared, {} MiB per thread, "
-        "{} MiB available (half reserved); at most {} threads fit",
+        "{} MiB available (10% reserved); at most {} threads fit",
         threads, estimate.shared / mib, estimate.per_worker / mib, limits.available / mib, fit));
 }
 
