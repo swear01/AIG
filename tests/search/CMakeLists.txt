@@ -31,3 +31,6 @@ target_link_libraries(search_front_test PRIVATE aig_search)
 
 aig_add_test(search_workspace_test workspace_test.cpp)
 target_link_libraries(search_workspace_test PRIVATE aig_search)
+
+aig_add_test(search_memory_test memory_test.cpp)
+target_link_libraries(search_memory_test PRIVATE aig_search aig_run)

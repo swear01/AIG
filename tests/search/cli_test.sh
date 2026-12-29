@@ -23,3 +23,12 @@ for bad in "--epochs x" "--cpu inf" "--epochs 1 --epoch-ms inf" "--set nope=1" "
     exit 1
   fi
 done
+
+# Under a tight address-space budget, refuse before launching three workers.
+if (ulimit -v 262144; exec "$binary" --out "$work/limited" --threads 3 --epochs 1 \
+      --epoch-ms 1 "$fixtures/and2.aig") 2>"$work/memory.err"; then
+  echo "accepted a search over the memory budget" >&2
+  exit 1
+fi
+grep -q 'memory.*3 threads' "$work/memory.err"
+[[ ! -e "$work/limited" ]]
