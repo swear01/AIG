@@ -232,15 +232,18 @@ class AigProcess:
             self.proc.wait()
 
     def close(self):
-        if self.proc.poll() is None:
-            try:
-                self.proc.stdin.close()
-            except OSError:
-                pass
-            try:
-                self.proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                self.kill()
+        # EOF lets the interactive engine finish pending work. A final
+        # flush failure must still be visible to replay via returncode.
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            self.kill()
+        finally:
+            self.proc.stdout.close()
 
 
 @dataclass
@@ -452,7 +455,6 @@ def replay(binary: str, graph: str, flow: list[str], out: str | None, lock_path:
             raise AigError(f"replay failed: {e}") from e
         finally:
             proc.close()
-            proc.proc.stdout.close()
         if proc.proc.returncode or stats is None:
             raise AigError(f"replay failed (exit {proc.proc.returncode})")
         return {"ands": stats.ands, "depth": stats.depth,
