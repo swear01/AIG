@@ -81,4 +81,17 @@ int main() {
   }
   uphill.shrink(12, 100, 2, 8);
   if (uphill.work() != expected.clock() || uphill.save() != expected.save()) return 14;
+
+  // Two outputs implement (a & b) & c and a & (b & c). Both roots are
+  // observable; merging them also makes one of the inner gates unused.
+  Aig dup = Aig::with_inputs(3);
+  const auto ab = dup.add_and(2, 4);
+  const auto bc = dup.add_and(4, 6);
+  dup.add_po(dup.add_and(6, ab));
+  dup.add_po(dup.add_and(2, bc));
+  search::Workspace duplicates(dup, 1);
+  search::Front compact;
+  if (!duplicates.keep(compact) || compact.at(2).num_ands() != 2 ||
+      !search::equivalent(dup, compact.at(2)) || duplicates.loaded() ||
+      duplicates.save() != dup) return 15;
 }
