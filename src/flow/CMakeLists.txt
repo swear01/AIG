@@ -1,3 +1,5 @@
+include(parallel.cmake)
+configure_file(parallel.hpp.in parallel.hpp @ONLY)
 set(commands "${PROJECT_SOURCE_DIR}/src/run/include/run/commands.hpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS flow.hpp ${commands})
 file(READ "${commands}" vocabulary)

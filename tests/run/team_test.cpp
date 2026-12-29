@@ -1,0 +1,40 @@
+#include <random>
+
+#include "aig/canon.hpp"
+#include "cpu/team.hpp"
+#include "internal.hpp"
+#include "search/search.hpp"
+
+using namespace aig;
+
+int main() {
+  cpu::Team team(4);
+  std::atomic<int> visits{};
+  try {
+    team.run([&] {
+      if (++visits == 2) throw std::runtime_error("probe");
+    });
+    return 3;
+  } catch (const std::runtime_error&) {}
+  team.run([&] { ++visits; });
+  if (visits != 8) return 4;
+  std::mt19937 rng(1);
+  auto g = Aig::with_inputs(12);
+  for (int i = 0; i < 3200; ++i) {
+    auto a = Lit(2 + rng() % (2 * (g.num_nodes() - 1)));
+    auto b = Lit(2 + rng() % (2 * (g.num_nodes() - 1)));
+    g.add_po(g.add_and(a, b));
+  }
+  auto input = *canonicalize(g);
+  for (auto opts : {ResubSearchOptions{12, 2}, ResubSearchOptions{12, 2, true, true, 2}}) {
+    unsigned used = 0;
+    auto single = run::resub(input, 0, opts);
+    auto parallel = run::resub(input, 0, opts, &team, &used);
+    if (used != 4 || single != parallel || depth(parallel) > depth(input) ||
+        !search::equivalent(g, parallel)) return 1;
+  }
+  unsigned used = 0;
+  auto small = Aig::with_inputs(2);
+  small.add_po(small.add_and(2, 4));
+  if (run::resub(small, 0, {12, 2}, &team, &used) != small || used != 1) return 2;
+}

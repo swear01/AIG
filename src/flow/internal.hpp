@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "aig/aig.hpp"
+#include "cpu/team.hpp"
 #include "resub/search.hpp"
 #include "search/search.hpp"
 
@@ -24,6 +25,7 @@ struct Options {
   search::Options search;
   bool searching() const { return commands == "search"; }
   bool gpu = false;
+  unsigned cores = 1;
   bool restrict_io = true;
   bool cgroup_memory = false;
   void set_memory_budget(uint64_t cgroup_limit, uint64_t available_budget) {
@@ -36,9 +38,10 @@ struct Options {
 struct Header {
   unsigned kind, inputs, ands, outputs;
 };
-constexpr unsigned candidate = 1, commit = 2;
+constexpr unsigned candidate = 1, commit = 2, parallel_step = 3;
 constexpr int channel = 3;
-Aig resub(Aig g, unsigned bound, ResubSearchOptions opts);
+Aig resub(Aig g, unsigned bound, ResubSearchOptions opts,
+          cpu::Team* team = nullptr, unsigned* used = nullptr);
 int execute(const Options&, const std::vector<Aig>&);
 struct TimeLimit : std::runtime_error {
   TimeLimit() : std::runtime_error("time limit") {}

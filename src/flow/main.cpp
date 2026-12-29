@@ -12,6 +12,7 @@
 #include "entry.hpp"
 #include "internal.hpp"
 #include "proof.hpp"
+#include "parallel.hpp"
 #include "gpu.hpp"
 #include "run/commands.hpp"
 #include "run/resources.hpp"
@@ -117,6 +118,8 @@ void require(Result<void> result) {
 // A partial header never drives allocation. No child-provided counts,
 // depths, timestamps or verification flags are used for scoring.
 class Receiver {
+  Summary& summary;
+  unsigned cores;
   const Aig& reference;
   uint64_t cap;
   unsigned target;
@@ -177,8 +180,8 @@ class Receiver {
   search::Front front;
   ProofQueue proofs;
   uint64_t received = 0, epochs = 0;
-  Receiver(const Aig& g, const Options& o)
-      : reference(g),
+  Receiver(const Aig& g, const Options& o, Summary& out)
+      : summary(out), cores(o.cores), reference(g),
         cap(std::min(o.memory / 16, 32 * MiB)),
         target(o.epochs),
         searching(o.searching()),
@@ -194,6 +197,15 @@ class Receiver {
       offset += n;
       bytes = bytes.subspan(n);
       if (offset != end) continue;
+      if (header && h.kind == parallel_step) {
+        if (searching || h.inputs >= summary.steps.size() || h.ands < 2 ||
+            h.ands > cores || h.outputs)
+          throw std::runtime_error("invalid step statistics");
+        auto& count = summary.steps[h.inputs].threads;
+        count = std::max(count, h.ands);
+        offset = 0;
+        continue;
+      }
       if (header && h.kind != commit) {
         // Reserve scratch for the host verifier: 16 64-bit words per node per graph.
         uint64_t words = 2ULL * h.ands + h.outputs;
@@ -277,7 +289,8 @@ void run_flow(Options o, Summary& summary, Capabilities supported) {
     throw std::runtime_error(std::format(
         "insufficient memory: {} threads need {} MiB shared and {} MiB each, limit {} MiB", threads,
         (estimate.shared + MiB - 1) / MiB, (estimate.per_worker + MiB - 1) / MiB, o.memory / MiB));
-  Receiver receiver(raw, o);
+  if (!o.gpu && !o.searching()) o.cores = std::min(available.cores, parallel::cores);
+  Receiver receiver(raw, o, summary);
   if (wide) {
     // The raw reference itself is identical by construction. No other
     // start is eligible for the front on the strength of simulation.
