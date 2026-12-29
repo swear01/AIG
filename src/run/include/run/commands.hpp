@@ -21,7 +21,16 @@ struct Command {
   Gpu gpu;
   View keys, switches;          // CPU options with and without values
   View gpu_keys, gpu_switches;  // GPU options with and without values
+  View description{}, steps{};
+  bool keep_start_depth = false;
 };
+
+// Named flows are non-recursive. The depth bound applies to each step, or
+// (keep_start_depth) to the sequence as a whole.
+constexpr Command flow(View name, View description, View steps, bool keep_start_depth = false) {
+  return {name, Cpu::none, Gpu::flow, "", "", "--max-depth", "", description, steps,
+          keep_start_depth};
+}
 
 // Name, interactive handler, CPU and GPU implementation, then flags.
 // "none" means not a graph pass on that target, e.g. interactive I/O.
@@ -56,6 +65,23 @@ inline constexpr Command table[] = {
 #undef AIG_ENTRY
     {"restructure", Cpu::restructure, Gpu::restructure, "-K -C --goal --noise --flow --exact",
      "--trees", "-K -C --max-depth --rounds --relax", "--area -v"},
+    flow("kick3", "resyn2rs -F 3, then three rounds of depth restructuring, area recovery and fraig",
+     "resyn2rs -F 3; "
+     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
+     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
+     "rewrite -d --relax 2; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "resyn2rs -F 3"),
+    flow("qualrs", "resyn2rs, fraig, depth restructuring and two more resyn2rs passes",
+     "resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs"),
+    flow("depthrs", "resyn2rs, depth restructuring until the depth stops dropping, then resyn2rs",
+     "resyn2rs; rewrite -d --rounds 0; resyn2rs"),
+    flow("cleanrs", "resyn2rs followed by refactor, rewrite -z and balance",
+     "resyn2rs; refactor; rewrite -z; balance"),
+    flow("polish", "Area polish within the depth the flow starts from; rerun it until ANDs stop falling",
+     "resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z",
+     true),
 };
 
 constexpr const Command* find(View name) {

@@ -68,11 +68,11 @@ class Parsing(unittest.TestCase):
 
     def test_allowlist_matches_engine(self):
         """Every engine command that optimizes the graph is open to the explorer."""
-        source = open(os.path.join(HERE, "..", "..", "src", "cli", "command_loop.cpp")).read()
-        names = set()
-        for table in ("const Command kCommands[]", "const Flow kFlows[]"):
-            body = source.split(table, 1)[1].split("\n};", 1)[0]
-            names |= set(re.findall(r'^\s*\{"([a-z_0-9]+)",', body, re.M)) | set(re.findall(r'\{"([a-z_0-9]+)", *cmd_', body))
+        registry = os.path.join(HERE, "..", "..", "src", "run", "include", "run", "commands.hpp")
+        with open(registry) as f:
+            source = f.read()
+        names = set(re.findall(r'^  X\(([a-z_0-9]+),', source, re.M))
+        names.update(re.findall(r'^    flow\("([a-z_0-9]+)",', source, re.M))
         others = {"read", "write", "stats", "run", "checkpoint", "restore", "discard", "checkpoints",
                   "rewrite_pair"}  # rewrite_pair is not implemented
         self.assertLess(others, names)
