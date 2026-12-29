@@ -6,12 +6,9 @@
 #include <vector>
 
 #include "aig/aig.hpp"
-#include "search/engine.hpp"
+#include "search/front.hpp"
 
 namespace aig::search {
-
-// Non-dominated circuits, keyed by depth.
-using Front = std::map<int, Aig>;
 
 struct Options {
   Settings settings;
