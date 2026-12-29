@@ -10,6 +10,15 @@ AIG_FLOW(gpu) {
   flow.keep(w.run(c, "rewrite; balance"));
 }
 ]=])
+file(WRITE "${dir}/fail.cpp" [=[
+#include <aig/flow.hpp>
+AIG_FLOW(fail) {
+  auto w = flow.worker(1);
+  auto c = flow.starts().at(0);
+  flow.keep(w.run(c, "balance"));
+  try { flow.keep(w.run(c, "resub -K 99")); } catch (...) {}
+}
+]=])
 function(run expected cmd)
   string(RANDOM tag)
   execute_process(COMMAND "${exe}" run "${cmd}" "${fixture}" --out "${tag}" ${ARGN}
@@ -17,6 +26,15 @@ function(run expected cmd)
   if(expected STREQUAL "error")
     if(NOT code STREQUAL "1")
       message(FATAL_ERROR "expected failure: ${cmd} ${ARGN} returned ${code}")
+    endif()
+    if(cmd STREQUAL "fail.cpp")
+      file(READ "${dir}/${tag}/summary.json" json)
+      string(JSON device GET "${json}" device)
+      string(JSON verified GET "${json}" results 0 verified)
+      string(JSON received GET "${json}" settings received)
+      if(NOT device STREQUAL "gpu" OR NOT verified OR NOT received EQUAL 1)
+        message(FATAL_ERROR "lost verified result after GPU error: ${json}")
+      endif()
     endif()
     return()
   endif()
@@ -32,6 +50,7 @@ if(gpu)
   run(gpu "rewrite; resub -K 8")
   run(gpu "restructure -K 4; fraig" --gpu)
   run(gpu "flow.cpp" --gpu)
+  run(error "fail.cpp" --gpu)
   run(cpu "rewrite -C 8")
   run(error "rewrite -C 8" --gpu)
   run(error "rewrite; resub -K 99" --gpu)
