@@ -8,7 +8,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 ## 首版指令
 
-主要執行檔是 `aig`。小型電路另有獨立的 CPU 執行檔 `aig-search`，見[下文](#cpu-小型電路搜尋)；本節只談 `aig`。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。`aig` 只支援 CUDA：沒有 CPU 版本，也沒有 `--backend` 選項，所有指令（`balance`、`rewrite`、`rewrite -d`、`cover`、`refactor`、`dcrefactor`、`resub`、`rewire`、`resyn2rs`、`fraig` 與檢查點）都在 GPU 上執行。`-t N` 或 `--threads N` 只限制 `fraig` 的 SAT 階段使用的 CPU 執行緒數，N 為正整數，省略時用程序可用的所有 CPU，也就是程序 CPU affinity 遮罩裡的 CPU 數（`taskset`、cgroup cpuset 會縮小它），而不是機器上線的 CPU 總數；給的 N 超過遮罩時也只用遮罩的數目。主機端負責 AIGER 編解碼、`fraig` 的 SAT 求解，以及 `rewire` 的 window 選取與重建。`rewire` 的鏈搜尋、讀入後的規範化和深度計算都在 GPU 上。`-t` 不限制 `rewire`。各指令依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步；`tools/explore/` 提供這個流程的 driver 與 MCP 工具（不含呼叫 LLM 的 runner）。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
+主要執行檔是 `aig`。小型電路另有獨立的 CPU 執行檔 `aig-search`，見[下文](#cpu-小型電路搜尋)；本節只談 `aig`。`aig -f <script>` 執行批次腳本，不帶參數時從 stdin 逐行讀指令，兩種模式共用同一份指令表與 C++ 引擎。這兩種模式只支援 CUDA：沒有 CPU 版本，也沒有 `--backend` 選項，所有指令（`balance`、`rewrite`、`rewrite -d`、`cover`、`refactor`、`dcrefactor`、`resub`、`rewire`、`resyn2rs`、`fraig` 與檢查點）都在 GPU 上執行。`-t N` 或 `--threads N` 只限制 `fraig` 的 SAT 階段使用的 CPU 執行緒數，N 為正整數，省略時用程序可用的所有 CPU，也就是程序 CPU affinity 遮罩裡的 CPU 數（`taskset`、cgroup cpuset 會縮小它），而不是機器上線的 CPU 總數；給的 N 超過遮罩時也只用遮罩的數目。主機端負責 AIGER 編解碼、`fraig` 的 SAT 求解，以及 `rewire` 的 window 選取與重建。`rewire` 的鏈搜尋、讀入後的規範化和深度計算都在 GPU 上。`-t` 不限制 `rewire`。各指令依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步；`tools/explore/` 提供這個流程的 driver 與 MCP 工具（不含呼叫 LLM 的 runner）。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
 
 命令迴圈約百行，自行撰寫：讀一行、切 token、查指令表，再交給該指令的 CLI11 `CLI::App` 解析參數。CLI11 固定在 v2.7.2，只用 header。 [CLI11](https://github.com/CLIUtils/CLI11)
 
@@ -490,6 +490,16 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 `run::Summary` 收集版本、種子、設定、要求與選用的裝置、各步驟實作和執行緒數、程序 CPU 時間及牆鐘時間。呼叫端先驗證電路，再將驗證結果交給寫檔函式。只把成功寫出的檔案列入結果，檔名相對於摘要所在目錄。一般檔案和 JSON 都在同一目錄寫完暫存檔才改名，寫入失敗保留舊檔。
 
+## CPU 流程試用版
+
+Linux 下的 [`aig run`](run.md) 是獨立入口，早於 GPU 引擎初始化，不加入互動或 `-f` 指令表。執行策略用 `run::choose`，只有 CPU。最多 20 個 PI；以 `parse_aiger_file` 保留第一份原圖。依 `search::estimate_memory` 與 `run::resources` 預估一個 worker，拒絕超過上限的要求。預設 2048 MiB，不超過可用空間的一半。
+
+`-c` 和 C++ 都透過同一張有型別的 C 函式表。C++20 標頭嵌在執行檔，內容 SHA-256 為版本；動態載入前先限制子程序，執行入口前先對版本。不可變的 Circuit 共用控制代碼，逐閘操作沿用 `search::Workspace`。兩種入口共用指令解析，常數另用同一解析器在編譯時檢查。全圖操作用 CPU balance、Rewriter、Mapper、sweep；resub 用共用的 search_root 和 canonicalize，一次提交一個根，重建索引後才搜尋下一個，避免同時套用重疊的 don't-care 視窗。resyn2rs 透過 Worker 跑同樣 13 步、依第一次 resub 與 rewrite 的收益選後三次的 -F。CPU 和 GPU 不保證相同閘數。
+
+編譯和執行分別 fork，各有獨立程序群組、位址空間上限和截止時間。預設 Landlock ABI 3 只放行系統讀取、編譯暫存目錄或載入的函式庫，seccomp 禁止開 socket；`--no-sandbox` 不解除程序群組限制。主程序用 pidfd 監看子程序，離開時殺掉整組並回收，不依賴管線 EOF。預設執行限 60 秒實際時間，另可限執行程序 CPU 秒數。這些限制不等於不可信程式的完整隔離。
+
+keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的種類、PI、PO、總長和驗證暫存上限，再配置 payload。只接受截止前收齊的資料；檢查拓樸，對原圖全真值表比對，重算深度與面積。起點也須通過原圖驗證。固定 epoch 時先暫存整輪前緣，收齊結束標記才一次換入。成功或子程序出錯都以 `run::Summary` 原子寫各張前緣圖和最後的 summary.json。摘要頂層 CPU 時間是主程序，成功執行的子程序另列在 settings.worker_cpu_seconds。
+
 ## CPU 小型電路搜尋
 
 `aig-search` 處理 `aig` 不適合的情況：沒有 GPU、最多 20 個輸入、幾十到幾千個 AND，而且要連續試非常多次小修改。輸入是一張以上功能相同的 AIGER，輸出是整條深度對 AND 數的前緣。排程在 `src/search`，整張電路的平衡、映射、改寫、等價合併和版本合成直接呼叫 `src/cpu` 的 `cpu::balance`、`cpu::Mapper`、`cpu::Rewriter`、`cpu::sweep` 和 `cpu::blend`，沿用執行緒的亂數產生器和工作量計數，不呼叫 ABC，也不寫中間檔。
@@ -577,7 +587,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 開發、建置、測試與部署都以 Linux 為目標，程式以 C++23 撰寫。所有 C++ 程式與 CUDA host code 都用 GCC 16.2，CUDA kernel 用 `nvcc`。主機以具所有權的型別管理資源，AIGER 解析與 CUDA 呼叫可用 `std::expected` 回傳錯誤。主機與 GPU 共用候選格式，kernel 介面使用定寬索引、長度及可直接搬運的資料。
 
-`aig` 只有 CUDA 建置（CPU 實作太慢，2026-12-10 移除）。必須有 nvcc，找不到時 CMake 設定階段即報錯，沒有 `AIG_ENABLE_CUDA` 選項。這種建置一律取得 CaDiCaL。`-DAIG_CPU_ONLY=ON` 只建 `aig-search`、逐步等價檢查 `tools/step_check` 與主機端測試，不需要 nvcc，也不取得任何依賴。
+完整的 `aig`（含批次與互動）只有 CUDA 建置。必須有 nvcc，找不到時 CMake 設定階段即報錯，沒有 `AIG_ENABLE_CUDA` 選項。這種建置一律取得 CaDiCaL。`-DAIG_CPU_ONLY=ON` 建立僅支援 `run` 的 Linux 試用版 `aig`、`aig-search`、逐步等價檢查 `tools/step_check` 與主機端測試，不需要 nvcc，也不取得任何依賴。
 
 - **工具鏈**採用 GCC 16.2、C++23 + CUDA Toolkit 13.5。開發用 GPU 機器上的 `nvcc` 13.5.37、NVIDIA driver 595.91.07 與 RTX 4090 已通過最小測試：旗標為 `--std=c++23 -ccbin <g++-16 路徑> -gencode arch=compute_89,code=sm_89`，host 端能用 `std::expected`、`<ranges>` 與 `<print>`，共用函式在主機和 GPU 的結果一致。CUDA 13.4 起支援 GCC 16 作為 host compiler；13.3 只到 GCC 15.x，強制使用 GCC 16 也無法解析其 libstdc++。GCC 路徑由 CMake 偵測，不寫死。 [GCC 16 發行紀錄](https://gcc.gnu.org/gcc-16/) · [CUDA 13.4 Release Notes](https://docs.nvidia.com/cuda/archive/13.4.1/cuda-toolkit-release-notes/index.html) · [Linux host compiler 支援表](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#host-compiler-support-policy)
 

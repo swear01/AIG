@@ -13,6 +13,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
     add_test(NAME run_flow_test COMMAND ${Python3_EXECUTABLE}
-      ${CMAKE_CURRENT_SOURCE_DIR}/flow_test.py ${PROJECT_BINARY_DIR}/aig)
+      ${CMAKE_CURRENT_SOURCE_DIR}/flow_test.py $<TARGET_FILE:aig>)
   endif()
 endif()

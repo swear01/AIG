@@ -1,0 +1,33 @@
+#pragma once
+#include <chrono>
+#include <filesystem>
+#include <functional>
+#include <span>
+
+#include "aig/aig.hpp"
+#include "resub/search.hpp"
+
+namespace aig::run {
+using Clock = std::chrono::steady_clock;
+namespace fs = std::filesystem;
+constexpr size_t MiB = 1 << 20;
+struct Options {
+  std::string commands, source;
+  fs::path library;
+  fs::path out = "front";
+  uint64_t seed = 1, memory = 2048 * MiB;
+  unsigned epochs = 0;
+  double seconds = 60, cpu = 0;
+  bool restrict_io = true;
+};
+struct Header {
+  unsigned kind, inputs, ands, outputs;
+};
+constexpr unsigned candidate = 1, commit = 2;
+constexpr int channel = 3;
+Aig resub(Aig g, unsigned bound, ResubSearchOptions opts);
+int execute(const Options&, const std::vector<Aig>&);
+double supervise(const Options&, const fs::path& build_dir, const std::function<int()>& child,
+                 const std::function<void(std::span<const char>)>& consume);
+void compile(const Options&, const fs::path&);
+}  // namespace aig::run

@@ -11,6 +11,11 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef AIG_HAS_RUN
+#include "entry.hpp"
+#include <string_view>
+#endif
+
 #include "command_loop.hpp"
 #include "engine.hpp"
 #include "gpu/rewire.hpp"
@@ -29,6 +34,10 @@ aig::ResubSearchOptions resub_search_options(const aig::cli::ResubOptions& optio
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef AIG_HAS_RUN
+  if (argc > 1 && std::string_view(argv[1]) == "run")
+    return aig::run::command(argc - 2, argv + 2);
+#endif
   CLI::App app("AIG optimizer", "aig");
   std::string script;
   auto* file_option = app.add_option("-f,--file", script, "Run commands from a script (batch mode)");
