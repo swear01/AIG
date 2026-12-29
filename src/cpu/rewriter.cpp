@@ -1,6 +1,6 @@
-#include "search/rewriter.hpp"
+#include "cpu/rewriter.hpp"
 
-#include "search/structures.hpp"
+#include "cpu/structures.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -19,7 +19,7 @@
 #pragma GCC diagnostic ignored "-Wpsabi"  // vectors only pass between functions that are inlined
 #endif
 
-namespace aig::search {
+namespace aig::cpu {
 namespace {
 
 using Four [[gnu::vector_size(32)]] = std::uint64_t;
@@ -823,4 +823,4 @@ Aig Rewriter::run(const Aig& net, int depth, const Options& options, std::mt1993
   return result;
 }
 
-}  // namespace aig::search
+}  // namespace aig::cpu

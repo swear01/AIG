@@ -18,7 +18,7 @@ endif()
 #   tools/gen_rwr_lib, src/rwr, tests/rwr -> aig_rwr
 #   src/aig, tests/aig                    -> aig_core
 #   src/search, tests/search              -> aig_search, aig-search (CPU only)
-#   tools/gen_structures                  -> src/search/structures.inc
+#   tools/gen_structures                  -> src/cpu/structures.inc
 #   tools/step_check, tests/step_check    -> pair_slice, step_check.sh (host only)
 #   src/cli                               -> aig_cli
 set(_aig_modules

@@ -1,4 +1,4 @@
-// Writes src/search/structures.inc: small circuits for all 222 classes of functions of four
+// Writes src/cpu/structures.inc: small circuits for all 222 classes of functions of four
 // inputs, found by letting the search engine walk among circuits of nearly the least size.
 #include <algorithm>
 #include <array>

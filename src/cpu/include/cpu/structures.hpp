@@ -6,10 +6,10 @@
 
 #include "rwr/rwr.hpp"
 
-namespace aig::search {
+namespace aig::cpu {
 
 // Several ways to build the function of a class, the smallest and shallowest ones first. Made by
 // tools/gen_structures with the search engine itself.
 std::span<const rwr::Subgraph> structures(std::uint8_t cls) noexcept;
 
-}  // namespace aig::search
+}  // namespace aig::cpu

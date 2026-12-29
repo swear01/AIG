@@ -10,7 +10,7 @@
 
 #include "aig/aig.hpp"
 
-namespace aig::search {
+namespace aig::cpu {
 
 class Rewriter {
  public:
@@ -89,4 +89,4 @@ class Rewriter {
   std::uint64_t steps_ = 0;
 };
 
-}  // namespace aig::search
+}  // namespace aig::cpu
