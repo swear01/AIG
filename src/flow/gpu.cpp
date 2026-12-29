@@ -121,7 +121,7 @@ std::string probe_gpu() {
   while (waitpid(pid, &status, 0) < 0) {
     if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "wait GPU probe");
   }
-  return WIFEXITED(status) && !WEXITSTATUS(status) ? "" : "no usable CUDA device";
+  return WIFEXITED(status) && !WEXITSTATUS(status) ? "" : "no usable CUDA GPU";
 }
 
 void start_gpu(const Options& options) {

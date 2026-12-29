@@ -303,7 +303,9 @@ int command(int argc, char** argv) try {
     std::cout << "aig run (flow.cpp | 'resyn2rs' | search) INPUT... [--out front] [--cpu|--gpu]\n"
                  "[--seconds 60] [--cpu-seconds N] [--memory-mib 2048] [--seed 1] [--epochs N] "
                  "[--no-sandbox]\nsearch: [--threads N] [--epoch-ms N] [--max-depth N] [--set "
-                 "NAME=VALUE] [--settings]\n";
+                 "NAME=VALUE] [--settings]\n"
+                 "Example: aig run \"rewrite -z; resub -K 8\" in.aig --out front\n"
+                 "Verified circuits and summary.json go in the output directory.\n";
     return argc ? 0 : 1;
   }
   Summary summary;
