@@ -112,13 +112,23 @@ Result<void> Summary::write(const std::filesystem::path& path) const try {
         << R"(,"implementation":)" << quote(step.implementation)
         << R"(,"threads":)" << step.threads << R"(,"settings":)" << encode(step.settings) << '}';
   }
-  out << R"(],"results":[)";
   const auto base = std::filesystem::absolute(path).parent_path();
-  for (const auto& item : results_) {
-    if (&item != &results_.front()) out << ',';
-    out << R"({"depth":)" << item.depth << R"(,"ands":)" << item.ands
-        << R"(,"file":)" << quote(item.file.lexically_relative(base).string()) << R"(,"verified":)" << item.verified << '}';
-  }
+  // Unproved circuits never appear in the list consumed as a verified front.
+  auto entries = [&](bool verified) {
+    bool first = true;
+    for (const auto& item : results_) {
+      if (item.verified != verified) continue;
+      if (!first) out << ',';
+      first = false;
+      out << R"({"depth":)" << item.depth << R"(,"ands":)" << item.ands
+          << R"(,"file":)" << quote(item.file.lexically_relative(base).string())
+          << R"(,"verified":)" << item.verified << '}';
+    }
+  };
+  out << R"(],"results":[)";
+  entries(true);
+  out << R"(],"unproven":[)";
+  entries(false);
   out << "]}\n";
   if (!out) return std::unexpected(Error{ErrorCode::kIo, "cannot encode summary"});
   return write_file_bytes(path, out.view());

@@ -14,7 +14,7 @@ namespace fs = std::filesystem;
 constexpr size_t MiB = 1 << 20;
 struct Options {
   std::string commands, source;
-  fs::path library;
+  fs::path library, prover;
   fs::path out = "front";
   uint64_t seed = 1, memory = 2048 * MiB;
   unsigned epochs = 0;

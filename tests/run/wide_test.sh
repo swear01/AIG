@@ -43,7 +43,7 @@ export AIG_ABC=/bin/false
 "$binary" run balance chain.aag --cpu --out unknown
 grep -q '"results":\[{"depth":3,.*"verified":true}\],"unproven":\[{"depth":2,.*"verified":false}' unknown/summary.json
 test -f unknown/d3.aig
-test -f unknown/unproven/d2.aig
+test -f unknown/unproven/d2-0.aig
 test ! -e unknown/d2.aig
 if "$binary" run balance chain.aag --out unknown 2>err; then exit 1; fi
 grep -q 'already' err

@@ -27,7 +27,7 @@ long check(long result, const char* what) {
   if (result < 0) throw std::system_error(errno, std::generic_category(), what);
   return result;
 }
-void confine(bool restrict_io, const fs::path& build, const fs::path& library) {
+void confine(bool restrict_io, const fs::path& build, const fs::path& library, const fs::path& prover) {
   check(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), "no new privileges");
   if (restrict_io) {
     // ABI 3 covers truncate as well as write, creation and removal.
@@ -49,6 +49,7 @@ void confine(bool restrict_io, const fs::path& build, const fs::path& library) {
       if (fs::exists(dir)) allow(dir, read);
     allow("/dev/null", LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE |
                            LANDLOCK_ACCESS_FS_TRUNCATE);
+    if (!prover.empty()) allow(prover, LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE);
     if (!library.empty()) allow(library, LANDLOCK_ACCESS_FS_READ_FILE);
     if (!build.empty()) allow(build, attr.handled_access_fs);
     check(syscall(SYS_landlock_restrict_self, rules, 0), "enable Landlock");
@@ -143,7 +144,7 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
         check(chdir(build.c_str()), "compiler working directory");
         check(setenv("TMPDIR", build.c_str(), 1), "set TMPDIR");
       }
-      confine(o.restrict_io, build, o.library);
+      confine(o.restrict_io, build, o.library, o.prover);
       _exit(child());
     } catch (const std::exception& e) {
       dprintf(2, "aig run: %s\n", e.what());

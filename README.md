@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `aig` | 幾萬到幾千萬個 AND 的電路。有 `balance`、`rewrite`、`refactor`、`resub`、`fraig`、`rewire` 等單一 pass，也有 `resyn2rs` 等現成流程 | NVIDIA GPU |
 | `aig run search` | 最多 20 個輸入的小電路，花時間搜尋整條深度對 AND 數的前緣 | 只用 CPU |
-| [`aig run`](docs/run.md) | 最多 20 個輸入，用一串指令或 C++20 編寫流程 | Linux CPU |
+| [`aig run`](docs/run.md) | 用指令或 C++20 編寫流程，超過 20 個輸入以 ABC 做 SAT 證明 | Linux CPU |
 
 在一張 RTX 4090 上，`resyn2` 流程比單執行緒的 [ABC](https://github.com/berkeley-abc/abc) 快約 60 到 500 倍，AND 數相當或更少；兩千三百萬個 AND 的圖約 2 秒跑完。量測方法與逐圖結果見 wiki 的 [Benchmarks](https://github.com/swear01/AIG/wiki/Benchmarks)。
 

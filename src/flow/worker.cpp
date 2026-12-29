@@ -11,6 +11,7 @@
 #include "cpu/rewriter.hpp"
 #include "cpu/sweep.hpp"
 #include "internal.hpp"
+#include "proof.hpp"
 #include "search/workspace.hpp"
 
 using namespace aig;
@@ -18,18 +19,24 @@ struct aig_circuit {
   Aig net;
 };
 struct aig_worker {
-  search::Workspace ws;
+  std::optional<search::Workspace> ws;
   std::mt19937_64 rng;
   cpu::Mapper mapper;
   cpu::Rewriter rewriter;
   uint64_t work = 0;
-  aig_worker(const Aig& ref, uint64_t seed) : ws(ref, seed), rng(seed) {}
+  aig_worker(const Aig& ref, uint64_t seed) : rng(seed) {
+    if (ref.num_pis <= cpu::kMaxInputs) ws.emplace(ref, seed);
+  }
+  search::Workspace& workspace() {
+    if (!ws) throw std::invalid_argument("gate edits require at most 20 inputs");
+    return *ws;
+  }
 };
 
 namespace aig::run {
 namespace {
-using commands::View;
 using commands::Cpu;
+using commands::View;
 struct Step {
   View name;
   Cpu cpu;
@@ -60,6 +67,8 @@ Circuit resyn2rs(Worker& w, const Circuit& c) {
 
 Aig step(aig_worker& w, Aig g, const Step& s) {
   if (s.cpu == Cpu::balance) return cpu::balance(g, w.rng, w.work);
+  if (s.cpu == Cpu::fraig && g.num_pis > cpu::kMaxInputs)
+    throw std::invalid_argument("CPU fraig requires at most 20 inputs");
   if (s.cpu == Cpu::fraig) return cpu::sweep(g, w.work);
   if (s.cpu == Cpu::restructure) {
     cpu::Mapper::Options o;
@@ -125,7 +134,7 @@ aig_circuit* run_steps(aig_worker* w, const aig_circuit* c, const char* cmd) {
   std::vector<Step> steps;
   commands::parse(cmd, [&](View name, View key, View value) {
     if (key.empty())
-      steps.push_back({name,commands::find(name)->cpu, {}});
+      steps.push_back({name, commands::find(name)->cpu, {}});
     else if (!steps.back().flags.emplace(key, value).second)
       throw std::invalid_argument("duplicate flag");
   });
@@ -149,7 +158,8 @@ const aig_flow_api table = {
     [](unsigned n, unsigned m, const unsigned* a, const unsigned* b, unsigned p,
        const unsigned* out) {
       return guard([&] {
-        if (n > 20 || m > options->memory / 16 || p != inputs->front().num_pos())
+        if (n != inputs->front().num_pis || m > options->memory / 16 ||
+            p != inputs->front().num_pos())
           throw std::invalid_argument("invalid size");
         Aig g = Aig::with_inputs(n);
         for (unsigned i = 0; i < m; i++) {
@@ -167,7 +177,7 @@ const aig_flow_api table = {
     [](const aig_circuit* c) {
       return guard([&] {
         auto& g = c->net;
-        if (!check_topological(g) || !search::equivalent(inputs->front(), g))
+        if (!check_topological(g) || !screen(inputs->front(), g, options->seed))
           throw std::invalid_argument("keep: circuit differs from input");
         if (!running()) throw std::runtime_error("time or epoch limit");
         header({candidate, g.num_pis, g.num_ands(), g.num_pos()});
@@ -193,18 +203,20 @@ const aig_flow_api table = {
     },
     [](aig_worker* w, const aig_circuit* c) {
       return guard([&] {
-        w->ws.load(c->net);
+        w->workspace().load(c->net);
         return 1;
       });
     },
-    [](aig_worker* w) { return guard([&] { return new aig_circuit{w->ws.save()}; }); },
+    [](aig_worker* w) { return guard([&] { return new aig_circuit{w->workspace().save()}; }); },
     [](aig_worker* w, int d, int slack) {
-      return guard([&] { return 1 + w->ws.shrink(d, 1, slack); });
+      return guard([&] { return 1 + w->workspace().shrink(d, 1, slack); });
     },
-    [](aig_worker* w, int d, double x) { return guard([&] { return 1 + w->ws.deepen(d, 1, x); }); },
+    [](aig_worker* w, int d, double x) {
+      return guard([&] { return 1 + w->workspace().deepen(d, 1, x); });
+    },
     [](aig_worker* w, int n) {
       return guard([&] {
-        w->ws.shake(n);
+        w->workspace().shake(n);
         return 1;
       });
     }};

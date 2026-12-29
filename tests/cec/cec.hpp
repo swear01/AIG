@@ -10,17 +10,9 @@
 #include <filesystem>
 #include <string>
 
-namespace aig::cec {
+#include "run/abc.hpp"
 
-enum class Verdict {
-  equivalent,
-  not_equivalent,  // ABC printed a non-equivalence line
-  undecided,       // ABC finished without a verdict (read error, resource limit, ...)
-  timeout,
-  abc_missing,     // ABC executable not configured or not runnable
-  abc_failed,      // non-zero exit or killed by a signal
-  bad_argument,    // path cannot be passed safely to ABC
-};
+namespace aig::cec {
 
 struct CecResult {
   Verdict verdict = Verdict::undecided;
@@ -34,13 +26,6 @@ const char* to_string(Verdict v);
 
 // ctest SKIP_RETURN_CODE of the tests that need ABC.
 inline constexpr int kSkipNoAbc = 77;
-
-// $AIG_ABC if set, else the first `abc` on PATH; empty when there is none.
-std::string configured_abc();
-
-// Classifies ABC output: equivalent only if some whole line begins with
-// "Networks are equivalent".
-Verdict classify_output(const std::string& output);
 
 CecResult check_equivalence(const std::string& abc, const std::filesystem::path& a,
                             const std::filesystem::path& b,
