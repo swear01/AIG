@@ -11,7 +11,7 @@
 
 #include "aig/aig.hpp"
 
-namespace aig::search {
+namespace aig::cpu {
 
 class Mapper {
  public:
@@ -122,4 +122,4 @@ class Mapper {
   std::size_t stride_ = 0;
 };
 
-}  // namespace aig::search
+}  // namespace aig::cpu
