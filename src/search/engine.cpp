@@ -13,7 +13,9 @@
 #include <cstring>
 #include <new>
 
-#include "sop.hpp"
+#include "cpu/nh.hpp"
+#include "cpu/sweep.hpp"
+#include "cpu/sop.hpp"
 
 #ifndef __clang__
 #pragma GCC diagnostic ignored "-Wpsabi"  // vectors only pass between functions that are inlined
@@ -35,25 +37,10 @@ int random_bit(Word x, std::mt19937_64& rng) {
   return std::countr_zero(x);
 }
 
+// Hash of a table up to complement, over all of its words: functions of single inputs, or that are
+// 1 on few of them, look the same in any small part. Equal hashes are compared in full.
 Word digest(const Word* t, std::size_t words) {
-  constexpr std::size_t kLanes = 16;
-  static_assert(kLeastSample % kLanes == 0);
-  const Word flip = Word{0} - (t[0] & 1);
-  std::array<Word, kLanes> lane;
-  for (std::size_t i = 0; i < kLanes; ++i) lane[i] = (i + 1) * 0xc2b2ae3d27d4eb4full;
-  // Multiply with carry: each step is one-to-one in the word and in the state.
-  // Four stretches of the table are enough: equal hashes are compared in full.
-  for (std::size_t w = 0; w < words; w += std::max(kLanes, words / 4))
-    for (std::size_t i = 0; i < kLanes; ++i) {
-      const Word v = lane[i] ^ t[w + i] ^ flip;
-      lane[i] = (v & 0xffffffffull) * 0xfe5cd6a5ull + (v >> 32);
-    }
-  Word x = 0x9e3779b97f4a7c15ull;
-  for (Word v : lane) {
-    x = (x ^ v) * 0xff51afd7ed558ccdull;
-    x ^= x >> 32;
-  }
-  return x;
+  return cpu::detail::first_sum(t, words);
 }
 
 bool same_table(const Word* p, const Word* q, Word flip, std::size_t words) {
@@ -66,10 +53,6 @@ bool same_table(const Word* p, const Word* q, Word flip, std::size_t words) {
 }
 
 }  // namespace
-
-std::size_t table_words(std::uint32_t inputs) {
-  return std::max(kLeastSample, inputs > 6 ? std::size_t{1} << (inputs - 6) : 1);
-}
 
 void Settings::set(std::string_view name, double value) {
   Settings next = *this;  // a rejected value changes nothing
@@ -85,7 +68,8 @@ void Settings::set(std::string_view name, double value) {
   if (next.cut_leaves < 3 || next.cut_leaves > 16 || next.pair_factors < 2 ||
       next.exchange_low <= 0 || next.exchange_high < next.exchange_low || next.growth < 1 ||
       next.kind_memory < 1 || next.remap_leaves < 2 || next.remap_cuts < 1 ||
-      next.rebuild_steps < 1)
+      next.rebuild_steps < 1 || next.lag < 1 || next.ladder_points < 1 || next.ladder_points > 32 ||
+      next.ladder_goals < 2 || next.ladder_kept < 1)
     throw std::invalid_argument("setting out of range: " + std::string(name));
   *this = next;
 }
@@ -105,7 +89,10 @@ int Tables::get() {
     const std::size_t total = (count * row + kChunk - 1) / kChunk * kChunk;
     auto* p = static_cast<char*>(std::aligned_alloc(kChunk, total));
     if (!p) throw std::bad_alloc();
-    madvise(p, total, MADV_HUGEPAGE);  // a hint; plain pages also work
+    // A huge-page fault can cost more than the whole opening. Keep the first
+    // chunk on ordinary pages for small tables, without changing the number
+    // of slots (which contributes to the deterministic work clock).
+    if (words_ > table_words(16) || !chunks_.empty()) madvise(p, total, MADV_HUGEPAGE);
     chunks_.push_back(p);
     for (std::size_t i = 0; i < count; ++i) {
       full_.push_back(reinterpret_cast<Word*>(p + i * row));
@@ -125,10 +112,13 @@ void Tables::reserve_samples(std::size_t rows) {
   if (rows <= sample_rows_) return;
   constexpr std::size_t kPage = std::size_t{1} << 21;
   const std::size_t room = std::max(rows, 2 * sample_rows_);
-  const std::size_t bytes = (room * stride_ * sizeof(Word) + kPage - 1) / kPage * kPage;
-  std::unique_ptr<Word[], Free> grown(static_cast<Word*>(std::aligned_alloc(kPage, bytes)));
+  const std::size_t needed = room * stride_ * sizeof(Word);
+  const bool huge = words_ > table_words(16) || needed >= kPage;
+  const std::size_t alignment = huge ? kPage : 64;
+  const std::size_t bytes = (needed + alignment - 1) / alignment * alignment;
+  std::unique_ptr<Word[], Free> grown(static_cast<Word*>(std::aligned_alloc(alignment, bytes)));
   if (!grown) throw std::bad_alloc();
-  madvise(grown.get(), bytes, MADV_HUGEPAGE);
+  if (huge) madvise(grown.get(), bytes, MADV_HUGEPAGE);
   const std::size_t kept = sample_rows_ * stride_;
   if (kept) std::copy_n(samples_.get(), kept, grown.get());
   std::fill_n(grown.get() + kept, room * stride_ - kept, 0);
@@ -483,25 +473,44 @@ void Engine::substitute(int k, int lit) {
       if (--g_.refs[old] == 0) dead_.push_back(old);
     }
   }
+  // A gate outside the fanout of k may have become shallower by taking over a new gate. Another
+  // new gate that uses it was not in the order yet, so it and its users have too high a level.
+  const bool late = std::any_of(fresh_.begin(), fresh_.end(), [&](int j) {
+    return (marks_[g_.a[j] >> 1] | marks_[g_.b[j] >> 1]) & kAffectsUsers;
+  });
   kill_unused();
   std::fill(marks_.begin(), marks_.end(), 0);
   std::fill(moved_.begin(), moved_.end(), -1);
   sort_gates();
+  if (late) {
+    // Levels only fall here, so the order still lists operands first.
+    for (int j : g_.order)
+      g_.level[j] = 1 + std::max(g_.level[g_.a[j] >> 1], g_.level[g_.b[j] >> 1]);
+    sort_gates();
+  }
 }
 
 Engine::Engine(std::uint64_t seed, const Aig& golden, const Settings& settings)
+    : Engine(seed, golden.num_pis, std::make_shared<const std::vector<Word>>(cpu::outputs(golden)),
+             settings) {
+  load(golden);
+}
+
+Engine::Engine(std::uint64_t seed, std::uint32_t inputs,
+               std::shared_ptr<const std::vector<Word>> functions, const Settings& settings)
     : cfg_(settings),
-      inputs_(static_cast<int>(golden.num_pis)),
-      outputs_(static_cast<int>(golden.num_pos())),
-      words_(table_words(golden.num_pis)),
+      inputs_(static_cast<int>(inputs)),
+      outputs_(static_cast<int>(functions->size() / table_words(inputs))),
+      words_(table_words(inputs)),
       tables_(words_),
-      rng_(seed) {
-  if (golden.num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
+      rng_(seed),
+      spec_(std::move(functions)) {
+  if (inputs > kMaxInputs) throw std::invalid_argument("too many inputs");
   for (int i = 0; i <= inputs_; ++i) {
     const int s = tables_.get();
     Word* t = tables_.full(s);
     for (std::size_t w = 0; w < words_; ++w)
-      t[w] = i == 0 ? 0 : i <= 6 ? kMasks[i - 1] : Word{0} - (w >> (i - 7) & 1);
+      t[w] = i == 0 ? 0 : i <= 6 ? cpu::kMasks[i - 1] : Word{0} - (w >> (i - 7) & 1);
     const Word hash = digest(t, words_);
     new_node(0, 0, 0, s, hash);
     g_.functions.set(hash, i);
@@ -509,9 +518,6 @@ Engine::Engine(std::uint64_t seed, const Aig& golden, const Settings& settings)
   copy(g_, base_);  // without gates, for load()
   std::swap(empty_, base_);
   take_sample(kLeastSample);
-  load(golden);
-  for (int x : g_.outs)
-    for (std::size_t w = 0; w < words_; ++w) spec_.push_back(full(x >> 1)[w] ^ sign(x));
 }
 
 void Engine::load(const Aig& net) {
@@ -553,8 +559,32 @@ void Engine::remap(int goal) {
 
 bool Engine::correct() const {
   for (int o = 0; o < outputs_; ++o)
-    if (!same_table(full(g_.outs[o] >> 1), &spec_[o * words_], sign(g_.outs[o]), words_))
+    if (!same_table(full(g_.outs[o] >> 1), spec_->data() + static_cast<std::size_t>(o) * words_,
+                    sign(g_.outs[o]), words_))
       return false;
+  return true;
+}
+
+bool Engine::consistent() const {
+  Ints refs(static_cast<std::size_t>(g_.nodes()), 0);
+  for (int x : g_.outs) ++refs[x >> 1];
+  for (std::size_t i = 0; i < g_.order.size(); ++i) {
+    const int k = g_.order[i], x = g_.a[k], y = g_.b[k], p = x >> 1, q = y >> 1;
+    if (g_.slot[k] < 0 || g_.slot[p] < 0 || g_.slot[q] < 0) return false;
+    if (g_.place[k] != static_cast<int>(i) || g_.place[p] >= g_.place[k] ||
+        g_.place[q] >= g_.place[k])
+      return false;
+    if (g_.level[k] != 1 + std::max(g_.level[p], g_.level[q])) return false;
+    ++refs[p];
+    ++refs[q];
+    for (std::size_t w = 0; w < words_; ++w)
+      if (full(k)[w] != ((full(p)[w] ^ sign(x)) & (full(q)[w] ^ sign(y)))) return false;
+    for (std::size_t j = 0; j < sampled_.size(); ++j)
+      if ((sample(k)[j >> 6] >> (j & 63) ^ full(k)[sampled_[j] >> 6] >> (sampled_[j] & 63)) & 1)
+        return false;
+  }
+  for (int k = 0; k < g_.nodes(); ++k)
+    if (g_.slot[k] >= 0 && (refs[k] != g_.refs[k] || (k > inputs_ && refs[k] == 0))) return false;
   return true;
 }
 
@@ -884,10 +914,11 @@ std::size_t rounded(std::size_t n) { return (n + 3) / 4 * 4; }
 }  // namespace
 
 // Sorts literals of the pool up to this level into up_, those that are 1 on every on-pattern,
-// and down_, those that are 0 on every off-pattern.
+// down_, those that are 0 on every off-pattern, and equal_, those that are both.
 void Engine::classify(int level) {
   up_.clear();
   down_.clear();
+  equal_.clear();
   // Most nodes show all four combinations early. Those that do not go on to the next words; the
   // list is kept without branches, because which ones they are is hard to predict.
   constexpr std::uint8_t kAll = 15;
@@ -926,6 +957,8 @@ void Engine::classify(int level) {
     if (!(seen & 2)) up_.push_back({2 * d + 1, 0});
     if (!(seen & 4)) down_.push_back({2 * d, 0});
     if (!(seen & 8)) down_.push_back({2 * d + 1, 0});
+    if (!(seen & 5)) equal_.push_back(2 * d);
+    if (!(seen & 10)) equal_.push_back(2 * d + 1);
   }
   advance(pool_.size() * (4 + sampled_words_ / 8));
 }
@@ -1038,16 +1071,11 @@ bool Engine::resub(int k, int limit, int floor) {
   }
 
   classify(limit);
-  // Both lists follow the pool, so equal literals are close to each other.
-  for (std::size_t i = 0, from = 0; i < up_.size(); ++i)
-    for (std::size_t j = from; j < down_.size(); ++j)
-      if (up_[i].lit == down_[j].lit) {
-        Move m;
-        m.root = up_[i].lit;
-        offer(m, k, floor);
-        from = j;
-        break;
-      }
+  for (int lit : equal_) {
+    Move m;
+    m.root = lit;
+    offer(m, k, floor);
+  }
   if (!found_.empty() && settle_candidates(k)) return true;
   if (limit < 1) return false;
 
@@ -1380,7 +1408,7 @@ bool Engine::balance(int k) {
   levels_.clear();
   for (int x : leaves) levels_.push_back(g_.level[x >> 1]);
   advance(300);
-  if (tree_level(levels_) >= g_.level[k]) return false;
+  if (cpu::tree_level(levels_) >= g_.level[k]) return false;
   std::shuffle(leaves.begin(), leaves.end(), rng_);
   mark_cone(k);
   const int lit = tree(leaves);
@@ -1465,7 +1493,7 @@ template <class Cube>
 void cover(const Word* on, const Word* upper, int n, std::vector<Cube>& cubes, std::size_t limit,
            Word* out, Word* scratch) {
   if (n <= 6) {
-    out[0] = cover(on[0], upper[0], n, cubes, limit);
+    out[0] = cpu::cover(on[0], upper[0], n, cubes, limit);
     return;
   }
   const std::size_t m = std::size_t{1} << (n - 6), h = m / 2;
@@ -1606,9 +1634,9 @@ bool Engine::collapse(int k) {
         levels_.clear();
         for (unsigned left = q.pos | q.neg; left; left &= left - 1)
           levels_.push_back(g_.level[cut[std::countr_zero(left)]]);
-        products_.push_back(tree_level(levels_));
+        products_.push_back(cpu::tree_level(levels_));
       }
-      const int level = tree_level(products_);
+      const int level = cpu::tree_level(products_);
       if (level < least || (!chosen.empty() && level == least && cubes.size() < chosen.size())) {
         least = level;
         inverted = phase;

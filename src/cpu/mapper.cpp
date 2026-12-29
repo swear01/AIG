@@ -1,13 +1,14 @@
-#include "search/mapper.hpp"
+#include "cpu/mapper.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <climits>
+#include <span>
 #include <utility>
 
-#include "sop.hpp"
+#include "cpu/sop.hpp"
 
-namespace aig::search {
+namespace aig::cpu {
 namespace {
 
 // Exchanges variables x < y of a table.
@@ -43,7 +44,11 @@ std::uint32_t Mapper::form(Table table) {
   const std::size_t mask = keys_.size() - 1;
   std::size_t at = table * 0x9e3779b97f4a7c15ull >> 32 & mask;
   while (values_[at] && keys_[at] != table) at = (at + 1) & mask;
-  if (values_[at]) return values_[at] - 1;
+  if (values_[at]) {
+    Form& known = forms_[values_[at] - 1];
+    if (trees_ && !known.split) decompose(table, known);
+    return values_[at] - 1;
+  }
   Form f;
   struct Wide {
     unsigned pos, neg;
@@ -62,7 +67,7 @@ std::uint32_t Mapper::form(Table table) {
     }
     f.gates[phase] = static_cast<std::uint8_t>(std::min(gates, 255));
   }
-  if (std::min(f.count[0], f.count[1]) > 1) decompose(table, f);
+  if (trees_) decompose(table, f);
   forms_.push_back(f);
   keys_[at] = table;
   values_[at] = static_cast<std::uint32_t>(forms_.size());
@@ -73,6 +78,8 @@ std::uint32_t Mapper::form(Table table) {
 // any: conjunctions and parities of two signals, then any functions of three. What is left becomes
 // a sum of products over the blocks.
 void Mapper::decompose(Table t, Form& f) {
+  f.split = true;
+  if (std::min(f.count[0], f.count[1]) <= 1) return;
   struct Draft {
     std::vector<std::uint8_t> literals;
     bool parity = false;
@@ -214,47 +221,63 @@ void Mapper::decompose(Table t, Form& f) {
   f.gates[2] = static_cast<std::uint8_t>(std::min(gates, 254));
 }
 
-// Joins the leaves of two cuts and expresses both tables over them.
-bool Mapper::merge(const Cut& x, const Cut& y, int leaves, Cut& to) const {
-  if (std::popcount(x.signature | y.signature) > leaves) return false;
-  std::array<int, kLeaves> at_x{}, at_y{};
+// Joins the leaves of two cuts and notes the place of each leaf of x and y.
+inline bool Mapper::join(const Cut& x, const Cut& y, int leaves, Cut& to, Places& at) {
   int n = 0, i = 0, j = 0;
   while (i < x.size || j < y.size) {
     if (n == leaves) return false;
     const int a = i < x.size ? x.leaf[i] : INT_MAX, b = j < y.size ? y.leaf[j] : INT_MAX;
     to.leaf[n] = std::min(a, b);
-    if (a <= b) at_x[i++] = n;
-    if (b <= a) at_y[j++] = n;
+    at[0][i] = at[1][j] = static_cast<std::uint8_t>(n);
+    i += a <= b;
+    j += b <= a;
     ++n;
   }
   to.size = static_cast<std::uint8_t>(n);
   to.signature = x.signature | y.signature;
-  const auto spread = [](Table t, const std::array<int, kLeaves>& at, int size) {
-    for (int v = size; v-- > 0;)
-      if (at[v] != v) t = exchange(t, v, at[v]);
-    return t;
-  };
-  to.table = spread(x.table, at_x, x.size) & spread(y.table, at_y, y.size);
   return true;
 }
 
+// Conjunction of both tables over the joined leaves; `inverted` has bit 0 for x and bit 1 for y.
+inline Mapper::Table Mapper::conjunction(const Cut& x, const Cut& y, unsigned inverted,
+                                         const Places& at) {
+  const auto spread = [](Table t, const auto& to, int size) {
+    for (int v = size; v-- > 0;)
+      if (to[v] != v) t = exchange(t, v, to[v]);
+    return t;
+  };
+  return (spread(x.table, at[0], x.size) ^ (Table{0} - (inverted & 1))) &
+         (spread(y.table, at[1], y.size) ^ (Table{0} - (inverted >> 1)));
+}
+
 int Mapper::phase_arrival(const Cut& cut, const Form& f, int phase) const {
-  // Levels relative to a base, so that their powers of two fit; much earlier signals round up.
+  return cover_arrival(weigh(cut), f, phase);
+}
+
+// Levels relative to a base, so that their powers of two fit; much earlier signals round up.
+Mapper::Weights Mapper::weigh(const Cut& cut) const {
   int last = 0;
   for (int i = 0; i < cut.size; ++i) last = std::max(last, arrival_[cut.leaf[i]]);
-  const int base = std::max(0, last - 40);
+  Weights w;
+  w.base = std::max(0, last - 40);
   std::array<std::uint64_t, kLeaves> weight{};
   for (int i = 0; i < cut.size; ++i)
-    weight[i] = std::uint64_t{1} << std::max(0, arrival_[cut.leaf[i]] - base);
-  std::uint64_t sum = 0;
-  const Cube* q = &cubes_[f.first[phase]];
-  for (int c = 0; c < f.count[phase]; ++c) {
-    std::uint64_t product = 0;
-    for (unsigned left = q[c].pos | q[c].neg; left; left &= left - 1)
-      product += weight[std::countr_zero(left)];
-    sum += std::uint64_t{1} << levels(product);
+    weight[i] = std::uint64_t{1} << std::max(0, arrival_[cut.leaf[i]] - w.base);
+  for (std::size_t half = 0; half < 2; ++half) {
+    const std::uint64_t* x = &weight[3 * half];
+    w.sums[half] = {0, x[0], x[1], x[0] + x[1], x[2], x[0] + x[2], x[1] + x[2], x[0] + x[1] + x[2]};
   }
-  return base + levels(sum);
+  return w;
+}
+
+int Mapper::cover_arrival(const Weights& w, const Form& f, int phase) const {
+  std::uint64_t sum = 0;
+  const Cube* q = cubes_.data() + f.first[phase];
+  for (int c = 0; c < f.count[phase]; ++c) {
+    const unsigned used = q[c].pos | q[c].neg;
+    sum += std::uint64_t{1} << levels(w.sums[0][used & 7] + w.sums[1][used >> 3]);
+  }
+  return w.base + levels(sum);
 }
 
 int Mapper::tree_arrival(const Cut& cut, const Form& f) const {
@@ -283,9 +306,15 @@ int Mapper::tree_arrival(const Cut& cut, const Form& f) const {
 
 void Mapper::rate(Cut& cut, int required) const {
   const Form& f = forms_[cut.form];
-  const std::array<int, 2> at{phase_arrival(cut, f, 0), phase_arrival(cut, f, 1)};
-  int phase = at[1] < at[0] || (at[1] == at[0] && f.gates[1] < f.gates[0]);
-  if (at[phase ^ 1] <= required && f.gates[phase ^ 1] < f.gates[phase]) phase ^= 1;
+  // A smaller cover that is early enough needs no comparison.
+  int phase = f.gates[1] < f.gates[0];
+  std::array<int, 2> at;
+  const Weights w = weigh(cut);
+  at[phase] = cover_arrival(w, f, phase);
+  if (at[phase] > required || f.gates[0] == f.gates[1]) {
+    at[phase ^ 1] = cover_arrival(w, f, phase ^ 1);
+    if (at[phase ^ 1] < at[phase]) phase ^= 1;
+  }
   int arrival = at[phase];
   if (trees_ && f.gates[2] != 255) {
     const int tree = tree_arrival(cut, f);
@@ -346,20 +375,18 @@ void Mapper::pass(const Aig& net, const Options& options, int kind, std::mt19937
   const auto limit = static_cast<std::size_t>(options.cuts);
   const int leaves = std::clamp(options.leaves, 2, kLeaves);
   std::uint64_t merges = 0, rated = 0, walked = 0;
-  std::vector<Cut> side[2];
   for (NodeId node = net.first_and(); node < net.num_nodes(); ++node) {
+    if ((node & 255) == 0) options.stop.check();
     const auto k = static_cast<std::size_t>(node);
     const bool used = kind > 0 && refs_[k] > 0;
     const int required = kind == 0 ? -1 : required_[k];
     if (kind == 2 && used) walked += static_cast<std::uint64_t>(drop(best_[k]));
     const std::array<Lit, 2> in{net.fanin0[k], net.fanin1[k]};
-    for (int s = 0; s < 2; ++s) {
-      const auto x = static_cast<std::size_t>(index(in[s]));
-      side[s].assign(cuts_.begin() + static_cast<std::ptrdiff_t>(x * stride_),
-                     cuts_.begin() + static_cast<std::ptrdiff_t>(x * stride_ + kept_[x]));
-      if (in[s] & 1)
-        for (Cut& c : side[s]) c.table = ~c.table;
-    }
+    const auto x0 = static_cast<std::size_t>(index(in[0])),
+               y0 = static_cast<std::size_t>(index(in[1]));
+    const std::span<const Cut> side0(&cuts_[x0 * stride_], kept_[x0]),
+        side1(&cuts_[y0 * stride_], kept_[y0]);
+    const unsigned inverted = (in[0] & 1) | (in[1] & 1) << 1;
     found_.clear();
     const auto better = [&](const Cut& x, const Cut& y) {
       if (kind == 0) {
@@ -393,11 +420,13 @@ void Mapper::pass(const Aig& net, const Options& options, int kind, std::mt19937
       price(c);
       found_.push_back(c);
     }
-    for (const Cut& x : side[0])
-      for (const Cut& y : side[1]) {
-        ++merges;
+    merges += side0.size() * side1.size();
+    for (const Cut& x : side0)
+      for (const Cut& y : side1) {
+        if (std::popcount(x.signature | y.signature) > leaves) continue;
         Cut c;
-        if (!merge(x, y, leaves, c)) continue;
+        Places at;
+        if (!join(x, y, leaves, c, at)) continue;
         // Skip a cut that contains another one, and drop those that contain this one.
         const auto inside = [](const Cut& p, const Cut& q) {
           return p.size <= q.size && !(p.signature & ~q.signature) &&
@@ -407,6 +436,7 @@ void Mapper::pass(const Aig& net, const Options& options, int kind, std::mt19937
         if (std::any_of(found_.begin(), found_.end(), [&](const Cut& d) { return inside(d, c); }))
           continue;
         std::erase_if(found_, [&](const Cut& d) { return inside(c, d); });
+        c.table = conjunction(x, y, inverted, at);
         c.form = form(c.table);
         price(c);
         if (found_.size() < limit) {
@@ -617,8 +647,7 @@ Aig Mapper::build(const Aig& net) const {
   return result;
 }
 
-Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
-                std::uint64_t& work) {
+void Mapper::prepare(const Aig& net, const Options& options) {
   const std::size_t nodes = net.num_nodes();
   if (forms_.size() > (1u << 20)) {
     forms_.clear();
@@ -652,6 +681,13 @@ Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_
   }
   kept_[0] = 1;  // the constant is a cut without leaves
   cuts_[0] = Cut{};
+}
+
+Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
+                std::uint64_t& work) {
+  const std::size_t nodes = net.num_nodes();
+  options.stop.check();
+  prepare(net, options);
   pass(net, options, 0, rng, work);
   require(net, depth);
   for (int i = 0; i < options.flow_passes + options.exact_passes; ++i) {
@@ -665,4 +701,264 @@ Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_
   return build(net);
 }
 
-}  // namespace aig::search
+int Mapper::arrival(const Cut& cut) const {
+  const Form& f = forms_[cut.form];
+  return cut.phase == 2 ? tree_arrival(cut, f) : phase_arrival(cut, f, cut.phase);
+}
+
+// Finds the cuts and the points of every gate, from the inputs up.
+void Mapper::enumerate(const Aig& net, std::size_t points, const Options& options,
+                       std::mt19937_64& rng, std::uint64_t& work) {
+  const auto limit = static_cast<std::size_t>(options.cuts);
+  const int leaves = std::clamp(options.leaves, 2, kLeaves);
+  std::uint64_t merges = 0, rated = 0, timed = 0;
+  std::vector<Table> signatures;  // of the cuts found
+  std::vector<Point> curve;
+  const auto point = [&](int k, std::size_t i) -> const Point& {
+    const auto at = static_cast<std::size_t>(k);
+    return points_[at * point_stride_ + std::min<std::size_t>(i, pointed_[at] - 1u)];
+  };
+  // Keeps the points that no other one beats, and of too many those that save the most.
+  const auto insert = [&](const Point& p) {
+    std::size_t at = 0;
+    while (at < curve.size() && curve[at].cut.arrival <= p.cut.arrival) {
+      if (curve[at].cut.area <= p.cut.area) return;
+      ++at;
+    }
+    if (at > 0 && curve[at - 1].cut.arrival == p.cut.arrival) --at;
+    std::size_t to = at;
+    while (to < curve.size() && curve[to].cut.area >= p.cut.area) ++to;
+    curve.erase(curve.begin() + static_cast<std::ptrdiff_t>(at),
+                curve.begin() + static_cast<std::ptrdiff_t>(to));
+    curve.insert(curve.begin() + static_cast<std::ptrdiff_t>(at), p);
+    if (curve.size() <= points) return;
+    std::size_t least = 1;
+    float loss = 0;
+    for (std::size_t i = 1; i + 1 < curve.size(); ++i) {
+      // Area lost at the arrivals from this point up to the next one.
+      const float lost = (curve[i - 1].cut.area - curve[i].cut.area) *
+                         static_cast<float>(curve[i + 1].cut.arrival - curve[i].cut.arrival);
+      if (i == 1 || lost < loss) {
+        least = i;
+        loss = lost;
+      }
+    }
+    curve.erase(curve.begin() + static_cast<std::ptrdiff_t>(least));
+  };
+  for (NodeId node = net.first_and(); node < net.num_nodes(); ++node) {
+    if ((node & 255) == 0) options.stop.check();
+    const auto k = static_cast<std::size_t>(node);
+    const std::array<Lit, 2> in{net.fanin0[k], net.fanin1[k]};
+    const auto cuts = [&](Lit x) {
+      const auto at = static_cast<std::size_t>(index(x));
+      return std::span<const Cut>(&cuts_[at * stride_], kept_[at]);
+    };
+    const unsigned inverted = (in[0] & 1) | (in[1] & 1) << 1;
+    found_.clear();
+    signatures.clear();
+    curve.clear();
+    // Cuts by the area of their cheapest version, with a price for its levels.
+    const auto worse = [](const Cut& x, const Cut& y) { return x.area < y.area; };
+    const auto price = [&](Cut& c) {
+      const double noise =
+          options.noise > 0 ? 1 + options.noise * (static_cast<double>(rng() >> 11) * 0x1p-53) : 1;
+      std::size_t most = 1;
+      for (int i = 0; i < c.size; ++i)
+        most = std::max<std::size_t>(most, pointed_[static_cast<std::size_t>(c.leaf[i])]);
+      float lowest = 0;
+      std::int16_t earliest = 0;
+      for (std::size_t j = 0; j < most; ++j) {
+        Point p;
+        for (int i = 0; i < c.size; ++i) arrival_[c.leaf[i]] = point(c.leaf[i], j).cut.arrival;
+        rate(c, -1);
+        ++rated;
+        // Leaves with time left take their cheaper points.
+        double area = forms_[c.form].gates[c.phase];
+        const int goal = c.arrival;
+        for (int i = 0; i < c.size; ++i) {
+          const int leaf = c.leaf[i];
+          const std::size_t n = pointed_[static_cast<std::size_t>(leaf)];
+          std::size_t at = std::min(j, n - 1);
+          for (std::size_t up = n - 1; up > at; --up) {
+            arrival_[leaf] = point(leaf, up).cut.arrival;
+            ++timed;
+            if (arrival_[leaf] < goal && arrival(c) <= goal) {
+              at = up;
+              break;
+            }
+          }
+          arrival_[leaf] = point(leaf, at).cut.arrival;
+          area += point(leaf, at).flow;
+          p.leaf_arrival[static_cast<std::size_t>(i)] = static_cast<std::int16_t>(arrival_[leaf]);
+        }
+        p.cut = c;
+        p.cut.area = static_cast<float>(area * noise);
+        insert(p);
+        lowest = j == 0 ? p.cut.area : std::min(lowest, p.cut.area);
+        if (j == 0) earliest = c.arrival;
+      }
+      c.area = lowest;
+      c.arrival = earliest;
+    };
+    merges += cuts(in[0]).size() * cuts(in[1]).size();
+    for (const Cut& x : cuts(in[0]))
+      for (const Cut& y : cuts(in[1])) {
+        if (std::popcount(x.signature | y.signature) > leaves) continue;
+        Cut c;
+        Places at;
+        if (!join(x, y, leaves, c, at)) continue;
+        // Signatures rule out most pairs, so they lie together.
+        const auto inside = [](const Cut& p, const Cut& q) {
+          return p.size <= q.size && std::includes(q.leaf.begin(), q.leaf.begin() + q.size,
+                                                   p.leaf.begin(), p.leaf.begin() + p.size);
+        };
+        const std::size_t count = found_.size();
+        bool useless = false, better = false;
+        for (std::size_t i = 0; i < count && !useless; ++i) {
+          useless = !(signatures[i] & ~c.signature) && inside(found_[i], c);
+          better |= !(c.signature & ~signatures[i]);
+        }
+        if (useless) continue;
+        if (better) {
+          std::size_t to = 0;
+          for (std::size_t i = 0; i < count; ++i) {
+            if (!(c.signature & ~signatures[i]) && inside(c, found_[i])) continue;
+            if (to != i) {
+              found_[to] = found_[i];
+              signatures[to] = signatures[i];
+            }
+            ++to;
+          }
+          found_.resize(to);
+          signatures.resize(to);
+        }
+        c.table = conjunction(x, y, inverted, at);
+        c.form = form(c.table);
+        price(c);
+        found_.push_back(c);
+        signatures.push_back(c.signature);
+      }
+    // The cuts of the points stay, then mostly the earliest: larger cuts above may need them to
+    // save a level. The cheapest others fill the rest.
+    for (const Point& p : curve)
+      for (Cut& c : found_)
+        if (c.signature == p.cut.signature && c.leaf == p.cut.leaf && c.size == p.cut.size)
+          c.area = -1;
+    if (found_.size() > limit) {
+      const auto early = found_.begin() + static_cast<std::ptrdiff_t>(limit * 9 / 10);
+      std::partial_sort(found_.begin(), early, found_.end(), [](const Cut& x, const Cut& y) {
+        return x.arrival != y.arrival ? x.arrival < y.arrival : x.area < y.area;
+      });
+      for (auto c = found_.begin(); c != early; ++c) c->area = std::min(c->area, -0.5f);
+    }
+    std::sort(found_.begin(), found_.end(), worse);
+    if (found_.size() > limit) found_.resize(limit);
+    std::copy(found_.begin(), found_.end(), &cuts_[k * stride_]);
+    Cut self;
+    self.size = 1;
+    self.leaf[0] = static_cast<int>(k);
+    self.table = kMasks[0];
+    self.signature = Table{1} << (k & 63);
+    cuts_[k * stride_ + found_.size()] = self;
+    kept_[k] = static_cast<std::uint8_t>(found_.size() + 1);
+    for (Point& p : curve) p.flow = p.cut.area / std::max(1.0f, users_[k]);
+    std::copy(curve.begin(), curve.end(), &points_[k * point_stride_]);
+    pointed_[k] = static_cast<std::uint8_t>(curve.size());
+  }
+  work += 15 * merges + 40 * rated + 15 * timed;
+}
+
+// Picks the cheapest point of every gate that is early enough, from the outputs down.
+void Mapper::select(const Aig& net, int depth) {
+  const auto first = [&](Lit x) {
+    return points_[static_cast<std::size_t>(index(x)) * point_stride_].cut.arrival;
+  };
+  for (Lit x : net.pos) depth = std::max<int>(depth, first(x));
+  std::fill(required_.begin(), required_.end(), SHRT_MAX);
+  std::fill(refs_.begin(), refs_.end(), 0);
+  for (Lit x : net.pos) {
+    required_[index(x)] = depth;
+    ++refs_[index(x)];
+  }
+  for (NodeId k = net.num_nodes(); k-- > net.first_and();) {
+    const Point* p = &points_[k * point_stride_];
+    for (std::size_t i = pointed_[k]; --i > 0;)
+      if (p[i].cut.arrival <= required_[k]) {
+        p += i;
+        break;
+      }
+    const Cut& c = best_[k] = p->cut;
+    if (!refs_[k]) continue;
+    for (std::size_t i = 0; i < c.size; ++i) arrival_[c.leaf[i]] = p->leaf_arrival[i];
+    const auto span = spans(c);
+    for (std::size_t i = 0; i < c.size; ++i) {
+      ++refs_[c.leaf[i]];
+      int& need = required_[c.leaf[i]];
+      need = std::min(need, required_[k] - span[i]);
+    }
+  }
+  for (NodeId k = 0; k < net.first_and(); ++k) arrival_[k] = 0;
+  for (NodeId k = net.first_and(); k < net.num_nodes(); ++k)
+    arrival_[k] = best_[k].arrival = static_cast<std::int16_t>(arrival(best_[k]));
+}
+
+// Replaces cuts of the choice by known ones that add fewer gates and are early enough.
+void Mapper::refine(const Aig& net, std::uint64_t& work) {
+  std::uint64_t rated = 0, walked = 0;
+  for (NodeId k = net.first_and(); k < net.num_nodes(); ++k) {
+    const bool used = refs_[k] > 0;
+    if (used) {
+      walked += static_cast<std::uint64_t>(drop(best_[k]));
+      Cut best = best_[k];
+      rate(best, required_[k]);
+      int least = hold(best);
+      drop(best);
+      walked += static_cast<std::uint64_t>(least);
+      for (std::size_t i = 0; i + 1 < kept_[k]; ++i) {
+        Cut c = cuts_[k * stride_ + i];
+        rate(c, required_[k]);
+        ++rated;
+        if (c.arrival > required_[k] && c.arrival >= best.arrival) continue;
+        const int gates = hold(c);
+        drop(c);
+        walked += static_cast<std::uint64_t>(gates);
+        if (best.arrival > required_[k] || gates < least ||
+            (gates == least && c.arrival < best.arrival)) {
+          best = c;
+          least = gates;
+        }
+      }
+      best_[k] = best;
+      hold(best);
+    } else {
+      best_[k].arrival = static_cast<std::int16_t>(arrival(best_[k]));
+    }
+    arrival_[k] = best_[k].arrival;
+  }
+  work += 40 * rated + 5 * walked;
+}
+
+void Mapper::run(const Aig& net, const std::vector<int>& goals, int points,
+                 const Options& options, std::mt19937_64& rng, std::uint64_t& work,
+                 const std::function<bool(Aig)>& take) {
+  const std::size_t nodes = net.num_nodes();
+  options.stop.check();
+  prepare(net, options);
+  point_stride_ = static_cast<std::size_t>(points);
+  points_.resize(nodes * point_stride_);
+  pointed_.assign(nodes, 1);
+  for (NodeId k = 0; k < net.first_and(); ++k) points_[k * point_stride_] = Point{};
+  enumerate(net, point_stride_, options, rng, work);
+  for (int goal : goals) {
+    options.stop.check();
+    select(net, goal);
+    for (int i = 0; i < options.exact_passes; ++i) {
+      refine(net, work);
+      require(net, goal);
+    }
+    work += 200 * nodes;
+    if (!take(build(net))) return;
+  }
+}
+
+}  // namespace aig::cpu

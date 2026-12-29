@@ -5,7 +5,7 @@
 #include <climits>
 #include <utility>
 
-#include "sop.hpp"
+#include "cpu/sop.hpp"
 
 namespace aig::search {
 namespace {
@@ -15,7 +15,7 @@ using Table = std::uint64_t;
 // Exchanges variables x < y of a table.
 Table exchange(Table t, int x, int y) {
   const int shift = (1 << y) - (1 << x);
-  const Table high = kMasks[x] & ~kMasks[y];  // x is 1 and y is 0
+  const Table high = cpu::kMasks[x] & ~cpu::kMasks[y];  // x is 1 and y is 0
   const Table moved = (t ^ t >> shift) & high;
   return t ^ moved ^ moved << shift;
 }
@@ -29,7 +29,7 @@ const Remapper::Form& Remapper::form(Table table) {
   for (int phase = 0; phase < 2; ++phase) {
     const Table t = phase ? ~table : table;
     std::vector<Cube>& cubes = f.cubes[phase];
-    cover(t, t, kLeaves, cubes, 64);
+    cpu::cover(t, t, kLeaves, cubes, 64);
     int gates = std::max(0, static_cast<int>(cubes.size()) - 1);
     for (const Cube& q : cubes) gates += std::max(0, std::popcount(q.pos | q.neg) - 1);
     f.gates[phase] = gates;
@@ -73,9 +73,9 @@ void Remapper::rate(Cut& cut) {
       levels_.clear();
       for (unsigned left = q.pos | q.neg; left; left &= left - 1)
         levels_.push_back(arrival_[cut.leaf[std::countr_zero(left)]]);
-      products_.push_back(tree_level(levels_));
+      products_.push_back(cpu::tree_level(levels_));
     }
-    const int arrival = tree_level(products_);
+    const int arrival = cpu::tree_level(products_);
     if (arrival < cut.arrival || (arrival == cut.arrival && f.gates[phase] + below < cut.area)) {
       cut.arrival = arrival;
       cut.area = f.gates[phase] + below;
@@ -102,7 +102,7 @@ Aig Remapper::run(const Aig& net, int depth, int leaves, int limit, std::mt19937
     Cut c;
     c.size = 1;
     c.leaf[0] = k;
-    c.table = kMasks[0];
+    c.table = cpu::kMasks[0];
     c.signature = Table{1} << (k & 63);
     return c;
   };

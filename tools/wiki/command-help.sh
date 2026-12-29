@@ -4,7 +4,7 @@
 #
 # Usage: tools/wiki/command-help.sh BUILD/aig > Command-Help.md
 #
-# The command names come from kCommands in src/cli/command_loop.cpp, so a new
+# The command names come from src/run/include/run/commands.hpp, so a new
 # command appears here without editing this script. The page is printed only
 # after every command's help succeeded, so a failure never leaves a partial page.
 #
@@ -13,7 +13,7 @@
 # Aliases are names that only stand for another command (a second name for the
 # same handler, such as b -> balance) or for a fixed sequence of other commands
 # (a handler that calls at least two distinct engine methods, all of them other
-# commands' methods, such as resyn2rs), plus every named flow in kFlows.
+# commands' methods, such as resyn2rs), plus every named flow.
 set -euo pipefail
 
 if [[ $# -ne 1 || ! -f $1 || ! -x $1 ]]; then
@@ -32,23 +32,19 @@ fail() {
 # Drops trailing blank lines.
 strip_trailing_blanks() { sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'; }
 
-# Entries look like {"read", cmd_read}. Every {"..." entry in the table must parse,
-# so a change in the table's shape fails here instead of dropping commands.
-block=$(sed -n '/^const Command kCommands\[\]/,/^};/p' "$table")
-pairs=$(grep -o '{"[a-z_0-9]*", *cmd_[a-z_0-9]*}' <<<"$block" |
-  sed 's/{"\([a-z_0-9]*\)", *\(cmd_[a-z_0-9]*\)}/\2 \1/' || true)
-entries=$(grep -o '{"' <<<"$block" | wc -l || true)
+# Derive names from the same rows as the CLI handlers and the flow SDK.
+registry=$root/src/run/include/run/commands.hpp
+pairs=$(sed -nE 's/^  X\(([a-z_0-9]+), ([a-z_0-9]+),.*/cmd_\2 \1/p' "$registry")
+entries=$(grep -c '^  X(' "$registry")
 parsed=$(grep -c . <<<"$pairs" || true)
 [[ $parsed -gt 0 && $parsed -eq $entries ]] ||
-  fail "parsed $parsed of $entries entries in $table; update the parser"
+  fail "parsed $parsed of $entries entries in $registry; update the parser"
 
-# Named flows: entries in kFlows start a line with {"name", "description".
-flow_block=$(sed -n '/^const Flow kFlows\[\]/,/^};/p' "$table")
-flow_names=$(grep -o '^ *{"[a-z_0-9]*",' <<<"$flow_block" | sed 's/^ *{"\([a-z_0-9]*\)",/\1/' || true)
-flow_entries=$(grep -c '^ *{"' <<<"$flow_block" || true)
+flow_names=$(sed -nE 's/^    flow\("([a-z_0-9]+)",.*/\1/p' "$registry")
+flow_entries=$(grep -c '^    flow(' "$registry")
 flow_parsed=$(grep -c . <<<"$flow_names" || true)
 [[ $flow_parsed -gt 0 && $flow_parsed -eq $flow_entries ]] ||
-  fail "parsed $flow_parsed of $flow_entries named flows in $table; update the parser"
+  fail "parsed $flow_parsed of $flow_entries named flows in $registry; update the parser"
 while read -r name; do
   ! grep -qx "cmd_[a-z_0-9]* $name" <<<"$pairs" || fail "named flow $name shadows a command"
 done <<<"$flow_names"
@@ -112,6 +108,9 @@ help_of() {
 top=$("$binary" --help) || fail "'--help' exited with an error"
 [[ -n $top ]] || fail "'--help' printed nothing"
 
+run_help=$("$binary" run --help) || fail "'run --help' exited with an error"
+[[ -n $run_help ]] || fail "'run --help' printed nothing"
+
 commands=()
 sequences=()
 short_rows=()
@@ -147,6 +146,12 @@ page=$(
   echo '```text'
   strip_trailing_blanks <<<"$top"
   echo '```'
+  echo
+  echo "## aig run"
+  echo
+  echo '```text'
+  strip_trailing_blanks <<<"$run_help"
+  echo '```'
   for main in "${commands[@]}"; do
     echo
     echo "## $main"
@@ -180,4 +185,4 @@ page=$(
     echo '```'
   done
 )
-printf '%s\n' "$page"
+printf '%s\n' "$page" | sed 's/[[:blank:]]*$//'

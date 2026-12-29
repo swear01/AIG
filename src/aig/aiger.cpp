@@ -590,17 +590,21 @@ Result<std::string> write_aiger(const Aig& g) {
 }
 
 Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path) {
-  namespace fs = std::filesystem;
   auto bytes = write_aiger(g);
   if (!bytes) return std::unexpected(bytes.error());
+  return write_file_bytes(path, *bytes);
+}
+
+Result<void> write_file_bytes(const std::filesystem::path& path, std::string_view bytes) {
+  namespace fs = std::filesystem;
   const auto io_error = [&](const char* what, int error) {
     return std::unexpected(Error{ErrorCode::kIo, std::format("cannot {} '{}': {}", what,
                                                              path.string(), std::generic_category().message(error))});
   };
   // Writes everything and closes `fd`; returns 0 or the first errno.
   const auto put = [&](int fd, mode_t mode, bool set_mode) -> int {
-    const char* data = bytes->data();
-    std::size_t left = bytes->size();
+    const char* data = bytes.data();
+    std::size_t left = bytes.size();
     int error = 0;
     while (left > 0 && error == 0) {
       const auto n = ::write(fd, data, left);

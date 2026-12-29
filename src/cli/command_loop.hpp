@@ -10,13 +10,7 @@
 
 namespace aig::cli {
 
-enum class Mode {
-  batch,        // aig -f <script>: stop at the first error
-  interactive,  // aig: keep going after errors
-};
-
 struct LoopOptions {
-  Mode mode = Mode::interactive;
   bool prompt = false;  // print a prompt to `err` before each line (stdin is a terminal)
   std::function<void()> before_read{};  // called before each line is read
 };
@@ -35,7 +29,7 @@ struct CommandContext {
 Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::ostream& out,
                  const CommandContext& context = {});
 
-// Reads commands until EOF (or the first error in batch mode), printing one
+// Reads commands until EOF, printing one
 // `ok` / `error: <msg>` marker per command and flushing after each marker.
 // Returns the process exit status: 0 when every command and the final
 // pending-work flush succeeded, 1 otherwise.

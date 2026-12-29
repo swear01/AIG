@@ -1,19 +1,27 @@
 #include "search/search.hpp"
+#include "search/memory.hpp"
 
-#include "search/mapper.hpp"
-#include "search/rewriter.hpp"
-#include "search/sweep.hpp"
+#include "cpu/balance.hpp"
+#include "cpu/blend.hpp"
+#include "cpu/mapper.hpp"
+#include "cpu/rewriter.hpp"
+#include "cpu/sweep.hpp"
 
 #include <algorithm>
-#include <barrier>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <condition_variable>
+#include <cstdio>
 #include <ctime>
+#include <deque>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 namespace aig::search {
 namespace {
@@ -24,59 +32,140 @@ double process_cpu() {
   return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
 }
 
-bool add(Front& front, int depth, const Aig& net) {
-  const auto after = front.upper_bound(depth);
-  if (after != front.begin() && std::prev(after)->second.num_ands() <= net.num_ands()) return false;
-  for (auto it = front.lower_bound(depth); it != front.end();)
-    it = it->second.num_ands() >= net.num_ands() ? front.erase(it) : std::next(it);
-  front.emplace(depth, net);
-  return true;
-}
+// What a thread found and spent in one epoch.
+struct Batch {
+  std::vector<std::pair<int, Aig>> found;
+  std::map<int, double> served;  // estimated work per depth
+};
 
-struct Shared {
-  Front front;
-  std::map<int, double> spent;  // estimated work per depth
-  std::vector<std::pair<int, Aig>> starts;
-  bool stop = false;
+// The threads work through epochs of equal estimated work. In epoch e a thread knows what the
+// others did up to epoch e - lag, no matter how far they are, so that timing changes nothing.
+class Shared {
+ public:
+  decltype(Options::publish) publish;
+  Starts starts;
+  std::shared_ptr<const std::vector<Word>> functions;  // tables of the outputs
+  Front front;                                         // of the starts and the counted epochs
+  std::uint64_t epochs = 0;                            // that count
+  std::exception_ptr error;
+
+  // over() tells whether a time limit has passed.
+  Shared(int threads, std::uint64_t lag, std::uint64_t most, std::function<bool()> over)
+      : lag_(lag), most_(most), over_(std::move(over)), rows_(static_cast<std::size_t>(threads)) {}
+
+  // Ends `count` epochs of a thread, with all that it did in the first of them.
+  void complete(std::size_t index, Batch batch, std::uint64_t count) {
+    const std::lock_guard lock(mutex_);
+    Row& row = rows_[index];
+    row.batches.push_back(std::make_shared<const Batch>(std::move(batch)));
+    for (std::uint64_t i = 1; i < count; ++i) row.batches.push_back(nullptr);
+    row.done += count;
+    const std::uint64_t all = least(&Row::done);
+    // Work that ended after a limit does not count.
+    if (all > epochs && !stop_ && over_()) stop_ = true;
+    for (; epochs < all && !stop_; ++epochs) {
+      // Publish an entire exchange or none of it, even if copying a circuit throws.
+      // Most epochs have no finds: avoid copying the front on those.
+      std::optional<Front> next;
+      for (Row& x : rows_)
+        if (const auto& b = x.batches[epochs - x.dropped]; b && !b->found.empty()) {
+          if (!next) next.emplace(front);
+          for (const auto& [depth, net] : b->found) add_verified(*next, depth, net);
+        }
+      if (publish) publish(front, next ? &*next : nullptr);
+      if (next) front.swap(*next);
+      stop_ = most_ && epochs + 1 >= most_;
+    }
+    changed_.notify_all();
+  }
+  // Waits for what the next epoch of a thread may know, and returns the part that is new to it.
+  // Nothing if the search is over.
+  std::optional<std::vector<std::shared_ptr<const Batch>>> news(std::size_t index) {
+    std::unique_lock lock(mutex_);
+    Row& own = rows_[index];
+    const std::uint64_t need = own.done >= lag_ ? own.done - lag_ + 1 : 0;
+    changed_.wait(lock, [&] {
+      return stop_ || (least(&Row::done) >= need && !(most_ && own.done >= most_));
+    });
+    if (stop_) return std::nullopt;
+    std::vector<std::shared_ptr<const Batch>> result;
+    for (; own.seen < need; ++own.seen)
+      for (const Row& x : rows_)
+        if (const auto& b = x.batches[own.seen - x.dropped]; b && &x != &own) result.push_back(b);
+    for (const std::uint64_t known = std::min(epochs, least(&Row::seen)); Row& x : rows_)
+      for (; x.dropped < known; ++x.dropped) x.batches.pop_front();
+    return result;
+  }
+  void fail(std::exception_ptr e) {
+    const std::lock_guard lock(mutex_);
+    if (!error) error = std::move(e);
+    stop_ = true;
+    changed_.notify_all();
+  }
+
+ private:
+  struct Row {
+    std::deque<std::shared_ptr<const Batch>> batches;  // from epoch `dropped` on
+    std::uint64_t dropped = 0, done = 0, seen = 0;     // epochs
+  };
+  std::uint64_t least(std::uint64_t Row::*count) const {
+    std::uint64_t n = ~std::uint64_t{0};
+    for (const Row& x : rows_) n = std::min(n, x.*count);
+    return n;
+  }
+  std::uint64_t lag_, most_;
+  std::function<bool()> over_;
+  std::vector<Row> rows_;
+  bool stop_ = false;
+  std::mutex mutex_;
+  std::condition_variable changed_;
 };
 
 struct Worker {
   const Options& options;
   Shared& shared;
   Engine engine;
-  Front front;  // the shared front of the last exchange and own finds since
-  std::vector<std::pair<int, Aig>> found;
-  std::map<int, double> spent, served;  // own view of all work; own work since the exchange
-  std::uint64_t next;                   // clock of the next exchange
-  std::exception_ptr error;
+  std::size_t index;
+  Front front;                   // of the starts, all own finds and those of the others so far
+  std::map<int, double> spent;   // estimated work per depth, likewise
+  Batch batch;                   // of this epoch
+  std::uint64_t epoch, next;     // work per epoch, and the clock at the end of this one
   // Passes over whole circuits.
-  Mapper mapper;
-  Rewriter rewriter;
+  cpu::Mapper mapper;
+  cpu::Rewriter rewriter;
   std::mt19937_64 rng;
   std::map<int, double> rebuilt;  // own work of them per starting depth
+  std::uint64_t rejected = 0;
   double rebuild_work = 0;
   // Episodes of area steps only: own work per depth, and the size that the last one left.
   std::map<int, std::pair<double, std::uint32_t>> polished;
   double polish_work = 0;
   double fresh_work = 0;  // the part of it on rebuilt circuits
 
-  Worker(const Options& o, Shared& s, int index, const Aig& golden)
+  Worker(const Options& o, Shared& s, int i)
       : options(o),
         shared(s),
-        engine(o.seed * 1000003 + static_cast<std::uint64_t>(index), golden, o.settings),
-        next(0),
-        rng(o.seed * 7919 + static_cast<std::uint64_t>(index)) {}
+        engine(o.seed * 1000003 + static_cast<std::uint64_t>(i), s.starts[0].second.num_pis,
+               s.functions, o.settings),
+        index(static_cast<std::size_t>(i)),
+        front(s.front),
+        epoch(std::max<std::uint64_t>(1, static_cast<std::uint64_t>(o.epoch_ms * 1e6))),
+        next(engine.clock() + epoch),
+        rng(o.seed * 7919 + static_cast<std::uint64_t>(i)) {}
 
-  void start_epoch() {
-    // An own circuit as good as the shared one stays, so that the threads remain different.
-    Front merged = shared.front;
-    for (auto& [depth, net] : merged)
-      if (const auto own = front.find(depth);
-          own != front.end() && own->second.num_ands() == net.num_ands())
-        net = std::move(own->second);
-    front = std::move(merged);
-    spent = shared.spent;
-    next = std::max(next, engine.clock()) + static_cast<std::uint64_t>(options.epoch_ms * 1e6);
+  // Ends the epochs up to the clock and learns what the others found. Of equally small circuits
+  // the own one stays, so that the threads remain different. Returns false after the last epoch.
+  bool exchange() {
+    const std::uint64_t count = (engine.clock() - next) / epoch + 1;
+    next += count * epoch;
+    shared.complete(index, std::exchange(batch, {}), count);
+    const auto news = shared.news(index);
+    if (!news) return false;
+    for (const auto& b : *news) {
+      for (const auto& [depth, net] : b->found) add_verified(front, depth, net);
+      for (const auto& [depth, work] : b->served) spent[depth] += work;
+    }
+    return true;
   }
   void record() {
     const int depth = engine.depth();
@@ -85,9 +174,26 @@ struct Worker {
         static_cast<int>(std::prev(after)->second.num_ands()) <= engine.area())
       return;
     if (!engine.correct()) throw std::logic_error("rewriting changed the function");
-    const Aig net = engine.save();
-    add(front, depth, net);
-    found.emplace_back(depth, net);
+    // A step can leave equal gates.
+    const Aig saved = engine.save();
+    std::uint64_t work = 0;
+    Aig net = cpu::sweep(saved, work);
+    if (net.num_ands() < saved.num_ands() && !cpu::computes(net, *shared.functions, work)) {
+      warn_invalid();
+      net = saved;
+    }
+    engine.advance(work);
+    add(net);
+  }
+  // Adds a verified circuit to the front and tells the others.
+  void add(const Aig& net) {
+    const int depth = static_cast<int>(aig::depth(net));
+    add_verified(front, depth, net);
+    batch.found.emplace_back(depth, net);
+  }
+  void warn_invalid() {
+    std::fprintf(stderr, "warning: worker %zu discarded invalid pass (total %llu)\n", index,
+                 static_cast<unsigned long long>(++rejected));
   }
   // Replaces the own circuit of this depth by an equally large one, to go on from there later.
   void drift() {
@@ -111,7 +217,7 @@ struct Worker {
     const int depth = static_cast<int>(aig::depth(net));
     Aig result = net;
     if (pick(4)) {
-      Mapper::Options o;
+      cpu::Mapper::Options o;
       o.leaves = 4 + pick(3);
       o.cuts = o.leaves == 4 ? 8 + pick(9) : 5 + pick(14);
       o.flow_passes = 1 + pick(2);
@@ -132,16 +238,298 @@ struct Worker {
       }
       result = mapper.run(result, goal, o, rng, work);
     }
-    result = sweep(result, work);
+    result = cpu::sweep(result, work);
     const int rounds = 1 + pick(4), least = pick(4) ? 0 : 1;
     for (int i = 0; i < rounds; ++i) {
-      Rewriter::Options o;
+      cpu::Rewriter::Options o;
       o.cuts = 6 + pick(7);
       o.least = least;
       if (pick(4) == 0) o.leaves = 6 + pick(6);
       result = rewriter.run(result, 0, o, rng, work);
     }
     return result;
+  }
+  // Maps the circuit once for several depths and rewrites the most promising results. Returns the
+  // best of them compared with the front.
+  Aig ladder(const Aig& net, std::uint64_t& work) {
+    const Settings& cfg = options.settings;
+    const int depth = static_cast<int>(aig::depth(net));
+    cpu::Mapper::Options o;
+    o.leaves = 4 + pick(3);
+    o.cuts = o.leaves == 4 ? 8 + pick(9) : 5 + pick(14);
+    o.exact_passes = pick(3);
+    o.noise = uniform() < 0.7 ? 0.3 * uniform() : 0;
+    o.trees = cfg.rebuild_trees > 0 && uniform() < cfg.rebuild_trees;
+    // This depth, one less, and others around, of the lengths that the front has.
+    std::vector<int> goals{depth, std::max(1, depth - 1)};
+    const int low = std::max(1, front.begin()->first - 1);
+    const int high = std::max(low + 1, std::min(std::prev(front.end())->first, depth * 3 / 2 + 2));
+    for (int i = static_cast<int>(cfg.ladder_goals) - 2; i > 0; --i)
+      goals.push_back(low + pick(high - low + 1));
+    std::sort(goals.begin(), goals.end());
+    goals.erase(std::unique(goals.begin(), goals.end()), goals.end());
+    struct Result {
+      double ratio;
+      Aig net;
+    };
+    std::vector<Result> results;
+    const auto ratio = [&](const Aig& x) {
+      return static_cast<double>(x.num_ands()) / area_near(static_cast<int>(aig::depth(x)));
+    };
+    mapper.run(net, goals, static_cast<int>(cfg.ladder_points), o, rng, work, [&](Aig x) {
+      x = cpu::sweep(x, work);
+      const double r = ratio(x);
+      if (std::none_of(results.begin(), results.end(), [&](const Result& y) {
+            return y.net.num_ands() == x.num_ands() && aig::depth(y.net) == aig::depth(x);
+          }))
+        results.push_back({r, std::move(x)});
+      return true;
+    });
+    const auto better = [](const Result& x, const Result& y) { return x.ratio < y.ratio; };
+    std::stable_sort(results.begin(), results.end(), better);
+    if (results.size() > static_cast<std::size_t>(cfg.ladder_kept))
+      results.erase(results.begin() + static_cast<std::ptrdiff_t>(cfg.ladder_kept), results.end());
+    const int rounds = 1 + pick(4), least = pick(4) ? 0 : 1;
+    for (Result& x : results) {
+      for (int i = 0; i < rounds; ++i) {
+        cpu::Rewriter::Options r;
+        r.cuts = 6 + pick(7);
+        r.least = least;
+        if (pick(4) == 0) r.leaves = 6 + pick(6);
+        x.net = rewriter.run(x.net, 0, r, rng, work);
+      }
+      x.ratio = ratio(x.net);
+    }
+    std::stable_sort(results.begin(), results.end(), better);
+    // The caller sees the first one; the others go to the front from here.
+    for (std::size_t i = results.size(); i-- > 1;) offer(results[i].net);
+    return std::move(results[0].net);
+  }
+  // Passes over whole circuits, cheap ones first, so that a short search has the results of a
+  // fixed flow early: maps a start for several depths and rewrites the results as long as they
+  // shrink, then does the same once more from what that left. The threads share the starts. If
+  // there are more threads than starts, those of one start differ in what they do first.
+  template <class Proceed>
+  void open(Proceed proceed) {
+    const Settings& cfg = options.settings;
+    std::vector<Aig> nets;
+    for (const auto& [depth, net] : front) nets.push_back(net);
+    if (nets.size() > static_cast<std::size_t>(cfg.opening))
+      nets.resize(static_cast<std::size_t>(cfg.opening));
+    struct Track {
+      Aig net;
+      double gain;  // share of the gates that the last round saved, or a guess
+      int rounds = 0, misses = 0;
+    };
+    constexpr double kGuess = 0.1;
+    std::vector<Track> tracks;
+    const auto spend = [&](std::uint64_t& work) {
+      engine.advance(work);
+      work = 0;
+      return proceed();
+    };
+    const auto ratio = [&](const Aig& x) {
+      return static_cast<double>(x.num_ands()) / area_near(static_cast<int>(aig::depth(x)));
+    };
+    const auto follow = [&](Aig net) {
+      const auto depth = aig::depth(net);
+      for (Track& t : tracks)
+        if (aig::depth(t.net) == depth) {
+          if (net.num_ands() < t.net.num_ands()) t = {std::move(net), kGuess};
+          return;
+        }
+      tracks.push_back({std::move(net), kGuess});
+    };
+    // Zero-gain replacements change the structure, which lets later rounds save more. Once they
+    // save little, a round also resubstitutes, balances and maps, and then combines the versions.
+    const auto round = [&](Track& t, std::uint64_t& work) {
+      const auto before = static_cast<double>(t.net.num_ands());
+      const int depth = static_cast<int>(aig::depth(t.net));
+      std::vector<Aig> versions;
+      const auto rewrite = [&](int leaves) {
+        cpu::Rewriter::Options o;
+        o.least = 0;
+        o.leaves = leaves;
+        t.net = rewriter.run(t.net, 0, o, rng, work);
+        // Large tables make this slower than the rewriting, so only once per round.
+        if (leaves > 4) t.net = cpu::sweep(t.net, work);
+        versions.push_back(t.net);
+      };
+      const bool slow = t.gain < 5 * cfg.opening_least;
+      // Resubstitution saves gates that the others miss, but takes longer.
+      const auto resubstitute = [&] {
+        cpu::Rewriter::Options o;
+        o.least = 0;
+        o.leaves = 8;
+        o.added = 3;
+        t.net = rewriter.run(t.net, 0, o, rng, work);
+        versions.push_back(t.net);
+      };
+      const auto steps = [&] {
+        rewrite(4);
+        if (slow) resubstitute();
+        rewrite(8);
+        if (slow) resubstitute();
+        rewrite(4);
+      };
+      if (slow) {
+        versions.push_back(t.net);
+        t.net = cpu::balance(t.net, rng, work);
+      }
+      steps();
+      if (slow) {
+        cpu::Mapper::Options o;
+        o.trees = pick(3) == 0;
+        o.leaves = o.trees ? 6 : 4;
+        o.cuts = o.trees ? 12 : 8;
+        o.exact_passes = 1;
+        o.noise = 0.1;
+        mapper.run(t.net, {depth}, static_cast<int>(cfg.ladder_points), o, rng, work, [&](Aig x) {
+          t.net = std::move(x);
+          return true;
+        });
+        steps();
+        std::stable_sort(versions.begin(), versions.end(), [](const Aig& x, const Aig& y) {
+          return x.num_ands() < y.num_ands();
+        });
+        t.net = cpu::blend(versions, 0, rng, work);
+      }
+      if (offer(t.net, true) == Offer::invalid) return false;
+      t.gain = 1 - t.net.num_ands() / before;
+      t.misses = t.gain < cfg.opening_least ? t.misses + 1 : 0;
+      ++t.rounds;
+      return true;
+    };
+    double noise = 0;
+    const auto map = [&](const Aig& net, int leaves, std::uint64_t& work) {
+      const int depth = static_cast<int>(aig::depth(net));
+      cpu::Mapper::Options o;
+      o.noise = noise;
+      o.leaves = leaves;
+      o.cuts = leaves == 4 ? 8 : 16;
+      o.exact_passes = 1;
+      std::vector<int> goals{1, depth - 2, depth - 1, depth, depth + 2, depth * 5 / 4 + 2};
+      for (int tenths = 6; tenths < 10; ++tenths) goals.push_back(depth * tenths / 10);
+      for (int& goal : goals) goal = std::max(goal, 1);
+      std::sort(goals.begin(), goals.end());
+      goals.erase(std::unique(goals.begin(), goals.end()), goals.end());
+      bool going = true;
+      mapper.run(net, goals, static_cast<int>(cfg.ladder_points), o, rng, work, [&](Aig x) {
+        if (offer(x, true) != Offer::invalid) follow(std::move(x));
+        return going = spend(work);
+      });
+      return going;
+    };
+    // Rounds for the circuit that is about to improve the front the most. One that lags behind it
+    // drops out if ten more rounds like the last would not make up for that.
+    const auto rounds = [&](int most) {
+      std::uint64_t work = 0;
+      for (; most > 0; --most) {
+        auto next = tracks.end();
+        double least = 0;
+        for (auto it = tracks.begin(); it != tracks.end(); ++it) {
+          const Track& t = *it;
+          const double lag = ratio(t.net);
+          if (t.misses >= 2 || (t.rounds > 0 && lag * (1 - 10 * t.gain) > 1)) continue;
+          if (const double after = lag * (1 - t.gain); next == tracks.end() || after < least) {
+            next = it;
+            least = after;
+          }
+        }
+        if (next == tracks.end()) return true;
+        if (!round(*next, work)) tracks.erase(next);
+        if (!spend(work)) return false;
+      }
+      return true;
+    };
+    // Gate by gate, which costs less area than a new mapping when few paths are too long. Takes
+    // about `limit` of work.
+    const auto dive = [&](const Aig& net, std::uint64_t limit) {
+      const auto began = engine.clock();
+      engine.load(net);
+      const int area = engine.area();
+      while (engine.clock() - began < limit && engine.area() <= area * 1.1) {
+        const int depth = engine.depth();
+        if (depth <= 1 || !engine.deepen(depth - 1, cfg.exchange_low)) break;
+        if (engine.depth() < depth) record();
+        if (!proceed()) return false;
+      }
+      return true;
+    };
+    const auto cycle = [&](const std::vector<Aig>& from) {
+      std::uint64_t work = 0;
+      tracks.clear();
+      for (const Aig& net : from) follow(net);
+      for (const Aig& net : from)
+        if (!map(net, 4, work) || !rounds(2)) return false;
+      for (const Aig& net : from) {
+        const auto began = engine.clock();
+        if (!map(net, 6, work) || !dive(net, (engine.clock() - began) / 4)) return false;
+      }
+      // A second mapping of the shallowest result often saves another level.
+      return rounds(12) && map(Aig(front.begin()->second), 6, work) && rounds(INT_MAX);
+    };
+    // The other ways to begin: two mappings for depth in a row, or area first.
+    const auto deep = [&](const Aig& net) {
+      std::uint64_t work = 0;
+      return map(net, 6, work) && map(Aig(front.begin()->second), 6, work) && rounds(INT_MAX);
+    };
+    const auto small = [&](const Aig& net) {
+      follow(net);
+      return rounds(INT_MAX);
+    };
+    const std::size_t role = index / nets.size();
+    if (role > 2) noise = 0.15;
+    for (std::size_t n = index % nets.size(); n < nets.size();
+         n += static_cast<std::size_t>(options.threads)) {
+      const Aig& net = nets[n];
+      if (!(role % 4 == 1 ? deep(net) : role % 4 == 2 ? small(net) : cycle({net}))) return;
+      // Again from the smallest and the shallowest result, or from any two.
+      std::vector<Aig> again{std::prev(front.end())->second};
+      if (front.size() > 1) again.push_back(front.begin()->second);
+      if (role > 0) {
+        noise = 0.15;
+        for (Aig& x : again)
+          x = std::next(front.begin(), pick(static_cast<int>(front.size())))->second;
+      }
+      if (!cycle(again)) return;
+      noise = 0;
+    }
+    for (const auto& [depth, net] : Front(front)) {
+      const auto at = front.find(depth);
+      if (at == front.end()) continue;
+      engine.load(at->second);
+      int low = engine.area();
+      for (int dry = 0; dry < static_cast<int>(cfg.opening_dry); ++dry) {
+        if (!proceed()) return;
+        engine.shrink(depth, 0);
+        if (engine.area() < low) {
+          low = engine.area();
+          dry = 0;
+        }
+      }
+      record();
+    }
+  }
+  // Checks a circuit that a pass left and adds it to the front if it is better.
+  enum class Offer { skipped, accepted, invalid };
+  Offer offer(const Aig& candidate, bool as_it_is = false) {
+    if (!improves(candidate)) return Offer::skipped;
+    // The area steps load it when its turn comes.
+    std::uint64_t work = 0;
+    const Aig net = as_it_is ? candidate : cpu::sweep(candidate, work);
+    const bool valid = cpu::computes(net, *shared.functions, work);
+    engine.advance(work);
+    if (!valid) {
+      warn_invalid();
+      return Offer::invalid;
+    }
+    add(net);
+    return Offer::accepted;
+  }
+  bool improves(const Aig& net) const {
+    const auto after = front.upper_bound(static_cast<int>(aig::depth(net)));
+    return after == front.begin() || std::prev(after)->second.num_ands() > net.num_ands();
   }
   // Passes from the circuit of the depth that had the least work, until nothing improves.
   template <class Proceed>
@@ -160,17 +548,17 @@ struct Worker {
          --left) {
       const auto began = engine.clock();
       std::uint64_t work = 0;
-      net = pass(net, work);
+      const double share = options.settings.ladder;
+      net = share > 0 && uniform() < share ? ladder(net, work) : pass(net, work);
       engine.advance(work);
-      const auto after = front.upper_bound(static_cast<int>(aig::depth(net)));
-      if (after == front.begin() || std::prev(after)->second.num_ands() > net.num_ands()) {
-        engine.load(net);
-        record();
+      const Offer outcome = offer(net);
+      if (outcome == Offer::accepted) {
         left = static_cast<int>(options.settings.rebuild_steps) + 1;
       }
       const auto spent_now = static_cast<double>(engine.clock() - began);
       rebuild_work += spent_now;
       rebuilt[from] += spent_now;
+      if (outcome == Offer::invalid) break;
     }
   }
 
@@ -220,6 +608,10 @@ struct Worker {
       const Aig net = pass(front.at(from), passes);
       engine.advance(passes);
       engine.load(net);
+      if (!engine.correct()) {
+        warn_invalid();
+        engine.load(front.at(from));
+      }
       record();
       // A few steps per gate, so that a large circuit does not take over.
       auto left = static_cast<std::uint64_t>(options.settings.fresh_steps * engine.area());
@@ -252,15 +644,14 @@ struct Worker {
       polish(proceed);
   }
 
-  // Runs until exchange() returns false.
-  template <class Exchange>
-  void run(Exchange exchange) {
+  void run() {
     const Settings& cfg = options.settings;
     bool going = true;
     const auto proceed = [&] {
       while (going && engine.clock() >= next) going = exchange();
       return going;
     };
+    if (cfg.opening >= 1 && front.begin()->second.num_ands() > 0) open(proceed);
     while (proceed()) {
       if (front.begin()->second.num_ands() == 0) {  // wires only: nothing to improve
         engine.advance(next - engine.clock());
@@ -270,28 +661,10 @@ struct Worker {
         serve(proceed);
         continue;
       }
-      // Choose a depth by work done against its weight, down to one below the front.
-      const int least = front.begin()->first;
-      const int most = std::min(options.max_depth, std::prev(front.end())->first);
-      int goal = std::max(1, least - 1);
-      double lowest = 1e300;
-      for (int d = goal, last = std::max(goal, most); d <= last; ++d) {
-        const double t = spent[d] * std::pow(d, cfg.depth_bias) * (1 + 0.1 * engine.uniform());
-        if (t < lowest) {
-          lowest = t;
-          goal = d;
-        }
-      }
-      const int served_depth = goal;
-      // Start from this depth, or push down a circuit that is a few levels deeper.
-      auto from = front.upper_bound(goal + engine.pick(static_cast<int>(cfg.reach) + 1));
-      if (from != front.begin()) --from;
-      const Aig* net = &from->second;
-      if (engine.uniform() < cfg.dive_probability) goal = 1;
-      if (engine.uniform() < cfg.start_probability)
-        net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
+      const auto [served_depth, goal, net] =
+          aig::search::pick(front, shared.starts, spent, options.max_depth, cfg, engine);
       std::uint64_t began = engine.clock();
-      engine.load(*net);
+      engine.load(net);
       if (engine.uniform() < cfg.remap_probability) {
         engine.remap(goal);
         record();
@@ -335,7 +708,7 @@ struct Worker {
       }
       const auto work = static_cast<double>(engine.clock() - began);
       spent[served_depth] += work;
-      served[served_depth] += work;
+      batch.served[served_depth] += work;
     }
   }
 };
@@ -348,82 +721,76 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     throw std::invalid_argument("threads and epoch must be positive");
   if (!options.epochs && !(options.cpu_seconds > 0) && !(options.wall_seconds > 0))
     throw std::invalid_argument("the search needs a limit");
+  check_memory(starts, options.settings, options.threads, options.available_bytes);
   const double cpu_start = process_cpu();
   const auto wall_start = std::chrono::steady_clock::now();
   const auto wall = [&] {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
   };
 
-  Shared shared;
+  std::uint64_t rejected_starts = 0;
+  Shared shared(options.threads, static_cast<std::uint64_t>(options.settings.lag), options.epochs,
+                [&] {
+                  const auto over = [](double now, double limit) {
+                    return limit > 0 && now >= limit;
+                  };
+                  return over(process_cpu(), options.cpu_seconds) ||
+                         over(wall(), options.wall_seconds);
+                });
+  shared.publish = options.publish;
   {
-    Engine e(options.seed, starts[0], options.settings);
-    for (const Aig& net : starts) {
-      e.load(net);
-      if (!e.correct()) throw std::invalid_argument("starting circuits differ in function");
-      shared.starts.emplace_back(e.depth(), e.save());
-      add(shared.front, e.depth(), shared.starts.back().second);
+    if (starts[0].num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
+    shared.functions = std::make_shared<const std::vector<Word>>(cpu::outputs(starts[0]));
+    std::uint64_t work = 0;
+    for (const Aig& start : starts) {
+      if (start.num_pis != starts[0].num_pis || start.num_pos() != starts[0].num_pos())
+        throw std::invalid_argument("circuits differ in inputs or outputs");
+      Aig net = cpu::sweep(start, work);
+      if (!cpu::computes(net, *shared.functions, work)) {
+        if (!cpu::computes(start, *shared.functions, work))
+          throw std::invalid_argument("starting circuits differ in function");
+        net = start;
+        std::fprintf(stderr, "warning: discarded invalid initial sweep (total %llu)\n",
+                     static_cast<unsigned long long>(++rejected_starts));
+      }
+      const int depth = static_cast<int>(aig::depth(net));
+      add_verified(shared.front, depth, net);
+      shared.starts.emplace_back(depth, std::move(net));
     }
   }
-  std::vector<std::optional<Worker>> workers(static_cast<std::size_t>(options.threads));
-  std::uint64_t epochs = 0;
-  std::exception_ptr error;
-  // Runs alone, between epochs.
-  const auto merge = [&]() noexcept {
-    try {
-      for (auto& w : workers)
-        if (w->error && !error) error = w->error;
-      // Work that ended after a limit does not count.
-      const auto over = [](double now, double limit) { return limit > 0 && now >= limit; };
-      if (error || over(process_cpu(), options.cpu_seconds) || over(wall(), options.wall_seconds)) {
-        shared.stop = true;
-        return;
-      }
-      for (auto& w : workers) {
-        for (const auto& [depth, net] : w->found) add(shared.front, depth, net);
-        for (const auto& [depth, work] : w->served) shared.spent[depth] += work;
-        w->found.clear();
-        w->served.clear();
-      }
-    } catch (...) {
-      error = std::current_exception();
-    }
-    ++epochs;
-    shared.stop = error || (options.epochs && epochs >= options.epochs);
-  };
-  std::barrier barrier(options.threads, merge);
-  std::barrier ready(options.threads);
-  const auto body = [&](int index) {
-    std::optional<Worker>& w = workers[static_cast<std::size_t>(index)];
-    // Memory of an engine is touched first by its own thread.
-    std::exception_ptr failed;
-    try {
-      w.emplace(options, shared, index, starts[0]);
-    } catch (...) {
-      failed = std::current_exception();
-    }
-    if (failed) std::rethrow_exception(failed);  // out of memory: nothing to salvage
-    ready.arrive_and_wait();
-    const auto exchange = [&] {
-      barrier.arrive_and_wait();
-      if (shared.stop) return false;
-      w->start_epoch();
-      return true;
-    };
-    w->start_epoch();
-    try {
-      w->run(exchange);
-    } catch (...) {
-      w->error = std::current_exception();
-      barrier.arrive_and_wait();  // merge() sees the error and stops everyone
-    }
-  };
+  std::vector<std::optional<Worker>> workers;
   {
     std::vector<std::jthread> threads;
-    for (int i = 0; i < options.threads; ++i) threads.emplace_back(body, i);
+    try {
+      workers = decltype(workers)(static_cast<std::size_t>(options.threads));
+      threads.reserve(workers.size());
+      if (report) report->threads.reserve(report->threads.size() + workers.size());
+      for (int i = 0; i < options.threads; ++i)
+        threads.emplace_back([&, i] {
+          try {
+            // Memory of an engine is touched first by its own thread.
+            workers[static_cast<std::size_t>(i)].emplace(options, shared, i).run();
+          } catch (...) {
+            shared.fail(std::current_exception());
+          }
+        });
+    } catch (...) {
+      // Wake workers waiting for a thread that never started before joining them.
+      shared.fail(std::current_exception());
+    }
   }
-  if (error) std::rethrow_exception(error);
   if (report) {
-    report->epochs = epochs;
+    report->rejected_passes = rejected_starts;
+    for (const auto& w : workers)
+      if (w) report->rejected_passes += w->rejected;
+  }
+  if (shared.error) {
+    if (options.partial) *options.partial = std::move(shared.front);
+    if (report) report->epochs = shared.epochs;
+    std::rethrow_exception(shared.error);
+  }
+  if (report) {
+    report->epochs = shared.epochs;
     report->cpu_seconds = process_cpu() - cpu_start;
     report->wall_seconds = wall();
     for (const auto& w : workers) report->threads.push_back(w->engine.counts());

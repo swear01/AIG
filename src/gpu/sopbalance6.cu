@@ -1,5 +1,5 @@
 // Depth-oriented restructuring by balanced sums of products over 5- and 6-input cuts
-// (`rewrite -d -K 5|6`), after Mishchenko et al., "Delay Optimization Using SOP Balancing",
+// (`restructure -K 5|6`), after Mishchenko et al., "Delay Optimization Using SOP Balancing",
 // ICCAD 2011 (ABC `if -g -K 6 -C 8`). The passes and covers are those of sopbalance.cu; this
 // file differs in what a cut holds and how its cover is found:
 //
@@ -10,7 +10,7 @@
 //     walks and the commit of the round;
 //   * a cover of more than kMaxLocal ANDs is not a candidate (a replacement holds that many).
 //
-// The two files share no kernels: the 4-input pass is table driven and `cover` builds on its
+// The two files share no kernels: the 4-input pass is table driven and `restructure --area` builds on its
 // cut layout, so a common template would couple them for no saving at run time.
 #include <cooperative_groups.h>
 #include <cstdio>

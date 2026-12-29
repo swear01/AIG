@@ -5,12 +5,14 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <random>
 #include <vector>
 
 #include "aig/aig.hpp"
+#include "cpu/stop.hpp"
 
-namespace aig::search {
+namespace aig::cpu {
 
 class Mapper {
  public:
@@ -21,11 +23,17 @@ class Mapper {
     int exact_passes = 2;  // passes that choose cuts by the gates they add to the current choice
     double noise = 0;      // random share added to the areas, for different results
     bool trees = false;    // also build functions from blocks that share no signals
+    Stop stop{};
   };
   // The result has about `depth` levels, or as few as the cuts allow. `work` grows by an
   // estimate of the nanoseconds spent.
   Aig run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
           std::uint64_t& work);
+  // One circuit per goal, from one enumeration of the cuts: every gate keeps up to `points`
+  // ways to build it that trade arrival against area, and each goal picks among them. Passes on
+  // each result as soon as it is there, until `take` returns false.
+  void run(const Aig& net, const std::vector<int>& goals, int points, const Options& options,
+           std::mt19937_64& rng, std::uint64_t& work, const std::function<bool(Aig)>& take);
 
  private:
   static constexpr int kLeaves = 6;
@@ -41,6 +49,7 @@ class Mapper {
     // The tree: steps over the leaves (0-5) and earlier steps (6 and up), and its root literal.
     std::uint32_t steps = 0;
     std::uint8_t step_count = 0, root = 0;
+    bool split = false;  // the tree was looked for
   };
   // A conjunction or parity of literals 2 * signal + inverted.
   struct Step {
@@ -58,9 +67,31 @@ class Mapper {
     std::int16_t arrival = 0;
   };
 
+  // A way to build a gate, when each leaf arrives as given.
+  struct Point {
+    Cut cut;  // with its phase, arrival and area
+    std::array<std::int16_t, kLeaves> leaf_arrival{};
+    float flow = 0;  // area shared among the users
+  };
+
+  void prepare(const Aig& net, const Options& options);
+  void enumerate(const Aig& net, std::size_t points, const Options& options, std::mt19937_64& rng,
+                 std::uint64_t& work);
+  void select(const Aig& net, int depth);
+  void refine(const Aig& net, std::uint64_t& work);
+  int arrival(const Cut& cut) const;
   std::uint32_t form(Table table);
   void decompose(Table table, Form& f);
-  bool merge(const Cut& x, const Cut& y, int leaves, Cut& to) const;
+  using Places = std::array<std::array<std::uint8_t, kLeaves + 1>, 2>;
+  static bool join(const Cut& x, const Cut& y, int leaves, Cut& to, Places& at);
+  static Table conjunction(const Cut& x, const Cut& y, unsigned inverted, const Places& at);
+  // For each set of the first and of the last three leaves, the sum of 2^arrival above a base.
+  struct Weights {
+    std::array<std::array<std::uint64_t, 8>, 2> sums;
+    int base;
+  };
+  Weights weigh(const Cut& cut) const;
+  int cover_arrival(const Weights& w, const Form& f, int phase) const;
   int phase_arrival(const Cut& cut, const Form& f, int phase) const;
   int tree_arrival(const Cut& cut, const Form& f) const;
   // Earliest way to build a cut, or the smallest one that is early enough. Phase 0 and 1 are the
@@ -85,9 +116,12 @@ class Mapper {
   std::vector<Cut> cuts_;              // a fixed number of places per node
   std::vector<std::uint8_t> kept_;     // places in use
   std::vector<Cut> best_, found_;
+  std::vector<Point> points_;           // a fixed number of places per node, earliest first
+  std::vector<std::uint8_t> pointed_;   // places in use
+  std::size_t point_stride_ = 0;
   std::vector<int> arrival_, required_, refs_, stack_;
   std::vector<float> flow_, users_;
   std::size_t stride_ = 0;
 };
 
-}  // namespace aig::search
+}  // namespace aig::cpu

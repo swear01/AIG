@@ -19,20 +19,20 @@
 #include <vector>
 
 #include "aig/aig.hpp"
+#include "cpu/truth.hpp"
 #include "search/remap.hpp"
 
 namespace aig::search {
 
-using Word = std::uint64_t;
+using cpu::Word;
+using cpu::kMaxInputs;
+using cpu::kLeastSample;
+using cpu::table_words;
 
-inline constexpr std::uint32_t kMaxInputs = 20;
-// Least and most words per sampled table. The sample doubles while many candidates fail on the
-// complete tables and halves again when almost none do. Tables of functions with few patterns
-// repeat them to fill kLeastSample words.
-inline constexpr std::size_t kLeastSample = 16;
+// Samples grow on failed checks and shrink when almost none fail.
 inline constexpr std::size_t kMostSample = 256;
 
-// Search settings. `aig-search --set name=value` changes one; docs/architecture.md explains them.
+// Search settings. `aig run search --set name=value` changes one; docs/architecture.md explains them.
 struct Settings {
 #define AIG_SEARCH_SETTINGS(X)                                                                   \
   X(divisors, 1024)          /* signals considered per gate */                                   \
@@ -60,6 +60,14 @@ struct Settings {
   X(rebuild, 0)              /* share of the work spent on passes over whole circuits */         \
   X(rebuild_steps, 4)        /* passes without progress before starting over */                 \
   X(rebuild_between, 0)      /* passes that aim at a depth between two of the front */           \
+  X(opening, 0)              /* starts that first get passes over the whole circuit */          \
+  X(opening_least, 0.0005)   /* share of the gates that a round of them must save */            \
+  X(opening_dry, 60)         /* area steps without progress that end the opening */             \
+  X(ladder, 0)               /* passes over whole circuits that serve several depths */         \
+  X(ladder_points, 3)        /* ways to build a gate that they keep */                          \
+  X(ladder_goals, 6)         /* depths per pass */                                              \
+  X(ladder_kept, 3)          /* results per pass that are rewritten */                          \
+  X(lag, 1)                  /* epochs before the threads know what the others found */         \
   X(rebuild_trees, 0)        /* mapping passes that also split functions into blocks */          \
   X(polish, 0)               /* share of the work spent on area steps only */                    \
   X(polish_fresh, 0)         /* share of that which starts from a rebuilt circuit */             \
@@ -181,12 +189,17 @@ struct Counts {
 
 class Engine {
  public:
-  // All later circuits must compute the function of `golden`.
+  // Starts from `golden`; all later circuits must compute its function.
   Engine(std::uint64_t seed, const Aig& golden, const Settings& settings);
+  // Without a circuit until load(). `functions` holds the complete tables of all outputs.
+  Engine(std::uint64_t seed, std::uint32_t inputs,
+         std::shared_ptr<const std::vector<Word>> functions, const Settings& settings);
 
   void load(const Aig& net);
   Aig save() const;
   bool correct() const;  // compares all patterns of all outputs
+  // Whether levels, use counts, places, tables and samples match the gates. For tests; slow.
+  bool consistent() const;
   int area() const { return g_.area(); }
   int depth() const { return g_.depth(); }
 
@@ -282,7 +295,7 @@ class Engine {
   Remapper remapper_;
   Graph g_, base_, chosen_, empty_;
   std::vector<Word> input_hash_;
-  std::vector<Word> spec_;
+  std::shared_ptr<const std::vector<Word>> spec_;
   std::vector<std::uint32_t> sampled_;  // pattern behind each sample bit
   std::size_t next_sample_ = 0;
   int judged_ = 0, failed_checks_ = 0;  // since the sample size was last reviewed
@@ -326,6 +339,7 @@ class Engine {
   };
   std::vector<Open> open_;
   std::vector<Factor> up_, down_, up2_, down2_;
+  std::vector<int> equal_;  // literals
   std::vector<Word> rows_;
   struct Pick {
     int word, shift;  // sample word, first bit in the word of the pack
@@ -351,8 +365,5 @@ class Engine {
   // By kind of depth move: recent work, and how often its result was the best of a step.
   std::array<double, 4> kind_work_{}, kind_wins_{};
 };
-
-// Words of a complete truth table.
-std::size_t table_words(std::uint32_t inputs);
 
 }  // namespace aig::search

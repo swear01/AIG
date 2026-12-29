@@ -68,11 +68,11 @@ class Parsing(unittest.TestCase):
 
     def test_allowlist_matches_engine(self):
         """Every engine command that optimizes the graph is open to the explorer."""
-        source = open(os.path.join(HERE, "..", "..", "src", "cli", "command_loop.cpp")).read()
-        names = set()
-        for table in ("const Command kCommands[]", "const Flow kFlows[]"):
-            body = source.split(table, 1)[1].split("\n};", 1)[0]
-            names |= set(re.findall(r'^\s*\{"([a-z_0-9]+)",', body, re.M)) | set(re.findall(r'\{"([a-z_0-9]+)", *cmd_', body))
+        registry = os.path.join(HERE, "..", "..", "src", "run", "include", "run", "commands.hpp")
+        with open(registry) as f:
+            source = f.read()
+        names = set(re.findall(r'^  X\(([a-z_0-9]+),', source, re.M))
+        names.update(re.findall(r'^    flow\("([a-z_0-9]+)",', source, re.M))
         others = {"read", "write", "stats", "run", "checkpoint", "restore", "discard", "checkpoints",
                   "rewrite_pair"}  # rewrite_pair is not implemented
         self.assertLess(others, names)
@@ -123,6 +123,14 @@ class FakeSession(unittest.TestCase):
         os.environ.pop("FAKE_AIG_NO_CHECKPOINTS", None)
         kw.setdefault("lock_path", os.path.join(self.tmp.name, "lock"))
         return Session(FAKE, self.graph, depth_cap=20, trace_path=self.trace, **kw)
+
+    def test_replay_stops_on_error(self):
+        out = os.path.join(self.tmp.name, "output.aig")
+        with self.assertRaises(AigError):
+            replay(FAKE, self.graph, ["rewrite --max-depth 3"], out, None)
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual(replay(FAKE, self.graph, ["balance"], out, None)["depth"], 19)
+        self.assertTrue(os.path.isfile(out))
 
     def test_run_and_error(self):
         s = self.session()

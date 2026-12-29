@@ -6,7 +6,7 @@ project(AIG VERSION 0.2.0 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 option(AIG_CPU_ONLY
-  "Build only aig-search, tools/step_check, and the host libraries and tests; needs neither CUDA nor a download" OFF)
+  "Build the Linux CPU run entry, tools/step_check, and the host libraries and tests; needs neither CUDA nor a download" OFF)
 include(CTest)
 include(AigToolchain)
 if(NOT AIG_CPU_ONLY)
@@ -17,7 +17,8 @@ endif()
 # once it exists so modules can land independently.
 #   tools/gen_rwr_lib, src/rwr, tests/rwr -> aig_rwr
 #   src/aig, tests/aig                    -> aig_core
-#   src/search, tests/search              -> aig_search, aig-search (CPU only)
+#   src/search, tests/search              -> aig_search
+#   tools/gen_structures                  -> src/cpu/structures.inc
 #   tools/step_check, tests/step_check    -> pair_slice, step_check.sh (host only)
 #   src/cli                               -> aig_cli
 set(_aig_modules
@@ -28,9 +29,12 @@ set(_aig_modules
     src/eval
     src/refactor
     src/resub
+    src/cpu
     src/search
+    src/run
+    tools/gen_structures
     tools/step_check)
-set(_aig_tests tests/aig tests/rwr tests/analysis tests/resub tests/search tests/step_check)
+set(_aig_tests tests/aig tests/rwr tests/analysis tests/resub tests/search tests/run tests/step_check)
 if(NOT AIG_CPU_ONLY)
   list(APPEND _aig_modules src/gpu src/cli)
   list(APPEND _aig_tests tests/cec tests/gpu)
@@ -43,7 +47,17 @@ endforeach()
 
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp AND TARGET aig_cli)
   add_executable(aig src/main.cpp)
-  target_link_libraries(aig PRIVATE aig_cli aig_gpu aig_warnings)
+  target_link_libraries(aig PRIVATE aig_gpu_cli aig_warnings)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_subdirectory(src/flow)
+  if(AIG_CPU_ONLY)
+    add_executable(aig src/flow/cpu_main.cpp)
+  else()
+    target_compile_definitions(aig PRIVATE AIG_HAS_RUN)
+  endif()
+  target_link_libraries(aig PRIVATE aig_flow)
 endif()
 
 if(BUILD_TESTING)

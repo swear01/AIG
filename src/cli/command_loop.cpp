@@ -1,6 +1,7 @@
 #include "command_loop.hpp"
 
 #include "aig/dont_care.hpp"
+#include "run/commands.hpp"
 
 #include <CLI/CLI.hpp>
 
@@ -58,53 +59,33 @@ Result<> cmd_rewrite(Engine& engine, const std::vector<std::string>& args, std::
              [[maybe_unused]] const CommandContext& context) {
   CLI::App app("One round of single-output rewriting", "rewrite");
   RewriteOptions options;
-  SopBalanceOptions depth_options;
-  bool depth = false;
-  bool verbose = false;
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
-  app.add_option("--rounds", options.rounds,
-                 "Rounds in this command (default 1; 0 = until no AND is removed, or with -d until\n"
-                 "the depth no longer drops)");
-  auto* zero = app.add_flag("-z,--zero-gain", options.zero_gain,
-                            "Also accept replacements that remove no AND (ABC rewrite -z)");
-  auto* depth_flag = app.add_flag(
-      "-d,--depth", depth,
-      "Lower the depth instead: balanced sums of products over 4- to 6-input cuts (ABC if -g)");
-  depth_flag->excludes(zero);
-  app.add_option("--relax", depth_options.relax,
-                 "With -d: levels allowed above the best depth the restructuring reaches (default 0)")
-      ->needs(depth_flag);
-  app.add_option("-K", depth_options.leaves, "With -d: leaves of a cut, 4 to 6 (default 4; ABC if -g -K)")
-      ->needs(depth_flag)
-      ->check(CLI::Range(4u, 6u));
-  app.add_option("-C", depth_options.cuts,
-                 "With -d -K 5|6: cuts a node keeps, its own AND included, 2 to 16 (default 8; ABC if -C)")
-      ->needs(depth_flag)
-      ->check(CLI::Range(2u, 16u));
-  app.add_flag("-v", verbose, "With -d: print the counts and times of every round when the command ends")
-      ->needs(depth_flag);
+  app.add_option("--rounds", options.rounds, "Rounds (default 1; 0 = until no AND is removed)");
+  app.add_flag("-z,--zero-gain", options.zero_gain,
+               "Also accept replacements that remove no AND (ABC rewrite -z)");
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};
-  if (!depth) return engine.rewrite(options);
-  depth_options.max_depth = options.max_depth;
-  depth_options.rounds = options.rounds;
-  std::string report;
-  auto result = engine.sop_balance(depth_options, verbose ? &report : nullptr);
-  out << report;
-  return result;
+  return engine.rewrite(options);
 }
 
-Result<> cmd_cover(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
-             [[maybe_unused]] const CommandContext& context) {
-  CLI::App app(
-      "Rebuild the graph from a 4-input cut cover with the fewest cuts under the depth limit",
-      "cover");
+Result<> cmd_restructure(Engine& engine, const std::vector<std::string>& args, std::ostream& out,
+                         [[maybe_unused]] const CommandContext& context) {
+  CLI::App app("Rebuild from cuts for depth or a smaller cut cover", "restructure");
   SopBalanceOptions options;
-  options.area = true;
   bool verbose = false;
   app.add_option("--max-depth", options.max_depth, "Global logic depth limit");
-  app.add_flag("-v", verbose, "Print the counts and times when the command ends");
+  auto* area = app.add_flag("--area", options.area,
+                            "Use a single four-input cut cover targeting fewer cuts");
+  app.add_option("--rounds", options.rounds, "Rounds (default 1; 0 = until depth stops dropping)")
+      ->excludes(area);
+  app.add_option("--relax", options.relax, "Levels allowed above best depth (default 0)")
+      ->excludes(area);
+  app.add_option("-K", options.leaves, "Leaves per cut, 4 to 6 (default 4)")
+      ->excludes(area)->check(CLI::Range(4u, 6u));
+  app.add_option("-C", options.cuts, "Cuts kept with -K 5 or 6, 2 to 16 (default 8)")
+      ->excludes(area)->check(CLI::Range(2u, 16u));
+  app.add_flag("-v", verbose, "Report counts and times at the end of the command");
   auto parsed = parse(app, args, out);
   if (!parsed) return std::unexpected(parsed.error());
   if (*parsed == ParseOutcome::help) return {};
@@ -455,52 +436,14 @@ Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::os
 }
 
 const Command kCommands[] = {
-    {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
-    {"cover", cmd_cover},
-    {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
-    {"dcrefactor", cmd_dcrefactor},
-    {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
-    {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs}, {"fraig", cmd_fraig}, {"rewire", cmd_rewire},
-    {"checkpoint", cmd_checkpoint}, {"restore", cmd_restore}, {"discard", cmd_discard},
-    {"checkpoints", cmd_checkpoints},
+#define AIG_HANDLER(name, handler, ...) {#name, cmd_##handler},
+    AIG_INTERACTIVE_COMMANDS(AIG_HANDLER)
+#undef AIG_HANDLER
 };
 
-// Named flows: fixed sequences of other commands, run as one command. Steps are separated by
-// "; ". `--max-depth D` is added to every step. Without it every step keeps the depth it starts
-// from, as in resyn2rs, or with `keep_start_depth` every step may use the depth the flow starts
-// from (for graphs already at their target depth). Every step must be a command that takes
-// `--max-depth` and must not set it itself, since the flow appends the bound to each step.
-struct Flow {
-  std::string_view name;
-  std::string_view description;
-  std::string_view steps;
-  bool keep_start_depth = false;
-};
-
-// The one step command that bounds each of its own passes by the depth that pass starts from.
 constexpr std::string_view kResyn2rs = "resyn2rs";
 
-const Flow kFlows[] = {
-    {"kick3", "resyn2rs -F 3, then three rounds of depth restructuring, area recovery and fraig",
-     "resyn2rs -F 3; "
-     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
-     "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
-     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
-     "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
-     "rewrite -d --relax 2; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
-     "resyn2rs -F 3"},
-    {"qualrs", "resyn2rs, fraig, depth restructuring and two more resyn2rs passes",
-     "resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs"},
-    {"depthrs", "resyn2rs, depth restructuring until the depth stops dropping, then resyn2rs",
-     "resyn2rs; rewrite -d --rounds 0; resyn2rs"},
-    {"cleanrs", "resyn2rs followed by refactor, rewrite -z and balance",
-     "resyn2rs; refactor; rewrite -z; balance"},
-    {"polish", "Area polish within the depth the flow starts from; rerun it until ANDs stop falling",
-     "resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z",
-     true},
-};
-
-Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::string>& args,
+Result<> run_flow(const commands::Command& flow, Engine& engine, const std::vector<std::string>& args,
                   std::ostream& out, const CommandContext& context) {
   CLI::App app(std::string(flow.description), std::string(flow.name));
   app.footer("Steps: " + std::string(flow.steps));
@@ -602,8 +545,8 @@ Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::os
   if (tokens.empty()) return std::unexpected("empty command");
   auto it = std::ranges::find(kCommands, tokens.front(), &Command::name);
   if (it == std::ranges::end(kCommands)) {
-    auto flow = std::ranges::find(kFlows, tokens.front(), &Flow::name);
-    if (flow != std::ranges::end(kFlows)) {
+    const auto* flow = commands::find(tokens.front());
+    if (flow && flow->gpu == commands::Gpu::flow) {
       std::vector<std::string> args(tokens.begin() + 1, tokens.end());
       try {
         return run_flow(*flow, engine, args, out, context);
@@ -649,12 +592,11 @@ int run_command_loop(Engine& engine, std::istream& in, std::ostream& out, std::o
     } else {
       out << "error: " << one_line(result.error()) << '\n' << std::flush;
       failed = true;
-      if (options.mode == Mode::batch) return 1;
     }
   }
   if (options.prompt) err << '\n';
 
-  // End of script / EOF: run pending work without printing a marker.
+  // EOF: run pending work without printing a marker.
   if (auto done = engine.finish(); !done) {
     err << "aig: error: " << one_line(done.error()) << '\n' << std::flush;
     return 1;

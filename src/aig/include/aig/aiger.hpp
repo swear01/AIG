@@ -41,6 +41,9 @@ Result<Aig> read_aiger_file(const std::filesystem::path& path,
 // Binary AIGER bytes of a topological Aig (no symbols, no comment).
 // AIGER variable i is node i, so a canonical Aig round-trips byte for byte.
 Result<std::string> write_aiger(const Aig& g);
+// Regular files are replaced by rename after a successful write and close.
+// Like write_aiger_file, follows symlinks and writes pipes/devices in place.
+Result<void> write_file_bytes(const std::filesystem::path& path, std::string_view data);
 Result<void> write_aiger_file(const Aig& g, const std::filesystem::path& path);
 
 }  // namespace aig
