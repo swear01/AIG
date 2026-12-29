@@ -4,7 +4,7 @@
 #include "search/blend.hpp"
 #include "search/flows.hpp"
 #include "search/mapper.hpp"
-#include "search/rewriter.hpp"
+#include "cpu/rewriter.hpp"
 #include "search/sweep.hpp"
 
 #include <algorithm>
@@ -141,7 +141,7 @@ struct Worker {
   std::uint64_t epoch, next;     // work per epoch, and the clock at the end of this one
   // Passes over whole circuits.
   Mapper mapper;
-  Rewriter rewriter;
+  cpu::Rewriter rewriter;
   std::mt19937_64 rng;
   std::map<int, double> rebuilt;  // own work of them per starting depth
   std::uint64_t rejected = 0;
@@ -237,7 +237,7 @@ struct Worker {
     result = sweep(result, work);
     const int rounds = 1 + pick(4), least = pick(4) ? 0 : 1;
     for (int i = 0; i < rounds; ++i) {
-      Rewriter::Options o;
+      cpu::Rewriter::Options o;
       o.cuts = 6 + pick(7);
       o.least = least;
       if (pick(4) == 0) o.leaves = 6 + pick(6);
@@ -288,7 +288,7 @@ struct Worker {
     const int rounds = 1 + pick(4), least = pick(4) ? 0 : 1;
     for (Result& x : results) {
       for (int i = 0; i < rounds; ++i) {
-        Rewriter::Options r;
+        cpu::Rewriter::Options r;
         r.cuts = 6 + pick(7);
         r.least = least;
         if (pick(4) == 0) r.leaves = 6 + pick(6);
@@ -343,7 +343,7 @@ struct Worker {
       const int depth = static_cast<int>(aig::depth(t.net));
       std::vector<Aig> versions;
       const auto rewrite = [&](int leaves) {
-        Rewriter::Options o;
+        cpu::Rewriter::Options o;
         o.least = 0;
         o.leaves = leaves;
         t.net = rewriter.run(t.net, 0, o, rng, work);
@@ -354,7 +354,7 @@ struct Worker {
       const bool slow = t.gain < 5 * cfg.opening_least;
       // Resubstitution saves gates that the others miss, but takes longer.
       const auto resubstitute = [&] {
-        Rewriter::Options o;
+        cpu::Rewriter::Options o;
         o.least = 0;
         o.leaves = 8;
         o.added = 3;
@@ -574,7 +574,7 @@ struct Worker {
                                            : 0;
         net = sweep(mapper.run(net, depth, o, rng, work), work);
       } else {
-        Rewriter::Options o;
+        cpu::Rewriter::Options o;
         o.least = has('z') ? 0 : 1;
         o.keep_depth = !has('k');
         if (step[0] == 'f') o.leaves = 10;

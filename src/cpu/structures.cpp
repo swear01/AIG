@@ -1,10 +1,10 @@
-#include "search/structures.hpp"
+#include "cpu/structures.hpp"
 
 #include <array>
 #include <cstddef>
 #include <string_view>
 
-namespace aig::search {
+namespace aig::cpu {
 namespace {
 
 using Node = rwr::SubgraphNode;
@@ -71,4 +71,4 @@ std::span<const rwr::Subgraph> structures(std::uint8_t cls) noexcept {
   return std::span<const rwr::Subgraph>(kGraphs).subspan(from, to - from);
 }
 
-}  // namespace aig::search
+}  // namespace aig::cpu
