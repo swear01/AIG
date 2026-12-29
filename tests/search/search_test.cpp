@@ -412,6 +412,32 @@ void several_depths() {
   }
 }
 
+// In lane 1 the two products are identical, even with different multipliers.
+// The remaining pieces are all zero. Verify both polarities and the shared twins path.
+void digest_collision() {
+  Aig net = Aig::with_inputs(13);
+  const auto both = [&](Lit a, Lit b) { return net.add_and(std::min(a, b), std::max(a, b)); };
+  constexpr std::uint64_t seed = 2 * 0xc2b2ae3d27d4eb4full;
+  for (auto word : {seed ^ 0xfe5cd6a500000000ull, seed ^ 0x9e3779b1ull}) {
+    Lit sum = kLitFalse;
+    for (unsigned b = 0; b < 64; ++b) {
+      if (!((word >> b) & 1)) continue;
+      Lit term = kLitTrue;
+      for (unsigned i = 0; i < net.num_pis; ++i) {
+        const Lit x = net.pi_lit(i) ^ (~(64 + b) >> i & 1);
+        term = term == kLitTrue ? x : both(term, x);
+      }
+      sum = sum == kLitFalse ? term : lit_not(both(lit_not(sum), lit_not(term)));
+    }
+    net.add_po(sum);
+    net.add_po(lit_not(sum));
+  }
+  std::uint64_t work = 0;
+  const auto twin = search::twins(net, search::needed_gates(net, false), work);
+  EXPECT(twin[lit_id(net.pos[0])] != twin[lit_id(net.pos[2])]);
+  EXPECT(search::equivalent(net, search::sweep(net, work)));
+}
+
 // Functions that are 1 on two inputs only. A digest that mixes the halves of a word too little
 // takes some of them for constant, because the second input cancels what the first one changed.
 void sparse_functions() {
@@ -444,6 +470,7 @@ int main() {
   several_depths();
   whole_passes();
   sparse_functions();
+  digest_collision();
   engine_steps();
   remaps();
   shakes();
