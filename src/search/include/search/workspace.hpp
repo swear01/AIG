@@ -22,7 +22,7 @@ class Workspace {
   bool loaded() const { return loaded_; }
   std::uint64_t work() const { return engine_ ? engine_->clock() : 0; }
 
-  // Success means at least one replacement. dry=0 disables early stopping.
+  // Success means at least one replacement. dry counts consecutive steps without a new area minimum (0 disables).
   bool shrink(int depth, unsigned steps, int slack = 0, unsigned dry = 0,
               const cpu::Stop& stop = {});
   // Success means the goal was reached. A stuck step can shake before retrying.

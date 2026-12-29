@@ -41,15 +41,22 @@ Engine& Workspace::prepare() {
 
 bool Workspace::shrink(int depth, unsigned steps, int slack, unsigned dry, const cpu::Stop& stop) {
   if (depth < 0 || slack < 0) throw std::invalid_argument("negative depth or slack");
+  if (!steps) return false;
+  stop.check();
+  auto& engine = prepare();
+  int best = engine.area();
   bool changed = false;
   unsigned misses = 0;
   for (unsigned i = 0; i < steps && (!dry || misses < dry); ++i) {
-    stop.check();
-    auto& engine = prepare();
-    const int before = engine.area();
+    if (i) stop.check();
     snapshot_.reset();
     changed |= engine.shrink(depth, slack);
-    misses = engine.area() < before ? 0 : misses + 1;
+    if (engine.area() < best) {
+      best = engine.area();
+      misses = 0;
+    } else {
+      ++misses;
+    }
   }
   return changed;
 }
