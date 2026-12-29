@@ -1,11 +1,13 @@
 // Long random test of the CPU search, run by hand: search_stress CASES [FIRST_SEED [THREADS]].
 // Every case searches a random circuit with random settings, also those that are off by default,
-// twice. Prints the settings of a case that goes wrong; its seed as FIRST_SEED repeats it. Build
-// it with -fsanitize=address,undefined or -fsanitize=thread to look for errors in memory use and
-// in what the threads share.
+// twice. For a case that goes wrong, prints the command that repeats it and its settings. THREADS
+// is the most that a case may use. Build it with -fsanitize=address,undefined or -fsanitize=thread
+// to look for errors in memory use and in what the threads share.
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <random>
 #include <string>
@@ -25,9 +27,13 @@ struct Maker {
   int pick(int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); }
   Lit both(Lit a, Lit b) { return net.add_and(std::min(a, b), std::max(a, b)); }
   Lit either(Lit a, Lit b) { return lit_not(both(lit_not(a), lit_not(b))); }
-  Lit differ(Lit a, Lit b) { return both(either(a, b), lit_not(both(a, b))); }
+  Lit differ(Lit a, Lit b) {
+    const Lit one = either(a, b), two = both(a, b);
+    return both(one, lit_not(two));
+  }
   Lit any(NodeId from) {
-    return make_lit(from + static_cast<NodeId>(rng() % (net.num_nodes() - from)), rng() & 1);
+    const auto k = from + static_cast<NodeId>(rng() % (net.num_nodes() - from));
+    return make_lit(k, rng() & 1);
   }
 
   void loose() {  // random gates, mostly over recent ones
@@ -47,7 +53,8 @@ struct Maker {
       for (std::uint32_t j = 0; j < n; ++j) {
         const Lit p = both(net.pi_lit(i), net.pi_lit(n + j)), q = sum[i + j], x = differ(p, q);
         sum[i + j] = differ(x, carry);
-        carry = either(both(p, q), both(x, carry));
+        const Lit one = both(p, q), two = both(x, carry);
+        carry = either(one, two);
       }
       sum[i + n] = carry;
     }
@@ -69,7 +76,8 @@ struct Maker {
   Lit table(std::uint32_t inputs) {
     if (inputs == 0) return rng() & 1;
     const Lit s = net.pi_lit(inputs - 1), a = table(inputs - 1), b = table(inputs - 1);
-    return either(both(s, a), both(lit_not(s), b));
+    const Lit p = both(s, a), q = both(lit_not(s), b);
+    return either(p, q);
   }
   void random_functions() {
     net = Aig::with_inputs(static_cast<std::uint32_t>(3 + pick(6)));
@@ -134,15 +142,22 @@ std::string change(search::Settings& settings, Maker& m) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2) {
+  std::uint64_t cases = 0, from = 1;
+  int threads = 4;
+  const auto read = [&](int i, auto& to) {
+    if (i >= argc) return true;
+    const char* const end = argv[i] + std::strlen(argv[i]);
+    const auto [stop, error] = std::from_chars(argv[i], end, to);
+    return error == std::errc{} && stop == end;
+  };
+  if (argc < 2 || argc > 4 || !read(1, cases) || !read(2, from) || !read(3, threads) ||
+      threads < 1) {
     std::fprintf(stderr, "usage: search_stress CASES [FIRST_SEED [THREADS]]\n");
     return 2;
   }
-  const std::uint64_t cases = std::strtoull(argv[1], nullptr, 10);
-  const std::uint64_t from = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 1;
-  const int threads = argc > 3 ? std::max(1, std::atoi(argv[3])) : 4;
   std::uint64_t bad = 0, circuits = 0;
-  for (std::uint64_t seed = from; seed < from + cases; ++seed) {
+  for (std::uint64_t n = 0; n < cases; ++n) {
+    const std::uint64_t seed = from + n;
     Maker m{std::mt19937_64(seed), {}};
     m.make();
     if (m.pick(3) == 0)  // repeated, complemented and constant outputs
@@ -158,9 +173,9 @@ int main(int argc, char** argv) {
     const auto check = [&](bool ok, const char* what) {
       if (ok) return;
       ++bad;
-      std::printf("seed %llu: %s; inputs %u, threads %d%s\n",
-                  static_cast<unsigned long long>(seed), what, golden.num_pis, options.threads,
-                  settings.c_str());
+      std::printf("search_stress 1 %llu %d: %s; inputs %u, threads %d%s\n",
+                  static_cast<unsigned long long>(seed), threads, what, golden.num_pis,
+                  options.threads, settings.c_str());
       std::fflush(stdout);
     };
     try {

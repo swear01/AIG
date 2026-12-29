@@ -28,7 +28,10 @@ struct Builder {
   Aig net;
   Lit both(Lit a, Lit b) { return net.add_and(std::min(a, b), std::max(a, b)); }
   Lit either(Lit a, Lit b) { return lit_not(both(lit_not(a), lit_not(b))); }
-  Lit differ(Lit a, Lit b) { return both(either(a, b), lit_not(both(a, b))); }
+  Lit differ(Lit a, Lit b) {
+    const Lit one = either(a, b), two = both(a, b);
+    return both(one, lit_not(two));
+  }
   // 1 for a single assignment of the inputs, joined in a random order.
   Lit only(std::uint32_t row, std::mt19937_64& rng) {
     std::vector<Lit> parts;
@@ -43,7 +46,8 @@ struct Builder {
     Lit x = kLitFalse;
     for (int i = 0; i < gates; ++i) {
       const auto pick = [&] {
-        return make_lit(1 + static_cast<NodeId>(rng() % (net.num_nodes() - 1)), rng() & 1);
+        const auto k = 1 + static_cast<NodeId>(rng() % (net.num_nodes() - 1));
+        return make_lit(k, rng() & 1);
       };
       const Lit a = pick(), b = pick();
       x = rng() % 3 ? both(a, b) : differ(a, b);
@@ -107,7 +111,8 @@ void passes() {
     std::mt19937_64 rng(inputs);
     Builder b{net};
     const auto o = static_cast<std::size_t>(rng() % net.pos.size());
-    const Lit x = b.differ(net.pos[o], b.only(static_cast<std::uint32_t>(rng()), rng));
+    const auto row = static_cast<std::uint32_t>(rng());
+    const Lit x = b.differ(net.pos[o], b.only(row, rng));
     b.net.pos[o] = x;
     EXPECT(!search::computes(b.net, tables, work), inputs);
     EXPECT(!search::equivalent(b.net, net), inputs);
@@ -122,7 +127,9 @@ void searches() {
     Builder b{Aig::with_inputs(inputs)};
     for (int i = 0; i < 3; ++i) {
       const auto row = static_cast<std::uint32_t>(rng());
-      const Lit near = b.either(b.only(row, rng), b.only(row ^ (1u << rng() % inputs), rng));
+      const std::uint32_t beside = row ^ (1u << rng() % inputs);
+      const Lit one = b.only(row, rng), two = b.only(beside, rng);
+      const Lit near = b.either(one, two);
       b.net.add_po(i ? b.differ(b.random(20, rng), near) : near);
     }
     search::Engine e(seed, b.net, {});
