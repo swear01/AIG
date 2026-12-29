@@ -34,6 +34,36 @@ if [[ $2 == proof ]]; then
   run balance chain.aag --cpu --out proven
   grep -q '"depth":2,"ands":3,.*"verified":true' proven/summary.json
   test -f proven/d2.aig
+  # A 128-bit barrel shifter. The default SAT-only conflict budget
+  # runs out on the rewritten graph; FRAIG + SAT resolves the miter.
+  awk '
+  function gate(a,b) {
+      n += 2
+      gates = gates n " " a " " b "\n"
+      return n
+  }
+  BEGIN {
+      inputs = 135
+      n = 2 * inputs
+      for (i=0; i<128; i++) x[i] = 2*i + 2
+      for (step=1; step<128; step*=2) {
+          s = 256 + 2 * ++level
+          for (i=0; i<128; i++) {
+              a = gate(s+1, x[i])
+              if (i+step < 128) x[i] = gate(a+1, gate(s, x[i+step])+1)+1
+              else x[i] = a
+          }
+      }
+      print "aag", n/2, inputs, 0, 128, n/2-inputs
+      for (i=1; i<=inputs; i++) print 2*i
+      for (i=0; i<128; i++) print x[i]
+      printf "%s", gates
+  }
+  ' >shift.aag
+  run 'rewrite -z; resub -K 8' shift.aag --cpu --out shift
+  test ! -e shift/unproven
+  grep -q '"proof_verified":1' shift/summary.json
+  grep -q '"proof_seconds":' shift/summary.json
   # A one-row discrepancy passes the random screen but not SAT.
   {
     echo 'aag 48 48 0 1 0'
@@ -60,12 +90,18 @@ fi
 # A failed proof must not displace the proven reference or enter results.
 export AIG_ABC=/bin/false
 run balance chain.aag --cpu --out unknown
-grep -q '"results":\[{"depth":3,.*"verified":true}\],"unproven":\[{"depth":2,.*"verified":false}' unknown/summary.json
+grep -q '"results":\[{"depth":3,.*"verified":true}\],"unproven":\[{"depth":2,.*"verified":false,"reason":"abc_failed"}' unknown/summary.json
 test -f unknown/d3.aig
 test -f unknown/unproven/d2-0.aig
 test ! -e unknown/d2.aig
 if run balance chain.aag --out unknown 2>err; then exit 1; fi
 grep -q 'already' err
+for cause in abc_missing undecided; do
+  if [[ $cause == abc_missing ]]; then export AIG_ABC="$work/missing"; else export AIG_ABC=/bin/true; fi
+  run balance chain.aag --cpu --out "$cause"
+  grep -q '"verified":false,"reason":"'"$cause"'"' "$cause/summary.json"
+  test ! -e "$cause/d2.aig"
+done
 for cmd in search fraig; do
   if run "$cmd" chain.aag --cpu --out "$cmd" 2>err; then exit 1; fi
   grep -q '20 inputs' err
