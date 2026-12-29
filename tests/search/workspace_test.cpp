@@ -57,4 +57,28 @@ int main() {
   const auto before_pick = w.save();
   const auto selected = w.pick(front, starts, spent, 9);
   if (!search::equivalent(selected.net, chain) || w.save() != before_pick) return 13;
+
+  // Returning from an uphill step to the previous best is not a new best.
+  std::mt19937_64 rng(1);
+  Aig tree = Aig::with_inputs(8);
+  for (unsigned i = 0; i < 64; ++i) {
+    const Lit a = rng() % (2 * tree.num_nodes() - 2) + 2;
+    const Lit b = rng() % (2 * tree.num_nodes() - 2) + 2;
+    const Lit gate = tree.add_and(a, b);
+    if (i % 4 == 3) tree.add_po(gate);
+  }
+  search::Workspace uphill(tree, 1);
+  search::Engine expected(1, tree, {});
+  int best = expected.area(), misses = 0;
+  for (int i = 0; i < 100 && misses < 8; ++i) {
+    expected.shrink(12, 2);
+    if (expected.area() < best) {
+      best = expected.area();
+      misses = 0;
+    } else {
+      ++misses;
+    }
+  }
+  uphill.shrink(12, 100, 2, 8);
+  if (uphill.work() != expected.clock() || uphill.save() != expected.save()) return 14;
 }
