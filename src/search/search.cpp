@@ -1,6 +1,8 @@
 #include "search/search.hpp"
 #include "search/memory.hpp"
 
+#include "aig/aiger.hpp"
+
 #include "cpu/balance.hpp"
 #include "cpu/blend.hpp"
 #include "cpu/mapper.hpp"
@@ -19,6 +21,8 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -709,8 +713,20 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
   };
 
   std::uint64_t rejected_starts = 0;
+  bool checkpointed = false;
   Shared shared(options.threads, static_cast<std::uint64_t>(options.settings.lag), options.epochs,
                 [&] {
+                  // Diagnostic (swear01/aig-lab#165): write the front that the same search with
+                  // 1,800 CPU seconds less would return. The search itself is not changed.
+                  if (!checkpointed && options.cpu_seconds > 0 &&
+                      process_cpu() >= options.cpu_seconds - 1800) {
+                    checkpointed = true;
+                    for (const auto& [depth, net] : shared.front)
+                      if (!write_aiger_file(net, "/out/earlier-d" + std::to_string(depth) + ".aig"))
+                        throw std::runtime_error("cannot write the earlier front");
+                    std::fprintf(stderr, "earlier front at %.3f s, epoch %llu\n", process_cpu(),
+                                 static_cast<unsigned long long>(shared.epochs));
+                  }
                   const auto over = [](double now, double limit) {
                     return limit > 0 && now >= limit;
                   };
