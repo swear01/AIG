@@ -335,6 +335,7 @@ class Engine {
   };
   std::vector<Open> open_;
   std::vector<Factor> up_, down_, up2_, down2_;
+  std::vector<int> equal_;  // literals
   std::vector<Word> rows_;
   struct Pick {
     int word, shift;  // sample word, first bit in the word of the pack
