@@ -1,14 +1,14 @@
 # AIG Improve on GPU
 
-在 GPU 上執行的組合邏輯最佳化工具。它讀入 AIGER 格式的 AIG（And-Inverter Graph），寫出功能等價、AND 更少或深度更淺的 AIG，每一步都守住深度上限。
+組合邏輯最佳化工具。它讀入 AIGER 格式的 AIG（And-Inverter Graph），寫出功能等價、AND 更少或深度更淺的 AIG，每一步都守住深度上限。
 
-repo 裡有兩個獨立的命令列程式：
+同一支程式有以下用法：
 
 | 程式 | 適合 | 需要 |
 | --- | --- | --- |
 | `aig` | 幾萬到幾千萬個 AND 的電路。有 `balance`、`rewrite`、`refactor`、`resub`、`fraig`、`rewire` 等單一 pass，也有 `resyn2rs` 等現成流程 | NVIDIA GPU |
-| `aig-search` | 最多 20 個輸入的小電路，花時間搜尋整條深度對 AND 數的前緣 | 只用 CPU |
-| [`aig run` 試用版](docs/run.md) | 最多 20 個輸入，用一串指令或 C++20 編寫流程 | Linux CPU |
+| `aig run search` | 最多 20 個輸入的小電路，花時間搜尋整條深度對 AND 數的前緣 | 只用 CPU |
+| [`aig run`](docs/run.md) | 最多 20 個輸入，用一串指令或 C++20 編寫流程 | Linux CPU |
 
 在一張 RTX 4090 上，`resyn2` 流程比單執行緒的 [ABC](https://github.com/berkeley-abc/abc) 快約 60 到 500 倍，AND 數相當或更少；兩千三百萬個 AND 的圖約 2 秒跑完。量測方法與逐圖結果見 wiki 的 [Benchmarks](https://github.com/swear01/AIG/wiki/Benchmarks)。
 
@@ -30,7 +30,7 @@ ctest --test-dir build --output-on-failure
 
 ## 使用
 
-把指令存成腳本 `flow.aigs`，一行一條：
+完整建置的互動模式：執行 `build/aig`，一行一條輸入：
 
 ```text
 read in.aig
@@ -39,25 +39,24 @@ stats
 write out.aig
 ```
 
-```sh
-build/aig -f flow.aigs
-```
 
 [`resyn2rs`](https://github.com/swear01/AIG/wiki/Command-Reference#別名) 是建議的起點，依序執行 13 個 pass，預設每一步都不增加深度；用 `--max-depth D` 可以放寬到 D 層。`stats` 印出 AND 數、深度和前一條指令的時間。
 
-不帶 `-f` 時，`aig` 從 stdin 逐行讀指令，每條指令以一行 `ok` 或 `error: <訊息>` 結束。`checkpoint NAME` 和 `restore NAME` 可以記住並回到某個版本，方便從同一張圖比較不同流程。範例、深度上限和顯存設定見[使用方式](https://github.com/swear01/AIG/wiki/Usage)。
+不帶參數時，`aig` 從 stdin 逐行讀指令，每條指令以一行 `ok` 或 `error: <訊息>` 結束。`checkpoint NAME` 和 `restore NAME` 可以記住並回到某個版本，方便從同一張圖比較不同流程。範例、深度上限和顯存設定見[使用方式](https://github.com/swear01/AIG/wiki/Usage)。
 
 ## 沒有 GPU 的小型電路
 
-`aig-search` 是獨立的 CPU 執行檔，適合最多 20 個輸入、幾十到幾千個 AND 的電路。它從一張以上功能相同的 AIGER 出發，隨機搜尋整條深度對 AND 數的前緣。
+`aig run search` 是內建的多執行緒 CPU 搜尋，適合最多 20 個輸入、幾十到幾千個 AND 的電路。它從一張以上功能相同的 AIGER 出發，隨機搜尋整條深度對 AND 數的前緣。
 
 ```sh
 cmake -S . -B build-cpu -G Ninja -DAIG_CPU_ONLY=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cpu
-build-cpu/src/search/aig-search --out front --cpu 600 --threads 4 --seed 1 start*.aig
+build-cpu/aig run "rewrite -z; resub -K 8" in.aig --out first
+build-cpu/aig run examples/run/flow.cpp in.aig --out polish
+build-cpu/aig run search start*.aig --out front --cpu-seconds 600 --seconds 900 --threads 4 --seed 1
 ```
 
-每個深度寫一個 `front/<深度>.aig`。預設針對建置主機的指令集編譯，要搬到別台機器時加 `-DAIG_SEARCH_NATIVE=OFF`。做法見[架構](docs/architecture.md#cpu-小型電路搜尋)。
+每個前緣深度寫一個 `front/d<深度>.aig`，統計和驗證結果在 `front/summary.json`。流程寫法見[一頁說明](docs/run.md)。預設針對建置主機的指令集編譯，要搬到別台機器時加 `-DAIG_SEARCH_NATIVE=OFF`。做法見[架構](docs/architecture.md#cpu-小型電路搜尋)。
 
 ## 讓 LLM 探索流程
 

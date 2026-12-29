@@ -1,17 +1,17 @@
-# aig run：小電路 CPU 試用版
+# aig run：CPU 批次流程
 
-在試用目錄執行下面三行。每行都是獨立的例子；重跑請換一個輸出目錄。
+在範例目錄執行下面三行。每行都是獨立的例子；重跑請換一個輸出目錄。
 從原始碼建置時，用 Linux 的 `-DAIG_CPU_ONLY=ON`，執行檔在建置目錄，範例在 `examples/run/`，把 `tests/gpu/fixtures/iwls_ex277_before_resub.aig` 複製為 `demo.aig`。
 
 ```sh
-./aig run -c 'resyn2rs' demo.aig --out first
+./aig run 'resyn2rs' demo.aig --out first
 ./aig run flow.cpp demo.aig --out polish
 ./aig run epochs.cpp demo.aig --epochs 3 --seed 7 --out search
 ```
 
 **看結果。** 打開輸出目錄的 `summary.json`，看 `status`、`error` 和 `results`。每筆有深度、AND 數、檔名與驗證結果。起點也參賽；如果另一張電路不比它深、AND 也不比它多，就只留較好的那張。每個深度最多一個 `d深度.aig`。逾時、崩潰會回傳非零，仍輸出已驗證的結果。沒指定 `--out` 時用 `front`，不覆寫舊電路或摘要。
 
-**改流程。** `-c` 依序對每個輸入檔跑同一串指令、自動保留最後結果。改寫 C++ 時，編譯和載入都由工具做；最小的檔案是：
+**改流程。** 第一個位置參數以 `.cpp` 結尾才當成流程檔。指令字串 依序對每個輸入檔跑同一串指令、自動保留最後結果。改寫 C++ 時，編譯和載入都由工具做；最小的檔案是：
 
 ```cpp
 #include <aig/flow.hpp>
@@ -28,8 +28,10 @@ AIG_FLOW(my_flow) {
 - `c` 可以複製，`w.run` 回傳新電路，不改原圖。字串常數在編譯時檢查指令和旗標，動態字串用 `std::string` 或 `aig::text("resub -K %d", k)`；每串最多 4096 bytes。迴圈、條件直接寫 C++。
 - 支援 `balance`、`rewrite [-z] [-C 1..64]`、`refactor [-z] [-N 5..12]`、`resub [-K 4..12] [-N 0..2] [-F 0..9] [-z] [-l]`、`fraig`、`restructure [--goal 深度] [--noise 0..10]`、`resyn2rs`。不支援的指令或選項會報錯，不改走 GPU。
 - 逐閘修改：`w.load(d)` 後可呼叫 `w.shrink(d.depth())`、`w.deepen(目標深度)`、`w.shake(次數)`。用 `flow.keep(w.save())` 送出。每個流程至少要成功送出一次。
-- `--epochs N` 時，每輪最後呼叫 `flow.epoch()`；只有完整的輪次才算。`-c` 自動重複 N 輪。固定 `--seed`（預設 1）可重跑用同一亂數來源的流程，不保證任意 C++ 都可重現。
+- `--epochs N` 時，每輪最後呼叫 `flow.epoch()`；只有完整的輪次才算。指令字串自動重複 N 輪。固定 `--seed`（預設 1）可重跑用同一亂數來源的流程，不保證任意 C++ 都可重現。
 
-**限制。** 可給多個同功能、同 PI/PO 順序的組合 AIGER，最多 20 個輸入；以第一個原檔為準，逐一全驗。單執行緒，`--cpu` 指裝置。預設 `--seconds 60` 實際秒，可另限 `--cpu-seconds N`，先到先停。只計截止前主程序收齊的結果。預設 `--memory-mib 2048`，還受機器與 cgroup 可用記憶體限制；20 輸入的單份真值表每閘約 128 KiB，啟動前會連同暫存空間一起估算。
+**長時間搜尋。** `./aig run search demo.aig --threads 4 --cpu-seconds 300 --seconds 510 --seed 7 --set patience=600 --out long`。預設 1 個執行緒、`--epoch-ms 500`（每輪的估計工作量）、`--max-depth 64`。每次交換才計入一整輪；`--epochs N` 可固定交換次數。用 `./aig run search --settings` 列出所有可用設定。搜尋跑完時間預算是正常結束，設定固定輪數卻未跑完則報錯。
 
-**執行環境。** C++ 檔案需系統 g++ 支援 C++20（另限 30 秒編譯），只帶入該檔及內建標頭。`-c` 不需要編譯器。預設用 Landlock 與 seccomp 限制檔案和連網，無法啟用就報錯。只在已隔離的環境用 `--no-sandbox` 關閉檔案和網路限制。這不是完整的安全沙箱，請只跑信任的程式。
+**限制。** 可給多個同功能、同 PI/PO 順序的組合 AIGER，最多 20 個輸入；以第一個原檔為準，逐一全驗。除了 search，流程使用單執行緒，`--cpu` 指裝置。預設 `--seconds 60` 實際秒，可另限 `--cpu-seconds N`，先到先停。只計截止前主程序收齊的結果。預設 `--memory-mib 2048`，還受機器與 cgroup 可用記憶體限制；20 輸入的單份真值表每閘約 128 KiB，啟動前會連同暫存空間一起估算。
+
+**執行環境。** C++ 檔案需系統 g++ 支援 C++20（另限 30 秒編譯），只帶入該檔及內建標頭。指令字串和內建搜尋不需要編譯器。預設用 Landlock 與 seccomp 限制檔案和連網，無法啟用就報錯。只在已隔離的環境用 `--no-sandbox` 關閉檔案和網路限制。這不是完整的安全沙箱，請只跑信任的程式。

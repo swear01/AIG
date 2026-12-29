@@ -15,3 +15,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 aig_add_test(run_commands_test commands_test.cpp)
 target_link_libraries(run_commands_test PRIVATE aig_run)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME run_search_launch_failure
+    COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/search_launch_failure.sh $<TARGET_FILE:aig>
+      ${PROJECT_SOURCE_DIR}/tests/fixtures/aiger/and2.aig)
+  set_tests_properties(run_search_launch_failure PROPERTIES TIMEOUT 10)
+endif()

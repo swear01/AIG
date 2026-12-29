@@ -1,8 +1,8 @@
 # 給 agent 與貢獻者的規則
 
 - 權威規格是 [docs/architecture.md](docs/architecture.md)。改到行為時，同一個 PR 更新它。
-- `aig` 只支援 CUDA，所有指令都在 GPU 上執行；不要加回 CPU 後端或 `--backend`。主機端只留測試拿來對照的參考實作與 GPU 共用的標頭。
-- 例外是 `aig-search`（`src/search`）：小型電路專用的獨立 CPU 執行檔，不共用 `aig` 的指令。`-DAIG_CPU_ONLY=ON` 只建它、`tools/step_check` 和主機端測試，不需要 CUDA，也不下載東西。
+- 批次最佳化一律走 `aig run "指令" INPUT` 或 `aig run flow.cpp INPUT`。長時間搜尋是 `aig run search`，不另建執行檔。互動模式和流程共用 `src/run/include/run/commands.hpp`；不支援的指令或旗標必須報錯，不可偷換其他操作。
+- `-DAIG_CPU_ONLY=ON` 建置 Linux 上的 `aig run`、`tools/step_check` 和主機端測試，不需 CUDA，也不下載東西。互動模式需要 CUDA。所有正式結果都必須由主程序對照原始輸入檔驗證。
 - 需要 CUDA 裝置的測試用 `aig_add_gpu_test`（或 `aig_require_device`）註冊，沒有裝置時回報略過；需要 ABC 的測試在找不到 `$AIG_ABC` 或 PATH 上的 `abc` 時回報略過。
 - 使用說明在 [GitHub wiki](https://github.com/swear01/AIG/wiki)。wiki 只記兩件事：怎麼用這個工具，以及它內部怎麼實作；不記 PR 歷史、逐 PR 的量測或決策紀錄。它描述 `main` 現在的樣子，必須跟著 `main` 走。
 

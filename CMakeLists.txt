@@ -6,7 +6,7 @@ project(AIG VERSION 0.2.0 LANGUAGES CXX)
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 option(AIG_CPU_ONLY
-  "Build the Linux CPU run trial, aig-search, tools/step_check, and the host libraries and tests; needs neither CUDA nor a download" OFF)
+  "Build the Linux CPU run entry, tools/step_check, and the host libraries and tests; needs neither CUDA nor a download" OFF)
 include(CTest)
 include(AigToolchain)
 if(NOT AIG_CPU_ONLY)
@@ -17,7 +17,7 @@ endif()
 # once it exists so modules can land independently.
 #   tools/gen_rwr_lib, src/rwr, tests/rwr -> aig_rwr
 #   src/aig, tests/aig                    -> aig_core
-#   src/search, tests/search              -> aig_search, aig-search (CPU only)
+#   src/search, tests/search              -> aig_search
 #   tools/gen_structures                  -> src/cpu/structures.inc
 #   tools/step_check, tests/step_check    -> pair_slice, step_check.sh (host only)
 #   src/cli                               -> aig_cli
