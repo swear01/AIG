@@ -130,7 +130,7 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
       check(prctl(PR_SET_PDEATHSIG, SIGKILL), "pdeathsig");
       close(fds[0]);
       check(dup2(fds[1], channel), "dup channel");
-      check(close_range(channel + 1, ~0u, 0), "close inherited descriptors");
+      for (int fd = channel + 1; fd < 1024; ++fd) close(fd);  // diagnostic: kernel 4.18
       check(dup2(STDERR_FILENO, STDOUT_FILENO), "redirect stdout");
       check(dup2(check(open("/dev/null", O_RDONLY | O_CLOEXEC), "null input"), 0),
             "redirect stdin");
@@ -163,7 +163,6 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
   }
   close(fds[1]);
   Group group{pid, fds[0]};
-  group.pidfd = check(syscall(SYS_pidfd_open, pid, 0), "pidfd_open");
   check(fcntl(group.pipe, F_SETFL, O_NONBLOCK), "nonblocking pipe");
   clockid_t id;
   if (int e = clock_getcpuclockid(pid, &id))
@@ -191,15 +190,17 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
     if (expired && (!o.searching() || o.epochs)) throw std::runtime_error("time limit");
     return Usage{cpu, expired, service_cpu};
   };
-  pollfd pollers[] = {{group.pipe, POLLIN, 0}, {group.pidfd, POLLIN, 0}};
+  pollfd pollers[] = {{group.pipe, POLLIN, 0}};
   Usage usage{};
   for (;;) {
     if (auto t = budget(); t.expired) return t;
-    if (poll(pollers, 2, 10) < 0) {
+    if (poll(pollers, 1, 10) < 0) {
       if (errno == EINTR) continue;
       check(-1, "poll");
     }
-    bool exited = pollers[1].revents;
+    siginfo_t gone{};  // diagnostic: no pidfd on kernel 4.18; the leader stays waitable
+    check(waitid(P_PID, pid, &gone, WEXITED | WNOHANG | WNOWAIT), "waitid");
+    bool exited = gone.si_pid == pid;
     if (exited) kill(-pid, SIGKILL);
     char buffer[16384];
     if (gpu && !service) {
