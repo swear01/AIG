@@ -13,6 +13,7 @@
 #include <cstring>
 #include <new>
 
+#include "cpu/nh.hpp"
 #include "cpu/sweep.hpp"
 #include "cpu/sop.hpp"
 
@@ -36,25 +37,10 @@ int random_bit(Word x, std::mt19937_64& rng) {
   return std::countr_zero(x);
 }
 
+// Hash of a table up to complement, over all of its words: functions of single inputs, or that are
+// 1 on few of them, look the same in any small part. Equal hashes are compared in full.
 Word digest(const Word* t, std::size_t words) {
-  constexpr std::size_t kLanes = 16;
-  static_assert(kLeastSample % kLanes == 0);
-  const Word flip = Word{0} - (t[0] & 1);
-  std::array<Word, kLanes> lane;
-  for (std::size_t i = 0; i < kLanes; ++i) lane[i] = (i + 1) * 0xc2b2ae3d27d4eb4full;
-  // Multiply with carry: each step is one-to-one in the word and in the state.
-  // Four stretches of the table are enough: equal hashes are compared in full.
-  for (std::size_t w = 0; w < words; w += std::max(kLanes, words / 4))
-    for (std::size_t i = 0; i < kLanes; ++i) {
-      const Word v = lane[i] ^ t[w + i] ^ flip;
-      lane[i] = (v & 0xffffffffull) * 0xfe5cd6a5ull + (v >> 32);
-    }
-  Word x = 0x9e3779b97f4a7c15ull;
-  for (Word v : lane) {
-    x = (x ^ v) * 0xff51afd7ed558ccdull;
-    x ^= x >> 32;
-  }
-  return x;
+  return cpu::detail::first_sum(t, words);
 }
 
 bool same_table(const Word* p, const Word* q, Word flip, std::size_t words) {

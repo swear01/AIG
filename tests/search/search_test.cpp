@@ -485,6 +485,7 @@ void keyed_sums() {
     cpu::detail::Summary s;
     for (std::size_t w = 0; w < words; w += 64) s.add(input.data() + w, w, 64);
     EXPECT(s.digest() == expected);
+    EXPECT(cpu::detail::first_sum(input.data(), words) == expected[0]);
     for (auto& x : input) x = ~x;
   }
 }
@@ -582,6 +583,36 @@ void unused_gates() {
   EXPECT(report.epochs == 0 && front.size() == 1 && front.begin()->second.num_ands() == 2);
 }
 
+// The engine finds that a gate is constant or equal to another one, whichever inputs the functions
+// depend on. In a part of the truth table many inputs do not change.
+void equal_gates() {
+  for (std::uint32_t inputs = 13; inputs <= 20; ++inputs) {
+    std::mt19937_64 rng(inputs);
+    Aig once = Aig::with_inputs(inputs), twice = once;
+    const auto conj = [](Aig& g, Lit a, Lit b) {
+      return g.add_and(std::min(a, b), std::max(a, b));
+    };
+    for (int i = 0; i < 40; ++i) {
+      std::vector<Lit> x;
+      for (std::uint32_t v = 0; v < inputs; ++v) x.push_back(once.pi_lit(v) ^ (rng() & 1));
+      std::shuffle(x.begin(), x.end(), rng);
+      for (Aig* g : {&once, &twice})
+        g->add_po(conj(*g, conj(*g, x[0], x[1]), conj(*g, x[2], x[3])));
+    }
+    for (std::size_t i = 0, n = twice.pos.size(); i < n; ++i) {  // the same, joined differently
+      const NodeId k = lit_id(once.pos[i]), p = lit_id(once.fanin0[k]), q = lit_id(once.fanin1[k]);
+      twice.add_po(conj(twice, conj(twice, once.fanin0[p], once.fanin1[q]),
+                        conj(twice, once.fanin1[p], once.fanin0[q])));
+      // Never 1.
+      twice.add_po(conj(twice, once.pos[i], conj(twice, lit_not(once.fanin0[p]), once.fanin1[q])));
+    }
+    const int area = search::Engine(1, once, {}).area();
+    search::Engine e(1, twice, {});
+    EXPECT(e.area() == area);
+    EXPECT(e.consistent());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -596,6 +627,7 @@ int main() {
   unused_gates();
   engine_steps();
   consistency();
+  equal_gates();
   remaps();
   shakes();
   improves_adder();

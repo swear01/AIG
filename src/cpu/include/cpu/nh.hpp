@@ -18,4 +18,7 @@ struct Summary {
   Digest digest() const;
 };
 
+// The first sum of a complete table alone, for a hash whose matches are compared in full.
+std::uint64_t first_sum(const std::uint64_t* t, std::size_t words);
+
 }  // namespace aig::cpu::detail

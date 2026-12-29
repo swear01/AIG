@@ -71,6 +71,29 @@ void Summary::add(const Word* t, std::size_t from, std::size_t words) {
 #endif
 }
 
+std::uint64_t first_sum(const Word* t, std::size_t words) {
+  const Word flip = Word{0} - (t[0] & 1);
+  std::array<Word, 4> sums{};
+#ifdef __AVX2__
+  const __m256i mask = _mm256_set1_epi64x(static_cast<long long>(flip));
+  __m256i acc = _mm256_setzero_si256();
+  for (std::size_t w = 0; w < words; w += 4) {
+    const auto x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + w));
+    const auto key = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&keys.stream[0][w]));
+    const auto v = _mm256_add_epi32(_mm256_xor_si256(mask, x), key);
+    acc = _mm256_add_epi64(acc, _mm256_mul_epu32(v, _mm256_srli_epi64(v, 32)));
+  }
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(sums.data()), acc);
+#else
+  for (std::size_t w = 0; w < words; ++w) {
+    const Word x = t[w] ^ flip, key = keys.stream[0][w];
+    sums[w % 4] += Word{static_cast<std::uint32_t>(x + key)} *
+                   static_cast<std::uint32_t>((x >> 32) + (key >> 32));
+  }
+#endif
+  return sums[0] + sums[1] + sums[2] + sums[3];
+}
+
 Summary::Digest Summary::digest() const {
   Digest result{};
   for (int i = 0; i < 2; ++i)
