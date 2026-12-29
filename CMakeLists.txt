@@ -31,9 +31,10 @@ set(_aig_modules
     src/resub
     src/cpu
     src/search
+    src/run
     tools/gen_structures
     tools/step_check)
-set(_aig_tests tests/aig tests/rwr tests/analysis tests/resub tests/search tests/step_check)
+set(_aig_tests tests/aig tests/rwr tests/analysis tests/resub tests/search tests/run tests/step_check)
 if(NOT AIG_CPU_ONLY)
   list(APPEND _aig_modules src/gpu src/cli)
   list(APPEND _aig_tests tests/cec tests/gpu)
