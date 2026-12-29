@@ -1,0 +1,49 @@
+#include <stdexcept>
+
+#include "search/workspace.hpp"
+
+int main() {
+  using namespace aig;
+  Aig chain = Aig::with_inputs(10);
+  Lit x = chain.pi_lit(0);
+  for (unsigned i = 1; i < chain.num_pis; ++i) x = chain.add_and(x, chain.pi_lit(i));
+  chain.add_po(x);
+  search::Workspace w(chain, 17);
+  if (w.loaded() || w.save() != chain) return 1;
+  search::Front front;
+  if (!w.keep(front) || w.loaded()) return 2;
+  search::Engine direct(17, chain, {});
+  for (int round = 0; round < 2; ++round) {
+    bool changed = false;
+    for (int i = 0; i < 25; ++i) changed |= direct.shrink(9, 1);
+    if (w.shrink(9, 25, 1) != changed || !w.loaded() || w.save() != direct.save() ||
+        w.work() != direct.clock()) return 3;
+    w.load(w.save());
+    if (!w.loaded()) return 4;
+  }
+  // Load a different graph of the same function. Keep the sampled patterns and RNG.
+  Aig reversed = Aig::with_inputs(10);
+  x = reversed.pi_lit(9);
+  for (int i = 8; i >= 0; --i) x = reversed.add_and(x, reversed.pi_lit(i));
+  reversed.add_po(x);
+  w.load(reversed);
+  if (w.loaded() || w.save() != reversed) return 5;
+  direct.load(reversed);
+  direct.deepen(8, 1);
+  if (w.deepen(8, 1, 1) != (direct.depth() <= 8) || w.save() != direct.save()) return 6;
+  const auto held = w.save();
+  reversed.pos[0] ^= 1;
+  try {
+    w.load(reversed);
+    return 7;
+  } catch (const std::invalid_argument&) {
+    if (w.save() != held) return 8;
+  }
+  int checks = 0;
+  try {
+    w.shrink(9, 100, 0, 0, {[&] { return ++checks == 3; }});
+    return 9;
+  } catch (const cpu::Interrupted&) {
+    if (!w.loaded() || !search::equivalent(w.save(), chain)) return 10;
+  }
+}
