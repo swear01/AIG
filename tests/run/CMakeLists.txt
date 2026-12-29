@@ -1,2 +1,5 @@
 aig_add_test(run_policy_test policy_test.cpp)
 target_link_libraries(run_policy_test PRIVATE aig_run)
+
+aig_add_test(run_resources_test resources_test.cpp)
+target_link_libraries(run_resources_test PRIVATE aig_run)
