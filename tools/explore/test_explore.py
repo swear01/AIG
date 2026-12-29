@@ -124,6 +124,14 @@ class FakeSession(unittest.TestCase):
         kw.setdefault("lock_path", os.path.join(self.tmp.name, "lock"))
         return Session(FAKE, self.graph, depth_cap=20, trace_path=self.trace, **kw)
 
+    def test_replay_stops_on_error(self):
+        out = os.path.join(self.tmp.name, "output.aig")
+        with self.assertRaises(AigError):
+            replay(FAKE, self.graph, ["rewrite --max-depth 3"], out, None)
+        self.assertFalse(os.path.exists(out))
+        self.assertEqual(replay(FAKE, self.graph, ["balance"], out, None)["depth"], 19)
+        self.assertTrue(os.path.isfile(out))
+
     def test_run_and_error(self):
         s = self.session()
         r, st = s.run("rewrite")

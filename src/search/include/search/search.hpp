@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <map>
+#include <functional>
 #include <vector>
 
 #include "aig/aig.hpp"
@@ -22,6 +23,10 @@ struct Options {
   // found since the last exchange before that is dropped.
   double cpu_seconds = 0;
   double wall_seconds = 0;
+  // Called once per complete exchange under the exchange lock. Null means no changes.
+  std::function<void(const Front&, const Front*)> publish{};
+  // Captured before entering a restricted worker which cannot query procfs.
+  std::uint64_t available_bytes = 0;
   Front* partial = nullptr;  // receives counted results on worker or launch failure
 };
 

@@ -1,5 +1,5 @@
 // Command loop behaviour with a scripted engine: markers, comments, blank
-// lines, batch stop-on-error, interactive exit status and the EOF flush.
+// lines, interactive exit status and the EOF flush.
 #include <expected>
 #include <filesystem>
 #include <print>
@@ -147,10 +147,10 @@ struct Run {
   std::vector<std::string> calls;
 };
 
-Run run(const std::string& script, aig::cli::Mode mode, FakeEngine engine = {}, bool prompt = false) {
+Run run(const std::string& script, FakeEngine engine = {}, bool prompt = false) {
   std::istringstream in(script);
   std::ostringstream out, err;
-  int status = aig::cli::run_command_loop(engine, in, out, err, {.mode = mode, .prompt = prompt});
+  int status = aig::cli::run_command_loop(engine, in, out, err, {.prompt = prompt});
   return {status, strip_last_ms(out.str()), err.str(), engine.calls};
 }
 
@@ -163,7 +163,6 @@ std::string join(const std::vector<std::string>& v) {
 }  // namespace
 
 int main() {
-  using aig::cli::Mode;
 
   // The hook runs before every read, including the one that finds the end.
   {
@@ -180,13 +179,12 @@ int main() {
   // Comments and blank lines produce no marker; output precedes the marker.
   {
     auto r = run("# header\n\n   \n  # indented comment\nread in.aig\nstats\r\nrewrite --max-depth 5\nrewrite --rounds 0\nrewrite -z\n"
-                 "rewrite_pair --max-candidates 10\nrun\nwrite \"out dir/o.aig\"\n",
-                 Mode::batch);
-    expect_eq(r.status, 0, "batch success status");
-    expect_eq(r.out, std::string("ok\nands=7 depth=3 pis=2 pos=1\nok\nok\nok\nok\nok\nok\nok\n"), "batch markers");
+                 "rewrite_pair --max-candidates 10\nrun\nwrite \"out dir/o.aig\"\n");
+    expect_eq(r.status, 0, "stdin success status");
+    expect_eq(r.out, std::string("ok\nands=7 depth=3 pis=2 pos=1\nok\nok\nok\nok\nok\nok\nok\n"), "stdin markers");
     expect_eq(join(r.calls),
               std::string("read in.aig;stats;rewrite 5;rewrite - r0;rewrite - z;rewrite_pair - 10;run;write out dir/o.aig;finish;"),
-              "batch calls");
+              "stdin calls");
     expect_eq(r.err, std::string(), "no prompt without a terminal");
   }
   // With a fixed depth only the three gain measurements need stats.
@@ -200,7 +198,7 @@ int main() {
   for (const auto after_rewrite : {59u, 60u, 61u}) {
     FakeEngine engine;
     engine.and_counts = {100, 80, after_rewrite};
-    auto r = run("resyn2rs --max-depth 7\n", Mode::batch, engine);
+    auto r = run("resyn2rs --max-depth 7\n", engine);
     expect_eq(r.status, 0, "resyn2rs command succeeds");
     expect_eq(r.out, std::string("ok\n"), "resyn2rs sends one marker");
     expect_eq(join(r.calls), bounded_resyn2rs(after_rewrite > 60) + "finish;",
@@ -217,7 +215,7 @@ int main() {
     return step;
   };
   for (const auto levels : {0u, 9u}) {
-    auto r = run("resyn2rs -F " + std::to_string(levels) + " --max-depth 7\n", Mode::batch);
+    auto r = run("resyn2rs -F " + std::to_string(levels) + " --max-depth 7\n");
     std::string expected;
     for (const auto& step : resyn2rs_steps) expected += bound(step, 7, levels) + ";";
     expect_eq(join(r.calls), expected + "finish;", "explicit -F fixes every resub without stats");
@@ -227,7 +225,7 @@ int main() {
     engine.depth = 20;
     engine.shrink = 1;
     engine.and_counts = {105, 100, 80, 75};
-    auto r = run("resyn2rs\n", Mode::batch, engine);
+    auto r = run("resyn2rs\n", engine);
     expect_eq(join(r.calls), std::string(
         "stats;balance 20;stats;resub 19 6 2 F2;stats;rewrite 18;stats;refactor 17;"
         "stats;balance 16;stats;resub 15 8 2 F3;stats;rewrite 14 z;stats;resub 13 10 2 F3;"
@@ -237,9 +235,9 @@ int main() {
   {
     FakeEngine engine;
     engine.fail_resub = 2;
-    auto r = run("resyn2rs -F 0 --max-depth 9\n", Mode::batch, engine);
+    auto r = run("resyn2rs -F 0 --max-depth 9\n", engine);
     expect_eq(join(r.calls), std::string("balance 9;resub 9 6 2;rewrite 9;refactor 9;balance 9;"
-                                         "resub 9 8 2;"), "explicit F0 disables adaptation");
+                                         "resub 9 8 2;finish;"), "explicit F0 disables adaptation");
     expect_eq(r.out, std::string("committed balance --max-depth 9\n"
                                  "committed resub -K 6 -N 2 -F 0 --max-depth 9\n"
                                  "committed rewrite --max-depth 9\n"
@@ -247,7 +245,7 @@ int main() {
                                  "committed balance --max-depth 9\nerror: resub failed\n"),
               "resyn2rs reports the actual completed commands");
     engine.fail_stats = 1;
-    auto interrupted = run("resyn2rs --max-depth 9\n", Mode::batch, engine);
+    auto interrupted = run("resyn2rs --max-depth 9\n", engine);
     expect_eq(interrupted.out, std::string("committed balance --max-depth 9\n"
                                            "error: stats failed\n"),
               "a stats failure preserves the committed prefix");
@@ -257,7 +255,7 @@ int main() {
     FakeEngine engine;
     engine.and_counts = {100, 80, 75};
     engine.fail_resub = 3;
-    auto r = run("resyn2rs --max-depth 7\n", Mode::batch, engine);
+    auto r = run("resyn2rs --max-depth 7\n", engine);
     expect_eq(r.status, 1, "resyn2rs fails with its step");
     expect_eq(r.out, std::string("committed balance --max-depth 7\n"
                                  "committed resub -K 6 -N 2 -F 2 --max-depth 7\n"
@@ -272,15 +270,14 @@ int main() {
     std::string script;
     for (std::string line; std::getline(lines, line) && line.starts_with("committed ");)
       script += line.substr(10) + "\n";
-    auto replay = run(script, Mode::batch);
+    auto replay = run(script);
     expect_eq(join(replay.calls), std::string("balance 7;resub 7 6 2 F2;rewrite 7;refactor 7;"
                                               "balance 7;resub 7 8 2 F3;rewrite 7 z;finish;"),
               "the committed lines replay the same steps");
   }
   {
     auto r = run("resub -K 10 -N 2 -F 3 -l -z --max-depth 9\nresub --zero-gain\n"
-                 "fraig -C 500\nfraig -C 0\nrewrite --zero-gain\nrewrite --depth\n",
-                 Mode::batch);
+                 "fraig -C 500\nfraig -C 0\nrewrite --zero-gain\nrewrite --depth\n");
     expect_eq(r.status, 0, "options succeed");
     expect_eq(join(r.calls),
               std::string("resub 9 10 2 F3 l z;resub - 8 1 z;fraig - 16 256 64 0 C500;"
@@ -290,15 +287,15 @@ int main() {
                             "write\n", "write a b\n", "run x\n", "read\n", "read a b\n",
                             "resyn2rs -F 10\n", "resyn2rs --compact\n",
                             "refactor -N 1\n", "refactor -N 13\n"}) {
-      auto rejected = run(bad, Mode::batch);
+      auto rejected = run(bad);
       expect_eq(rejected.status, 1, bad);
       expect_eq(rejected.out.starts_with("error: "), true, bad);
-      expect_eq(join(rejected.calls), std::string(), bad);
+      expect_eq(join(rejected.calls), std::string("finish;"), bad);
     }
   }
   {
     // A named flow runs its steps in order and adds its depth bound to every step.
-    auto r = run("cleanrs --max-depth 7\n", Mode::batch);
+    auto r = run("cleanrs --max-depth 7\n");
     expect_eq(r.status, 0, "named flow succeeds");
     expect_eq(r.out, std::string("ok\n"), "named flow sends one marker");
     expect_eq(join(r.calls), bounded_resyn2rs(false) + "refactor 7;rewrite 7 z;balance 7;finish;",
@@ -307,7 +304,7 @@ int main() {
     FakeEngine engine;
     engine.depth = 40;
     engine.shrink = 1;
-    auto unbounded = run("cleanrs\n", Mode::batch, engine);
+    auto unbounded = run("cleanrs\n", engine);
     expect_eq(unbounded.status, 0, "named flow without a bound succeeds");
     std::string expected;
     std::uint64_t depth = 40;
@@ -321,7 +318,7 @@ int main() {
     FakeEngine polish_engine;
     polish_engine.depth = 40;
     polish_engine.shrink = 1;
-    auto polish = run("polish\n", Mode::batch, polish_engine);
+    auto polish = run("polish\n", polish_engine);
     expect_eq(polish.status, 0, "polish succeeds");
     expected = "stats;";
     for (const auto& step : resyn2rs_steps)
@@ -331,49 +328,49 @@ int main() {
               "polish keeps the depth it starts from for every step");
     // Every flow's steps parse and run.
     for (const char* flow : {"kick3", "qualrs", "depthrs", "cleanrs", "polish"}) {
-      auto all = run(std::string(flow) + " --max-depth 7\n", Mode::batch);
+      auto all = run(std::string(flow) + " --max-depth 7\n");
       expect_eq(all.status, 0, (std::string("flow runs: ") + flow).c_str());
       expect_eq(all.out, std::string("ok\n"), (std::string("flow marker: ") + flow).c_str());
     }
-    auto help = run("cleanrs -h\n", Mode::batch);
+    auto help = run("cleanrs -h\n");
     expect_eq(help.status, 0, "named flow help succeeds");
     expect_eq(help.out.find("Steps: resyn2rs; refactor; rewrite -z; balance") != std::string::npos,
               true, "named flow help lists its steps");
     // A failing step: the steps before it, and the passes its own resyn2rs finished, are listed.
     FakeEngine failing;
     failing.fail_resub = 5;  // the first resub of the second resyn2rs in qualrs (4 per resyn2rs)
-    auto partial = run("qualrs --max-depth 7\n", Mode::batch, failing);
+    auto partial = run("qualrs --max-depth 7\n", failing);
     expect_eq(partial.out, std::string("committed resyn2rs --max-depth 7\n"
                                        "committed fraig --max-depth 7\n"
                                        "committed rewrite -d --relax 1 --max-depth 7\n"
                                        "committed balance --max-depth 7\n"
                                        "error: qualrs: resyn2rs: resub failed\n"),
               "a named flow lists its committed steps, then those of the failed step");
-    auto bad = run("cleanrs -z\n", Mode::batch);
+    auto bad = run("cleanrs -z\n");
     expect_eq(bad.status, 1, "named flow rejects other options");
-    expect_eq(join(bad.calls), std::string(), "a rejected flow option reaches no engine");
+    expect_eq(join(bad.calls), std::string("finish;"), "a rejected flow option reaches no engine");
   }
   {
-    auto r = run("fraig\nfraig -K 8 -N 32 -W 4 --rounds 0 --max-depth 9 -v\n", Mode::batch);
+    auto r = run("fraig\nfraig -K 8 -N 32 -W 4 --rounds 0 --max-depth 9 -v\n");
     expect_eq(r.status, 0, "fraig command succeeds");
     expect_eq(r.out, std::string("ok\nfraig: round=1\nok\n"), "fraig -v prints the report before the marker");
     expect_eq(join(r.calls), std::string("fraig - 16 256 64 0;fraig 9 8 32 4 0;finish;"),
               "fraig forwards its options");
     for (const char* bad : {"fraig -K 1\n", "fraig -K 17\n", "fraig -N 0\n", "fraig -N 1025\n",
                             "fraig -W 0\n", "fraig -W 4097\n"}) {
-      auto rejected = run(bad, Mode::batch);
+      auto rejected = run(bad);
       expect_eq(rejected.status, 1, bad);
-      expect_eq(join(rejected.calls), std::string(), "a rejected fraig option reaches no engine");
+      expect_eq(join(rejected.calls), std::string("finish;"), "a rejected fraig option reaches no engine");
     }
   }
   {
-    auto r = run("rewrite -d\nrewrite -d --relax 2 --rounds 0 --max-depth 9 -v\n", Mode::batch);
+    auto r = run("rewrite -d\nrewrite -d --relax 2 --rounds 0 --max-depth 9 -v\n");
     expect_eq(r.status, 0, "rewrite -d succeeds");
     expect_eq(r.out, std::string("ok\nrewrite -d: round=1\nok\n"),
               "rewrite -d -v prints the report before the marker");
     expect_eq(join(r.calls), std::string("sopbalance - 0 1;sopbalance 9 2 0;finish;"),
               "rewrite -d forwards its options to the depth pass");
-    auto wide = run("rewrite -d -K 6 -C 12\nrewrite -d -K 5\n", Mode::batch);
+    auto wide = run("rewrite -d -K 6 -C 12\nrewrite -d -K 5\n");
     expect_eq(wide.status, 0, "rewrite -d -K succeeds");
     expect_eq(join(wide.calls), std::string("sopbalance - 0 1 K6 C12;sopbalance - 0 1 K5;finish;"),
               "rewrite -d forwards -K and -C");
@@ -381,36 +378,28 @@ int main() {
                             "rewrite -d -C 17\n", "rewrite -K 6\n", "rewrite -C 8\n",
                             "rewrite -d --relax -1\n", "rewrite -d -z\n", "rewrite --relax 1\n",
                             "rewrite -v\n", "sopbalance\n"}) {
-      auto rejected = run(bad, Mode::batch);
+      auto rejected = run(bad);
       expect_eq(rejected.status, 1, (std::string("rejected: ") + bad).c_str());
-      expect_eq(join(rejected.calls), std::string(), (std::string("no engine call: ") + bad).c_str());
+      expect_eq(join(rejected.calls), std::string("finish;"), (std::string("no engine call: ") + bad).c_str());
     }
   }
   {
-    auto r = run("cover\ncover --max-depth 9 -v\n", Mode::batch);
+    auto r = run("cover\ncover --max-depth 9 -v\n");
     expect_eq(r.status, 0, "cover succeeds");
     expect_eq(r.out, std::string("ok\ncover: ands=1->1\nok\n"), "cover -v prints its report");
     expect_eq(join(r.calls), std::string("cover - 0 1;cover 9 0 1;finish;"),
               "cover forwards its depth limit");
     for (const auto* bad : {"cover --relax 1\n", "cover --rounds 2\n", "cover -z\n"}) {
-      auto rejected = run(bad, Mode::batch);
+      auto rejected = run(bad);
       expect_eq(rejected.status, 1, (std::string("rejected: ") + bad).c_str());
-      expect_eq(join(rejected.calls), std::string(), (std::string("no engine call: ") + bad).c_str());
+      expect_eq(join(rejected.calls), std::string("finish;"), (std::string("no engine call: ") + bad).c_str());
     }
-  }
-  // Batch: the first error stops the script, exit non-zero, no EOF flush.
-  {
-    auto r = run("run\nbogus\nrun\n", Mode::batch);
-    expect_eq(r.status, 1, "batch error status");
-    expect_eq(r.out, std::string("ok\nerror: unknown command 'bogus'\n"), "batch stops at error");
-    expect_eq(join(r.calls), std::string("run;"), "batch skips rest");
   }
   // Interactive: errors are reported and the loop continues; EOF exits 1.
   {
     FakeEngine e;
     e.fail_read = true;
-    auto r = run("read x.aig\nrun\nrewrite --max-depth -1\nrewrite --bogus\nstats extra\nread\nrun\n",
-                 Mode::interactive, e);
+    auto r = run("read x.aig\nrun\nrewrite --max-depth -1\nrewrite --bogus\nstats extra\nread\nrun\n", e);
     expect_eq(r.status, 1, "interactive status after error");
     std::istringstream lines(r.out);
     std::string line;
@@ -428,7 +417,7 @@ int main() {
   }
   // Interactive success exits 0; prompt only when requested, on err.
   {
-    auto r = run("run\n", Mode::interactive, {}, true);
+    auto r = run("run\n", {}, true);
     expect_eq(r.status, 0, "interactive success status");
     expect_eq(r.out, std::string("ok\n"), "prompt not on stdout");
     expect_eq(r.err.starts_with("aig> "), true, "prompt on stderr");
@@ -437,20 +426,20 @@ int main() {
   {
     FakeEngine e;
     e.fail_finish = true;
-    auto r = run("run", Mode::interactive, e);  // last line without newline
+    auto r = run("run", e);  // last line without newline
     expect_eq(r.status, 1, "finish failure status");
     expect_eq(r.out, std::string("ok\n"), "no marker for EOF flush");
     expect_eq(r.err.find("commit failed") != std::string::npos, true, "finish error on stderr");
   }
   // Empty input: no markers, success.
   {
-    auto r = run("", Mode::interactive);
+    auto r = run("");
     expect_eq(r.status, 0, "empty input status");
     expect_eq(r.out, std::string(), "empty input output");
   }
   // Help prints before ok and does not call the engine.
   {
-    auto r = run("rewrite_pair --help\n", Mode::batch);
+    auto r = run("rewrite_pair --help\n");
     expect_eq(r.status, 0, "help status");
     expect_eq(r.out.ends_with("\nok\n"), true, "help then ok");
     expect_eq(join(r.calls), std::string("finish;"), "help does not run");
@@ -458,8 +447,7 @@ int main() {
   // Checkpoint commands parse one name; the list has one line per checkpoint and a total.
   {
     auto r = run("checkpoint a\ncheckpoint\nrestore b\nrestore missing\ndiscard a\ncheckpoints\n"
-                 "checkpoint a b\n",
-                 Mode::interactive);
+                 "checkpoint a b\n");
     expect_eq(r.out, std::string("ok\n"
                                  "error: checkpoint: name is required\n"
                                  "ok\n"
@@ -479,8 +467,7 @@ int main() {
   // '-' (which would parse as an option).
   {
     auto r = run("checkpoint \"trial one\"\ncheckpoint a=b\nrestore \"x y\"\ndiscard \"\"\n"
-                 "checkpoint -\ncheckpoint run-2.best_A\n",
-                 Mode::interactive);
+                 "checkpoint -\ncheckpoint run-2.best_A\n");
     std::istringstream lines(r.out);
     std::string line;
     int errors = 0;
@@ -490,7 +477,7 @@ int main() {
     expect_eq(r.out.ends_with("\nok\n"), true, "a valid name is accepted");
     expect_eq(join(r.calls), std::string("checkpoint run-2.best_A;finish;"),
               "invalid names reach no engine");
-    auto dash = run("checkpoint -\ncheckpoint -z\nrestore --x\n", Mode::interactive);
+    auto dash = run("checkpoint -\ncheckpoint -z\nrestore --x\n");
     expect_eq(std::regex_match(dash.out, std::regex("(error: [^\n]*\n){3}")), true,
               "names starting with '-' are rejected");
     expect_eq(join(dash.calls), std::string("finish;"), "a '-' name reaches no engine");
@@ -502,7 +489,7 @@ int main() {
     engine.run_sleep_ms = 20;
     std::istringstream in("stats\nrun\nstats\n");
     std::ostringstream out, err;
-    aig::cli::run_command_loop(engine, in, out, err, {.mode = Mode::batch});
+    aig::cli::run_command_loop(engine, in, out, err, {});
     const auto text = out.str();
     expect_eq(text.starts_with("ands=7 depth=3 pis=2 pos=1 last_ms=0.000\nok\n"), true,
               "first stats has no previous command");
@@ -520,7 +507,7 @@ int main() {
     auto t = aig::cli::tokenize("  write  \"a b\"c  x ");
     expect_eq(t.has_value() && *t == std::vector<std::string>{"write", "a bc", "x"}, true, "tokenize");
     expect_eq(aig::cli::tokenize("read \"x").has_value(), false, "unterminated quote");
-    auto r = run("read \"x\n", Mode::batch);
+    auto r = run("read \"x\n");
     expect_eq(r.out, std::string("error: unterminated quote\n"), "quote error marker");
   }
 

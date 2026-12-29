@@ -612,12 +612,11 @@ int run_command_loop(Engine& engine, std::istream& in, std::ostream& out, std::o
     } else {
       out << "error: " << one_line(result.error()) << '\n' << std::flush;
       failed = true;
-      if (options.mode == Mode::batch) return 1;
     }
   }
   if (options.prompt) err << '\n';
 
-  // End of script / EOF: run pending work without printing a marker.
+  // EOF: run pending work without printing a marker.
   if (auto done = engine.finish(); !done) {
     err << "aig: error: " << one_line(done.error()) << '\n' << std::flush;
     return 1;

@@ -18,6 +18,6 @@ MemoryEstimate estimate_memory(std::span<const Aig> starts, const Settings& sett
 
 // Explicit thread counts determine the search trajectory. Never silently
 // change them; refuse a request that exceeds the memory budget.
-void check_memory(std::span<const Aig> starts, const Settings& settings, int threads);
+void check_memory(std::span<const Aig> starts, const Settings& settings, int threads, std::uint64_t available = 0);
 
 }  // namespace aig::search

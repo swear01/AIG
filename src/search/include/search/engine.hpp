@@ -32,7 +32,7 @@ using cpu::table_words;
 // Samples grow on failed checks and shrink when almost none fail.
 inline constexpr std::size_t kMostSample = 256;
 
-// Search settings. `aig-search --set name=value` changes one; docs/architecture.md explains them.
+// Search settings. `aig run search --set name=value` changes one; docs/architecture.md explains them.
 struct Settings {
 #define AIG_SEARCH_SETTINGS(X)                                                                   \
   X(divisors, 1024)          /* signals considered per gate */                                   \
