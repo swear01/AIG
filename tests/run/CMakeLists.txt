@@ -49,3 +49,11 @@ if(TARGET aig_flow)
   target_link_libraries(run_watchdog_test PRIVATE aig_flow aig_search aig_resub)
   set_tests_properties(run_watchdog_test PROPERTIES TIMEOUT 15)
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(run_without_landlock no_landlock.cpp)
+  target_link_libraries(run_without_landlock PRIVATE aig_warnings)
+  add_test(NAME run_no_landlock COMMAND run_without_landlock ${CMAKE_COMMAND}
+    -Dexe=$<TARGET_FILE:aig> -Dsource=${PROJECT_SOURCE_DIR} -Dmissing_landlock=ON
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/flow_test.cmake)
+endif()
