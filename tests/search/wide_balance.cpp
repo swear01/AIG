@@ -6,7 +6,28 @@
 
 #include "cpu/balance.hpp"
 
+// The same seed and estimated work must still replay the same search.
+// Pre-build reusable pairs, including outputs also used as tree leaves.
+static bool reuse() {
+  using namespace aig;
+  Aig g = Aig::with_inputs(256);
+  for (unsigned i = 0; i < 256; i += 2)
+    g.add_po(g.add_and(g.pi_lit(i), g.pi_lit(i + 1)));
+  Lit x = g.pos.front();
+  for (unsigned i = 0; i < 256; ++i) x = g.add_and(x, g.pi_lit(i));
+  g.add_po(x);
+  std::mt19937_64 rng(71);
+  std::uint64_t work = 0;
+  const auto net = cpu::balance(g, rng, work);
+  std::uint64_t signature = 0;
+  for (auto k = net.first_and(); k < net.num_nodes(); ++k)
+    for (Lit y : {net.fanin0[k], net.fanin1[k]}) signature = 31 * signature + y;
+  for (Lit y : net.pos) signature = 31 * signature + y;
+  return signature == 9056143216537803830ULL && work == 1215340;
+}
+
 int main() {
+  if (!reuse()) return 1;
   using namespace aig;
   constexpr unsigned width = 65536;
   Aig chain = Aig::with_inputs(width);

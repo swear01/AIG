@@ -1,3 +1,7 @@
+aig_add_test(wide_balance_test wide_balance.cpp)
+target_link_libraries(wide_balance_test PRIVATE aig_cpu)
+set_tests_properties(wide_balance_test PROPERTIES TIMEOUT 15)
+
 aig_add_test(search_test search_test.cpp)
 target_link_libraries(search_test PRIVATE aig_search aig_rwr)
 add_test(NAME search_cli_test
@@ -12,7 +16,3 @@ set_tests_properties(search_launch_failure PROPERTIES TIMEOUT 10)
 aig_add_test(search_recovery_test recovery_test.cpp ${PROJECT_SOURCE_DIR}/src/search/search.cpp)
 target_compile_definitions(search_recovery_test PRIVATE computes=check_with_fault)
 target_link_libraries(search_recovery_test PRIVATE aig_search)
-
-aig_add_test(wide_balance_test wide_balance.cpp)
-target_link_libraries(wide_balance_test PRIVATE aig_cpu)
-set_tests_properties(wide_balance_test PROPERTIES TIMEOUT 15)
