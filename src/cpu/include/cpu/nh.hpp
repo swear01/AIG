@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace aig::search::detail {
+namespace aig::cpu::detail {
 
 struct Summary {
   using Word = std::uint64_t;
@@ -18,4 +18,4 @@ struct Summary {
   Digest digest() const;
 };
 
-}  // namespace aig::search::detail
+}  // namespace aig::cpu::detail
