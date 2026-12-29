@@ -1,5 +1,6 @@
 #include <filesystem>
 #include <iostream>
+#include <limits>
 
 #include "run/summary.hpp"
 
@@ -9,7 +10,7 @@ int main(int argc, char** argv) {
   const std::filesystem::path dir = argv[1];
   run::Summary summary;
   summary.seed = 123;
-  summary.inputs = {"測試\n\"\\.aig"};
+  summary.inputs = {"bad\xff", "測試\n\"\\.aig"};
   summary.requested = run::Device::cpu;
   summary.decision = run::Decision{run::Device::cpu, "CPU requested"};
   summary.settings = {{"x", 0.125}, {"switch", true}, {"steps", std::uint64_t{99}}};
