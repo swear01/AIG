@@ -49,7 +49,7 @@ void check_memory(std::span<const Aig> starts, const Settings& settings, int thr
   if (static_cast<std::uint64_t>(threads) > fit)
     throw std::runtime_error(std::format(
         "insufficient memory for {} threads: {} MiB shared, {} MiB per thread, "
-        "{} MiB available (half reserved); at most {} threads fit",
+        "{} MiB available (10% reserved); at most {} threads fit",
         threads, estimate.shared / mib, estimate.per_worker / mib, limits.available / mib, fit));
 }
 
