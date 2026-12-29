@@ -11,6 +11,7 @@
 #include "cpu/rewriter.hpp"
 #include "cpu/sweep.hpp"
 #include "internal.hpp"
+#include "parallel.hpp"
 #include "proof.hpp"
 #include "gpu.hpp"
 #include "search/workspace.hpp"
@@ -100,7 +101,9 @@ Aig step(aig_worker& w, Aig g, const Step& s, unsigned& used) {
       }
     }
     const int bound = s.number("--max-depth", std::max(goal, current), current, 1000000);
-    auto next = w.mapper.run(g, std::min(bound, goal), o, w.rng, w.work);
+    cpu::Mapper::Parallel plan{w.team, parallel::map_width, parallel::map_work, parallel::map_chunk};
+    auto next = w.mapper.run(g, std::min(bound, goal), o, w.rng, w.work, &plan);
+    if (plan.used) used = w.team.size();
     if (depth(next) > static_cast<unsigned>(bound)) return g;
     return next;
   }

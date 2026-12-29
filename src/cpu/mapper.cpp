@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "cpu/sop.hpp"
+#include "cpu/team.hpp"
 
 namespace aig::cpu {
 namespace {
@@ -304,15 +305,15 @@ int Mapper::tree_arrival(const Cut& cut, const Form& f) const {
   return level[f.root >> 1];
 }
 
-void Mapper::rate(Cut& cut, int required) const {
-  const Form& f = forms_[cut.form];
+void Mapper::rate(Cut& cut, int required, const Mapper& cache) const {
+  const Form& f = cache.forms_[cut.form];
   // A smaller cover that is early enough needs no comparison.
   int phase = f.gates[1] < f.gates[0];
   std::array<int, 2> at;
   const Weights w = weigh(cut);
-  at[phase] = cover_arrival(w, f, phase);
+  at[phase] = cache.cover_arrival(w, f, phase);
   if (at[phase] > required || f.gates[0] == f.gates[1]) {
-    at[phase ^ 1] = cover_arrival(w, f, phase ^ 1);
+    at[phase ^ 1] = cache.cover_arrival(w, f, phase ^ 1);
     if (at[phase ^ 1] < at[phase]) phase ^= 1;
   }
   int arrival = at[phase];
@@ -329,8 +330,8 @@ void Mapper::rate(Cut& cut, int required) const {
   cut.arrival = static_cast<std::int16_t>(arrival);
 }
 
-double Mapper::flow(const Cut& cut) const {
-  double sum = forms_[cut.form].gates[cut.phase];
+double Mapper::flow(const Cut& cut, const Mapper& cache) const {
+  double sum = cache.forms_[cut.form].gates[cut.phase];
   for (int i = 0; i < cut.size; ++i) sum += flow_[cut.leaf[i]];
   return sum;
 }
@@ -369,14 +370,46 @@ int Mapper::drop(const Cut& cut) {
   return gates;
 }
 
+// Workers share the graph and earlier levels, but not mutable form
+// interning tables or candidate scratch. The winning forms are interned
+// into the owning Mapper before required times or exact recovery use them.
+struct Mapper::Batch {
+  std::vector<std::vector<NodeId>> levels;
+  std::vector<Mapper> caches;
+  Parallel* plan = nullptr;
+
+  void prepare(const Aig& net, const Options& options, Parallel* request) {
+    if (!request) return;
+    request->used = false;
+    if (request->team.size() < 2 || !request->chunk || options.trees || options.noise != 0 ||
+        net.num_ands() < request->min_work) return;
+    std::vector<unsigned> level(net.num_nodes());
+    unsigned deepest = 0;
+    for (auto k = net.first_and(); k < net.num_nodes(); ++k) {
+      level[k] = 1 + std::max(level[index(net.fanin0[k])], level[index(net.fanin1[k])]);
+      deepest = std::max(deepest, level[k]);
+    }
+    if (!deepest || net.num_ands() / deepest < request->min_width) return;
+    levels.resize(deepest + 1);
+    for (auto k = net.first_and(); k < net.num_nodes(); ++k) levels[level[k]].push_back(k);
+    // Only count roots on levels that can keep the whole team busy.
+    uint64_t eligible = 0;
+    for (auto& row : levels)
+      if (row.size() >= request->chunk * request->team.size()) eligible += row.size();
+    if (eligible * options.leaves * options.cuts < 48ULL * request->min_work) return;
+    plan = request;
+    caches.resize(plan->team.size());
+  }
+};
+
 // Kind 0 chooses by arrival, 1 by flow, 2 by the gates added.
 void Mapper::pass(const Aig& net, const Options& options, int kind, std::mt19937_64& rng,
-                  std::uint64_t& work) {
+                  std::uint64_t& work, Batch* batch) {
   const auto limit = static_cast<std::size_t>(options.cuts);
   const int leaves = std::clamp(options.leaves, 2, kLeaves);
-  std::uint64_t merges = 0, rated = 0, walked = 0;
-  for (NodeId node = net.first_and(); node < net.num_nodes(); ++node) {
-    if ((node & 255) == 0) options.stop.check();
+  auto one = [&](NodeId node, Mapper& cache) {
+    auto& found = cache.found_;
+    std::uint64_t merges = 0, rated = 0, walked = 0;
     const auto k = static_cast<std::size_t>(node);
     const bool used = kind > 0 && refs_[k] > 0;
     const int required = kind == 0 ? -1 : required_[k];
@@ -387,7 +420,7 @@ void Mapper::pass(const Aig& net, const Options& options, int kind, std::mt19937
     const std::span<const Cut> side0(&cuts_[x0 * stride_], kept_[x0]),
         side1(&cuts_[y0 * stride_], kept_[y0]);
     const unsigned inverted = (in[0] & 1) | (in[1] & 1) << 1;
-    found_.clear();
+    found.clear();
     const auto better = [&](const Cut& x, const Cut& y) {
       if (kind == 0) {
         if (x.arrival != y.arrival) return x.arrival < y.arrival;
@@ -401,14 +434,14 @@ void Mapper::pass(const Aig& net, const Options& options, int kind, std::mt19937
       return x.arrival != y.arrival ? x.arrival < y.arrival : x.size < y.size;
     };
     const auto price = [&](Cut& c) {
-      rate(c, required);
+      rate(c, required, cache);
       double area;
       if (kind == 2) {
         area = hold(c);
         walked += static_cast<std::uint64_t>(area);
         drop(c);
       } else {
-        area = flow(c);
+        area = flow(c, cache);
       }
       if (options.noise > 0)
         area *= 1 + options.noise * (static_cast<double>(rng() >> 11) * 0x1p-53);
@@ -417,8 +450,9 @@ void Mapper::pass(const Aig& net, const Options& options, int kind, std::mt19937
     };
     if (kind > 0) {  // the last choice stays possible, whatever became of the cuts below
       Cut c = best_[k];
+      if (&cache != this) c.form = cache.form(c.table);
       price(c);
-      found_.push_back(c);
+      found.push_back(c);
     }
     merges += side0.size() * side1.size();
     for (const Cut& x : side0)
@@ -433,36 +467,67 @@ void Mapper::pass(const Aig& net, const Options& options, int kind, std::mt19937
                  std::includes(q.leaf.begin(), q.leaf.begin() + q.size, p.leaf.begin(),
                                p.leaf.begin() + p.size);
         };
-        if (std::any_of(found_.begin(), found_.end(), [&](const Cut& d) { return inside(d, c); }))
+        if (std::any_of(found.begin(), found.end(), [&](const Cut& d) { return inside(d, c); }))
           continue;
-        std::erase_if(found_, [&](const Cut& d) { return inside(c, d); });
+        std::erase_if(found, [&](const Cut& d) { return inside(c, d); });
         c.table = conjunction(x, y, inverted, at);
-        c.form = form(c.table);
+        c.form = cache.form(c.table);
         price(c);
-        if (found_.size() < limit) {
-          found_.push_back(c);
+        if (found.size() < limit) {
+          found.push_back(c);
         } else {
-          const auto worst = std::max_element(found_.begin(), found_.end(), better);
+          const auto worst = std::max_element(found.begin(), found.end(), better);
           if (better(c, *worst)) *worst = c;
         }
       }
-    std::sort(found_.begin(), found_.end(), better);
-    best_[k] = found_[0];
+    std::sort(found.begin(), found.end(), better);
+    best_[k] = found[0];
     arrival_[k] = best_[k].arrival;
-    flow_[k] = static_cast<float>(flow(best_[k]) / std::max(1.0f, users_[k]));
+    flow_[k] = static_cast<float>(flow(best_[k], cache) / std::max(1.0f, users_[k]));
     if (kind == 2 && used) hold(best_[k]);
     Cut* to = &cuts_[k * stride_];
-    std::copy(found_.begin(), found_.end(), to);
+    std::copy(found.begin(), found.end(), to);
     // The gate itself is a leaf of cuts above.
     Cut self;
     self.size = 1;
     self.leaf[0] = static_cast<int>(k);
     self.table = kMasks[0];
     self.signature = Table{1} << (k & 63);
-    to[found_.size()] = self;
-    kept_[k] = static_cast<std::uint8_t>(found_.size() + 1);
+    to[found.size()] = self;
+    kept_[k] = static_cast<std::uint8_t>(found.size() + 1);
+    return 15 * merges + 40 * rated + 5 * walked;
+  };
+  if (!batch || !batch->plan || kind == 2) {
+    for (NodeId node = net.first_and(); node < net.num_nodes(); ++node) {
+      if ((node & 255) == 0) options.stop.check();
+      work += one(node, *this);
+    }
+    return;
   }
-  work += 15 * merges + 40 * rated + 5 * walked;
+  auto& plan = *batch->plan;
+  std::vector<uint64_t> cost(plan.team.size());
+  for (const auto& row : batch->levels) {
+    options.stop.check();
+    if (row.size() < plan.chunk * plan.team.size()) {
+      for (auto k : row) work += one(k, *this);
+      continue;
+    }
+    std::atomic<size_t> next{0};
+    plan.used = true;
+    plan.team.indexed([&](unsigned id) {
+      uint64_t local = 0;
+      for (;;) {
+        auto first = next.fetch_add(plan.chunk, std::memory_order_relaxed);
+        if (first >= row.size()) break;
+        const auto end = std::min(first + plan.chunk, row.size());
+        for (auto i = first; i < end; ++i) local += one(row[i], batch->caches[id]);
+      }
+      cost[id] += local;
+    });
+  }
+  for (auto n : cost) work += n;
+  for (auto k = net.first_and(); k < net.num_nodes(); ++k)
+    best_[k].form = form(best_[k].table);
 }
 
 // Levels from each leaf of a cut to its root, in the tree that is best for the arrivals.
@@ -684,17 +749,19 @@ void Mapper::prepare(const Aig& net, const Options& options) {
 }
 
 Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
-                std::uint64_t& work) {
+                std::uint64_t& work, Parallel* plan) {
   const std::size_t nodes = net.num_nodes();
   options.stop.check();
   prepare(net, options);
-  pass(net, options, 0, rng, work);
+  Batch batch;
+  batch.prepare(net, options, plan);
+  pass(net, options, 0, rng, work, &batch);
   require(net, depth);
   for (int i = 0; i < options.flow_passes + options.exact_passes; ++i) {
     // Users in the choice count more than those in the old circuit.
     for (std::size_t k = 0; k < nodes; ++k)
       users_[k] = (users_[k] + 2 * static_cast<float>(refs_[k])) / 3;
-    pass(net, options, i < options.flow_passes ? 1 : 2, rng, work);
+    pass(net, options, i < options.flow_passes ? 1 : 2, rng, work, &batch);
     require(net, depth);
   }
   work += 100 * nodes;

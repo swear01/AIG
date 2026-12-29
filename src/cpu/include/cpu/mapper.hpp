@@ -14,8 +14,17 @@
 
 namespace aig::cpu {
 
+class Team;
+
 class Mapper {
  public:
+  // Optional per-call flow policy. Search and multi-goal mapping stay serial.
+  // min_work is expressed in eligible roots at six leaves and eight cuts.
+  struct Parallel {
+    Team& team;
+    unsigned min_width, min_work, chunk;
+    bool used = false;
+  };
   struct Options {
     int leaves = 6;        // per cut, at most 6
     int cuts = 8;          // kept per gate
@@ -28,7 +37,7 @@ class Mapper {
   // The result has about `depth` levels, or as few as the cuts allow. `work` grows by an
   // estimate of the nanoseconds spent.
   Aig run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
-          std::uint64_t& work);
+          std::uint64_t& work, Parallel* plan = nullptr);
   // One circuit per goal, from one enumeration of the cuts: every gate keeps up to `points`
   // ways to build it that trade arrival against area, and each goal picks among them. Passes on
   // each result as soon as it is there, until `take` returns false.
@@ -96,12 +105,14 @@ class Mapper {
   int tree_arrival(const Cut& cut, const Form& f) const;
   // Earliest way to build a cut, or the smallest one that is early enough. Phase 0 and 1 are the
   // covers of the function and of its complement, phase 2 is the tree.
-  void rate(Cut& cut, int required) const;
-  double flow(const Cut& cut) const;
+  void rate(Cut& cut, int required, const Mapper& cache) const;
+  void rate(Cut& cut, int required) const { rate(cut, required, *this); }
+  double flow(const Cut& cut, const Mapper& cache) const;
   int hold(const Cut& cut);  // gates that this cut adds to the choice
   int drop(const Cut& cut);  // and that disappear with it
+  struct Batch;
   void pass(const Aig& net, const Options& options, int kind, std::mt19937_64& rng,
-            std::uint64_t& work);
+            std::uint64_t& work, Batch* batch);
   std::array<int, kLeaves> spans(const Cut& cut) const;
   void require(const Aig& net, int depth);
   Aig build(const Aig& net) const;
