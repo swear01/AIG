@@ -9,6 +9,7 @@
 #include "search/blend.hpp"
 #include "search/engine.hpp"
 #include "search/mapper.hpp"
+#include "search/nh.hpp"
 #include "search/rewriter.hpp"
 #include "search/search.hpp"
 #include "search/structures.hpp"
@@ -25,6 +26,15 @@ void expect(bool ok, const char* what, int line) {
   ++failures;
 }
 #define EXPECT(x) expect((x), #x, __LINE__)
+
+search::Front checked_search(const std::vector<Aig>& starts, const search::Options& options,
+                             search::Report* report = nullptr) {
+  search::Report local;
+  if (!report) report = &local;
+  auto front = search::search(starts, options, report);
+  EXPECT(report->rejected_passes == 0);
+  return front;
+}
 
 Aig random_circuit(std::uint32_t inputs, int gates, int outputs, std::uint64_t seed) {
   std::mt19937_64 rng(seed);
@@ -160,7 +170,7 @@ void improves_adder() {
   options.epochs = 4;
   options.epoch_ms = 100;
   search::Report report;
-  const search::Front front = search::search({golden}, options, &report);
+  const search::Front front = checked_search({golden}, options, &report);
   check_front(front, golden);
   EXPECT(front.begin()->first < static_cast<int>(depth(golden)));
   // A full adder takes at least 7 gates, the first position 3 of them.
@@ -181,9 +191,9 @@ void repeats() {
     options.settings.lag = lag;
     options.settings.opening = lag > 1;
     search::Report report;
-    const search::Front first = search::search({golden}, options, &report);
+    const search::Front first = checked_search({golden}, options, &report);
     EXPECT(report.epochs == options.epochs);
-    EXPECT(first == search::search({golden}, options));
+    EXPECT(first == checked_search({golden}, options));
     check_front(first, golden);
   }
 }
@@ -195,7 +205,7 @@ void corner_cases() {
   // Constants, wires, repeated and complemented outputs, unused inputs.
   Aig wires = Aig::with_inputs(2);
   for (Lit x : {kLitFalse, kLitTrue, wires.pi_lit(0), lit_not(wires.pi_lit(1))}) wires.add_po(x);
-  search::Front front = search::search({wires}, options);
+  search::Front front = checked_search({wires}, options);
   EXPECT(front.size() == 1 && front.begin()->second.num_ands() == 0);
   check_front(front, wires);
   // A gate that is constant, and one that equals an input.
@@ -203,7 +213,7 @@ void corner_cases() {
   const Lit a = hidden.pi_lit(0);
   hidden.add_po(hidden.add_and(a, lit_not(a)));
   hidden.add_po(hidden.add_and(a, a));
-  front = search::search({hidden}, options);
+  front = checked_search({hidden}, options);
   EXPECT(front.size() == 1 && front.begin()->second.num_ands() == 0);
   check_front(front, hidden);
 
@@ -215,12 +225,12 @@ void corner_cases() {
     }
     return false;
   };
-  EXPECT(rejects([&] { search::search({}, options); }));
-  EXPECT(rejects([&] { search::search({wires, hidden}, options); }));
-  EXPECT(rejects([&] { search::search({adder(2), random_circuit(4, 30, 3, 1)}, options); }));
-  EXPECT(rejects([&] { search::search({random_circuit(21, 5, 1, 1)}, options); }));
+  EXPECT(rejects([&] { checked_search({}, options); }));
+  EXPECT(rejects([&] { checked_search({wires, hidden}, options); }));
+  EXPECT(rejects([&] { checked_search({adder(2), random_circuit(4, 30, 3, 1)}, options); }));
+  EXPECT(rejects([&] { checked_search({random_circuit(21, 5, 1, 1)}, options); }));
   EXPECT(rejects([&] { search::Engine(1, random_circuit(40, 5, 1, 1), search::Settings{}); }));
-  EXPECT(rejects([&] { search::search({wires}, search::Options{}); }));
+  EXPECT(rejects([&] { checked_search({wires}, search::Options{}); }));
   search::Settings settings;
   EXPECT(rejects([&] { settings.set("no_such_setting", 1); }));
   EXPECT(rejects([&] { settings.set("cut_leaves", 17); }));
@@ -286,8 +296,8 @@ void whole_passes() {
   for (double polish : {0.0, 0.3, 1.0}) {
     options.settings.polish = polish;
     options.settings.pause = polish > 0;
-    const search::Front first = search::search({golden}, options);
-    EXPECT(first == search::search({golden}, options));
+    const search::Front first = checked_search({golden}, options);
+    EXPECT(first == checked_search({golden}, options));
     check_front(first, golden);
   }
 }
@@ -406,10 +416,74 @@ void several_depths() {
   const std::vector<Aig> starts{golden, search::Rewriter().run(golden, 0, {}, rng, ignored)};
   for (int threads : {1, 3}) {
     options.threads = threads;
-    const search::Front first = search::search(starts, options);
-    EXPECT(first == search::search(starts, options));
+    const search::Front first = checked_search(starts, options);
+    EXPECT(first == checked_search(starts, options));
     check_front(first, golden);
   }
+}
+
+// Reference NH, including both 32-bit wraps, the full key offsets and complement handling.
+void keyed_sums() {
+  using Word = std::uint64_t;
+  constexpr std::size_t words = std::size_t{1} << (search::kMaxInputs - 6);
+  std::vector<Word> input(words);
+  std::mt19937_64 data(42);
+  for (auto& x : input) x = data();
+  input[0] = 0xfffffffffffffffeull;
+  std::mt19937_64 keys(0x6a09e667f3bcc909ull);
+  search::detail::Summary::Digest expected{};
+  for (Word& sum : expected)
+    for (Word x : input) {
+      const Word k = keys();
+      constexpr Word mask = 0xffffffff;
+      sum += (((x & mask) + (k & mask)) & mask) * (((x >> 32) + (k >> 32)) & mask);
+    }
+  for (int phase = 0; phase < 2; ++phase) {
+    search::detail::Summary s;
+    for (std::size_t w = 0; w < words; w += 64) s.add(input.data() + w, w, 64);
+    EXPECT(s.digest() == expected);
+    for (auto& x : input) x = ~x;
+  }
+}
+
+// In lane 1 the two products are identical, even with different multipliers.
+// The remaining pieces are all zero. Verify both polarities and the shared twins path.
+void digest_collision() {
+  Aig net = Aig::with_inputs(13);
+  const auto both = [&](Lit a, Lit b) { return net.add_and(std::min(a, b), std::max(a, b)); };
+  constexpr std::uint64_t seed = 2 * 0xc2b2ae3d27d4eb4full;
+  for (unsigned variant = 0; variant < 4; ++variant) {
+    Lit sum = kLitFalse;
+    unsigned at = 1;
+    const auto append = [&](std::uint64_t word) {
+      for (unsigned b = 0; b < 64; ++b) {
+        if (!((word >> b) & 1)) continue;
+        Lit term = kLitTrue;
+        for (unsigned i = 0; i < net.num_pis; ++i) {
+          const Lit x = net.pi_lit(i) ^ (~(64 * at + b) >> i & 1);
+          term = term == kLitTrue ? x : both(term, x);
+        }
+        sum = sum == kLitFalse ? term : lit_not(both(lit_not(sum), lit_not(term)));
+      }
+      at += 16;
+    };
+    if (variant < 2) {
+      append(seed ^ (variant ? 0xfe5cd6a500000000ull : 0x9e3779b1ull));
+    } else {
+      // A single changed bit, cancelled by three common words in the old recurrence.
+      append(seed ^ (variant & 1));
+      append(0x1b74e239922196d3ull);
+      append(0x354ee080218d6a69ull);
+      append(0x5b41ca4b54934a59ull);
+    }
+    net.add_po(sum);
+    net.add_po(lit_not(sum));
+  }
+  std::uint64_t work = 0;
+  const auto twin = search::twins(net, search::needed_gates(net, false), work);
+  EXPECT(twin[lit_id(net.pos[0])] != twin[lit_id(net.pos[2])]);
+  EXPECT(twin[lit_id(net.pos[4])] != twin[lit_id(net.pos[6])]);
+  EXPECT(search::equivalent(net, search::sweep(net, work)));
 }
 
 // Functions that are 1 on two inputs only. A digest that mixes the halves of a word too little
@@ -474,6 +548,8 @@ int main() {
   several_depths();
   whole_passes();
   sparse_functions();
+  digest_collision();
+  keyed_sums();
   unused_gates();
   engine_steps();
   remaps();

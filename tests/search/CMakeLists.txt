@@ -7,3 +7,8 @@ add_test(NAME search_launch_failure
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/launch_failure.sh $<TARGET_FILE:aig-search>
     ${PROJECT_SOURCE_DIR}/tests/fixtures/aiger)
 set_tests_properties(search_launch_failure PROPERTIES TIMEOUT 10)
+
+# Route verification through a fault injector in this copy of the driver only.
+aig_add_test(search_recovery_test recovery_test.cpp ${PROJECT_SOURCE_DIR}/src/search/search.cpp)
+target_compile_definitions(search_recovery_test PRIVATE computes=check_with_fault)
+target_link_libraries(search_recovery_test PRIVATE aig_search)

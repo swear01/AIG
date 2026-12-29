@@ -134,9 +134,9 @@ int main(int argc, char** argv) try {
     std::cerr << "aig-search: saved " << saved << " verified circuit(s) in " << out << '\n';
     return 1;
   }
-  std::fprintf(stderr, "epochs %llu cpu %.2f wall %.2f\n",
+  std::fprintf(stderr, "epochs %llu cpu %.2f wall %.2f rejected_passes %llu\n",
                static_cast<unsigned long long>(report.epochs), report.cpu_seconds,
-               report.wall_seconds);
+               report.wall_seconds, static_cast<unsigned long long>(report.rejected_passes));
   for (const search::Counts& c : report.threads)
     std::fprintf(stderr,
                  "tried %llu taken %llu checked %llu refuted %llu balance %llu expand %llu "

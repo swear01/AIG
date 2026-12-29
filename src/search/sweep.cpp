@@ -6,68 +6,82 @@
 
 #include <algorithm>
 #include <array>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
 #include "search/engine.hpp"
+#include "search/nh.hpp"
 #include "sop.hpp"
 
 namespace aig::search {
+namespace detail {
 namespace {
 
-using Digest = std::array<Word, 2>;
-constexpr std::size_t kLanes = 16;
-constexpr std::size_t kPiece = 64;  // words of all tables that are simulated together
-static_assert(kPiece % kLanes == 0);
-constexpr Word kLow = 0xfe5cd6a5, kHigh = 0x9e3779b1;
-
-// Digest of a table that arrives in pieces, with the first bit normalized to 0. Equal digests are
-// taken for equal functions. So both halves of a word are multiplied: a half that is only added
-// leaves a change of one bit as it was, and the next word can cancel it.
-struct Summary {
-  std::array<Word, kLanes> lane;
-  Word flip = 0;
-
-  Summary() {
-    for (std::size_t i = 0; i < kLanes; ++i) lane[i] = (i + 1) * 0xc2b2ae3d27d4eb4full;
-  }
-  void add(const Word* t, std::size_t words) {
-#ifdef __AVX2__
-    // Compilers turn the loop below into full 64-bit products.
-    constexpr std::size_t kVectors = kLanes / 4;
-    __m256i l[kVectors];
-    const __m256i f = _mm256_set1_epi64x(static_cast<long long>(flip));
-    const __m256i low = _mm256_set1_epi64x(kLow), high = _mm256_set1_epi64x(kHigh);
-    for (std::size_t i = 0; i < kVectors; ++i)
-      l[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&lane[4 * i]));
-    for (std::size_t w = 0; w < words; w += kLanes)
-      for (std::size_t i = 0; i < kVectors; ++i) {
-        const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + w + 4 * i));
-        const __m256i v = _mm256_xor_si256(_mm256_xor_si256(l[i], x), f);
-        l[i] = _mm256_add_epi64(_mm256_mul_epu32(v, low),
-                                _mm256_mul_epu32(_mm256_srli_epi64(v, 32), high));
-      }
-    for (std::size_t i = 0; i < kVectors; ++i)
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(&lane[4 * i]), l[i]);
-#else
-    for (std::size_t w = 0; w < words; w += kLanes)
-      for (std::size_t i = 0; i < kLanes; ++i) {
-        const Word v = lane[i] ^ t[w + i] ^ flip;
-        lane[i] = (v & 0xffffffffull) * kLow + (v >> 32) * kHigh;
-      }
-#endif
-  }
-  Digest digest() const {
-    Digest d{0x9e3779b97f4a7c15ull, 0xd6e8feb86659fd93ull};
-    for (Word v : lane) {
-      d[0] = (d[0] ^ v) * 0xff51afd7ed558ccdull;
-      d[0] ^= d[0] >> 32;
-      d[1] = (d[1] + v) * 0xc4ceb9fe1a85ec53ull;
-      d[1] ^= d[1] >> 29;
-    }
-    return d;
+// Two NH sums. Independent uniform 32-bit keys at every half-word and in both streams
+// would bound collisions of any fixed unequal pair of equal length by 2^-64. Reusing the
+// same key at successive pieces would invalidate that bound. Our fixed PRNG stream is
+// for reproducibility, not a random-key guarantee or protection against chosen inputs.
+constexpr std::size_t kWords = std::size_t{1} << (kMaxInputs - 6);
+struct Keys {
+  std::array<std::array<Word, kWords>, 2> stream;
+  Keys() {
+    std::mt19937_64 rng(0x6a09e667f3bcc909ull);
+    for (auto& row : stream)
+      for (Word& key : row) key = rng();
   }
 };
+const Keys keys;
+
+}  // namespace
+
+void Summary::add(const Word* t, std::size_t from, std::size_t words) {
+  if (from == 0) flip = Word{0} - (t[0] & 1);
+#ifdef __AVX2__
+  const __m256i mask = _mm256_set1_epi64x(static_cast<long long>(flip));
+  __m256i acc[2];
+  for (int i = 0; i < 2; ++i)
+    acc[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sums[i].data()));
+  for (std::size_t w = 0; w < words; w += 4) {
+    const auto x =
+        _mm256_xor_si256(mask, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + w)));
+    for (int i = 0; i < 2; ++i) {
+      const auto key =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&keys.stream[i][from + w]));
+      const auto v = _mm256_add_epi32(x, key);
+      acc[i] = _mm256_add_epi64(acc[i], _mm256_mul_epu32(v, _mm256_srli_epi64(v, 32)));
+    }
+  }
+  for (int i = 0; i < 2; ++i)
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(sums[i].data()), acc[i]);
+#else
+  for (std::size_t w = 0; w < words; ++w) {
+    const Word x = t[w] ^ flip;
+    for (int i = 0; i < 2; ++i) {
+      const Word key = keys.stream[i][from + w];
+      const auto lo = static_cast<std::uint32_t>(x + key);
+      const auto hi = static_cast<std::uint32_t>((x >> 32) + (key >> 32));
+      sums[i][w % 4] += Word{lo} * hi;
+    }
+  }
+#endif
+}
+
+Summary::Digest Summary::digest() const {
+  Digest result{};
+  for (int i = 0; i < 2; ++i)
+    for (Word x : sums[i]) result[i] += x;
+  return result;
+}
+
+}  // namespace detail
+
+namespace {
+
+using detail::Summary;
+using Digest = Summary::Digest;
+constexpr std::size_t kPiece = 64;
+static_assert(kPiece % 4 == 0 && kLeastSample % 4 == 0);
 
 // Simulates gates on all inputs, one piece of the tables after the other. The memory of a gate is
 // reused once no later gate reads it, so a piece of a large circuit fits into a cache.
@@ -161,18 +175,19 @@ std::vector<NodeId> needed_gates(const Aig& net, bool by_level) {
 }
 
 std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::uint64_t& work) {
+  if (net.num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
   const std::size_t n = net.num_nodes(), words = table_words(net.num_pis);
   std::vector<Summary> summary(n);
-  std::vector<char> seen(n, 0);
+  std::size_t from = 0;
   Simulator(net, order)
       .run(
           [&](NodeId k, const Word* t, std::size_t piece) {
-            Summary& s = summary[k];
-            if (!seen[k]) s.flip = Word{0} - (t[0] & 1);
-            seen[k] = 1;
-            s.add(t, piece);
+            summary[k].add(t, from, piece);
           },
-          [](std::size_t, std::size_t) { return true; });
+          [&](std::size_t, std::size_t piece) {
+            from += piece;
+            return true;
+          });
   std::size_t size = 1 << 10;
   while (size < 2 * n) size *= 2;
   std::vector<int> table(size, -1);  // literals of first nodes, positive if the first bit is 0
@@ -181,7 +196,7 @@ std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::ui
   const auto enter = [&](NodeId k) {
     digest[k] = summary[k].digest();
     const int inverted = static_cast<int>(summary[k].flip & 1);
-    std::size_t at = digest[k][0] & (size - 1);
+    std::size_t at = (digest[k][0] ^ (digest[k][0] >> 32)) & (size - 1);
     for (; table[at] >= 0; at = (at + 1) & (size - 1))
       if (digest[static_cast<std::size_t>(table[at] >> 1)] == digest[k]) {
         result[k] = table[at] ^ inverted;

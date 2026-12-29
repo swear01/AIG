@@ -35,6 +35,7 @@ struct Report {
   double cpu_seconds = 0;
   double wall_seconds = 0;
   std::vector<Counts> threads;
+  std::uint64_t rejected_passes = 0;  // invalid whole-circuit transformations, including starts
 };
 
 // Every circuit in `starts` must compute the same function; at least one is needed.
