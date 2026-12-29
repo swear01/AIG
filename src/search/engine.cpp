@@ -15,7 +15,7 @@
 #include <utility>
 
 #include "search/sweep.hpp"
-#include "sop.hpp"
+#include "cpu/sop.hpp"
 
 #ifndef __clang__
 #pragma GCC diagnostic ignored "-Wpsabi"  // vectors only pass between functions that are inlined
@@ -527,7 +527,7 @@ void Engine::prepare() {
     const int s = tables_.get();
     Word* t = tables_.full(s);
     for (std::size_t w = 0; w < words_; ++w)
-      t[w] = i == 0 ? 0 : i <= 6 ? kMasks[i - 1] : Word{0} - (w >> (i - 7) & 1);
+      t[w] = i == 0 ? 0 : i <= 6 ? cpu::kMasks[i - 1] : Word{0} - (w >> (i - 7) & 1);
     const Word hash = digest(t, words_);
     new_node(0, 0, 0, s, hash);
     g_.functions.set(hash, i);
@@ -1426,7 +1426,7 @@ bool Engine::balance(int k) {
   levels_.clear();
   for (int x : leaves) levels_.push_back(g_.level[x >> 1]);
   advance(300);
-  if (tree_level(levels_) >= g_.level[k]) return false;
+  if (cpu::tree_level(levels_) >= g_.level[k]) return false;
   std::shuffle(leaves.begin(), leaves.end(), rng_);
   mark_cone(k);
   const int lit = tree(leaves);
@@ -1511,7 +1511,7 @@ template <class Cube>
 void cover(const Word* on, const Word* upper, int n, std::vector<Cube>& cubes, std::size_t limit,
            Word* out, Word* scratch) {
   if (n <= 6) {
-    out[0] = cover(on[0], upper[0], n, cubes, limit);
+    out[0] = cpu::cover(on[0], upper[0], n, cubes, limit);
     return;
   }
   const std::size_t m = std::size_t{1} << (n - 6), h = m / 2;
@@ -1652,9 +1652,9 @@ bool Engine::collapse(int k) {
         levels_.clear();
         for (unsigned left = q.pos | q.neg; left; left &= left - 1)
           levels_.push_back(g_.level[cut[std::countr_zero(left)]]);
-        products_.push_back(tree_level(levels_));
+        products_.push_back(cpu::tree_level(levels_));
       }
-      const int level = tree_level(products_);
+      const int level = cpu::tree_level(products_);
       if (level < least || (!chosen.empty() && level == least && cubes.size() < chosen.size())) {
         least = level;
         inverted = phase;

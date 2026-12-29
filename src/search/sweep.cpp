@@ -12,7 +12,7 @@
 
 #include "search/engine.hpp"
 #include "search/nh.hpp"
-#include "sop.hpp"
+#include "cpu/sop.hpp"
 
 namespace aig::search {
 namespace detail {
@@ -123,7 +123,7 @@ class Simulator {
       for (NodeId k = 0; k < net_.first_and(); ++k) {
         Word* t = row(slot_[k]);
         for (std::size_t w = 0; w < piece; ++w)
-          t[w] = k == 0 ? 0 : k <= 6 ? kMasks[k - 1] : Word{0} - ((from + w) >> (k - 7) & 1);
+          t[w] = k == 0 ? 0 : k <= 6 ? cpu::kMasks[k - 1] : Word{0} - ((from + w) >> (k - 7) & 1);
         gate(k, t, piece);
       }
       for (const Step& s : steps_) {

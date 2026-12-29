@@ -1,5 +1,5 @@
 # aig_search: the CPU engine for small circuits. aig-search: its command line.
-add_library(aig_search STATIC blend.cpp engine.cpp flows.cpp mapper.cpp remap.cpp
+add_library(aig_search STATIC blend.cpp engine.cpp flows.cpp remap.cpp
   search.cpp sweep.cpp)
 target_include_directories(aig_search PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(aig_search PUBLIC aig_cpu Threads::Threads
