@@ -1,7 +1,7 @@
 #include "search/search.hpp"
 
 #include "cpu/balance.hpp"
-#include "search/blend.hpp"
+#include "cpu/blend.hpp"
 #include "cpu/mapper.hpp"
 #include "cpu/rewriter.hpp"
 #include "cpu/sweep.hpp"
@@ -380,7 +380,7 @@ struct Worker {
         std::stable_sort(versions.begin(), versions.end(), [](const Aig& x, const Aig& y) {
           return x.num_ands() < y.num_ands();
         });
-        t.net = blend(versions, 0, rng, work);
+        t.net = cpu::blend(versions, 0, rng, work);
       }
       if (offer(t.net, true) == Offer::invalid) return false;
       t.gain = 1 - t.net.num_ands() / before;
