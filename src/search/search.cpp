@@ -1,4 +1,5 @@
 #include "search/search.hpp"
+#include "search/memory.hpp"
 
 #include "cpu/balance.hpp"
 #include "cpu/blend.hpp"
@@ -698,6 +699,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     throw std::invalid_argument("threads and epoch must be positive");
   if (!options.epochs && !(options.cpu_seconds > 0) && !(options.wall_seconds > 0))
     throw std::invalid_argument("the search needs a limit");
+  check_memory(starts, options.settings, options.threads);
   const double cpu_start = process_cpu();
   const auto wall_start = std::chrono::steady_clock::now();
   const auto wall = [&] {

@@ -31,11 +31,15 @@ void Resources::constrain(const fs::path& mount, const fs::path& group) {
   }
 }
 
+std::uint64_t Resources::memory_workers(std::uint64_t shared, std::uint64_t per_worker) const {
+  if (shared > available / 2) return 0;
+  if (!per_worker) return UINT64_MAX;
+  return (available / 2 - shared) / per_worker;
+}
+
 unsigned Resources::workers(unsigned requested, std::uint64_t shared, std::uint64_t per_worker) const {
   const unsigned count = requested ? std::min(cores, requested) : cores;
-  if (shared > available / 2) return 0;
-  if (!per_worker) return count;
-  return std::min<std::uint64_t>(count, (available / 2 - shared) / per_worker);
+  return std::min<std::uint64_t>(count, memory_workers(shared, per_worker));
 }
 
 Resources resources() {
