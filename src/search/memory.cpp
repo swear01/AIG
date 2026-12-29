@@ -42,9 +42,14 @@ MemoryEstimate estimate_memory(std::span<const Aig> starts, const Settings& sett
   constexpr double chunk = 2 * mib;
   const double row = (words + 24) * sizeof(Word);
   const double nodes = largest * std::max(1., settings.growth);
-  const double tables = std::ceil(nodes / std::floor(chunk / row)) * chunk;
+  const double slots = std::max(1., std::floor(chunk / row));
+  const double tables = std::ceil(nodes / slots) * std::ceil(row / chunk) * chunk;
   const double sample = (std::min<double>(words, kMostSample) + 8) * sizeof(Word);
-  return {bytes(shared), bytes(56 * mib + local + tables + nodes * (sample + 1024))};
+  // On small inputs, long searches can retain more allocator arenas
+  // and replacement scratch than the graph itself. Keep a working-set
+  // floor, rather than charging another full pool on larger inputs.
+  const double worker = 56 * mib + local + tables + nodes * (sample + 1024);
+  return {bytes(shared), bytes(std::max(100. * mib, worker))};
 }
 
 void check_memory(std::span<const Aig> starts, const Settings& settings, int threads) {
