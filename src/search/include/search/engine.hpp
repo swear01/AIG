@@ -35,59 +35,59 @@ inline constexpr std::size_t kMostSample = 256;
 // Search settings. `aig run search --set name=value` changes one; docs/architecture.md explains them.
 struct Settings {
 #define AIG_SEARCH_SETTINGS(X)                                                                   \
-  X(divisors, 1024)          /* signals considered per gate */                                   \
-  X(pair_factors, 64)        /* factors whose pairs are tried */                                 \
-  X(outer_factors, 6)        /* outer literals of two-gate forms */                              \
-  X(xor_checks, 16)          /* signature matches tried for an XOR */                            \
-  X(selectors, 3)            /* selectors tried for a multiplexer */                             \
-  X(enough, 24)              /* candidates after which enumeration stops */                      \
-  X(checks, 6)               /* candidates checked on all patterns */                            \
-  X(sample_grow, 0.2)        /* share of failed checks above which the sample doubles */         \
-  X(sample_shrink, 0.02)     /* and below which it halves */                                     \
-  X(balance_leaves, 24)      /* leaves of a rebalanced conjunction */                            \
-  X(expand_levels, 8)        /* levels of a Shannon expansion */                                 \
-  X(cut_leaves, 10)          /* leaves of a collapsed cut, at most 16 */                         \
-  X(cubes, 40)               /* products of a collapsed cut */                                   \
-  X(cut_checks, 12)          /* checks of a collapsed cut on all patterns */                     \
-  X(depth_memory, 8)         /* depth steps before retrying a gate that failed */                \
-  X(critical_samples, 3)     /* rebuildable gates compared per depth step */                     \
-  X(kind_power, 1)           /* how strongly depth moves are tried by their yield; 0: always */  \
-  X(kind_least, 0.1)         /* least probability of trying a kind of depth move */              \
-  X(kind_memory, 300)        /* depth steps over which the yield is measured */                  \
-  X(remap_probability, 0.2)  /* episodes that first rebuild the whole circuit for depth */       \
-  X(remap_leaves, 6)         /* leaves per cut there, at most 6 */                               \
-  X(remap_cuts, 8)           /* cuts kept per gate */                                            \
-  X(rebuild, 0)              /* share of the work spent on passes over whole circuits */         \
-  X(rebuild_steps, 4)        /* passes without progress before starting over */                 \
-  X(rebuild_between, 0)      /* passes that aim at a depth between two of the front */           \
-  X(opening, 0)              /* starts that first get passes over the whole circuit */          \
-  X(opening_least, 0.0005)   /* share of the gates that a round of them must save */            \
-  X(opening_dry, 60)         /* area steps without progress that end the opening */             \
-  X(ladder, 0)               /* passes over whole circuits that serve several depths */         \
-  X(ladder_points, 3)        /* ways to build a gate that they keep */                          \
-  X(ladder_goals, 6)         /* depths per pass */                                              \
-  X(ladder_kept, 3)          /* results per pass that are rewritten */                          \
-  X(lag, 1)                  /* epochs before the threads know what the others found */         \
-  X(rebuild_trees, 0)        /* mapping passes that also split functions into blocks */          \
-  X(polish, 0)               /* share of the work spent on area steps only */                    \
-  X(pause, 0)                /* 1: long episodes pause while rebuild or polish is behind */      \
-  X(reach, 3)                /* start from circuits up to this many levels deeper */             \
-  X(cleanup, 20)             /* area steps after each depth step */                              \
-  X(patience, 600)           /* area steps without progress before restarting */                 \
-  X(uphill, 2)               /* gates an area step may add */                                    \
-  X(uphill_probability, 0.1) /* share of area steps that may add gates */                        \
-  X(start_probability, 0.1)  /* episodes that restart from an input circuit */                   \
-  X(dive_probability, 0.3)   /* episodes that reduce depth until stuck */                        \
-  X(drift_probability, 1)    /* episodes that leave an equally large circuit to the next */      \
-  X(exchange_low, 0.3)       /* gates worth one late gate, drawn from this range */              \
-  X(exchange_high, 5)                                                                            \
-  X(growth, 1.8)             /* area limit of a depth reduction, relative to the front */        \
-  X(depth_bias, 2)           /* time per depth is proportional to depth ** -depth_bias */        \
-  X(stride, 0.1)             /* largest share of the depth removed in one round */                \
-  X(retries, 200)            /* times an episode goes on after no gate can be rebuilt earlier */  \
-  X(retry_moves, 4)          /* most gates rebuilt at any cost before going on */                 \
-  X(retry_walk, 200)         /* area steps before going on */
-#define X(name, value) double name = value;
+  X(divisors, 1024, "signals considered per gate; 0..1e9") \
+  X(pair_factors, 64, "factors whose pairs are tried; 2..1e9") \
+  X(outer_factors, 6, "outer literals of two-gate forms; 0..1e9") \
+  X(xor_checks, 16, "signature matches tried for an XOR; 0..1e9") \
+  X(selectors, 3, "selectors tried for a multiplexer; 0..1e9") \
+  X(enough, 24, "candidates after which enumeration stops; 0..1e9") \
+  X(checks, 6, "candidates checked on all patterns; 0..1e9") \
+  X(sample_grow, 0.2, "share of failed checks above which the sample doubles; 0..1e9") \
+  X(sample_shrink, 0.02, "failed check fraction below which the sample halves; 0..1e9") \
+  X(balance_leaves, 24, "leaves of a rebalanced conjunction; 0..1e9") \
+  X(expand_levels, 8, "levels of a Shannon expansion; 0..1e9") \
+  X(cut_leaves, 10, "leaves of a collapsed cut, at most 16; 3..16") \
+  X(cubes, 40, "products of a collapsed cut; 0..1e9") \
+  X(cut_checks, 12, "checks of a collapsed cut on all patterns; 0..1e9") \
+  X(depth_memory, 8, "depth steps before retrying a gate that failed; 0..1e9") \
+  X(critical_samples, 3, "rebuildable gates compared per depth step; 0..1e9") \
+  X(kind_power, 1, "how strongly depth moves are tried by their yield; 0: always; 0..1e9") \
+  X(kind_least, 0.1, "least probability of trying a kind of depth move; 0..1e9") \
+  X(kind_memory, 300, "depth steps over which the yield is measured; 1..1e9") \
+  X(remap_probability, 0.2, "episodes that first rebuild the whole circuit for depth; 0..1e9") \
+  X(remap_leaves, 6, "leaves per remap cut (effective maximum 6); 2..1e9") \
+  X(remap_cuts, 8, "cuts kept per gate; 1..1e9") \
+  X(rebuild, 0.2, "share of the work spent on passes over whole circuits; 0..1e9") \
+  X(rebuild_steps, 4, "passes without progress before starting over; 1..1e9") \
+  X(rebuild_between, 0.5, "passes that aim at a depth between two of the front; 0..1e9") \
+  X(opening, 2, "number of starts given whole-circuit passes first; 0..1e9") \
+  X(opening_least, 0.0005, "share of the gates that a round of them must save; 0..1e9") \
+  X(opening_dry, 60, "area steps without progress that end the opening; 0..1e9") \
+  X(ladder, 0.5, "passes over whole circuits that serve several depths; 0..1e9") \
+  X(ladder_points, 3, "ways to build a gate that they keep; 1..32") \
+  X(ladder_goals, 6, "depths per pass; 2..1e9") \
+  X(ladder_kept, 3, "results per pass that are rewritten; 1..1e9") \
+  X(lag, 1, "epochs until workers see other results; 1..1e9") \
+  X(rebuild_trees, 0.5, "mapping passes that also split functions into blocks; 0..1e9") \
+  X(polish, 0.3, "share of the work spent on area steps only; 0..1e9") \
+  X(pause, 1, "1: long episodes pause while rebuild or polish is behind; 0..1e9") \
+  X(reach, 3, "start from circuits up to this many levels deeper; 0..1e9") \
+  X(cleanup, 20, "area steps after each depth step; 0..1e9") \
+  X(patience, 600, "area steps without progress before restarting; 0..1e9") \
+  X(uphill, 2, "gates an area step may add; 0..1e9") \
+  X(uphill_probability, 0.1, "share of area steps that may add gates; 0..1e9") \
+  X(start_probability, 0.1, "episodes that restart from an input circuit; 0..1e9") \
+  X(dive_probability, 0.3, "episodes that reduce depth until stuck; 0..1e9") \
+  X(drift_probability, 1, "episodes that leave an equally large circuit to the next; 0..1e9") \
+  X(exchange_low, 0.3, "lower endpoint of the late-gate price range; (0,exchange_high]") \
+  X(exchange_high, 5, "upper endpoint of the late-gate price range; exchange_low..1e9") \
+  X(growth, 1.8, "area limit of a depth reduction, relative to the front; 1..1e9") \
+  X(depth_bias, 2, "time per depth is proportional to depth ** -depth_bias; 0..1e9") \
+  X(stride, 0.1, "largest share of the depth removed in one round; 0..1e9") \
+  X(retries, 200, "times an episode goes on after no gate can be rebuilt earlier; 0..1e9") \
+  X(retry_moves, 4, "most gates rebuilt at any cost before going on; 0..1e9") \
+  X(retry_walk, 200, "area steps after retry moves; 0..1e9")
+#define X(name, value, help) double name = value;
   AIG_SEARCH_SETTINGS(X)
 #undef X
   // Throws std::invalid_argument for an unknown name or a value out of range.

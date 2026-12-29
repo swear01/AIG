@@ -1,5 +1,9 @@
 # aig run：CPU 與 GPU 批次流程
 
+**CPU 離線手冊**　`aig run --help` 列出 CPU 指令，`aig run --help resub` 等列用途、旗標、範圍與預設；`aig run --help manual` 顯示[完整手冊](cpu-run.md)，含 Builder 與逐閘 API、輸入輸出和結束碼。輸入是現成的 .aig 或 .aag，不是函數。搜尋設定的每一項說明見 `aig run search --settings`。
+
+`resub` 的 -K 限制切割葉數，-N 限制新增 AND 數，-F 是判定不影響輸出的扇出層數，-l 保留根的層級。`rewrite -C` 限制每個節點考慮的切割數。`restructure --noise` 對面積估計乘上隨機係數。搜尋預設使用 opening=2、ladder=0.5、rebuild=0.2、rebuild_between=0.5、rebuild_trees=0.5、polish=0.3、pause=1。
+
 在範例目錄執行下面三行。每行都是獨立的例子；重跑請換一個輸出目錄。
 從原始碼建置時，在 Linux 使用 CUDA 建置；只需要 CPU 時加 `-DAIG_CPU_ONLY=ON`，執行檔在建置目錄，範例在 `examples/run/`，把 `tests/gpu/fixtures/iwls_ex277_before_resub.aig` 複製為 `demo.aig`。
 
