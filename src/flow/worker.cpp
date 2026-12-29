@@ -70,7 +70,28 @@ Aig step(aig_worker& w, Aig g, const Step& s) {
     o.flow_passes = s.number("--flow", 1, 0, 8);
     o.exact_passes = s.number("--exact", 2, 0, 8);
     o.trees = s.has("--trees");
-    return w.mapper.run(g, s.number("--goal", int(depth(g)), 0, 1000000), o, w.rng, w.work);
+    const int current = static_cast<int>(depth(g));
+    int goal = s.has("--area") ? current : 0;
+    if (s.has("--goal")) {
+      if (s.has("--area")) throw std::invalid_argument("choose --goal or --area");
+      auto v = s.flags.at("--goal");
+      if (v == "none") {
+        goal = 1000000;
+      } else {
+        const bool relative = v.starts_with('+') || v.starts_with('-');
+        const bool negative = v.starts_with('-');
+        if (relative) v.remove_prefix(1);
+        unsigned n = 0;
+        auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+        if (ec != std::errc{} || end != v.data() + v.size() || n > 1000000)
+          throw std::invalid_argument("invalid --goal");
+        goal = relative ? std::max(0, current + (negative ? -int(n) : int(n))) : int(n);
+      }
+    }
+    const int bound = s.number("--max-depth", std::max(goal, current), current, 1000000);
+    auto next = w.mapper.run(g, std::min(bound, goal), o, w.rng, w.work);
+    if (depth(next) > static_cast<unsigned>(bound)) return g;
+    return next;
   }
   int limit = s.number("--max-depth", 0, 0, 1000000);
   bool zero = s.has("-z") || s.has("--zero-gain");

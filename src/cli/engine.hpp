@@ -83,7 +83,7 @@ struct SopBalanceOptions {
   std::optional<std::uint32_t> max_depth;
   std::uint32_t relax = 0;   // levels allowed above the best depth the covers reach
   std::uint32_t rounds = 1;  // 0 = until a round no longer lowers the depth
-  bool area = false;         // `cover`: as few 4-input cuts as possible under the depth limit
+  bool area = false;         // `restructure --area`: as few 4-input cuts as possible under the depth limit
   std::uint32_t leaves = 4;  // -K: leaves of a cut (4 to 6)
   std::uint32_t cuts = 8;    // -C: cuts a node keeps with -K 5 or 6 (2 to 16)
 };
@@ -136,7 +136,7 @@ class Engine {
     return std::unexpected("fraig is not available");
   }
   virtual Result<> sop_balance(const SopBalanceOptions& options, std::string* = nullptr) {
-    return std::unexpected(options.area ? "cover is not available" : "rewrite -d is not available");
+    return std::unexpected(options.area ? "restructure --area is not available" : "restructure is not available");
   }
   // Named snapshots of the current graph (docs/architecture.md, 檢查點).
   virtual Result<> checkpoint(const std::string&) {

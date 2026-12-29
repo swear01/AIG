@@ -79,14 +79,6 @@ void execute_gpu(cli::GraphEngine& engine, std::string_view text) {
     }
   }, commands::Target::gpu);
   for (auto& args : plan) {
-    if (args.front() == "restructure") {
-      if (std::erase(args, "--area")) {
-        args.front() = "cover";
-      } else {
-        args.front() = "rewrite";
-        args.insert(args.begin() + 1, "-d");
-      }
-    }
     std::ostringstream report;
     auto r = cli::execute(engine, args, report);
     if (!r) throw std::runtime_error(r.error());

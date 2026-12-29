@@ -224,7 +224,10 @@ void run_flow(Options o, Summary& summary) {
   if (!o.source.empty() && summary.requested == Device::automatic)
     choice->reason = "dynamic C++ command set unknown at startup";
   summary.decision = *choice;
-  auto estimate = search::estimate_memory(starts, o.search.settings);
+  // GPU graph passes do not allocate per-gate CPU truth tables. The parent
+  // still checks input and frame sizes and verifies every returned graph.
+  const auto estimate = o.gpu ? search::MemoryEstimate{0, 0}
+                              : search::estimate_memory(starts, o.search.settings);
   auto threads = unsigned(o.search.threads);
   auto available = resources();
   o.memory = std::min(o.memory, available.available / 2);
@@ -258,7 +261,8 @@ void run_flow(Options o, Summary& summary) {
         summary.steps.push_back({std::string(name), implementation + std::string(name), 1, {}});
       } else {
         auto& flags = summary.steps.back().settings;
-        if (!flags.emplace(std::string(key), value.empty() ? Setting(true) : Setting(std::string(value))).second)
+        auto arg = value.empty() ? Setting(true) : Setting(std::string(value));
+        if (!flags.emplace(std::string(key), std::move(arg)).second)
           throw std::invalid_argument("duplicate flag: " + std::string(key));
       }
     }, o.gpu ? commands::Target::gpu : commands::Target::cpu);

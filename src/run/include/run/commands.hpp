@@ -38,9 +38,11 @@ constexpr Command flow(View name, View description, View steps, bool keep_start_
 #define AIG_INTERACTIVE_COMMANDS(X) \
   X(read, read, none, none, "", "", "", "") \
   X(rewrite, rewrite, rewrite, rewrite, "-C --max-depth", "-z --zero-gain", \
-    "--max-depth --rounds --relax -K -C", "-z --zero-gain -d --depth -v") \
+    "--max-depth --rounds", "-z --zero-gain") \
   X(rewrite_pair, rewrite_pair, none, none, "", "", "--max-depth --max-candidates", "") \
-  X(cover, cover, none, none, "", "", "--max-depth", "-v") \
+  X(restructure, restructure, restructure, restructure, \
+    "-K -C --goal --noise --flow --exact --max-depth", "--trees --area", \
+    "-K -C --max-depth --rounds --relax", "--area -v") \
   X(balance, balance, balance, balance, "", "", "--max-depth", "-l") \
   X(b, balance, none, none, "", "", "--max-depth", "-l") \
   X(refactor, refactor, refactor, refactor, "-N --max-depth", "-z --zero-gain", \
@@ -63,20 +65,18 @@ inline constexpr Command table[] = {
 #define AIG_ENTRY(name, handler, cpu, gpu, ...) {#name, Cpu::cpu, Gpu::gpu, __VA_ARGS__},
     AIG_INTERACTIVE_COMMANDS(AIG_ENTRY)
 #undef AIG_ENTRY
-    {"restructure", Cpu::restructure, Gpu::restructure, "-K -C --goal --noise --flow --exact",
-     "--trees", "-K -C --max-depth --rounds --relax", "--area -v"},
     flow("kick3", "resyn2rs -F 3, then three rounds of depth restructuring, area recovery and fraig",
      "resyn2rs -F 3; "
-     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "restructure --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
      "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
-     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "restructure --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
      "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
-     "rewrite -d --relax 2; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
+     "restructure --relax 2; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
      "resyn2rs -F 3"),
     flow("qualrs", "resyn2rs, fraig, depth restructuring and two more resyn2rs passes",
-     "resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs"),
+     "resyn2rs; fraig; restructure --relax 1; resyn2rs; resyn2rs"),
     flow("depthrs", "resyn2rs, depth restructuring until the depth stops dropping, then resyn2rs",
-     "resyn2rs; rewrite -d --rounds 0; resyn2rs"),
+     "resyn2rs; restructure --rounds 0; resyn2rs"),
     flow("cleanrs", "resyn2rs followed by refactor, rewrite -z and balance",
      "resyn2rs; refactor; rewrite -z; balance"),
     flow("polish", "Area polish within the depth the flow starts from; rerun it until ANDs stop falling",
@@ -126,7 +126,7 @@ constexpr Target parse(View s, F visit, Target target = Target::cpu) {
     gpu = gpu && cmd->gpu != Gpu::none;
     if (!cpu && !gpu)
       throw std::invalid_argument("unavailable command for this plan: " + std::string(name));
-    bool depth = false, depth_only = false, zero = false;
+    bool area = false, depth_only = false;
     visit(name, View{}, View{});
     while (!part.empty()) {
       const auto key = word(part);
@@ -141,20 +141,30 @@ constexpr Target parse(View s, F visit, Target target = Target::cpu) {
       View value;
       if (cpu_value || gpu_value) {
         value = word(part);
-        if (value.empty() || value.front() == '-')
+        if (value.empty() || (value.front() == '-' && key != "--goal"))
           throw std::invalid_argument(std::string(key) + ": flag needs a value");
       }
-      if (cmd->gpu == Gpu::rewrite) {
-        depth |= key == "-d" || key == "--depth";
-        depth_only |= key == "-K" || key == "-C" || key == "--relax" || key == "-v";
-        zero |= key == "-z" || key == "--zero-gain";
+      if (cmd->gpu == Gpu::restructure) {
+        area |= key == "--area";
+        depth_only |= key == "-K" || key == "-C" || key == "--rounds" || key == "--relax";
+        // GPU cuts have narrower limits. Keep valid CPU-only settings
+        // eligible without sending them to a GPU that would reject them.
+        if (key == "-K" || key == "-C") {
+          unsigned n = 0;
+          for (char c : value) {
+            if (c < '0' || c > '9' || n > 100) throw std::invalid_argument("invalid cut value");
+            n = n * 10 + unsigned(c - '0');
+          }
+          if (key == "-K" ? n < 4 || n > 6 : n < 2 || n > 16) gpu = false;
+        }
+      } else if (cmd->gpu == Gpu::refactor && key == "-N") {
+        const auto pos = value.find_first_not_of('0');
+        if (pos != View::npos && contains("2 3 4", value.substr(pos))) cpu = false;
       }
       visit(name, key, value);
     }
-    if ((depth_only && !depth) || (depth && zero)) {
-      gpu = false;
-      if (!cpu) throw std::invalid_argument("invalid GPU rewrite flags");
-    }
+    if (area && depth_only) throw std::invalid_argument("incompatible --area flags");
+    if (!cpu && !gpu) throw std::invalid_argument("unsupported device options");
     if (sep == s.npos) break;
     s.remove_prefix(sep + 1);
   }

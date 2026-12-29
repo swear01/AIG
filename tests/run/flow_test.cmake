@@ -1,5 +1,5 @@
 # Each invocation gets a fresh output directory. Fail on a signal or timeout
-set(ENV{CUDA_VISIBLE_DEVICES} "")
+set(ENV{CUDA_VISIBLE_DEVICES} "-1")
 # in the supervisor itself, even when the test expects a flow failure.
 cmake_minimum_required(VERSION 3.28)
 string(RANDOM suffix)
@@ -68,6 +68,9 @@ macro(flow expected body)
   run("${expected}" custom.cpp ${ARGN})
 endmacro()
 
+run(ok "restructure --goal +2; restructure --goal -1; restructure --goal none" --cpu)
+run(ok "restructure --area" --cpu)
+run("invalid --goal" "restructure --goal --1" --cpu)
 run(ok resyn2rs)
 expect(cpu device)
 expect(60 settings seconds)
