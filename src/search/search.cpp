@@ -11,6 +11,7 @@
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <ctime>
 #include <deque>
 #include <exception>
@@ -140,6 +141,7 @@ struct Worker {
   Rewriter rewriter;
   std::mt19937_64 rng;
   std::map<int, double> rebuilt;  // own work of them per starting depth
+  std::uint64_t rejected = 0;
   double rebuild_work = 0;
   // Episodes of area steps only: own work per depth, and the size that the last one left.
   std::map<int, std::pair<double, std::uint32_t>> polished;
@@ -380,7 +382,12 @@ struct Worker {
         });
         t.net = blend(versions, 0, rng, work);
       }
-      offer(t.net, true);
+      if (offer(t.net, true) == Offer::invalid) {
+        // Retire this track. Never feed a known bad result to another pass.
+        t.net = front.begin()->second;
+        t.misses = 2;
+        return;
+      }
       t.gain = 1 - t.net.num_ands() / before;
       t.misses = t.gain < cfg.opening_least ? t.misses + 1 : 0;
       ++t.rounds;
@@ -400,8 +407,7 @@ struct Worker {
       goals.erase(std::unique(goals.begin(), goals.end()), goals.end());
       bool going = true;
       mapper.run(net, goals, static_cast<int>(cfg.ladder_points), o, rng, work, [&](Aig x) {
-        offer(x, true);
-        follow(std::move(x));
+        if (offer(x, true) != Offer::invalid) follow(std::move(x));
         return going = spend(work);
       });
       return going;
@@ -497,18 +503,23 @@ struct Worker {
     }
   }
   // Checks a circuit that a pass left and adds it to the front if it is better.
-  bool offer(const Aig& candidate, bool as_it_is = false) {
-    if (!improves(candidate)) return false;
+  enum class Offer { skipped, accepted, invalid };
+  Offer offer(const Aig& candidate, bool as_it_is = false) {
+    if (!improves(candidate)) return Offer::skipped;
     // The area steps load it when its turn comes.
     std::uint64_t work = 0;
     const Aig net = as_it_is ? candidate : sweep(candidate, work);
-    if (!computes(net, *shared.functions, work))
-      throw std::logic_error("a pass changed the function");
+    const bool valid = computes(net, *shared.functions, work);
     engine.advance(work);
+    if (!valid) {
+      std::fprintf(stderr, "warning: worker %zu discarded invalid pass (total %llu)\n", index,
+                   static_cast<unsigned long long>(++rejected));
+      return Offer::invalid;
+    }
     const int depth = static_cast<int>(aig::depth(net));
     add(front, depth, net);
     batch.found.emplace_back(depth, net);
-    return true;
+    return Offer::accepted;
   }
   bool improves(const Aig& net) const {
     const auto after = front.upper_bound(static_cast<int>(aig::depth(net)));
@@ -534,12 +545,14 @@ struct Worker {
       const double share = options.settings.ladder;
       net = share > 0 && uniform() < share ? ladder(net, work) : pass(net, work);
       engine.advance(work);
-      if (offer(net)) {
+      const Offer outcome = offer(net);
+      if (outcome == Offer::accepted) {
         left = static_cast<int>(options.settings.rebuild_steps) + 1;
       }
       const auto spent_now = static_cast<double>(engine.clock() - began);
       rebuild_work += spent_now;
       rebuilt[from] += spent_now;
+      if (outcome == Offer::invalid) break;
     }
   }
 
