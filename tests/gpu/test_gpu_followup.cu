@@ -441,6 +441,73 @@ void search_list_sizes() {
   }
 }
 
+// Constrain only the evaluator, without taking free memory from other GPU users.
+// A full list needs 144 B of cuts plus 36 B of match storage per root.
+void bounded_rewrite_list() {
+  DeviceFill fill;
+  CHECK(device_fill(fill).has_value());
+  const auto batch = 4 * fill.resident_threads;
+  if (!batch) return;
+  // Leave room for pool allocation granularity and end on a one-root tail.
+  const auto count = std::max(3u, 1u + (1u << 20) / batch) * batch + 1;
+  // Give each filler root a distinct pair of inputs.
+  constexpr unsigned row = 1024;
+  auto graph = Aig::with_inputs(4 + row + (count + row - 1) / row);
+  std::vector<NodeId> roots;
+  roots.reserve(count);
+  const auto add = [&](Lit lit) {
+    graph.add_po(lit);
+    roots.push_back(lit_id(lit));
+  };
+  // Only the first and last roots simplify: (a & b) | (a & !b).
+  const auto reduce = [&](unsigned i) {
+    const auto a = graph.pi_lit(i), b = graph.pi_lit(i + 1);
+    const auto lo = graph.add_and(a, b);
+    const auto hi = graph.add_and(a, lit_not(b));
+    add(graph.add_and(lit_not(lo), lit_not(hi)));
+  };
+  reduce(0);
+  for (unsigned i = 0; i < count - 2; ++i)
+    add(graph.add_and(graph.pi_lit(4 + i % row), graph.pi_lit(4 + row + i / row)));
+  reduce(2);
+
+  gpu::DeviceAig source;
+  gpu::DeviceAnalysis analysis;
+  WordBuffer list, hash_words;
+  HashView hash;
+  CHECK(gpu::upload_resident(graph, source).has_value());
+  CHECK(gpu::analyze_resident(source, analysis).has_value());
+  CHECK(prepare_hash(source.view(), hash_words, hash, nullptr, false).has_value());
+  CHECK(list.reserve(count).has_value());
+  CHECK(cudaMemcpy(list.data(), roots.data(), count * sizeof(NodeId),
+                   cudaMemcpyHostToDevice) == cudaSuccess);
+
+  int device = 0;
+  cudaMemPool_t saved{}, pool{};
+  CHECK(cudaGetDevice(&device) == cudaSuccess);
+  CHECK(cudaDeviceGetMemPool(&saved, device) == cudaSuccess);
+  cudaMemPoolProps props{};
+  props.allocType = cudaMemAllocationTypePinned;
+  props.location = {cudaMemLocationTypeDevice, device};
+  props.maxSize = std::size_t{160} * count;
+  CHECK(cudaMemPoolCreate(&pool, &props) == cudaSuccess);
+  if (!pool) return;
+  CHECK(cudaDeviceSetMemPool(device, pool) == cudaSuccess);
+  {
+    gpu::CandidateEvaluator evaluator;
+    const gpu::FollowupInput input{source.view(), analysis.view(), list.data(), count,
+                                   nullptr, graph.num_nodes()};
+    std::uint32_t candidates = 0, winners = 0;
+    const auto status = evaluator.run_followup(input, hash, 2, nullptr, candidates, winners);
+    if (!status) std::println(stderr, "rewrite follow-up: {}", status.error());
+    CHECK(status.has_value());
+    CHECK(candidates == 2 && winners == 2);
+    CHECK(evaluator.followup_capacity().roots == batch);
+  }
+  CHECK(cudaDeviceSetMemPool(device, saved) == cudaSuccess);
+  CHECK(cudaMemPoolDestroy(pool) == cudaSuccess);
+}
+
 // A released buffer stays in the pool for the next one until the pool is trimmed.
 void pool_keeps_released_memory() {
   const auto reserved = [] {
@@ -469,6 +536,7 @@ int main() {
   pool_keeps_released_memory();
   check_root_order();
   search_list_sizes();
+  bounded_rewrite_list();
   listed_roots();
   single_sweep();
   merged_users(false);
