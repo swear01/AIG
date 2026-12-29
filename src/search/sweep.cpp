@@ -43,9 +43,11 @@ void Summary::add(const Word* t, std::size_t from, std::size_t words) {
   for (int i = 0; i < 2; ++i)
     acc[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sums[i].data()));
   for (std::size_t w = 0; w < words; w += 4) {
-    const auto x = _mm256_xor_si256(mask, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + w)));
+    const auto x =
+        _mm256_xor_si256(mask, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + w)));
     for (int i = 0; i < 2; ++i) {
-      const auto key = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&keys.stream[i][from + w]));
+      const auto key =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&keys.stream[i][from + w]));
       const auto v = _mm256_add_epi32(x, key);
       acc[i] = _mm256_add_epi64(acc[i], _mm256_mul_epu32(v, _mm256_srli_epi64(v, 32)));
     }
@@ -173,6 +175,7 @@ std::vector<NodeId> needed_gates(const Aig& net, bool by_level) {
 }
 
 std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::uint64_t& work) {
+  if (net.num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
   const std::size_t n = net.num_nodes(), words = table_words(net.num_pis);
   std::vector<Summary> summary(n);
   std::size_t from = 0;

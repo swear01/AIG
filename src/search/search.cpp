@@ -382,15 +382,11 @@ struct Worker {
         });
         t.net = blend(versions, 0, rng, work);
       }
-      if (offer(t.net, true) == Offer::invalid) {
-        // Retire this track. Never feed a known bad result to another pass.
-        t.net = front.begin()->second;
-        t.misses = 2;
-        return;
-      }
+      if (offer(t.net, true) == Offer::invalid) return false;
       t.gain = 1 - t.net.num_ands() / before;
       t.misses = t.gain < cfg.opening_least ? t.misses + 1 : 0;
       ++t.rounds;
+      return true;
     };
     double noise = 0;
     const auto map = [&](const Aig& net, int leaves, std::uint64_t& work) {
@@ -417,18 +413,19 @@ struct Worker {
     const auto rounds = [&](int most) {
       std::uint64_t work = 0;
       for (; most > 0; --most) {
-        Track* next = nullptr;
+        auto next = tracks.end();
         double least = 0;
-        for (Track& t : tracks) {
+        for (auto it = tracks.begin(); it != tracks.end(); ++it) {
+          const Track& t = *it;
           const double lag = ratio(t.net);
           if (t.misses >= 2 || (t.rounds > 0 && lag * (1 - 10 * t.gain) > 1)) continue;
-          if (const double after = lag * (1 - t.gain); !next || after < least) {
-            next = &t;
+          if (const double after = lag * (1 - t.gain); next == tracks.end() || after < least) {
+            next = it;
             least = after;
           }
         }
-        if (!next) return true;
-        round(*next, work);
+        if (next == tracks.end()) return true;
+        if (!round(*next, work)) tracks.erase(next);
         if (!spend(work)) return false;
       }
       return true;
@@ -720,6 +717,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - wall_start).count();
   };
 
+  std::uint64_t rejected_starts = 0;
   Shared shared(options.threads, static_cast<std::uint64_t>(options.settings.lag), options.epochs,
                 [&] {
                   const auto over = [](double now, double limit) {
@@ -736,8 +734,13 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
       if (start.num_pis != starts[0].num_pis || start.num_pos() != starts[0].num_pos())
         throw std::invalid_argument("circuits differ in inputs or outputs");
       Aig net = sweep(start, work);
-      if (!computes(net, *shared.functions, work))
-        throw std::invalid_argument("starting circuits differ in function");
+      if (!computes(net, *shared.functions, work)) {
+        if (!computes(start, *shared.functions, work))
+          throw std::invalid_argument("starting circuits differ in function");
+        net = start;
+        std::fprintf(stderr, "warning: discarded invalid initial sweep (total %llu)\n",
+                     static_cast<unsigned long long>(++rejected_starts));
+      }
       const int depth = static_cast<int>(aig::depth(net));
       add(shared.front, depth, net);
       shared.starts.emplace_back(depth, std::move(net));
@@ -763,6 +766,11 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
       // Wake workers waiting for a thread that never started before joining them.
       shared.fail(std::current_exception());
     }
+  }
+  if (report) {
+    report->rejected_passes = rejected_starts;
+    for (const auto& w : workers)
+      if (w) report->rejected_passes += w->rejected;
   }
   if (shared.error) {
     if (options.partial) *options.partial = std::move(shared.front);
