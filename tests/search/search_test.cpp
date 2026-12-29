@@ -418,16 +418,29 @@ void digest_collision() {
   Aig net = Aig::with_inputs(13);
   const auto both = [&](Lit a, Lit b) { return net.add_and(std::min(a, b), std::max(a, b)); };
   constexpr std::uint64_t seed = 2 * 0xc2b2ae3d27d4eb4full;
-  for (auto word : {seed ^ 0xfe5cd6a500000000ull, seed ^ 0x9e3779b1ull}) {
+  for (unsigned variant = 0; variant < 4; ++variant) {
     Lit sum = kLitFalse;
-    for (unsigned b = 0; b < 64; ++b) {
-      if (!((word >> b) & 1)) continue;
-      Lit term = kLitTrue;
-      for (unsigned i = 0; i < net.num_pis; ++i) {
-        const Lit x = net.pi_lit(i) ^ (~(64 + b) >> i & 1);
-        term = term == kLitTrue ? x : both(term, x);
+    unsigned at = 1;
+    const auto append = [&](std::uint64_t word) {
+      for (unsigned b = 0; b < 64; ++b) {
+        if (!((word >> b) & 1)) continue;
+        Lit term = kLitTrue;
+        for (unsigned i = 0; i < net.num_pis; ++i) {
+          const Lit x = net.pi_lit(i) ^ (~(64 * at + b) >> i & 1);
+          term = term == kLitTrue ? x : both(term, x);
+        }
+        sum = sum == kLitFalse ? term : lit_not(both(lit_not(sum), lit_not(term)));
       }
-      sum = sum == kLitFalse ? term : lit_not(both(lit_not(sum), lit_not(term)));
+      at += 16;
+    };
+    if (variant < 2) {
+      append(seed ^ (variant ? 0xfe5cd6a500000000ull : 0x9e3779b1ull));
+    } else {
+      // A single changed bit, cancelled by three common words in the old recurrence.
+      append(seed ^ (variant & 1));
+      append(0x1b74e239922196d3ull);
+      append(0x354ee080218d6a69ull);
+      append(0x5b41ca4b54934a59ull);
     }
     net.add_po(sum);
     net.add_po(lit_not(sum));
@@ -435,6 +448,7 @@ void digest_collision() {
   std::uint64_t work = 0;
   const auto twin = search::twins(net, search::needed_gates(net, false), work);
   EXPECT(twin[lit_id(net.pos[0])] != twin[lit_id(net.pos[2])]);
+  EXPECT(twin[lit_id(net.pos[4])] != twin[lit_id(net.pos[6])]);
   EXPECT(search::equivalent(net, search::sweep(net, work)));
 }
 
