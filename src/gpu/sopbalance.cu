@@ -822,7 +822,7 @@ __global__ void recovered_walk(State s) {
 }
 
 // ---- area cover -------------------------------------------------------------------------
-// `cover` maps the graph to a cover of 4-input cuts with the fewest cuts under the depth bound
+// `restructure --area` maps the graph to a cover of 4-input cuts with the fewest cuts under the depth bound
 // and rebuilds every cut of the cover from the structure of its function with the fewest ANDs
 // that meets the cut's required time: the node's own AND, a balanced sum of products (as
 // above), or one of the structures of the 4-input NPN library that no other beats in ANDs and
@@ -1889,7 +1889,7 @@ Result<Snapshot> RewriteEngine::sop_balance_impl(const Aig* input, std::uint32_t
     }
     stats.total_ns = ns_since(start);
     if (profile) profile->push_back(stats);
-    // `cover` is always one round.
+    // `restructure --area` is always one round.
     if (options.area || stats.depth_after >= stats.depth_before) break;
   }
 
