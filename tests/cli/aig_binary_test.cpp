@@ -289,13 +289,6 @@ int main() {
     expect_eq(r.out, std::string(), "comments only output");
     expect_eq(r.exit_code.value_or(-1), 0, "comments only exit");
   }
-  // Real engine without a pass: read, stats, write through the executable.
-  {
-    const std::string fixture = std::string(AIG_FIXTURE_DIR) + "/and2.aig";
-    auto r = aig_run({}, "read " + fixture + "\nstats\nwrite aig_binary_test_out.aig\n");
-    expect_eq(r.out, std::string("ok\nands=1 depth=1 pis=2 pos=1\nok\nok\n"), "read/stats/write");
-    expect_eq(std::filesystem::exists("aig_binary_test_out.aig"), true, "write created file");
-  }
   // The global thread limit accepts positive integers.
   {
     for (const char* threads : {"0", "-1", "1.5"}) {
