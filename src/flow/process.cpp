@@ -188,7 +188,7 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
     if (o.searching()) total += double(std::clock()) / CLOCKS_PER_SEC;
     bool expired = (o.cpu && total >= o.cpu) ||
                    std::chrono::duration<double>(Clock::now() - begin).count() >= o.seconds;
-    if (expired && (!o.searching() || o.epochs)) throw std::runtime_error("time limit");
+    if (expired && (!o.searching() || o.epochs)) throw TimeLimit{};
     return Usage{cpu, expired, service_cpu};
   };
   pollfd pollers[] = {{group.pipe, POLLIN, 0}, {group.pidfd, POLLIN, 0}};

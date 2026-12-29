@@ -83,10 +83,12 @@ double Summary::cpu_seconds() {
   return t.tv_sec + 1e-9 * t.tv_nsec + seconds(children.ru_utime) + seconds(children.ru_stime);
 }
 
-Result<void> Summary::save(const std::filesystem::path& path, const Aig& net, bool verified) {
+Result<void> Summary::save(const std::filesystem::path& path, const Aig& net, bool verified,
+                           std::string reason) {
   auto bytes = write_aiger(net);
   if (!bytes) return std::unexpected(bytes.error());
-  Output output{std::filesystem::absolute(path), depth(net), net.num_ands(), verified};
+  Output output{std::filesystem::absolute(path), depth(net), net.num_ands(), verified,
+                std::move(reason)};
   results_.reserve(results_.size() + 1);
   if (auto result = write_file_bytes(path, *bytes); !result) return result;
   const auto old = std::ranges::find(results_, output.file, &Output::file);
@@ -131,7 +133,9 @@ Result<void> Summary::write(const std::filesystem::path& path) const try {
       first = false;
       out << R"({"depth":)" << item.depth << R"(,"ands":)" << item.ands
           << R"(,"file":)" << quote(item.file.lexically_relative(base).string())
-          << R"(,"verified":)" << item.verified << '}';
+          << R"(,"verified":)" << item.verified;
+      if (!item.reason.empty()) out << R"(,"reason":)" << quote(item.reason);
+      out << '}';
     }
   };
   out << R"(],"results":[)";

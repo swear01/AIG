@@ -23,24 +23,29 @@ void simulate(const Aig& g, std::vector<Word>& table) {
 // Use fixed names in a private directory. No input/output name, symbol,
 // comment or command supplied by a flow is ever interpreted by ABC.
 cec::Verdict check(Options& proof, const fs::path& dir) {
-  if (proof.seconds <= 0 || proof.prover.empty()) return cec::Verdict::undecided;
+  if (proof.seconds <= 0) return cec::Verdict::timeout;
+  if (proof.prover.empty() || access(proof.prover.c_str(), X_OK)) return cec::Verdict::abc_missing;
   std::string output;
   try {
     supervise(
         proof, {},
         [&] {
           if (chdir(dir.c_str()) || dup2(channel, STDOUT_FILENO) < 0) return 1;
-          execl(proof.prover.c_str(), "abc", "-s", "-q", "cec -s -n original.aig candidate.aig",
-                nullptr);
+          // ABC -s skips startup files. A second -s on cec would disable
+          // FRAIG. The supervisor, not ABC's approximate limits, owns time.
+          execl(proof.prover.c_str(), "abc", "-s", "-q",
+                "cec -n -C 0 -T 0 original.aig candidate.aig", nullptr);
           return 1;
         },
         [&](auto bytes) {
           if (output.size() + bytes.size() > MiB) throw std::runtime_error("ABC output too long");
           output.append(bytes.data(), bytes.size());
         });
+  } catch (const TimeLimit&) {
+    return cec::Verdict::timeout;
   } catch (const std::exception& e) {
     std::cerr << "SAT check incomplete: " << e.what() << '\n';
-    return cec::Verdict::undecided;
+    return cec::Verdict::abc_failed;
   }
   return cec::classify_output(output);
 }
@@ -80,25 +85,34 @@ void ProofQueue::prove(const Options& o, const Aig& ref, search::Front& front, S
   auto save = [](auto path, const Aig& g) {
     if (auto r = write_aiger_file(g, path); !r) throw std::runtime_error(r.error().message);
   };
+  const auto start = Clock::now();
+  const auto end = start + std::chrono::seconds(30);
   save(dir / "original.aig", ref);
-  auto end = Clock::now() + std::chrono::seconds(30);
-  unsigned undecided = 0;
+  uint64_t verified = 0, undecided = 0;
   for (size_t i = 0; i < committed_; ++i) {
     const auto& g = graphs_[i];
     auto d = depth(g);
-    save(dir / "candidate.aig", g);
+    if (Clock::now() < end) save(dir / "candidate.aig", g);
     proof.seconds = std::chrono::duration<double>(end - Clock::now()).count();
     auto verdict = check(proof, dir);
     if (verdict == cec::Verdict::equivalent) {
+      ++verified;
       search::add_verified(front, d, g);
     } else if (verdict == cec::Verdict::not_equivalent) {
       summary.error = "SAT: circuit differs from original input";
     } else {
       if (!undecided++) fs::create_directory(o.out / "unproven");
       auto file = o.out / "unproven" / std::format("d{}-{}.aig", d, i);
-      if (auto r = summary.save(file, g, false); !r) throw std::runtime_error(r.error().message);
+      const char* reason = "undecided";
+      if (verdict == cec::Verdict::abc_missing) reason = "abc_missing";
+      if (verdict == cec::Verdict::abc_failed) reason = "abc_failed";
+      if (verdict == cec::Verdict::timeout) reason = "timeout";
+      if (auto r = summary.save(file, g, false, reason); !r)
+        throw std::runtime_error(r.error().message);
     }
   }
+  summary.settings["proof_verified"] = verified;
+  summary.settings["proof_seconds"] = std::chrono::duration<double>(Clock::now() - start).count();
   if (undecided)
     std::cerr << undecided
               << " unproven circuit(s) in unproven/; check ABC availability and proof limits\n";
