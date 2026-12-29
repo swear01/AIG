@@ -40,9 +40,7 @@ int random_bit(Word x, std::mt19937_64& rng) {
 // Hash of a table up to complement, over all of its words: functions of single inputs, or that are
 // 1 on few of them, look the same in any small part. Equal hashes are compared in full.
 Word digest(const Word* t, std::size_t words) {
-  cpu::detail::Summary sum;
-  sum.add(t, 0, words);
-  return sum.digest()[0];
+  return cpu::detail::first_sum(t, words);
 }
 
 bool same_table(const Word* p, const Word* q, Word flip, std::size_t words) {

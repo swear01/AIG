@@ -485,6 +485,7 @@ void keyed_sums() {
     cpu::detail::Summary s;
     for (std::size_t w = 0; w < words; w += 64) s.add(input.data() + w, w, 64);
     EXPECT(s.digest() == expected);
+    EXPECT(cpu::detail::first_sum(input.data(), words) == expected[0]);
     for (auto& x : input) x = ~x;
   }
 }
