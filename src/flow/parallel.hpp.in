@@ -1,0 +1,9 @@
+#pragma once
+namespace aig::run::parallel {
+inline constexpr unsigned cores = @FLOW_CORES@;
+inline constexpr unsigned resub_min = @RESUB_MIN_WORK@;
+inline constexpr unsigned chain_min = @RESUB_CHAIN_WORK@;
+inline constexpr unsigned chain_width = @RESUB_CHAIN_WIDTH@;
+inline constexpr unsigned chunk = @RESUB_CHUNK@;
+static_assert(chunk > 0 && cores > 0);
+}

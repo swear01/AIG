@@ -3,12 +3,21 @@
 #include "aig/canon.hpp"
 #include "cpu/team.hpp"
 #include "internal.hpp"
-#include "search/front.hpp"
+#include "search/search.hpp"
 
 using namespace aig;
 
 int main() {
   cpu::Team team(4);
+  std::atomic<int> visits{};
+  try {
+    team.run([&] {
+      if (++visits == 2) throw std::runtime_error("probe");
+    });
+    return 3;
+  } catch (const std::runtime_error&) {}
+  team.run([&] { ++visits; });
+  if (visits != 8) return 4;
   std::mt19937 rng(1);
   auto g = Aig::with_inputs(12);
   for (int i = 0; i < 3200; ++i) {

@@ -22,10 +22,12 @@ struct aig_circuit {
 struct aig_worker {
   std::optional<search::Workspace> ws;
   std::mt19937_64 rng;
+  cpu::Team team;
+  unsigned step_index = 0;
   cpu::Mapper mapper;
   cpu::Rewriter rewriter;
   uint64_t work = 0;
-  aig_worker(const Aig& ref, uint64_t seed) : rng(seed) {
+  aig_worker(const Aig& ref, uint64_t seed, unsigned cores) : rng(seed), team(cores) {
     if (ref.num_pis <= cpu::kMaxInputs) ws.emplace(ref, seed);
   }
   search::Workspace& workspace() {
@@ -66,7 +68,7 @@ Circuit resyn2rs(Worker& w, const Circuit& c) {
                        f, f, f));
 }
 
-Aig step(aig_worker& w, Aig g, const Step& s) {
+Aig step(aig_worker& w, Aig g, const Step& s, unsigned& used) {
   if (s.cpu == Cpu::balance) return cpu::balance(g, w.rng, w.work);
   if (s.cpu == Cpu::fraig && g.num_pis > cpu::kMaxInputs)
     throw std::invalid_argument("CPU fraig requires at most 20 inputs");
@@ -109,7 +111,7 @@ Aig step(aig_worker& w, Aig g, const Step& s) {
   if (s.cpu == Cpu::resub)
     return resub(std::move(g), limit,
                  {s.number("-K", 8u, 4, 12), s.number("-N", 1u, 0, 2), zero, s.has("-l"),
-                  s.number("-F", 0u, 0, 9)});
+                  s.number("-F", 0u, 0, 9)}, &w.team, &used);
   cpu::Rewriter::Options o;
   o.least = zero ? 0 : 1;
   o.cuts = s.number("-C", 8, 1, 64);
@@ -173,12 +175,21 @@ aig_circuit* run_steps(aig_worker* w, const aig_circuit* c, const char* cmd) {
   });
   auto g = canonicalize(c->net);
   if (!g) throw std::invalid_argument(g.error().message);
+  const bool direct = options->commands == cmd;
+  unsigned index = 0;
   for (auto& s : steps) {
+    // Nested preset calls belong to their outer step. A dynamic C++
+    // flow has one summary entry for all of its invocations.
+    if (direct) w->step_index = index;
+    ++index;
     if (s.cpu == Cpu::resyn2rs) {
       Worker worker = Worker::borrow(w);
       *g = resyn2rs(worker, Circuit(new aig_circuit{std::move(*g)})).get()->net;
-    } else
-      *g = step(*w, std::move(*g), s);
+    } else {
+      unsigned used = 1;
+      *g = step(*w, std::move(*g), s, used);
+      if (used > 1) header({parallel_step, w->step_index, used, 0});
+    }
   }
   return new aig_circuit{std::move(*g)};
 }
@@ -234,7 +245,7 @@ const aig_flow_api table = {
       });
     },
     running,
-    [](uint64_t seed) { return guard([&] { return new aig_worker(inputs->front(), seed); }); },
+    [](uint64_t seed) { return guard([&] { return new aig_worker(inputs->front(), seed, options->cores); }); },
     [](aig_worker* w) { delete w; },
     [](aig_worker* w, const aig_circuit* c, const char* cmd) {
       return guard([&] { return run_steps(w, c, cmd); });
