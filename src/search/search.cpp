@@ -70,9 +70,15 @@ class Shared {
     // Work that ended after a limit does not count.
     if (all > epochs && !stop_ && over_()) stop_ = true;
     for (; epochs < all && !stop_; ++epochs) {
+      // Publish an entire exchange or none of it, even if copying a circuit throws.
+      // Most epochs have no finds: avoid copying the front on those.
+      std::optional<Front> next;
       for (Row& x : rows_)
-        if (const auto& b = x.batches[epochs - x.dropped])
-          for (const auto& [depth, net] : b->found) add(front, depth, net);
+        if (const auto& b = x.batches[epochs - x.dropped]; b && !b->found.empty()) {
+          if (!next) next.emplace(front);
+          for (const auto& [depth, net] : b->found) add(*next, depth, net);
+        }
+      if (next) front.swap(*next);
       stop_ = most_ && epochs + 1 >= most_;
     }
     changed_.notify_all();
@@ -724,20 +730,32 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
       shared.starts.emplace_back(depth, std::move(net));
     }
   }
-  std::vector<std::optional<Worker>> workers(static_cast<std::size_t>(options.threads));
+  std::vector<std::optional<Worker>> workers;
   {
     std::vector<std::jthread> threads;
-    for (int i = 0; i < options.threads; ++i)
-      threads.emplace_back([&, i] {
-        try {
-          // Memory of an engine is touched first by its own thread.
-          workers[static_cast<std::size_t>(i)].emplace(options, shared, i).run();
-        } catch (...) {
-          shared.fail(std::current_exception());
-        }
-      });
+    try {
+      workers = decltype(workers)(static_cast<std::size_t>(options.threads));
+      threads.reserve(workers.size());
+      if (report) report->threads.reserve(report->threads.size() + workers.size());
+      for (int i = 0; i < options.threads; ++i)
+        threads.emplace_back([&, i] {
+          try {
+            // Memory of an engine is touched first by its own thread.
+            workers[static_cast<std::size_t>(i)].emplace(options, shared, i).run();
+          } catch (...) {
+            shared.fail(std::current_exception());
+          }
+        });
+    } catch (...) {
+      // Wake workers waiting for a thread that never started before joining them.
+      shared.fail(std::current_exception());
+    }
   }
-  if (shared.error) std::rethrow_exception(shared.error);
+  if (shared.error) {
+    if (options.partial) *options.partial = std::move(shared.front);
+    if (report) report->epochs = shared.epochs;
+    std::rethrow_exception(shared.error);
+  }
   if (report) {
     report->epochs = shared.epochs;
     report->cpu_seconds = process_cpu() - cpu_start;
