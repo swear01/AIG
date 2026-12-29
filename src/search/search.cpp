@@ -1,6 +1,6 @@
 #include "search/search.hpp"
 
-#include "search/balance.hpp"
+#include "cpu/balance.hpp"
 #include "search/blend.hpp"
 #include "search/mapper.hpp"
 #include "search/rewriter.hpp"
@@ -362,7 +362,7 @@ struct Worker {
       };
       if (slow) {
         versions.push_back(t.net);
-        t.net = balance(t.net, rng, work);
+        t.net = cpu::balance(t.net, rng, work);
       }
       steps();
       if (slow) {
