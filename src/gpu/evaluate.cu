@@ -1143,16 +1143,26 @@ Status CandidateEvaluator::rewrite_followup(const FollowupInput& in, const detai
     if (auto status = upload_library(library_, library_graphs_, nullptr); !status) return status;
   }
   const LibraryView<true> lib{library_.data(), library_.data() + kGraphOffset + library_graphs_};
-  CutView cuts;
-  if (auto status = enumerate_listed(g, in.analysis.fanout, in.roots, n, kernel_scratch_, cuts);
-      !status) return status;
+  // Four waves amortize the launch cost without keeping cuts for the whole frontier.
+  // Both kernels use the default stream. Once evaluation saves a match's cut, the
+  // next chunk can overwrite the scratch. Select once across all chunks below.
+  detail::DeviceFill fill;
+  if (auto status = detail::device_fill(fill); !status) return status;
   using detail::blocks;
   using detail::kBlockSize;
-  evaluate_roots<true, true, true><<<(n + kEvalWarps - 1) / kEvalWarps, kBlockSize>>>(
-      g, in.analysis, cuts, hash, lib, max_depth, 1, false, n, count, matches, nullptr, in.roots,
-      nullptr, n, saved_cuts, in.found);
-  if (auto status = detail::check(cudaGetLastError(), "evaluate follow-up roots"); !status)
-    return status;
+  for (std::uint32_t first = 0; first < n;) {
+    const auto width = std::min(n - first, 4u * fill.resident_threads);
+    const auto* roots = in.roots + first;
+    CutView cuts;
+    if (auto status = enumerate_listed(g, in.analysis.fanout, roots, width, kernel_scratch_, cuts);
+        !status) return status;
+    evaluate_roots<true, true, true><<<(width + kEvalWarps - 1) / kEvalWarps, kBlockSize>>>(
+        g, in.analysis, cuts, hash, lib, max_depth, 1, false, n, count, matches, nullptr, roots,
+        nullptr, width, saved_cuts, in.found);
+    if (auto status = detail::check(cudaGetLastError(), "evaluate follow-up roots"); !status)
+      return status;
+    first += width;
+  }
   if (auto status = detail::copy_and_wait(&candidates, count, sizeof(candidates),
                                           cudaMemcpyDeviceToHost, nullptr); !status) return status;
   if (!candidates) return {};
