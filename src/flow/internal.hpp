@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <span>
+#include <stdexcept>
 
 #include "aig/aig.hpp"
 #include "resub/search.hpp"
@@ -39,6 +40,9 @@ constexpr unsigned candidate = 1, commit = 2;
 constexpr int channel = 3;
 Aig resub(Aig g, unsigned bound, ResubSearchOptions opts);
 int execute(const Options&, const std::vector<Aig>&);
+struct TimeLimit : std::runtime_error {
+  TimeLimit() : std::runtime_error("time limit") {}
+};
 struct Usage {
   double cpu;
   bool expired;

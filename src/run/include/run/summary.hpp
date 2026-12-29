@@ -30,7 +30,8 @@ class Summary {
 
   // The caller supplies the verification outcome. Only successful writes
   // are reported. Paths in the summary are relative to the output directory.
-  Result<void> save(const std::filesystem::path& path, const Aig& net, bool verified);
+  Result<void> save(const std::filesystem::path& path, const Aig& net, bool verified,
+                    std::string reason = {});
   Result<void> write(const std::filesystem::path& path) const;
 
  private:
@@ -38,6 +39,7 @@ class Summary {
     std::filesystem::path file;
     unsigned depth, ands;
     bool verified;
+    std::string reason;
   };
   std::vector<Output> results_;
   std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();

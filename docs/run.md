@@ -37,6 +37,6 @@ AIG_FLOW(my_flow) {
 
 **限制。** 可給多個同功能、同 PI/PO 順序的組合 AIGER，以第一個原檔為準。最多 20 個輸入時比對所有輸入組合。除了 search，CPU 流程使用單執行緒，`--cpu` 指裝置。預設 `--seconds 60` 實際秒，可另限 `--cpu-seconds N`，先到先停。只計截止前主程序收齊的結果。預設 `--memory-mib 4096`，還受機器與 cgroup 可用記憶體限制；20 輸入的單份真值表每閘約 128 KiB，啟動前會連同暫存空間一起估算。
 
-**超過 20 個輸入。** 全圖指令先用隨機模擬找反例，再由 ABC 以 SAT 對照原圖（設 `AIG_ABC` 或讓 PATH 找到 `abc`，另限 30 秒）。找不到工具或未完成證明時，看 `unproven/` 和摘要的 `unproven`，這些電路不在正式前緣。CPU fraig、逐閘修改、search 只接受最多 20 個輸入。
+**超過 20 個輸入。** 全圖指令先用隨機模擬找反例，再由 ABC 以 FRAIG + SAT 對照原圖（整批另限 30 秒）。摘要 `settings.proof_seconds` 和 `proof_verified` 記錄證明時間與通過數。未證明的電路只放在 `unproven/`，不進正式前緣。看摘要的 `unproven[].reason`：`abc_missing` 請設 `AIG_ABC` 或讓 PATH 找到 `abc`；`timeout` 是整批逾時；`undecided` 是 ABC 沒給結論；`abc_failed` 請查錯誤輸出。CPU fraig、逐閘修改、search 只接受最多 20 個輸入。
 
 **執行環境。** 流程編譯只從 `/usr/bin:/bin` 找系統 g++，需支援 C++20，和建置工具本身用的 GCC 16.2 分開（另限 30 秒編譯），只帶入該檔及內建標頭。指令字串和內建搜尋不需要編譯器。預設用 Landlock 與 seccomp 限制檔案和連網，無法啟用就報錯。只在已隔離的環境用 `--no-sandbox` 關閉檔案和網路限制。這不是完整的安全沙箱，請只跑信任的程式。
