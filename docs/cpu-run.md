@@ -18,7 +18,8 @@ to each input and keeps its final graph. Separate tokens by whitespace,
 steps by semicolons; no empty steps, duplicate flags or nested quoting.
 Commands and flags are case-sensitive. See aig run --help NAME for CPU
 flags (defaults in parentheses). Depth means the longest AND path.
-Individual passes need not improve area or depth.
+Individual passes need not improve area or depth. For restructure,
+none is a value of --goal only; --max-depth takes an integer.
 
 ## Invocation options
 
@@ -86,7 +87,7 @@ below are in namespace aig. The underlying C ABI and handles are internal.
   at most 4096 bytes. text(const char* fmt, ...) returns a printf-formatted
   std::string, e.g. aig::text("resub -K %d", k).
 * Worker gate edits: load(const Circuit&) replaces the workspace (void);
-  save() returns its current Circuit without sending it. Load before edits.
+  save() returns its current Circuit without sending it. The initial workspace is the first input.
   shrink(int depth, int slack=0) attempts one area move with a depth
   target and up to slack additional gates; true means a replacement,
   not necessarily a size decrease. deepen(int goal, double exchange=1)
@@ -100,12 +101,20 @@ below are in namespace aig. The underlying C ABI and handles are internal.
 Search maintains a size/depth front and exchanges candidates between
 workers. --threads N (1, integer 1..1024) requests workers; --epoch-ms N
 (500, positive up to 1e8) estimates work per exchange, not a timeout.
---max-depth N (64, integer 1..1000000) sets the search depth limit,
-not a filter on original inputs. --epochs counts exchanges. --set KEY=VALUE
+--max-depth N (64, integer 1..1000000) bounds the depth targets considered
+by the depth scheduler, not the depths of outputs. If the entire front
+is deeper, the scheduler can target one level below the shallowest graph.
+Both new and original graphs deeper than N can appear in results. --epochs counts exchanges. --set KEY=VALUE
 is repeatable, applied in order. See aig run search --settings for names,
-defaults, meanings and accepted numeric ranges. Shares and probabilities
-use 0..1; counts are expressed in units, not percentages. A fixed seed
+defaults, meanings and accepted numeric ranges. The parser accepts real
+numbers, even fractional counts and values above 1 for probability
+parameters when within the printed ranges. A probability of 1 represents
+certainty, not 1 percent. Settings are validated after each assignment. A fixed seed
 alone does not fix how many exchanges fit in a time budget.
+Only completed exchanges publish search candidates. A timed search with
+epochs_done=0 can return success with only starting results. The thread
+count excludes the supervisor, which can use substantial additional CPU
+when exchanges are very frequent, including on zero-gate graphs.
 
 ## Results and errors
 
