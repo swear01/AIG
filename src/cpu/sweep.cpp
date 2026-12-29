@@ -178,7 +178,8 @@ std::vector<NodeId> needed_gates(const Aig& net, bool by_level) {
   return order;
 }
 
-std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::uint64_t& work) {
+std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::uint64_t& work, const Stop& stop) {
+  stop.check();
   if (net.num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
   const std::size_t n = net.num_nodes(), words = table_words(net.num_pis);
   std::vector<Summary> summary(n);
@@ -186,6 +187,7 @@ std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::ui
   Simulator(net, order)
       .run(
           [&](NodeId k, const Word* t, std::size_t piece) {
+            if ((k & 1023) == 0) stop.check();
             summary[k].add(t, from, piece);
           },
           [&](std::size_t, std::size_t piece) {
@@ -215,10 +217,11 @@ std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::ui
   return result;
 }
 
-Aig sweep(const Aig& net, std::uint64_t& work) {
+Aig sweep(const Aig& net, std::uint64_t& work, const Stop& stop) {
+  stop.check();
   const std::size_t n = net.num_nodes();
   const std::vector<NodeId> order = needed_gates(net, true);
-  const std::vector<int> twin = twins(net, order, work);
+  const std::vector<int> twin = twins(net, order, work, stop);
   // Gates that only merged gates used are not needed any more.
   std::vector<char> used(n, 0);
   const auto use = [&](Lit x) { used[static_cast<std::size_t>(twin[lit_id(x)] >> 1)] = 1; };

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "aig/aig.hpp"
+#include "cpu/stop.hpp"
 
 namespace aig::cpu {
 
@@ -22,6 +23,7 @@ class Mapper {
     int exact_passes = 2;  // passes that choose cuts by the gates they add to the current choice
     double noise = 0;      // random share added to the areas, for different results
     bool trees = false;    // also build functions from blocks that share no signals
+    Stop stop{};
   };
   // The result has about `depth` levels, or as few as the cuts allow. `work` grows by an
   // estimate of the nanoseconds spent.

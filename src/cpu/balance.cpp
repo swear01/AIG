@@ -89,7 +89,8 @@ void choose_pair(std::size_t last, std::size_t from, bool lone, std::uint64_t& l
 
 }  // namespace
 
-Aig balance(const Aig& net, std::mt19937_64& rng, std::uint64_t& work) {
+Aig balance(const Aig& net, std::mt19937_64& rng, std::uint64_t& work, const Stop& stop) {
+  stop.check();
   const std::size_t n = net.num_nodes();
   std::vector<int> users(n, 0);
   std::vector<char> inverted(n, 0), needed(n, 0), root(n, 0);
@@ -132,6 +133,7 @@ Aig balance(const Aig& net, std::mt19937_64& rng, std::uint64_t& work) {
   Partners partners(result.first_and());
   for (NodeId k = net.first_and(); k < n; ++k) {
     if (!needed[k] || !root[k]) continue;
+    stop.check();
     parts.clear();
     stack.assign({net.fanin0[k], net.fanin1[k]});
     while (!stack.empty()) {

@@ -16,13 +16,14 @@ struct Way {
 
 class Blend {
  public:
-  Blend(const std::vector<Aig>& versions, std::uint64_t& work) {
+  Blend(const std::vector<Aig>& versions, std::uint64_t& work, const Stop& stop) {
     // All versions side by side over the same inputs.
     const Aig& first = versions.front();
     Aig all = Aig::with_inputs(first.num_pis);
     std::vector<NodeId> order;
     std::vector<Lit> map;
     for (const Aig& v : versions) {
+      stop.check();
       map.assign(v.num_nodes(), 0);
       for (NodeId k = 0; k < v.first_and(); ++k) map[k] = make_lit(k);
       // By level, so that the shallowest gate of a function comes first.
@@ -36,7 +37,7 @@ class Blend {
         for (Lit x : v.pos) all.add_po(map[lit_id(x)] ^ (x & 1));
     }
     inputs_ = static_cast<int>(first.num_pis);
-    const std::vector<int> twin = twins(all, order, work);
+    const std::vector<int> twin = twins(all, order, work, stop);
     const std::size_t n = all.num_nodes();
     // A function goes by the number of its first node. The ways of that node come first; their
     // operands have lower numbers, so the circuit of all first ways has no cycle.
@@ -74,10 +75,11 @@ class Blend {
     work += 150 * n;
   }
 
-  Aig run(int limit, std::mt19937_64& rng, std::uint64_t& work) {
+  Aig run(int limit, std::mt19937_64& rng, std::uint64_t& work, const Stop& stop) {
     for (int x : outs_) limit = std::max(limit, level_[x >> 1]);
     std::vector<int> open;
     for (int round = 0; round < 8; ++round) {
+      stop.check();
       require(limit);
       open.clear();
       for (int k = inputs_ + 1; k < static_cast<int>(level_.size()); ++k)
@@ -261,8 +263,8 @@ class Blend {
 }  // namespace
 
 Aig blend(const std::vector<Aig>& versions, int depth, std::mt19937_64& rng,
-          std::uint64_t& work) {
-  return Blend(versions, work).run(depth, rng, work);
+          std::uint64_t& work, const Stop& stop) {
+  return Blend(versions, work, stop).run(depth, rng, work, stop);
 }
 
 }  // namespace aig::cpu
