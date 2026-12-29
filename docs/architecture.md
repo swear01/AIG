@@ -494,7 +494,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 ## CPU 流程
 
-Linux 下的 [`aig run`](run.md) 是獨立入口，早於 GPU 引擎初始化，首個位置參數以 `.cpp` 結尾時編譯流程檔，否則是指令字串。`search` 啟動內建的長時間搜尋。執行策略用 `run::choose`，先以共用表取整串指令支援裝置的交集，僅在開始時選一次。未設實測門檻時，有 GPU 實作且 CUDA 可用就沿用 GPU。動態 C++ 未知會用哪些指令，預設 CPU。可用 `--cpu` 或 `--gpu` 強制；無法執行就報錯，中途不改裝置。以 `parse_aiger_file` 保留第一份原圖。用 `search::estimate_memory` 與 `run::resources` 依執行緒數預估記憶體，拒絕超過上限的要求。預設 4096 MiB，同時受可用記憶體預算限制。只有受信任的內建 search 且 cgroup 上限不高於使用者指定值時，依 cgroup 限制實際用量，不另限制虛擬映射；摘要用 settings.cgroup_memory 標記。
+Linux 下的 [`aig run`](run.md) 是獨立入口，早於 GPU 引擎初始化，首個位置參數以 `.cpp` 結尾時編譯流程檔，否則是指令字串。`search` 啟動內建的長時間搜尋。執行策略用 `run::choose`，建立輸出目錄前先以共用表檢查指令名稱、旗標及重複選項，取整串指令支援裝置的交集，僅在開始時選一次。未設實測門檻時，有 GPU 實作且 CUDA 可用就沿用 GPU。動態 C++ 未知會用哪些指令，預設 CPU。可用 `--cpu` 或 `--gpu` 強制；無法執行就報錯，中途不改裝置。以 `parse_aiger_file` 保留第一份原圖。用 `search::estimate_memory` 與 `run::resources` 依執行緒數預估記憶體，拒絕超過上限的要求。預設 4096 MiB，同時受可用記憶體預算限制。只有受信任的內建 search 且 cgroup 上限不高於使用者指定值時，依 cgroup 限制實際用量，不另限制虛擬映射；摘要用 settings.cgroup_memory 標記。
 
 指令字串和 C++ 都透過同一張有型別的 C 函式表。C++20 標頭嵌在執行檔，內容 SHA-256 為版本；動態載入前先限制子程序，執行入口前先對版本。不可變的 Circuit 共用控制代碼，逐閘操作沿用 `search::Workspace`。兩種入口共用指令解析，常數另用同一解析器在編譯時檢查。全圖操作用 CPU balance、Rewriter、Mapper、sweep；resub 用共用的 search_root 和 canonicalize，一次提交一個根，重建索引後才搜尋下一個，避免同時套用重疊的 don't-care 視窗。resyn2rs 透過 Worker 跑同樣 13 步、依第一次 resub 與 rewrite 的收益選後三次的 -F。CPU 和 GPU 不保證相同閘數。
 
@@ -502,7 +502,7 @@ Linux 下的 [`aig run`](run.md) 是獨立入口，早於 GPU 引擎初始化，
 
 GPU 模式先在短命程序探測 CUDA，再在受監督的程序群組中啟動獨立 GPU 服務，不讓自訂流程載入 GPU 驅動程式。服務只接收有長度限制的指令與 AIGER，重新檢查 GPU 指令白名單，沿用互動模式的 GraphEngine、命令執行與 GPU 回呼，下載結果後傳回流程。服務不載入自訂程式，也不接收檔案路徑。CUDA 需要較大的虛擬位址空間，流程的位址空間上限不套用在服務上；逾時會一併停止服務。GPU 不建立逐閘真值表，不計入該項預估。
 
-不論裝置，最多 20 個 PI 時 keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的種類、PI、PO、總長和驗證暫存上限，再配置 payload。只接受截止前收齊的資料；檢查拓樸，對原圖全真值表比對，重算深度與面積。起點也須通過原圖驗證。固定 epoch 時先暫存整輪前緣，收齊結束標記才一次換入。成功或子程序出錯都以 `run::Summary` 原子寫各張前緣圖和最後的 summary.json。摘要頂層 CPU 時間是主程序，成功執行的子程序另列在 settings.worker_cpu_seconds，GPU 服務的主機時間另列 settings.gpu_service_cpu_seconds；兩者合計計入流程的 CPU 時間上限。
+不論裝置，最多 20 個 PI 時 keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的種類、PI、PO、總長和驗證暫存上限，再配置 payload。只接受截止前收齊的資料；檢查拓樸，對原圖全真值表比對，重算深度與面積。起點也須通過原圖驗證。固定 epoch 時先暫存整輪前緣，收齊結束標記才一次換入。成功或子程序出錯都以 `run::Summary` 原子寫各張前緣圖和最後的 summary.json。摘要頂層 cpu_seconds 合計主程序和已回收的子程序（含編譯、GPU 服務和 SAT 驗證），成功執行的子程序另列在 settings.worker_cpu_seconds，GPU 服務的主機時間另列 settings.gpu_service_cpu_seconds；兩者合計計入流程的 CPU 時間上限。
 
 ### 超過 20 個輸入的證明
 

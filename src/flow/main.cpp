@@ -215,7 +215,29 @@ class Receiver {
   }
 };
 
-void run_flow(Options o, Summary& summary) {
+// Reject unknown commands, bad flag names and duplicate flags before
+// creating any output. Value ranges are checked by the chosen implementation.
+Capabilities plan(const Options& o, Summary& summary) {
+  if (o.searching()) return {true, false};
+  // Dynamic C++ may issue arbitrary commands. Only opt into GPU explicitly.
+  if (!o.source.empty()) return {true, summary.requested == Device::gpu};
+  using commands::Target;
+  Target requested = summary.requested == Device::cpu ? Target::cpu
+                     : summary.requested == Device::gpu ? Target::gpu : Target::any;
+  auto target = commands::parse(o.commands, [&](auto name, auto key, auto value) {
+    if (key.empty()) {
+      summary.steps.push_back({std::string(name), {}, 1, {}});
+    } else {
+      auto& flags = summary.steps.back().settings;
+      auto arg = value.empty() ? Setting(true) : Setting(std::string(value));
+      if (!flags.emplace(std::string(key), std::move(arg)).second)
+        throw std::invalid_argument("duplicate flag: " + std::string(key));
+    }
+  }, requested);
+  return {target != Target::gpu, target != Target::cpu};
+}
+
+void run_flow(Options o, Summary& summary, Capabilities supported) {
   std::vector<Aig> starts;
   for (auto& path : summary.inputs) {
     if (!fs::is_regular_file(path) || fs::file_size(path) > std::min(o.memory / 16, 32 * MiB))
@@ -227,17 +249,6 @@ void run_flow(Options o, Summary& summary) {
     starts.push_back(std::move(*g));
   }
   auto& raw = starts.front();
-  // A dynamic C++ program need not declare its future commands. Keep it
-  // on CPU unless GPU execution was explicitly requested, then enforce that
-  // choice for all literal and dynamically constructed calls.
-  Capabilities supported{true, false};
-  if (!o.source.empty()) {
-    supported.gpu = summary.requested == Device::gpu;
-  } else if (!o.searching()) {
-    const auto target = commands::parse(o.commands, [](auto, auto, auto) {},
-                                        commands::Target::any);
-    supported = {target != commands::Target::gpu, target != commands::Target::cpu};
-  }
   auto choice = choose(summary.requested, supported, {raw.num_ands(), raw.num_pis, {}}, {}, probe_gpu);
   if (!choice) throw std::runtime_error(choice.error() + ": " + o.commands);
   o.gpu = choice->device == Device::gpu;
@@ -248,7 +259,7 @@ void run_flow(Options o, Summary& summary) {
   search::MemoryEstimate estimate{};
   if (!wide && !o.gpu)
     estimate = search::estimate_memory(starts, o.search.settings);
-  else if(wide) {
+  else if (wide) {
     // Wide graphs only use whole passes. Reserve linear scratch for cuts
     // and mapping, not the incremental engine's exponential truth tables.
     for (auto& g : starts)
@@ -292,17 +303,8 @@ void run_flow(Options o, Summary& summary) {
                              o.searching() ? "cpu::search" : o.gpu ? "gpu::flow" : "cpu::flow",
                              threads, std::move(settings)});
   } else {
-    commands::parse(o.commands, [&](auto name, auto key, auto value) {
-      if (key.empty()) {
-        const std::string implementation = o.gpu ? "gpu::" : "cpu::";
-        summary.steps.push_back({std::string(name), implementation + std::string(name), 1, {}});
-      } else {
-        auto& flags = summary.steps.back().settings;
-        auto arg = value.empty() ? Setting(true) : Setting(std::string(value));
-        if (!flags.emplace(std::string(key), std::move(arg)).second)
-          throw std::invalid_argument("duplicate flag: " + std::string(key));
-      }
-    }, o.gpu ? commands::Target::gpu : commands::Target::cpu);
+    for (auto& step : summary.steps)
+      step.implementation = (o.gpu ? "gpu::" : "cpu::") + step.command;
   }
   try {
     std::optional<Temp> tmp;
@@ -352,6 +354,7 @@ int command(int argc, char** argv) try {
   }
   Summary summary;
   auto o = parse(argc, argv, summary);
+  auto supported = plan(o, summary);
   fs::create_directories(o.out);
   // Hold the directory lock until the summary rename. Two simultaneous
   // invocations must not both pass the empty-directory check.
@@ -369,7 +372,7 @@ int command(int argc, char** argv) try {
       throw std::runtime_error("output already contains a circuit or summary");
   }
   try {
-    run_flow(o, summary);
+    run_flow(o, summary, supported);
   } catch (const std::exception& e) {
     summary.error = e.what();
   }

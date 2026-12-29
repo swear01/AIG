@@ -1,10 +1,13 @@
 #include "run/summary.hpp"
 
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <cmath>
 #include <ctime>
 #include <format>
 #include <sstream>
+#include <system_error>
 #include <type_traits>
 
 #include "aig/aiger.hpp"
@@ -71,7 +74,13 @@ std::string encode(const Settings& settings) {
 double Summary::cpu_seconds() {
   timespec t{};
   clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
-  return t.tv_sec + 1e-9 * t.tv_nsec;
+  // The supervisor reaps the worker, compiler, GPU service and provers
+  // before writing the summary, including on timeout or failure.
+  rusage children{};
+  if (getrusage(RUSAGE_CHILDREN, &children) != 0)
+    throw std::system_error(errno, std::generic_category(), "child CPU usage");
+  auto seconds = [](timeval v) { return v.tv_sec + 1e-6 * v.tv_usec; };
+  return t.tv_sec + 1e-9 * t.tv_nsec + seconds(children.ru_utime) + seconds(children.ru_stime);
 }
 
 Result<void> Summary::save(const std::filesystem::path& path, const Aig& net, bool verified) {
