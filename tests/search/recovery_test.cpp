@@ -3,9 +3,9 @@
 #undef computes
 #include <algorithm>
 #include "search/search.hpp"
-#include "search/sweep.hpp"
+#include "cpu/sweep.hpp"
 
-namespace aig::search {
+namespace aig::cpu {
 int checks = 0;
 
 bool check_with_fault(const Aig& net, const std::vector<Word>& tables, std::uint64_t& work) {
@@ -15,7 +15,7 @@ bool check_with_fault(const Aig& net, const std::vector<Word>& tables, std::uint
   bad.pos.at(0) ^= 1;
   return computes(bad, tables, work);
 }
-}  // namespace aig::search
+}  // namespace aig::cpu
 
 int main() {
   using namespace aig;

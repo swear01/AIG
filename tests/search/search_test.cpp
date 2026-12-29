@@ -9,11 +9,11 @@
 #include "search/blend.hpp"
 #include "search/engine.hpp"
 #include "cpu/mapper.hpp"
-#include "search/nh.hpp"
+#include "cpu/nh.hpp"
 #include "cpu/rewriter.hpp"
 #include "search/search.hpp"
 #include "cpu/structures.hpp"
-#include "search/sweep.hpp"
+#include "cpu/sweep.hpp"
 
 namespace {
 
@@ -317,7 +317,7 @@ void whole_passes() {
         net = rewriter.run(net, 0, o, rng, work);
         EXPECT(static_cast<int>(net.num_ands()) <= area);
         if (o.keep_depth) EXPECT(static_cast<int>(depth(net)) <= before);
-        const Aig swept = search::sweep(net, work);
+        const Aig swept = cpu::sweep(net, work);
         EXPECT(swept.num_ands() <= net.num_ands());
         EXPECT(depth(swept) <= depth(net));
         net = swept;
@@ -350,19 +350,19 @@ void streams() {
   std::uint64_t work = 0;
   for (std::uint32_t inputs : {1u, 5u, 10u, 12u, 13u, 15u}) {
     const Aig golden = random_circuit(inputs, 200, 5, inputs + 40);
-    const std::vector<std::uint64_t> tables = search::outputs(golden);
-    const std::size_t words = search::table_words(inputs);
+    const std::vector<std::uint64_t> tables = cpu::outputs(golden);
+    const std::size_t words = cpu::table_words(inputs);
     EXPECT(tables.size() == words * golden.num_pos());
-    EXPECT(search::computes(golden, tables, work));
-    EXPECT(search::computes(search::sweep(golden, work), tables, work));
+    EXPECT(cpu::computes(golden, tables, work));
+    EXPECT(cpu::computes(cpu::sweep(golden, work), tables, work));
     for (std::size_t at : {std::size_t{0}, words - 1, tables.size() - 1}) {
       std::vector<std::uint64_t> other = tables;
       other[at] ^= std::uint64_t{1} << 63;
-      EXPECT(!search::computes(golden, other, work));
+      EXPECT(!cpu::computes(golden, other, work));
     }
     Aig more = golden;
     more.add_po(kLitTrue);
-    EXPECT(!search::computes(more, tables, work));
+    EXPECT(!cpu::computes(more, tables, work));
     // One gate more that is 1 for a single pattern.
     Aig wrong = golden;
     Lit all = kLitTrue;
@@ -374,7 +374,7 @@ void streams() {
     const Lit y = lit_not(wrong.add_and(std::min(lit_not(out), lit_not(all)),
                                         std::max(lit_not(out), lit_not(all))));
     wrong.pos[0] = lit_not(wrong.add_and(std::min(y, lit_not(x)), std::max(y, lit_not(x))));
-    EXPECT(!search::computes(wrong, tables, work));  // the inverse of out ^ all
+    EXPECT(!cpu::computes(wrong, tables, work));  // the inverse of out ^ all
   }
 }
 
@@ -474,7 +474,7 @@ void keyed_sums() {
   for (auto& x : input) x = data();
   input[0] = 0xfffffffffffffffeull;
   std::mt19937_64 keys(0x6a09e667f3bcc909ull);
-  search::detail::Summary::Digest expected{};
+  cpu::detail::Summary::Digest expected{};
   for (Word& sum : expected)
     for (Word x : input) {
       const Word k = keys();
@@ -482,7 +482,7 @@ void keyed_sums() {
       sum += (((x & mask) + (k & mask)) & mask) * (((x >> 32) + (k >> 32)) & mask);
     }
   for (int phase = 0; phase < 2; ++phase) {
-    search::detail::Summary s;
+    cpu::detail::Summary s;
     for (std::size_t w = 0; w < words; w += 64) s.add(input.data() + w, w, 64);
     EXPECT(s.digest() == expected);
     for (auto& x : input) x = ~x;
@@ -523,10 +523,10 @@ void digest_collision() {
     net.add_po(lit_not(sum));
   }
   std::uint64_t work = 0;
-  const auto twin = search::twins(net, search::needed_gates(net, false), work);
+  const auto twin = cpu::twins(net, cpu::needed_gates(net, false), work);
   EXPECT(twin[lit_id(net.pos[0])] != twin[lit_id(net.pos[2])]);
   EXPECT(twin[lit_id(net.pos[4])] != twin[lit_id(net.pos[6])]);
-  EXPECT(search::equivalent(net, search::sweep(net, work)));
+  EXPECT(search::equivalent(net, cpu::sweep(net, work)));
 }
 
 // Functions that are 1 on two inputs only. A digest that mixes the halves of a word too little
@@ -549,7 +549,7 @@ void sparse_functions() {
       net.add_po(lit_not(conj(lit_not(only(first)), lit_not(only(second)))));
     }
   std::uint64_t work = 0;
-  EXPECT(search::equivalent(net, search::sweep(net, work)));
+  EXPECT(search::equivalent(net, cpu::sweep(net, work)));
 }
 
 // Every gate of a result is used. Merging a gate frees the gates that only it used.
@@ -560,15 +560,15 @@ void unused_gates() {
   const Lit x = two.pi_lit(0), y = two.pi_lit(1), z = two.pi_lit(2);
   two.add_po(two.add_and(z, two.add_and(x, y)));
   two.add_po(two.add_and(x, two.add_and(y, z)));
-  EXPECT(search::sweep(two, work).num_ands() == 2);
+  EXPECT(cpu::sweep(two, work).num_ands() == 2);
 
   const auto all_used = [](const Aig& net) {
-    return search::needed_gates(net, false).size() == net.num_ands();
+    return cpu::needed_gates(net, false).size() == net.num_ands();
   };
   for (std::uint64_t seed = 0; seed < 200; ++seed) {
     const auto inputs = static_cast<std::uint32_t>(1 + seed % 12);
     const Aig golden = random_circuit(inputs, 200, 5, seed + 500);
-    const Aig swept = search::sweep(golden, work);
+    const Aig swept = cpu::sweep(golden, work);
     EXPECT(all_used(swept));
     EXPECT(depth(swept) <= depth(golden));
     EXPECT(search::equivalent(swept, golden));
