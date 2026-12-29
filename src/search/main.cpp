@@ -104,13 +104,17 @@ int main(int argc, char** argv) try {
   search::Report report;
   search::Front front;
   options.partial = &front;
-  std::exception_ptr failure;
+  bool failed = false;
   try {
     front = search::search(starts, options, &report);
+  } catch (const std::exception& e) {
+    std::cerr << "aig-search: " << e.what() << '\n';
+    failed = true;
   } catch (...) {
-    if (front.empty()) throw;
-    failure = std::current_exception();
+    std::cerr << "aig-search: unknown search failure\n";
+    failed = true;
   }
+  if (failed && front.empty()) return 1;
   std::size_t saved = 0;
   try {
     std::filesystem::create_directories(out);
@@ -122,10 +126,13 @@ int main(int argc, char** argv) try {
       ++saved;
       std::cout << depth << ' ' << net.num_ands() << ' ' << name << '\n';
     }
-    if (failure) std::rethrow_exception(failure);
   } catch (...) {
     std::cerr << "aig-search: saved " << saved << " verified circuit(s) in " << out << '\n';
     throw;
+  }
+  if (failed) {
+    std::cerr << "aig-search: saved " << saved << " verified circuit(s) in " << out << '\n';
+    return 1;
   }
   std::fprintf(stderr, "epochs %llu cpu %.2f wall %.2f\n",
                static_cast<unsigned long long>(report.epochs), report.cpu_seconds,

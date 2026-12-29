@@ -26,5 +26,5 @@ if (
   exit 1
 fi
 grep -q 'saved 0' "$work/both"
-grep -Fxf <(tail -1 "$work/err") "$work/both"
+grep -Fxf <(head -1 "$work/err") "$work/both"
 grep -F "$work/out" "$work/both"

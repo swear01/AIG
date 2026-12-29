@@ -33,10 +33,9 @@ double process_cpu() {
 bool add(Front& front, int depth, const Aig& net) {
   const auto after = front.upper_bound(depth);
   if (after != front.begin() && std::prev(after)->second.num_ands() <= net.num_ands()) return false;
-  // Allocate before erasing: even a failed allocation must leave a publishable front.
-  const auto at = front.insert_or_assign(depth, Aig(net)).first;
-  for (auto it = std::next(at); it != front.end() && it->second.num_ands() >= net.num_ands();)
-    it = front.erase(it);
+  for (auto it = front.lower_bound(depth); it != front.end();)
+    it = it->second.num_ands() >= net.num_ands() ? front.erase(it) : std::next(it);
+  front.emplace(depth, net);
   return true;
 }
 
@@ -71,9 +70,15 @@ class Shared {
     // Work that ended after a limit does not count.
     if (all > epochs && !stop_ && over_()) stop_ = true;
     for (; epochs < all && !stop_; ++epochs) {
+      // Publish an entire exchange or none of it, even if copying a circuit throws.
+      // Most epochs have no finds: avoid copying the front on those.
+      std::optional<Front> next;
       for (Row& x : rows_)
-        if (const auto& b = x.batches[epochs - x.dropped])
-          for (const auto& [depth, net] : b->found) add(front, depth, net);
+        if (const auto& b = x.batches[epochs - x.dropped]; b && !b->found.empty()) {
+          if (!next) next.emplace(front);
+          for (const auto& [depth, net] : b->found) add(*next, depth, net);
+        }
+      if (next) front.swap(*next);
       stop_ = most_ && epochs + 1 >= most_;
     }
     changed_.notify_all();
