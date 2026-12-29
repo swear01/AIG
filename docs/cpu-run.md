@@ -126,8 +126,9 @@ per retained depth D. summary.json fields:
   child CPU including compilation and verification; wall_seconds is elapsed.
 * requested: auto/cpu/gpu; device and reason: selection and explanation.
   steps: command, implementation, threads and settings (flags or search
-  parameters). Dynamic C++ is one step. CPU resub can use up to four
-  threads subject to available CPUs; threads records peak team size.
+  parameters). Dynamic C++ is one step. CPU resub and wide-graph restructure
+  can use up to four threads subject to available CPUs; threads records
+  peak team size.
 * settings: seconds, cpu_seconds (0 if unset), memory_mib, sandbox and
   epochs are limits/options. effective_bytes is the reduced memory budget;
   cgroup_memory indicates reliance on cgroup enforcement instead of a
