@@ -25,7 +25,7 @@ for bad in "--epochs x" "--cpu inf" "--epochs 1 --epoch-ms inf" "--set nope=1" "
 done
 
 # Under a tight address-space budget, refuse before launching three workers.
-if (ulimit -v 262144; exec "$binary" --out "$work/limited" --threads 3 --epochs 1 \
+if (ulimit -v 163840; exec "$binary" --out "$work/limited" --threads 3 --epochs 1 \
       --epoch-ms 1 "$fixtures/and2.aig") 2>"$work/memory.err"; then
   echo "accepted a search over the memory budget" >&2
   exit 1
