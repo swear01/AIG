@@ -632,6 +632,54 @@ void merged_gates() {
 }  // namespace
 
 int main() {
+  // Snapshot of the registered CPU search profile. Check all shared settings.
+  const aig::search::Settings defaults;
+  EXPECT(defaults.divisors == 1024);
+  EXPECT(defaults.pair_factors == 64);
+  EXPECT(defaults.outer_factors == 6);
+  EXPECT(defaults.xor_checks == 16);
+  EXPECT(defaults.selectors == 3);
+  EXPECT(defaults.enough == 24);
+  EXPECT(defaults.checks == 6);
+  EXPECT(defaults.sample_grow == 0.2);
+  EXPECT(defaults.sample_shrink == 0.02);
+  EXPECT(defaults.balance_leaves == 24);
+  EXPECT(defaults.expand_levels == 8);
+  EXPECT(defaults.cut_leaves == 10);
+  EXPECT(defaults.cubes == 40);
+  EXPECT(defaults.cut_checks == 12);
+  EXPECT(defaults.depth_memory == 8);
+  EXPECT(defaults.critical_samples == 3);
+  EXPECT(defaults.reach == 3);
+  EXPECT(defaults.cleanup == 20);
+  EXPECT(defaults.patience == 600);
+  EXPECT(defaults.uphill == 2);
+  EXPECT(defaults.uphill_probability == 0.1);
+  EXPECT(defaults.start_probability == 0.1);
+  EXPECT(defaults.dive_probability == 0.3);
+  EXPECT(defaults.drift_probability == 1);
+  EXPECT(defaults.exchange_low == 0.3);
+  EXPECT(defaults.exchange_high == 5);
+  EXPECT(defaults.growth == 1.8);
+  EXPECT(defaults.depth_bias == 2);
+  EXPECT(defaults.stride == 0.1);
+  EXPECT(defaults.kind_power == 1);
+  EXPECT(defaults.kind_least == 0.1);
+  EXPECT(defaults.kind_memory == 300);
+  EXPECT(defaults.remap_probability == 0.2);
+  EXPECT(defaults.remap_leaves == 6);
+  EXPECT(defaults.remap_cuts == 8);
+  EXPECT(defaults.retries == 200);
+  EXPECT(defaults.retry_moves == 4);
+  EXPECT(defaults.retry_walk == 200);
+  EXPECT(defaults.rebuild == 0.2);
+  EXPECT(defaults.polish == 0.3);
+  EXPECT(defaults.pause == 1);
+  EXPECT(defaults.rebuild_trees == 0.5);
+  EXPECT(defaults.rebuild_between == 0.5);
+  EXPECT(defaults.opening == 2);
+  EXPECT(defaults.ladder == 0.5);
+
   streams();
   library();
   versions();

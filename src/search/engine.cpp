@@ -57,7 +57,7 @@ bool same_table(const Word* p, const Word* q, Word flip, std::size_t words) {
 void Settings::set(std::string_view name, double value) {
   Settings next = *this;  // a rejected value changes nothing
   double* found = nullptr;
-#define X(field, unused) \
+#define X(field, unused, help) \
   if (name == #field) found = &next.field;
   AIG_SEARCH_SETTINGS(X)
 #undef X

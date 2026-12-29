@@ -85,6 +85,7 @@ class Circuit {
   int depth() const { return api->depth(get()); }
 };
 
+// AIGER literals: 0/1 constants; XOR with 1 to invert. Append outputs before build().
 struct Builder {
   unsigned inputs;
   std::vector<unsigned> a, b, outputs;
@@ -120,9 +121,11 @@ class Worker {
   }
   void load(const Circuit& c) { checked_flow(api->load(p.get(), c.get())); }
   [[nodiscard]] Circuit save() { return Circuit(api->save(p.get())); }
+  // True on replacement. Slack permits this many extra ANDs in the move.
   bool shrink(int depth, int slack = 0) {
     return checked_flow(api->shrink(p.get(), depth, slack)) == 2;
   }
+  // True if depth <= goal. Exchange prices each late gate in AND units.
   bool deepen(int goal, double exchange = 1) {
     return checked_flow(api->deepen(p.get(), goal, exchange)) == 2;
   }
@@ -140,6 +143,7 @@ struct Flow {
   Worker worker(uint64_t s) const { return Worker(s); }
   bool running() const { return api->running(); }
   void keep(const Circuit& c) const { checked_flow(api->keep(c.get())); }
+  // Commit one complete round, only with --epochs.
   void epoch() const { checked_flow(api->epoch()); }
 };
 }  // namespace aig

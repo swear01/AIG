@@ -305,7 +305,7 @@ void run_flow(Options o, Summary& summary, Capabilities supported) {
     for (auto& g : starts) search::keep(receiver.front, raw, g);
   Settings settings;
   if (o.searching()) {
-#define X(name, unused) settings[#name] = o.search.settings.name;
+#define X(name, unused, help) settings[#name] = o.search.settings.name;
     AIG_SEARCH_SETTINGS(X)
 #undef X
     settings["max_depth"] = int64_t(o.search.max_depth);
@@ -351,18 +351,40 @@ int command(int argc, char** argv) try {
   if (argc == 2 && std::string_view(argv[0]) == "search" &&
       std::string_view(argv[1]) == "--settings") {
     search::Settings settings;
-#define X(name, unused) std::cout << #name << '=' << settings.name << '\n';
+#define X(name, unused, help) std::cout << #name << '=' << settings.name << "  " << help << '\n';
     AIG_SEARCH_SETTINGS(X)
 #undef X
     return 0;
   }
   if (argc == 0 || std::string_view(argv[0]) == "--help") {
+    if (argc > 2) throw std::invalid_argument("expected one help topic");
+    if (argc == 2) {
+      std::string_view topic(argv[1]);
+      if (topic == "manual" || topic == "search" || topic == "cpp") {
+        std::cout <<
+#include "manual.inc"
+            ;
+        return 0;
+      }
+      auto* cmd = commands::find(topic);
+      if (!cmd || cmd->cpu == commands::Cpu::none)
+        throw std::invalid_argument("unknown CPU help topic: " + std::string(topic));
+      std::cout << cmd->name << ": " << cmd->description << '\n' << cmd->cpu_help << '\n';
+      return 0;
+    }
     std::cout << "aig run (flow.cpp | 'resyn2rs' | search) INPUT... [--out front] [--cpu|--gpu]\n"
                  "[--seconds 60] [--cpu-seconds N] [--memory-mib 4096] [--seed 1] [--epochs N] "
                  "[--no-sandbox]\nsearch: [--threads N] [--epoch-ms N] [--max-depth N] [--set "
                  "NAME=VALUE] [--settings]\n"
                  "Example: aig run \"rewrite -z; resub -K 8\" in.aig --out front\n"
-                 "Verified circuits and summary.json go in the output directory.\n";
+                 "Verified circuits and summary.json go in the output directory.\n"
+                 "aig run --help manual: inputs, limits, C++ API, search and results\n"
+                 "aig run --help NAME: CPU pass options, ranges and defaults\n"
+                 "aig run search --settings: search parameters and ranges\n"
+                 "CPU passes (use semicolons between steps):\n";
+    for (const auto& cmd : commands::table)
+      if (cmd.cpu != commands::Cpu::none)
+        std::cout << "  " << cmd.name << ": " << cmd.description << '\n';
     return argc ? 0 : 1;
   }
   Summary summary;

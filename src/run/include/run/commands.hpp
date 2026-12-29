@@ -23,6 +23,7 @@ struct Command {
   View gpu_keys, gpu_switches;  // GPU options with and without values
   View description{}, steps{};
   bool keep_start_depth = false;
+  View cpu_help{};
 };
 
 // Named flows are non-recursive. The depth bound applies to each step, or
@@ -38,23 +39,44 @@ constexpr Command flow(View name, View description, View steps, bool keep_start_
 #define AIG_INTERACTIVE_COMMANDS(X) \
   X(read, read, none, none, "", "", "", "") \
   X(rewrite, rewrite, rewrite, rewrite, "-C --max-depth", "-z --zero-gain", \
-    "--max-depth --rounds", "-z --zero-gain") \
+    "--max-depth --rounds", "-z --zero-gain", \
+    "Replace four-input cuts with library graphs; bounded depth.", "", false, "-C 1..64 (8): cuts per node.\n" \
+    "-z or --zero-gain (off): allow equal area.\n" \
+    "--max-depth current..1000000 (current): depth bound for this pass.") \
   X(rewrite_pair, rewrite_pair, none, none, "", "", "--max-depth --max-candidates", "") \
   X(restructure, restructure, restructure, restructure, \
     "-K -C --goal --noise --flow --exact --max-depth", "--trees --area", \
-    "-K -C --max-depth --rounds --relax", "--area -v") \
-  X(balance, balance, balance, balance, "", "", "--max-depth", "-l") \
+    "-K -C --max-depth --rounds --relax", "--area -v", \
+    "Remap cuts; depth may increase if the target allows it.", "", false, "-K 3..6 (6): leaves per cut. -C 1..64 (8): cuts per node.\n" \
+    "--noise 0..10 (0): multiply area estimates by 1 + noise * U[0,1).\n" \
+    "--flow 0..8 (1): area-flow passes. --exact 0..8 (2): exact-area passes.\n" \
+    "--trees (off): also decompose functions into blocks.\n" \
+    "--goal D (0): depth target, absolute or signed offset from current (magnitude 0..1000000; floor 0), none removes the target.\n" \
+    "--area (off): target current depth instead of --goal; incompatible with -K and -C.\n" \
+    "--max-depth current..1000000: hard bound (default max(current,goal); none uses 1000000).") \
+  X(balance, balance, balance, balance, "", "", "--max-depth", "-l", \
+    "Regroup AND trees by arrival level; depth can change.", "", false, "No flags.") \
   X(b, balance, none, none, "", "", "--max-depth", "-l") \
   X(refactor, refactor, refactor, refactor, "-N --max-depth", "-z --zero-gain", \
-    "-N --max-depth", "-z -l") \
+    "-N --max-depth", "-z -l", \
+    "Factor local Boolean functions; bounded depth.", "", false, "-N 5..12 (10): leaf limit.\n" \
+    "-z or --zero-gain (off): allow equal area.\n" \
+    "--max-depth current..1000000 (current): depth bound for this pass.") \
   X(dcrefactor, dcrefactor, none, dcrefactor, "", "", "-N -S --max-depth", "-z -l") \
   X(run, run, none, none, "", "", "", "") \
   X(stats, stats, none, none, "", "", "", "") \
   X(write, write, none, none, "", "", "", "") \
   X(resub, resub, resub, resub, "-K -N -F --max-depth", "-z --zero-gain -l", \
-    "-K -N -F --max-depth", "-z --zero-gain -l") \
-  X(resyn2rs, resyn2rs, resyn2rs, resyn2rs, "", "", "-F --max-depth", "") \
-  X(fraig, fraig, fraig, fraig, "", "", "-K -N -W -C --rounds --max-depth", "-v") \
+    "-K -N -F --max-depth", "-z --zero-gain -l", \
+    "Replace gates with expressions over existing signals; bounded depth.", "", false, "-K 4..12 (8): cut leaf limit. -N 0..2 (1): maximum new ANDs.\n" \
+    "-F 0..9 (0): fanout levels for observability don't-cares; 0 matches exactly.\n" \
+    "-l (off): preserve root levels, not just output depth.\n" \
+    "-z or --zero-gain (off): allow equal area.\n" \
+    "--max-depth current..1000000 (current): depth bound for this pass.") \
+  X(resyn2rs, resyn2rs, resyn2rs, resyn2rs, "", "", "-F --max-depth", "", \
+    "Run a fixed sequence of balance, resub, rewrite and refactor; depth can change.", "", false, "No flags.") \
+  X(fraig, fraig, fraig, fraig, "", "", "-K -N -W -C --rounds --max-depth", "-v", \
+    "Merge functionally equivalent signals by truth table (up to 20 inputs); depth can change.", "", false, "No flags.") \
   X(rewire, rewire, none, rewire, "", "", "-K -N -F -G -L -I -M -P -C -S -T --max-depth", "-v") \
   X(checkpoint, checkpoint, none, none, "", "", "", "") \
   X(restore, restore, none, none, "", "", "", "") \
