@@ -194,6 +194,7 @@ class Engine {
   Engine(std::uint64_t seed, std::uint32_t inputs,
          std::shared_ptr<const std::vector<Word>> functions, const Settings& settings);
 
+  void prepare();  // computes the tables of the inputs; load() does it if nobody did
   void load(const Aig& net);
   Aig save() const;
   bool correct() const;  // compares all patterns of all outputs
@@ -287,6 +288,7 @@ class Engine {
   int inputs_, outputs_;
   std::size_t words_;
   std::size_t sampled_words_ = kLeastSample;
+  bool prepared_ = false;
   Tables tables_;
   std::mt19937_64 rng_;
   Remapper remapper_;

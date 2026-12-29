@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <utility>
 
 #include "search/sweep.hpp"
 #include "sop.hpp"
@@ -507,6 +508,10 @@ Engine::Engine(std::uint64_t seed, std::uint32_t inputs,
       rng_(seed),
       spec_(std::move(functions)) {
   if (inputs > kMaxInputs) throw std::invalid_argument("too many inputs");
+}
+
+void Engine::prepare() {
+  if (std::exchange(prepared_, true)) return;
   for (int i = 0; i <= inputs_; ++i) {
     const int s = tables_.get();
     Word* t = tables_.full(s);
@@ -522,6 +527,7 @@ Engine::Engine(std::uint64_t seed, std::uint32_t inputs,
 }
 
 void Engine::load(const Aig& net) {
+  prepare();
   if (static_cast<int>(net.num_pis) != inputs_ || static_cast<int>(net.num_pos()) != outputs_)
     throw std::invalid_argument("circuits differ in inputs or outputs");
   copy(empty_, g_);

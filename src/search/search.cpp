@@ -150,8 +150,13 @@ struct Worker {
         index(static_cast<std::size_t>(i)),
         front(s.front),
         epoch(std::max<std::uint64_t>(1, static_cast<std::uint64_t>(o.epoch_ms * 1e6))),
-        next(engine.clock() + epoch),
-        rng(o.seed * 7919 + static_cast<std::uint64_t>(i)) {}
+        next(epoch),
+        rng(o.seed * 7919 + static_cast<std::uint64_t>(i)) {
+    // The fixed flows can do without the tables of the engine, and start earlier that way.
+    if (o.settings.opening_flows > 0) return;
+    engine.prepare();
+    next += engine.clock();
+  }
 
   // Ends the epochs up to the clock and learns what the others found. Of equally small circuits
   // the own one stays, so that the threads remain different. Returns false after the last epoch.
@@ -681,6 +686,7 @@ struct Worker {
     };
     if (cfg.opening >= 1 && front.begin()->second.num_ands() > 0) open(proceed);
     if (cfg.opening_flows > 0 && front.begin()->second.num_ands() > 0) open_flow(proceed);
+    engine.prepare();
     while (proceed()) {
       if (front.begin()->second.num_ands() == 0) {  // wires only: nothing to improve
         engine.advance(next - engine.clock());
