@@ -21,20 +21,23 @@ void Resources::constrain(const fs::path& mount, const fs::path& group) {
          (std::ifstream(dir / "cpu.cfs_quota_us") >> quota &&
           std::ifstream(dir / "cpu.cfs_period_us") >> period)) && period)
       cores = std::min<std::uint64_t>(cores, std::max<std::uint64_t>(1, quota / period));
-    if ((std::ifstream(dir / "memory.max") >> cap &&
-         std::ifstream(dir / "memory.current") >> used) ||
-        (std::ifstream(dir / "memory.limit_in_bytes") >> cap &&
-         std::ifstream(dir / "memory.usage_in_bytes") >> used))
-      available = std::min(available, cap - std::min(cap, used));
+    const auto memory = [&](const char* limit, const char* current) {
+      if (!(std::ifstream(dir / limit) >> cap)) return;
+      cgroup_limit = std::min(cgroup_limit, cap);
+      if (std::ifstream(dir / current) >> used)
+        available = std::min(available, cap - std::min(cap, used));
+    };
+    memory("memory.max", "memory.current");
+    memory("memory.limit_in_bytes", "memory.usage_in_bytes");
     if (dir == mount || dir == dir.parent_path()) break;
     dir = dir.parent_path();
   }
 }
 
 std::uint64_t Resources::memory_workers(std::uint64_t shared, std::uint64_t per_worker) const {
-  if (shared > available / 2) return 0;
+  if (shared > memory_budget()) return 0;
   if (!per_worker) return UINT64_MAX;
-  return (available / 2 - shared) / per_worker;
+  return (memory_budget() - shared) / per_worker;
 }
 
 unsigned Resources::workers(unsigned requested, std::uint64_t shared, std::uint64_t per_worker) const {
