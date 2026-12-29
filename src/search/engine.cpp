@@ -566,6 +566,29 @@ bool Engine::correct() const {
   return true;
 }
 
+bool Engine::consistent() const {
+  Ints refs(static_cast<std::size_t>(g_.nodes()), 0);
+  for (int x : g_.outs) ++refs[x >> 1];
+  for (std::size_t i = 0; i < g_.order.size(); ++i) {
+    const int k = g_.order[i], x = g_.a[k], y = g_.b[k], p = x >> 1, q = y >> 1;
+    if (g_.slot[k] < 0 || g_.slot[p] < 0 || g_.slot[q] < 0) return false;
+    if (g_.place[k] != static_cast<int>(i) || g_.place[p] >= g_.place[k] ||
+        g_.place[q] >= g_.place[k])
+      return false;
+    if (g_.level[k] != 1 + std::max(g_.level[p], g_.level[q])) return false;
+    ++refs[p];
+    ++refs[q];
+    for (std::size_t w = 0; w < words_; ++w)
+      if (full(k)[w] != ((full(p)[w] ^ sign(x)) & (full(q)[w] ^ sign(y)))) return false;
+    for (std::size_t j = 0; j < sampled_.size(); ++j)
+      if ((sample(k)[j >> 6] >> (j & 63) ^ full(k)[sampled_[j] >> 6] >> (sampled_[j] & 63)) & 1)
+        return false;
+  }
+  for (int k = 0; k < g_.nodes(); ++k)
+    if (g_.slot[k] >= 0 && (refs[k] != g_.refs[k] || (k > inputs_ && refs[k] == 0))) return false;
+  return true;
+}
+
 // ---- analysis --------------------------------------------------------------------------------
 
 void Engine::analyse(int depth) {

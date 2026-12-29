@@ -196,6 +196,8 @@ class Engine {
   void load(const Aig& net);
   Aig save() const;
   bool correct() const;  // compares all patterns of all outputs
+  // Whether levels, use counts, places, tables and samples match the gates. For tests; slow.
+  bool consistent() const;
   int area() const { return g_.area(); }
   int depth() const { return g_.depth(); }
 
