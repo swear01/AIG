@@ -11,6 +11,8 @@
 #include "aig/aiger.hpp"
 #include "entry.hpp"
 #include "internal.hpp"
+#include "gpu.hpp"
+#include "run/commands.hpp"
 #include "run/resources.hpp"
 #include "run/summary.hpp"
 #include "search/memory.hpp"
@@ -48,11 +50,11 @@ Options parse(int argc, char** argv, Summary& summary) {
       o.seed = number(next(), UINT64_MAX, true);
     else if (arg == "--out")
       o.out = next();
-    else if (arg == "--cpu")
-      summary.requested = Device::cpu;
-    else if (arg == "--gpu")
-      summary.requested = Device::gpu;
-    else if (arg == "--no-sandbox")
+    else if (arg == "--cpu" || arg == "--gpu") {
+      if (summary.requested != Device::automatic)
+        throw std::invalid_argument("choose only one of --cpu and --gpu");
+      summary.requested = arg == "--cpu" ? Device::cpu : Device::gpu;
+    } else if (arg == "--no-sandbox")
       o.restrict_io = false;
     else if (arg == "--threads" || arg == "--max-depth" || arg == "--epoch-ms" || arg == "--set") {
       search_option = true;
@@ -205,8 +207,22 @@ void run_flow(Options o, Summary& summary) {
     starts.push_back(std::move(*g));
   }
   auto& raw = starts.front();
-  auto choice = choose(summary.requested, {true, false}, {raw.num_ands(), raw.num_pis, {}}, {}, {});
-  if (!choice) throw std::runtime_error(choice.error());
+  // A dynamic C++ program need not declare its future commands. Keep it
+  // on CPU unless GPU execution was explicitly requested, then enforce that
+  // choice for all literal and dynamically constructed calls.
+  Capabilities supported{true, false};
+  if (!o.source.empty()) {
+    supported.gpu = summary.requested == Device::gpu;
+  } else if (!o.searching()) {
+    const auto target = commands::parse(o.commands, [](auto, auto, auto) {},
+                                        commands::Target::any);
+    supported = {target != commands::Target::gpu, target != commands::Target::cpu};
+  }
+  auto choice = choose(summary.requested, supported, {raw.num_ands(), raw.num_pis, {}}, {}, probe_gpu);
+  if (!choice) throw std::runtime_error(choice.error() + ": " + o.commands);
+  o.gpu = choice->device == Device::gpu;
+  if (!o.source.empty() && summary.requested == Device::automatic)
+    choice->reason = "dynamic C++ command set unknown at startup";
   summary.decision = *choice;
   auto estimate = search::estimate_memory(starts, o.search.settings);
   auto threads = unsigned(o.search.threads);
@@ -231,8 +247,22 @@ void run_flow(Options o, Summary& summary) {
     settings["max_depth"] = int64_t(o.search.max_depth);
     settings["epoch_ms"] = o.search.epoch_ms;
   }
-  summary.steps.push_back(
-      {o.source.empty() ? o.commands : o.source, "cpu", threads, std::move(settings)});
+  if (o.searching() || !o.source.empty()) {
+    summary.steps.push_back({o.searching() ? "search" : o.source,
+                             o.searching() ? "cpu::search" : o.gpu ? "gpu::flow" : "cpu::flow",
+                             threads, std::move(settings)});
+  } else {
+    commands::parse(o.commands, [&](auto name, auto key, auto value) {
+      if (key.empty()) {
+        const std::string implementation = o.gpu ? "gpu::" : "cpu::";
+        summary.steps.push_back({std::string(name), implementation + std::string(name), 1, {}});
+      } else {
+        auto& flags = summary.steps.back().settings;
+        if (!flags.emplace(std::string(key), value.empty() ? Setting(true) : Setting(std::string(value))).second)
+          throw std::invalid_argument("duplicate flag: " + std::string(key));
+      }
+    }, o.gpu ? commands::Target::gpu : commands::Target::cpu);
+  }
   try {
     std::optional<Temp> tmp;
     if (!o.source.empty()) {
@@ -266,7 +296,7 @@ int command(int argc, char** argv) try {
     return 0;
   }
   if (argc == 0 || std::string_view(argv[0]) == "--help") {
-    std::cout << "aig run (flow.cpp | 'resyn2rs' | search) INPUT... [--out front] [--cpu]\n"
+    std::cout << "aig run (flow.cpp | 'resyn2rs' | search) INPUT... [--out front] [--cpu|--gpu]\n"
                  "[--seconds 60] [--cpu-seconds N] [--memory-mib 2048] [--seed 1] [--epochs N] "
                  "[--no-sandbox]\nsearch: [--threads N] [--epoch-ms N] [--max-depth N] [--set "
                  "NAME=VALUE] [--settings]\n";
@@ -296,7 +326,8 @@ int command(int argc, char** argv) try {
     summary.error = e.what();
   }
   require(summary.write(o.out / "summary.json"));
-  if (!summary.error.empty()) throw std::runtime_error(summary.error);
+  if (!summary.error.empty())
+    throw std::runtime_error(summary.error + "; saved results: " + (o.out / "summary.json").string());
   std::cout << (o.out / "summary.json").string() << '\n';
   return 0;
 } catch (const std::exception& e) {

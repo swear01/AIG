@@ -18,6 +18,7 @@
 #include <fstream>
 
 #include "internal.hpp"
+#include "gpu.hpp"
 
 namespace aig::run {
 namespace {
@@ -132,12 +133,15 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
       check(dup2(STDERR_FILENO, STDOUT_FILENO), "redirect stdout");
       check(dup2(check(open("/dev/null", O_RDONLY | O_CLOEXEC), "null input"), 0),
             "redirect stdin");
-      check(clearenv(), "clear environment");
-      check(setenv("PATH", "/usr/bin:/bin", 1), "set PATH");
       limit(RLIMIT_CORE, 0);
-      limit(RLIMIT_AS, o.memory);
       limit(RLIMIT_FSIZE, 64 * MiB);
       if (o.cpu) limit(RLIMIT_CPU, rlim_t(std::ceil(o.cpu)) + 1);
+      // The trusted service needs the driver's environment and CUDA's
+      // virtual address reservations. Only the restricted worker loads plugins.
+      if (o.gpu && build.empty()) start_gpu(o);
+      check(clearenv(), "clear environment");
+      check(setenv("PATH", "/usr/bin:/bin", 1), "set PATH");
+      limit(RLIMIT_AS, o.memory);
       if (!build.empty()) {
         close(channel);
         check(chdir(build.c_str()), "compiler working directory");
@@ -212,6 +216,7 @@ void compile(const Options& o, const fs::path& dir) {
   fs::create_directory(dir / "aig");
   std::ofstream file(dir / "aig/flow.hpp");
   file.exceptions(std::ios::failbit | std::ios::badbit);
+  if (o.gpu) file << "#define AIG_FLOW_GPU_LITERALS 1\n";
   file << sdk;
   file.close();
   fs::copy_file(o.source, dir / "flow.cpp");

@@ -21,6 +21,7 @@ struct Options {
   double seconds = 60, cpu = 0;
   search::Options search;
   bool searching() const { return commands == "search"; }
+  bool gpu = false;
   bool restrict_io = true;
 };
 struct Header {
