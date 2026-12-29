@@ -135,7 +135,7 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
       check(clearenv(), "clear environment");
       check(setenv("PATH", "/usr/bin:/bin", 1), "set PATH");
       limit(RLIMIT_CORE, 0);
-      limit(RLIMIT_AS, o.memory);
+      if (!o.cgroup_memory) limit(RLIMIT_AS, o.memory);
       limit(RLIMIT_FSIZE, 64 * MiB);
       // The trusted scheduler and this supervisor both enforce process CPU
       // time. RLIMIT_CPU uses separate kernel accounting and can kill a

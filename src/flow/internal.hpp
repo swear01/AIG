@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -16,12 +17,19 @@ struct Options {
   std::string commands, source;
   fs::path library;
   fs::path out = "front";
-  uint64_t seed = 1, memory = 2048 * MiB;
+  uint64_t seed = 1, memory = 4096 * MiB;
   unsigned epochs = 0;
   double seconds = 60, cpu = 0;
   search::Options search;
   bool searching() const { return commands == "search"; }
   bool restrict_io = true;
+  bool cgroup_memory = false;
+  void set_memory_budget(uint64_t cgroup_limit, uint64_t available_budget) {
+    // Compare with the user's limit before subtracting current usage. When
+    // the cgroup already enforces it, don't cap worker virtual mappings.
+    cgroup_memory = searching() && cgroup_limit <= memory;
+    memory = std::min(memory, available_budget);
+  }
 };
 struct Header {
   unsigned kind, inputs, ands, outputs;
