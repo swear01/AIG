@@ -31,15 +31,6 @@ double process_cpu() {
   return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
 }
 
-bool add(Front& front, int depth, const Aig& net) {
-  const auto after = front.upper_bound(depth);
-  if (after != front.begin() && std::prev(after)->second.num_ands() <= net.num_ands()) return false;
-  for (auto it = front.lower_bound(depth); it != front.end();)
-    it = it->second.num_ands() >= net.num_ands() ? front.erase(it) : std::next(it);
-  front.emplace(depth, net);
-  return true;
-}
-
 // What a thread found and spent in one epoch.
 struct Batch {
   std::vector<std::pair<int, Aig>> found;
@@ -50,7 +41,7 @@ struct Batch {
 // others did up to epoch e - lag, no matter how far they are, so that timing changes nothing.
 class Shared {
  public:
-  std::vector<std::pair<int, Aig>> starts;
+  Starts starts;
   std::shared_ptr<const std::vector<Word>> functions;  // tables of the outputs
   Front front;                                         // of the starts and the counted epochs
   std::uint64_t epochs = 0;                            // that count
@@ -77,7 +68,7 @@ class Shared {
       for (Row& x : rows_)
         if (const auto& b = x.batches[epochs - x.dropped]; b && !b->found.empty()) {
           if (!next) next.emplace(front);
-          for (const auto& [depth, net] : b->found) add(*next, depth, net);
+          for (const auto& [depth, net] : b->found) add_verified(*next, depth, net);
         }
       if (next) front.swap(*next);
       stop_ = most_ && epochs + 1 >= most_;
@@ -167,7 +158,7 @@ struct Worker {
     const auto news = shared.news(index);
     if (!news) return false;
     for (const auto& b : *news) {
-      for (const auto& [depth, net] : b->found) add(front, depth, net);
+      for (const auto& [depth, net] : b->found) add_verified(front, depth, net);
       for (const auto& [depth, work] : b->served) spent[depth] += work;
     }
     return true;
@@ -180,7 +171,7 @@ struct Worker {
       return;
     if (!engine.correct()) throw std::logic_error("rewriting changed the function");
     const Aig net = engine.save();
-    add(front, depth, net);
+    add_verified(front, depth, net);
     batch.found.emplace_back(depth, net);
   }
   // Replaces the own circuit of this depth by an equally large one, to go on from there later.
@@ -514,7 +505,7 @@ struct Worker {
       return Offer::invalid;
     }
     const int depth = static_cast<int>(aig::depth(net));
-    add(front, depth, net);
+    add_verified(front, depth, net);
     batch.found.emplace_back(depth, net);
     return Offer::accepted;
   }
@@ -633,28 +624,10 @@ struct Worker {
         serve(proceed);
         continue;
       }
-      // Choose a depth by work done against its weight, down to one below the front.
-      const int least = front.begin()->first;
-      const int most = std::min(options.max_depth, std::prev(front.end())->first);
-      int goal = std::max(1, least - 1);
-      double lowest = 1e300;
-      for (int d = goal, last = std::max(goal, most); d <= last; ++d) {
-        const double t = spent[d] * std::pow(d, cfg.depth_bias) * (1 + 0.1 * engine.uniform());
-        if (t < lowest) {
-          lowest = t;
-          goal = d;
-        }
-      }
-      const int served_depth = goal;
-      // Start from this depth, or push down a circuit that is a few levels deeper.
-      auto from = front.upper_bound(goal + engine.pick(static_cast<int>(cfg.reach) + 1));
-      if (from != front.begin()) --from;
-      const Aig* net = &from->second;
-      if (engine.uniform() < cfg.dive_probability) goal = 1;
-      if (engine.uniform() < cfg.start_probability)
-        net = &shared.starts[engine.pick(static_cast<int>(shared.starts.size()))].second;
+      const auto [served_depth, goal, net] =
+          aig::search::pick(front, shared.starts, spent, options.max_depth, cfg, engine);
       std::uint64_t began = engine.clock();
-      engine.load(*net);
+      engine.load(net);
       if (engine.uniform() < cfg.remap_probability) {
         engine.remap(goal);
         record();
@@ -742,7 +715,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
                      static_cast<unsigned long long>(++rejected_starts));
       }
       const int depth = static_cast<int>(aig::depth(net));
-      add(shared.front, depth, net);
+      add_verified(shared.front, depth, net);
       shared.starts.emplace_back(depth, std::move(net));
     }
   }
