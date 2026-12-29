@@ -19,17 +19,17 @@
 #include <vector>
 
 #include "aig/aig.hpp"
+#include "cpu/truth.hpp"
 #include "search/remap.hpp"
 
 namespace aig::search {
 
-using Word = std::uint64_t;
+using cpu::Word;
+using cpu::kMaxInputs;
+using cpu::kLeastSample;
+using cpu::table_words;
 
-inline constexpr std::uint32_t kMaxInputs = 20;
-// Least and most words per sampled table. The sample doubles while many candidates fail on the
-// complete tables and halves again when almost none do. Tables of functions with few patterns
-// repeat them to fill kLeastSample words.
-inline constexpr std::size_t kLeastSample = 16;
+// Samples grow on failed checks and shrink when almost none fail.
 inline constexpr std::size_t kMostSample = 256;
 
 // Search settings. `aig-search --set name=value` changes one; docs/architecture.md explains them.
@@ -366,8 +366,5 @@ class Engine {
   // By kind of depth move: recent work, and how often its result was the best of a step.
   std::array<double, 4> kind_work_{}, kind_wins_{};
 };
-
-// Words of a complete truth table.
-std::size_t table_words(std::uint32_t inputs);
 
 }  // namespace aig::search

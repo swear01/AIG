@@ -5,8 +5,9 @@
 #include <vector>
 
 #include "aig/aig.hpp"
+#include "cpu/truth.hpp"
 
-namespace aig::search {
+namespace aig::cpu {
 
 // The gate reached first by level stays, and gates that no output needs any more go. Functions
 // are compared by a 128-bit digest of their complete truth tables, so callers check the result
@@ -26,4 +27,4 @@ std::vector<std::uint64_t> outputs(const Aig& net);
 // Whether the circuit computes these tables, by simulating every input.
 bool computes(const Aig& net, const std::vector<std::uint64_t>& tables, std::uint64_t& work);
 
-}  // namespace aig::search
+}  // namespace aig::cpu

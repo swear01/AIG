@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <climits>
 
-#include "search/sweep.hpp"
+#include "cpu/sweep.hpp"
 
 namespace aig::search {
 namespace {
@@ -26,7 +26,7 @@ class Blend {
       map.assign(v.num_nodes(), 0);
       for (NodeId k = 0; k < v.first_and(); ++k) map[k] = make_lit(k);
       // By level, so that the shallowest gate of a function comes first.
-      for (NodeId k : needed_gates(v, true)) {
+      for (NodeId k : cpu::needed_gates(v, true)) {
         const Lit x = map[lit_id(v.fanin0[k])] ^ (v.fanin0[k] & 1);
         const Lit y = map[lit_id(v.fanin1[k])] ^ (v.fanin1[k] & 1);
         map[k] = all.add_and(std::min(x, y), std::max(x, y));
@@ -36,7 +36,7 @@ class Blend {
         for (Lit x : v.pos) all.add_po(map[lit_id(x)] ^ (x & 1));
     }
     inputs_ = static_cast<int>(first.num_pis);
-    const std::vector<int> twin = twins(all, order, work);
+    const std::vector<int> twin = cpu::twins(all, order, work);
     const std::size_t n = all.num_nodes();
     // A function goes by the number of its first node. The ways of that node come first; their
     // operands have lower numbers, so the circuit of all first ways has no cycle.

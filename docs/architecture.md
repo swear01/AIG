@@ -480,7 +480,7 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 ## CPU 小型電路搜尋
 
-`aig-search` 處理 `aig` 不適合的情況：沒有 GPU、最多 20 個輸入、幾十到幾千個 AND，而且要連續試非常多次小修改。輸入是一張以上功能相同的 AIGER，輸出是整條深度對 AND 數的前緣。排程在 `src/search`，整張電路的平衡、映射和改寫直接呼叫 `src/cpu` 的 `cpu::balance`、`cpu::Mapper` 和 `cpu::Rewriter`，沿用執行緒的亂數產生器和工作量計數，不呼叫 ABC，也不寫中間檔。
+`aig-search` 處理 `aig` 不適合的情況：沒有 GPU、最多 20 個輸入、幾十到幾千個 AND，而且要連續試非常多次小修改。輸入是一張以上功能相同的 AIGER，輸出是整條深度對 AND 數的前緣。排程在 `src/search`，整張電路的平衡、映射、改寫和等價合併直接呼叫 `src/cpu` 的 `cpu::balance`、`cpu::Mapper`、`cpu::Rewriter` 和 `cpu::sweep`，沿用執行緒的亂數產生器和工作量計數，不呼叫 ABC，也不寫中間檔。
 
 `engine.hpp` 是單一執行緒的引擎，`search.hpp` 負責多執行緒與前緣。
 
