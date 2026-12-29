@@ -2,6 +2,12 @@
 
 using namespace aig::commands;
 constexpr auto noop = [](View, View, View) {};
+constexpr bool flows_parse() {
+  for (const auto& cmd : table)
+    if (cmd.gpu == Gpu::flow && parse(cmd.steps, noop, Target::gpu) != Target::gpu) return false;
+  return true;
+}
+static_assert(flows_parse());
 static_assert(find("rewrite")->cpu == Cpu::rewrite);
 static_assert(find("restructure")->gpu == Gpu::restructure);
 static_assert(parse("balance; rewrite -z; resub -K 8", noop, Target::any) == Target::any);
