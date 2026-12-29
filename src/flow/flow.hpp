@@ -62,7 +62,11 @@ struct Literal {
   View value;
   template <size_t N>
   consteval Literal(const char (&s)[N]) : value(s, N - 1) {
-    parse(value, [](View, View, View) {});
+#ifdef AIG_FLOW_GPU_LITERALS
+    parse(value, [](View, View, View) {}, Target::gpu);
+#else
+    parse(value, [](View, View, View) {}, Target::cpu);
+#endif
   }
   Literal(const std::string& s) : value(s) {}
 };

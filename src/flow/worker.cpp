@@ -11,6 +11,7 @@
 #include "cpu/rewriter.hpp"
 #include "cpu/sweep.hpp"
 #include "internal.hpp"
+#include "gpu.hpp"
 #include "search/workspace.hpp"
 
 using namespace aig;
@@ -69,9 +70,32 @@ Aig step(aig_worker& w, Aig g, const Step& s) {
     o.flow_passes = s.number("--flow", 1, 0, 8);
     o.exact_passes = s.number("--exact", 2, 0, 8);
     o.trees = s.has("--trees");
-    return w.mapper.run(g, s.number("--goal", int(depth(g)), 0, 1000000), o, w.rng, w.work);
+    const int current = static_cast<int>(depth(g));
+    int goal = s.has("--area") ? current : 0;
+    if (s.has("--goal")) {
+      if (s.has("--area")) throw std::invalid_argument("choose --goal or --area");
+      auto v = s.flags.at("--goal");
+      if (v == "none") {
+        goal = 1000000;
+      } else {
+        const bool relative = v.starts_with('+') || v.starts_with('-');
+        const bool negative = v.starts_with('-');
+        if (relative) v.remove_prefix(1);
+        unsigned n = 0;
+        auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+        if (ec != std::errc{} || end != v.data() + v.size() || n > 1000000)
+          throw std::invalid_argument("invalid --goal");
+        goal = relative ? std::max(0, current + (negative ? -int(n) : int(n))) : int(n);
+      }
+    }
+    const int bound = s.number("--max-depth", std::max(goal, current), current, 1000000);
+    auto next = w.mapper.run(g, std::min(bound, goal), o, w.rng, w.work);
+    if (depth(next) > static_cast<unsigned>(bound)) return g;
+    return next;
   }
   int limit = s.number("--max-depth", 0, 0, 1000000);
+  if (s.has("--max-depth") && static_cast<unsigned>(limit) < depth(g))
+    throw std::invalid_argument("--max-depth is below the current depth");
   bool zero = s.has("-z") || s.has("--zero-gain");
   if (s.cpu == Cpu::resub)
     return resub(std::move(g), limit,
@@ -122,6 +146,15 @@ auto guard(F fn) noexcept -> decltype(fn()) {
   return {};
 }
 aig_circuit* run_steps(aig_worker* w, const aig_circuit* c, const char* cmd) {
+  if (options->gpu) {
+    try {
+      return new aig_circuit{on_gpu(c->net, cmd)};
+    } catch (const std::exception& e) {
+      // A GPU failure is terminal even if a plugin would catch an SDK error.
+      dprintf(2, "aig run: %s\n", e.what());
+      _exit(1);
+    }
+  }
   std::vector<Step> steps;
   commands::parse(cmd, [&](View name, View key, View value) {
     if (key.empty())
@@ -139,6 +172,11 @@ aig_circuit* run_steps(aig_worker* w, const aig_circuit* c, const char* cmd) {
       *g = step(*w, std::move(*g), s);
   }
   return new aig_circuit{std::move(*g)};
+}
+
+search::Workspace& gates(aig_worker* w) {
+  if (options->gpu) throw std::runtime_error("incremental gate edits require --cpu");
+  return w->ws;
 }
 
 const aig_flow_api table = {
@@ -193,18 +231,18 @@ const aig_flow_api table = {
     },
     [](aig_worker* w, const aig_circuit* c) {
       return guard([&] {
-        w->ws.load(c->net);
+        gates(w).load(c->net);
         return 1;
       });
     },
-    [](aig_worker* w) { return guard([&] { return new aig_circuit{w->ws.save()}; }); },
+    [](aig_worker* w) { return guard([&] { return new aig_circuit{gates(w).save()}; }); },
     [](aig_worker* w, int d, int slack) {
-      return guard([&] { return 1 + w->ws.shrink(d, 1, slack); });
+      return guard([&] { return 1 + gates(w).shrink(d, 1, slack); });
     },
-    [](aig_worker* w, int d, double x) { return guard([&] { return 1 + w->ws.deepen(d, 1, x); }); },
+    [](aig_worker* w, int d, double x) { return guard([&] { return 1 + gates(w).deepen(d, 1, x); }); },
     [](aig_worker* w, int n) {
       return guard([&] {
-        w->ws.shake(n);
+        gates(w).shake(n);
         return 1;
       });
     }};

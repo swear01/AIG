@@ -185,4 +185,4 @@ page=$(
     echo '```'
   done
 )
-printf '%s\n' "$page"
+printf '%s\n' "$page" | sed 's/[[:blank:]]*$//'

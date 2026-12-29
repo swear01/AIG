@@ -36,7 +36,7 @@ CP_NAME = f"^{_NAME.pattern}$"
 TOOLS = [
     {"name": "run",
      "description": ("Run optimization commands in order on the current graph, stopping at the first error. "
-                     "Each line is one engine command, e.g. 'rewrite -z', 'resub -K 8 -N 2', 'fraig', 'rewrite -d'. "
+                     "Each line is one engine command, e.g. 'rewrite -z', 'resub -K 8 -N 2', 'fraig', 'restructure'. "
                      "--max-depth defaults to the depth limit; pass a smaller one to tighten it. "
                      "Returns ands/depth with the change against the previous state and the engine ms of each "
                      "command, then the best state, the remaining budget and progress."),

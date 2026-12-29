@@ -18,6 +18,7 @@
 #include <fstream>
 
 #include "internal.hpp"
+#include "gpu.hpp"
 
 namespace aig::run {
 namespace {
@@ -132,16 +133,19 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
       check(dup2(STDERR_FILENO, STDOUT_FILENO), "redirect stdout");
       check(dup2(check(open("/dev/null", O_RDONLY | O_CLOEXEC), "null input"), 0),
             "redirect stdin");
-      check(clearenv(), "clear environment");
-      check(setenv("PATH", "/usr/bin:/bin", 1), "set PATH");
       limit(RLIMIT_CORE, 0);
-      if (!o.cgroup_memory) limit(RLIMIT_AS, o.memory);
       limit(RLIMIT_FSIZE, 64 * MiB);
       // The trusted scheduler and this supervisor both enforce process CPU
       // time. RLIMIT_CPU uses separate kernel accounting and can kill a
       // throttled multi-threaded search before its measured budget expires.
       // Keep that extra hard stop for the compiler and native plugins.
       if (o.cpu && !o.searching()) limit(RLIMIT_CPU, rlim_t(std::ceil(o.cpu)) + 1);
+      // The trusted service needs the driver's environment and CUDA's
+      // virtual address reservations. Only the restricted worker loads plugins.
+      if (o.gpu && build.empty()) start_gpu(o);
+      check(clearenv(), "clear environment");
+      check(setenv("PATH", "/usr/bin:/bin", 1), "set PATH");
+      if (!o.cgroup_memory) limit(RLIMIT_AS, o.memory);
       if (!build.empty()) {
         close(channel);
         check(chdir(build.c_str()), "compiler working directory");
@@ -163,18 +167,28 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
   clockid_t id;
   if (int e = clock_getcpuclockid(pid, &id))
     throw std::system_error(e, std::generic_category(), "child CPU clock");
+  // The GPU service is a child of the worker. As the subreaper, leave
+  // both clocks readable until all submitted circuits have been handled.
+  const bool gpu = o.gpu && build.empty();
+  pid_t service = 0;
+  clockid_t service_id{};
   auto budget = [&] {
     if (interrupted) throw std::runtime_error("interrupted");
     timespec now{};
     check(clock_gettime(id, &now), "child CPU time");
     double cpu = now.tv_sec + 1e-9 * now.tv_nsec;
     // Charge the supervising process as well for the built-in search.
-    double total = cpu;
+    double service_cpu = 0;
+    if (service) {
+      check(clock_gettime(service_id, &now), "GPU service CPU time");
+      service_cpu = now.tv_sec + 1e-9 * now.tv_nsec;
+    }
+    double total = cpu + service_cpu;
     if (o.searching()) total += double(std::clock()) / CLOCKS_PER_SEC;
     bool expired = (o.cpu && total >= o.cpu) ||
                    std::chrono::duration<double>(Clock::now() - begin).count() >= o.seconds;
     if (expired && (!o.searching() || o.epochs)) throw std::runtime_error("time limit");
-    return Usage{cpu, expired};
+    return Usage{cpu, expired, service_cpu};
   };
   pollfd pollers[] = {{group.pipe, POLLIN, 0}, {group.pidfd, POLLIN, 0}};
   Usage usage{};
@@ -187,6 +201,17 @@ Usage supervise(const Options& o, const fs::path& build, const std::function<int
     bool exited = pollers[1].revents;
     if (exited) kill(-pid, SIGKILL);
     char buffer[16384];
+    if (gpu && !service) {
+      pid_t reported;
+      auto bytes = read(group.pipe, &reported, sizeof reported);
+      if (bytes < 0 && (errno == EINTR || (errno == EAGAIN && !exited))) continue;
+      if (bytes != sizeof reported || reported <= 0)
+        throw std::runtime_error("GPU service failed to start");
+      service = reported;
+      if (int e = clock_getcpuclockid(service, &service_id))
+        throw std::system_error(e, std::generic_category(), "GPU service CPU clock");
+      continue;
+    }
     auto n = read(group.pipe, buffer, sizeof buffer);
     usage = budget();
     if (usage.expired) return usage;
@@ -217,6 +242,7 @@ void compile(const Options& o, const fs::path& dir) {
   fs::create_directory(dir / "aig");
   std::ofstream file(dir / "aig/flow.hpp");
   file.exceptions(std::ios::failbit | std::ios::badbit);
+  if (o.gpu) file << "#define AIG_FLOW_GPU_LITERALS 1\n";
   file << sdk;
   file.close();
   fs::copy_file(o.source, dir / "flow.cpp");

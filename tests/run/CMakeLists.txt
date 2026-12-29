@@ -24,6 +24,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(TARGET aig_flow)
+  set(fixture ${PROJECT_SOURCE_DIR}/tests/fixtures/aiger/shared_dup.aig)
+  add_test(NAME run_no_gpu COMMAND ${CMAKE_COMMAND} -Dexe=$<TARGET_FILE:aig>
+    -Dfixture=${fixture} -P ${CMAKE_CURRENT_SOURCE_DIR}/gpu_flow_test.cmake)
+  if(TARGET cuda_device_probe)
+    add_test(NAME run_gpu COMMAND bash -c [=["$1" || exit $?; shift; exec "$@"]=] _
+      $<TARGET_FILE:cuda_device_probe> ${CMAKE_COMMAND} -Dexe=$<TARGET_FILE:aig>
+      -Dfixture=${fixture} -Dgpu=ON -P ${CMAKE_CURRENT_SOURCE_DIR}/gpu_flow_test.cmake)
+    set_tests_properties(run_gpu PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
   aig_add_test(run_watchdog_test watchdog_test.cpp)
   target_link_libraries(run_watchdog_test PRIVATE aig_flow aig_search aig_resub)
   set_tests_properties(run_watchdog_test PROPERTIES TIMEOUT 15)

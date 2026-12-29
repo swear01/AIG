@@ -8,7 +8,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 
 ## 首版指令
 
-`aig run` 執行批次流程，見[下文](#cpu-流程)；不帶參數則從 stdin 逐行讀指令。兩者共用指令表。本節介紹互動模式，只支援 CUDA，沒有 `--backend` 選項，所有指令（`balance`、`rewrite`、`rewrite -d`、`cover`、`refactor`、`dcrefactor`、`resub`、`rewire`、`resyn2rs`、`fraig` 與檢查點）都在 GPU 上執行。`-t N` 或 `--threads N` 只限制 `fraig` 的 SAT 階段使用的 CPU 執行緒數，N 為正整數，省略時用程序可用的所有 CPU，也就是程序 CPU affinity 遮罩裡的 CPU 數（`taskset`、cgroup cpuset 會縮小它），而不是機器上線的 CPU 總數；給的 N 超過遮罩時也只用遮罩的數目。主機端負責 AIGER 編解碼、`fraig` 的 SAT 求解，以及 `rewire` 的 window 選取與重建。`rewire` 的鏈搜尋、讀入後的規範化和深度計算都在 GPU 上。`-t` 不限制 `rewire`。各指令依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步；`tools/explore/` 提供這個流程的 driver 與 MCP 工具（不含呼叫 LLM 的 runner）。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
+`aig run` 執行批次流程，見[下文](#cpu-流程)；不帶參數則從 stdin 逐行讀指令。兩者共用指令表。本節介紹互動模式，只支援 CUDA，沒有 `--backend` 選項，所有指令（`balance`、`rewrite`、`restructure`、`restructure --area`、`refactor`、`dcrefactor`、`resub`、`rewire`、`resyn2rs`、`fraig` 與檢查點）都在 GPU 上執行。`-t N` 或 `--threads N` 只限制 `fraig` 的 SAT 階段使用的 CPU 執行緒數，N 為正整數，省略時用程序可用的所有 CPU，也就是程序 CPU affinity 遮罩裡的 CPU 數（`taskset`、cgroup cpuset 會縮小它），而不是機器上線的 CPU 總數；給的 N 超過遮罩時也只用遮罩的數目。主機端負責 AIGER 編解碼、`fraig` 的 SAT 求解，以及 `rewire` 的 window 選取與重建。`rewire` 的鏈搜尋、讀入後的規範化和深度計算都在 GPU 上。`-t` 不限制 `rewire`。各指令依可用的工作區、實際排程和局部候選選擇執行路徑，見「Resyn2 類腳本的共用框架」。AI 探索時保持同一個互動程序開著，逐條下指令，等改寫提交並讀取統計後再決定下一步；`tools/explore/` 提供這個流程的 driver 與 MCP 工具（不含呼叫 LLM 的 runner）。腳本每行一條指令，`#` 起頭為註解。不提供 shell 跳脫，也不內建行編輯；需要歷史紀錄時用 `rlwrap aig`。
 
 命令迴圈約百行，自行撰寫：讀一行、切 token、查指令表，再交給該指令的 CLI11 `CLI::App` 解析參數。CLI11 固定在 v2.7.2，只用 header。 [CLI11](https://github.com/CLIUtils/CLI11)
 
@@ -17,8 +17,8 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | 指令 | 參數 | 用途 |
 | --- | --- | --- |
 | `read` | `<input.aig>` | 讀入組合 AIGER，保留 PI／PO 的順序與對應。檔案無法解析時回報錯誤，原圖保留。路徑含空白時用雙引號括起；引號內不能再有雙引號。 |
-| `rewrite` | `[--max-depth N] [--rounds N] [-z \| -d [--relax L] [-v]]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。`-d` 改以深度為目標，見下方 `rewrite -d`。 |
-| `cover` | `[--max-depth N] [-v]` | 把圖映射成 cut 數盡量少的 4 輸入 cut 覆蓋（啟發式，深度不超過上限），再從每個 cut 的函數重建整張圖，見下方 `cover`。單獨用會增加 AND，是給 keep-best 迴圈用的重組步驟。 |
+| `rewrite` | `[--max-depth N] [--rounds N] [-z]` | 第一階段。`-z` 同 ABC `rewrite -z`，也接受 gain = 0 的替換。用 4 輸入 cut 與 NPN 子圖庫做單輸出改寫（預設一輪），也是逐輸出改寫的對照組。 |
+| `restructure` | `[--area] [--max-depth N] [-v]` | 預設以降低深度為目標，選項見下方 `restructure`。加 `--area` 時 把圖映射成 cut 數盡量少的 4 輸入 cut 覆蓋（啟發式，深度不超過上限），再從每個 cut 的函數重建整張圖，見下方 `restructure --area`。單獨用會增加 AND，是給 keep-best 迴圈用的重組步驟。 |
 | `balance`、`b` | `[-l] [--max-depth N]` | 重平衡 AND 樹，預設優先縮短深度。 |
 | `refactor` | `[-N N] [-l] [-z] [--max-depth N]` | 對 reconvergence-driven cut 做 ISOP 與 XOR 因式分解。也接受能縮短根的零增益 MFFC cut。預設最多 10 葉，`-N` 可設為 2 到 12。 |
 | `dcrefactor` | `[-N N] [-S S] [-l] [-z] [--max-depth N]` | 同 `refactor`，另把 cut 葉子在圖中不會出現的取值組合當 don't-care 再因式分解。這些組合由 cut 下方的窗口窮舉模擬證明；窗口連同尚未展開的 cut 葉子最多 S 個葉子（6–16，預設 12），葉數不小於 S 的 cut 照精確函數分解。 |
@@ -26,7 +26,7 @@ CULS-fast `main` 的 `5cb8a9de` 已有 GPU 選擇和套用 rewrite 的路徑，�
 | `fraig` | `[-K K] [-N N] [-W W] [-C N] [--rounds N] [--max-depth N] [-v]` | 合併功能等價的節點（含反相等價與常數），每筆合併都先經證明。 |
 | `rewire` | `[-K K] [-N N] [-F F] [-G G] [-L L] [-I I] [-M M] [-P P] [-C C] [-S S] [-T SEC] [--max-depth D] [-v]` | windowed 冗餘加入與移除（對應 ABC `rewire`）：在 window 的 care set 上為多輸入 AND 加入允許的 fanin，再移除不需要的。深度不會增加。 |
 | `resyn2rs` | `[-F F] [--max-depth D]` | 依序執行 13 步。預設每一步以該步開始時的深度為上限，指定 D 時每一步都用 D。四次 `resub` 預設先看兩層扇出，再依第一次 `resub` 和 `rewrite` 的結果決定後三次的層數。明訂 F（0–9）時四次都用該值。失敗時保留已提交的步驟，並在錯誤標記前逐行印出可重播的指令，例如 `committed resub -K 6 -N 2 -F 2 --max-depth 7`。 |
-| `kick3`、`qualrs`、`depthrs`、`cleanrs`、`polish` | `[--max-depth D]` | 具名流程：一串固定的指令當作一條執行，`-h` 列出展開後的步驟，任何一步失敗就停下，之前完成的步驟保留，並以 `committed` 行列出（同 `resyn2rs`）。指定的 D 加到每一步；省略時每一步以它開始時的深度為上限（`resyn2rs` 步驟照它自己的規則逐 pass 保層），`polish` 則以整條流程開始時的深度為每一步的上限，所以流程不會增加深度。`kick3` 是 `resyn2rs -F 3` 後接三輪 `rewrite -d --relax L`、`resyn2rs -F 3`、`refactor -z -N 6`、`resub -z -K 6`、`resyn2rs -F 3`、`fraig`、`resyn2rs -F 3`；前兩輪 L = 4 並以 `rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3` 收尾，第三輪 L = 2、不收尾。`qualrs` 是 `resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs`。`depthrs` 是 `resyn2rs; rewrite -d --rounds 0; resyn2rs`。`cleanrs` 是 `resyn2rs; refactor; rewrite -z; balance`。`polish` 是 `resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z`，給深度已定的圖重複執行。 |
+| `kick3`、`qualrs`、`depthrs`、`cleanrs`、`polish` | `[--max-depth D]` | 具名流程：一串固定的指令當作一條執行，`-h` 列出展開後的步驟，任何一步失敗就停下，之前完成的步驟保留，並以 `committed` 行列出（同 `resyn2rs`）。指定的 D 加到每一步；省略時每一步以它開始時的深度為上限（`resyn2rs` 步驟照它自己的規則逐 pass 保層），`polish` 則以整條流程開始時的深度為每一步的上限，所以流程不會增加深度。`kick3` 是 `resyn2rs -F 3` 後接三輪 `restructure --relax L`、`resyn2rs -F 3`、`refactor -z -N 6`、`resub -z -K 6`、`resyn2rs -F 3`、`fraig`、`resyn2rs -F 3`；前兩輪 L = 4 並以 `rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3` 收尾，第三輪 L = 2、不收尾。`qualrs` 是 `resyn2rs; fraig; restructure --relax 1; resyn2rs; resyn2rs`。`depthrs` 是 `resyn2rs; restructure --rounds 0; resyn2rs`。`cleanrs` 是 `resyn2rs; refactor; rewrite -z; balance`。`polish` 是 `resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z`，給深度已定的圖重複執行。 |
 | `rewrite_pair` | `[--max-depth N] [--max-candidates N]` | **尚未實作**：目前解析參數後回報 `rewrite_pair is not implemented`。以下是第二階段的設計：聯合搜尋同一 window 的兩個輸出，可共用中間 AND，兩個輸出的替換整筆接受或拒絕。 |
 | `run` | 無 | 目前沒有佇列，`run` 直接回報成功；佇列是 `rewrite_pair` 的未來設計，見「指令排程與自動 kernel fusion」。 |
 | `stats` | 無 | 回報目前圖的 AND 數與深度，以及前一條指令的牆鐘時間。 |
@@ -192,7 +192,7 @@ CUDA 常駐路徑在單輪 `rewrite`、`refactor` 與 `resub`（含 `-z`）的�
 
 就緒佇列的使用者和鏈結共需 `2A + 2(2B + W)` 個 32 位元 word。A 是原 AND 數，B 是勝出替換的新增 AND 數上限與 A 的較小值，W 是勝者數上限。原 AND 的兩個輸入只需鏈結，每筆替換則為每個新 AND 的兩個輸入和整筆輸出各留一個使用者與一條鏈結。若提交需要加總新增 AND 數，同一次讀回也取得勝者數，否則 W 取 A。允許複製邏輯的 SOP 覆蓋可能新增超過 A 個 AND，但只引用原圖祖先，在依序重建時就已完成。
 
-非 `balance` 的提交（沒有預先給定新增上限時）先在裝置上加總勝者的新 AND 數並讀回，重建的節點容量是原圖節點數加上 min(AND 數, 這個總和)。`rewrite -d` 和 `cover` 的替換可共用舊邏輯，按原圖節點數加上所有替換程式的 AND 總數配置。每個舊 AND 至多重建一次。`balance` 的超大樹走有序重建，容量等於原圖節點數，舊節點只需保留新舊對應，省去處理替換依賴與循環的六組陣列。平行提交的預估反向層數借用三組舊節點陣列，因此容量超過原圖節點數三倍時直接依序重建。平行提交用不到就緒佇列，所以先只配置重建資料；平行提交退回依序重建時，才把工作區擴充到含就緒佇列（依序重建從頭初始化，不需保留內容）。`balance` 的替換記錄同樣先配置猜值（上一次的密度加 25%，沒有時取 AND 數的 1/32），超出的樹根記在記錄之後的清單，讀回數量後擴充並只重新找清單上的樹。`balance` 也使用候選區重建，前綴掃描使用自己的工作區。勝出記錄保留到提交和深度重試完成。
+非 `balance` 的提交（沒有預先給定新增上限時）先在裝置上加總勝者的新 AND 數並讀回，重建的節點容量是原圖節點數加上 min(AND 數, 這個總和)。`restructure` 和 `restructure --area` 的替換可共用舊邏輯，按原圖節點數加上所有替換程式的 AND 總數配置。每個舊 AND 至多重建一次。`balance` 的超大樹走有序重建，容量等於原圖節點數，舊節點只需保留新舊對應，省去處理替換依賴與循環的六組陣列。平行提交的預估反向層數借用三組舊節點陣列，因此容量超過原圖節點數三倍時直接依序重建。平行提交用不到就緒佇列，所以先只配置重建資料；平行提交退回依序重建時，才把工作區擴充到含就緒佇列（依序重建從頭初始化，不需保留內容）。`balance` 的替換記錄同樣先配置猜值（上一次的密度加 25%，沒有時取 AND 數的 1/32），超出的樹根記在記錄之後的清單，讀回數量後擴充並只重新找清單上的樹。`balance` 也使用候選區重建，前綴掃描使用自己的工作區。勝出記錄保留到提交和深度重試完成。
 
 至少 8,388,608 個 AND 的裝置 `refactor` 候選只為原 cut 的至多 12 葉與替換的至多 17 個舊 fanin 預留保護索引。替換中最多 16 個區域 AND 都可從輸出到達，因此 L 個區域 AND 至少使用 L−1 條內部連線。大圖尚無密度記錄時先配置根數的一部分，之後按上次密度配置。容量足夠則沿用已配置的空間。這三張大圖的 refactor 候選，own 與 prot 實測最多 16 與 14 筆，裝置上各存 16 筆，且先不存替換的 AND。放不下的候選把 gain 設成負值、own 與 prot 筆數設成 0，選擇時略過；勝者再重算完整替換。`rewrite` 的 compact claim 為每個候選預留 6 筆 own、14 筆 prot 和一筆 match，評估仍用 48 個 own 的上限。任一候選的 claim 超出容量時，從同一批 match 重建完整候選後再選擇。整批都放得下時，選擇先記下勝者位置，再把勝者的 match 和選中的 cut（四個葉子、truth 與葉數）緊密寫入已用完的候選區。放掉 cut 表後，重算完整替換時一併填回根到勝者的索引，無須另存整份索引。`rewrite` 在提交配置自己的暫存之前，先等預設 stream，再放掉已用完的 cut 表。每次提交結束後放掉 claims，沒有候選被選中的 pass 也一樣；`balance` 結束時另外放掉它的掃描暫存。至少 8,388,608 個 AND 的圖在提交後也放掉候選與勝者緩衝和 `refactor` 的 kernel 工作區，較小的圖留給下一個 pass。這兩處大小條件都是拿時間換空間，在 RTX 4090 的 resyn2 暖鏈實測：每張圖都放掉候選與勝者緩衝時，0.5M 到 4M AND 的圖慢 7% 到 17%，只多放 kernel 工作區則每條鏈多約 5 ms；都不放時，15M AND 的圖峰值多 0.5 GiB 以上。每張圖都用 `refactor` 的 compact 候選時，3.7M AND 的圖慢約 5%、峰值少約 1.6 GiB，0.2M AND 以下的圖慢 11% 到 23%；都不用時，15M AND 的圖峰值從 4.7 GiB 升到 11.5 GiB。
 
@@ -232,7 +232,7 @@ GPU 先建立 AND 的唯一正相使用者連結，由每棵樹的根循連結�
 
 若變數的兩個 cofactor 互補，先把該變數提為 XOR，再對剩餘函數的兩個相位求 ISOP。每相位最多 256 個 cube。
 
-`refactor` 和 `dcrefactor` 求單一 64 位元 word 的 ISOP 時，最後兩個變數直接求解，堆疊最多保存四層。先解低、高分支各自必須覆蓋的列，再解兩者共用的餘項，保持原本的 cube 順序與溢位判定。若兩個分支需要的列都落在對方允許的範圍內，就沿用當前 cube 前綴，只解共用部分。此時需要的列取聯集，允許的列取交集。退回上一層時，若高分支或共用部分沒有必須覆蓋的列，直接用零作為該部分的結果。`rewrite -d` 的小型 cover 維持原本的六層實作。
+`refactor` 和 `dcrefactor` 求單一 64 位元 word 的 ISOP 時，最後兩個變數直接求解，堆疊最多保存四層。先解低、高分支各自必須覆蓋的列，再解兩者共用的餘項，保持原本的 cube 順序與溢位判定。若兩個分支需要的列都落在對方允許的範圍內，就沿用當前 cube 前綴，只解共用部分。此時需要的列取聯集，允許的列取交集。退回上一層時，若高分支或共用部分沒有必須覆蓋的列，直接用零作為該部分的結果。`restructure` 的小型 cover 維持原本的六層實作。
 
 選擇因式時，用九個位元遮罩同時計算最多 24 種帶極性的 literal 各出現幾次。第 j 個遮罩保存每個次數的第 j 位，可表示到 256。先排除只出現一次或從未出現的 literal，再從最高位往下篩出所有並列最高者，照原本的位元順序選第一個。建立區域 AND 時，用 32 位元遮罩記錄出現過的輸入配對。對應位元為 0 就能跳過查找，為 1 仍要核對兩個完整的 literal 才能重用。
 
@@ -395,17 +395,17 @@ cut 確定後，求出其中可回收的 MFFC。Divisor 來自 cut 葉子、MFFC
 
 模擬值（每節點 64 bytes）、類別表和提交的暫存依序使用同一塊候選緩衝區，三者不同時存在。簽章（每節點 8 bytes）在整個指令期間都在；提交後搬移簽章時，新圖的簽章另佔每節點 8 bytes，舊節點的像和新圖的結構雜湊表借用提交的暫存。window 證明一個 warp 做一個 window，warp 以 atomic 計數器領取候選，候選的難易差很多時不會有 warp 閒著。window 的陣列（節點、雜湊、葉子、fanin、閘和請求；`-K 16 -N 256` 時 7,776 bytes）放在 shared memory。每個 block 放 shared memory 容得下的 warp 數，最多 32 個（RTX 4090 是 13 個）；一個 window 都放不下時，改放在 warp 的全域工作區。葉子掃描和雜湊查找分給 32 個 lane；一步展開要查的節點（兩個 fanin 和它們的 fanin）用一次探測查完；列舉時每個 lane 各算一個 64 位元的 word，真值表放在全域工作區，依 lane 交錯，一個閘的 32 個 word 是一次連續存取。深度優先排序和定向嘗試只有一條相依鏈，由 lane 0 執行。原本一個執行緒做一個 window、陣列放在全域記憶體時，每次存取是一趟 L2 或 DRAM（RTX 4090 上 292／574 cycles，shared memory 24 cycles），同一 warp 的 lane 互等，kernel 時間由最慢的 warp 決定：b19 由 32 ms 降到 4.5 ms，6s163 由 54 ms 降到 5.4 ms。justification 的執行緒各有一份工作陣列（雜湊容量是不小於 4N 的最小 2 的冪，至少 16），依 warp 的 lane 交錯排列，最多啟動每個 multiprocessor 兩個 block，候選少時只啟動候選數的執行緒。justification 與 window 證明共用一塊工作區，各 kernel 照自己的每執行緒大小和實際啟動的執行緒數取用：window 放在 shared memory 時，window kernel 在全域工作區只放真值表；window 證明只啟動未定候選需要的 block。存反例時先列出取得位置的候選，justification 的反例和 window 的反例分成兩個 kernel 重算，各用自己的排列。反例位置數取 65,536 與候選數的較小者（候選 i 取位置 i mod 位置數，候選少於 65,536 時與原本相同），反例緩衝區依取得位置的候選數配置，每筆 65 個 word。一個 4 AND 的圖只配置約 2 MiB（一個 block 的 justification 工作陣列）和幾 KB 的反例區，而不是約 500 MiB 的工作區加 17 MB 的反例區。提交的節點容量等於原圖的節點數，因為合併不新增 AND。在 resyn2 之後接 `fraig`，顯存峰值不高於 resyn2 本身。
 
-### `rewrite -d`
+### `restructure`
 
-`rewrite -d [-K 4..6] [-C 2..16] [--relax L] [--rounds N] [--max-depth N] [-v]` 是降低深度的改寫，做法同 ABC `if -g`（`-K` 預設 4，`-K 6 -C 8` 對應 ABC 的 `if -g -K 6 -C 8`）（Mishchenko 等，"Delay Optimization Using SOP Balancing"，ICCAD 2011）。每個節點的候選是它原本的 AND，或某個 4 輸入 cut 的函數（或其反相）的不冗餘積之和：每個乘積和整個和都建成「先接最早到的兩個訊號」的樹。這個指令不在任何預設流程裡；建議在 resyn2 之後用，再以新深度當 `--max-depth` 跑一次 resyn2 收回 AND。整個 pass 在裝置上執行。`-d` 不能和 `-z` 同時使用，`--relax` 和 `-v` 只能搭配 `-d`。
+`restructure [-K 4..6] [-C 2..16] [--relax L] [--rounds N] [--max-depth N] [-v]` 是降低深度的改寫，做法同 ABC `if -g`（`-K` 預設 4，`-K 6 -C 8` 對應 ABC 的 `if -g -K 6 -C 8`）（Mishchenko 等，"Delay Optimization Using SOP Balancing"，ICCAD 2011）。每個節點的候選是它原本的 AND，或某個 4 輸入 cut 的函數（或其反相）的不冗餘積之和：每個乘積和整個和都建成「先接最早到的兩個訊號」的樹。這個指令不在任何預設流程裡；建議在 resyn2 之後用，再以新深度當 `--max-depth` 跑一次 resyn2 收回 AND。整個 pass 在裝置上執行。
 
 | 旗標 | 範圍與預設 | 意義 |
 | --- | --- | --- |
 | `-K` | 4 到 6，預設 4 | cut 的葉子數上限。5、6 走 `sopbalance6.cu` 的路徑（見下）。 |
-| `-C` | 2 到 16，預設 8 | `-K 5/6` 時每個節點保留的 cut 數（含它自己的 AND）；只能搭配 `-d`。 |
+| `-C` | 2 到 16，預設 8 | `-K 5/6` 時每個節點保留的 cut 數（含它自己的 AND）；不能搭配 `--area`。 |
 | `--relax` | 預設 0 | 目標深度為可達到的最佳深度加 L，且不高於輸入深度。放寬一兩層通常少改很多節點。 |
 | `--rounds` | 預設 1 | 輪數。0 表示做到某一輪不再降低深度為止。4 輸入 cut 一輪只能看到四個葉子，深鏈要多輪才能壓平。 |
-| `-v` | | 指令結束時每輪印一行 `rewrite -d: round=…`，列出 AND 數、深度、最佳深度、目標、兩個覆蓋的 AND 估計、採用的覆蓋、重建的節點數和時間。 |
+| `-v` | | 指令結束時每輪印一行 `restructure: round=…`，列出 AND 數、深度、最佳深度、目標、兩個覆蓋的 AND 估計、採用的覆蓋、重建的節點數和時間。 |
 
 每一輪在同一份快照上走四趟，正向按層序、反向按逆層序領取節點。每個執行緒處理一個節點時，warp 獨立領取連續 32 個節點，等這一批都完成後再領下一批。尾批沒有節點的 lane 仍參與投票。5、6 輸入的第一趟另有整個 warp 合作處理一個節點的排程。
 
@@ -413,7 +413,7 @@ cut 確定後，求出其中可回收的 MFFC。Divisor 來自 cut 葉子、MFFC
 2. **兩個覆蓋（反向、正向、反向）。** 「需求覆蓋」從輸出往下：節點的 AND 若能在需求時間內到達就保留，否則取符合時間、area flow 最小的候選，葉子的需求時間為節點的需求減去它在樹中的深度。「回收覆蓋」先取「每個節點都用最快候選」那個覆蓋的需求時間，再從輸入往上，節點的 AND 用 fanin 實際的到達時間符合需求就保留，否則取符合需求、area flow 最小的候選（延遲導向 mapper 的 area recovery）。前者改的節點少，後者在深的 cut 比把需求往下推便宜時較省。兩者在不同的圖上各有勝負（例如 netcard 回收覆蓋省 4%，6s299b685 需求覆蓋省 3%），所以兩個都建，提交 AND 估計較少的一個；回收覆蓋超過目標深度時不採用。
 3. **提交。** 覆蓋中沒保留 AND 的節點各產生一筆替換記錄（根、葉子、平衡樹的 AND 程式），交給和其他 pass 相同的裝置提交。記錄互相不衝突，cone 可以重疊；提交容量是原 AND 數加上記錄的新 AND 總數。
 
-**`-K 5`、`-K 6`（`sopbalance6.cu`）。** 4 輸入路徑靠 65,536 項 ISOP 表，5、6 輸入放不下，所以另有一份獨立的實作：cut 的函數是 64 位元真值表（葉子以 delta swap 對齊到合併後的葉子集合、去掉不讀的葉子），積之和由 Minato–Morreale ISOP（`refactor/factor.hpp` 的 `isop_word`，第 17 個 cube 出現就停）求出，並以同樣的 Kraft 公式算到達時間。四趟的結構、兩個覆蓋、提交和 16 個 AND 的上限都與 4 輸入路徑相同；不含 `cover` 與 NPN 子圖庫。每次用 Kraft 公式合併的訊號至多 16 個，最深的葉子離根至多 15 層，所以把比最晚訊號早逾 24 層的訊號提到早 24 層，不會改變任何合併樹的到達時間。這使每個訊號的權重都能用整數表示，總和至多 2^28。回收覆蓋在節點的 AND 已達標、且至少一個 AND fanin 只有一個引用時，也會改選 area flow 更小且仍達標的 cut，平手留 AND。從約 28k AND 的圖起超過 ABC 的 10 倍（量測見 wiki `Benchmarks`）。深度與 ABC 相當或更淺，AND 較多：沒有 ABC 的 exact-area 回收，只有一趟 area flow 回收，之後要靠 `resyn2rs` 收回。`-C` 增大（如 16）在深的 VBS 點可以追平 ABC 的深度，代價是更多 AND 與約兩倍的選擇時間。
+**`-K 5`、`-K 6`（`sopbalance6.cu`）。** 4 輸入路徑靠 65,536 項 ISOP 表，5、6 輸入放不下，所以另有一份獨立的實作：cut 的函數是 64 位元真值表（葉子以 delta swap 對齊到合併後的葉子集合、去掉不讀的葉子），積之和由 Minato–Morreale ISOP（`refactor/factor.hpp` 的 `isop_word`，第 17 個 cube 出現就停）求出，並以同樣的 Kraft 公式算到達時間。四趟的結構、兩個覆蓋、提交和 16 個 AND 的上限都與 4 輸入路徑相同；不含 `restructure --area` 與 NPN 子圖庫。每次用 Kraft 公式合併的訊號至多 16 個，最深的葉子離根至多 15 層，所以把比最晚訊號早逾 24 層的訊號提到早 24 層，不會改變任何合併樹的到達時間。這使每個訊號的權重都能用整數表示，總和至多 2^28。回收覆蓋在節點的 AND 已達標、且至少一個 AND fanin 只有一個引用時，也會改選 area flow 更小且仍達標的 cut，平手留 AND。從約 28k AND 的圖起超過 ABC 的 10 倍（量測見 wiki `Benchmarks`）。深度與 ABC 相當或更淺，AND 較多：沒有 ABC 的 exact-area 回收，只有一趟 area flow 回收，之後要靠 `resyn2rs` 收回。`-C` 增大（如 16）在深的 VBS 點可以追平 ABC 的深度，代價是更多 AND 與約兩倍的選擇時間。
 
 - **cut 儲存。** 只有 AND 節點保留 cut。每個 AND 除了本身的接法，另有 C−1 格。葉子 ID 互異且由小到大排列，末端補 0。從尾端最後一個非零 ID 得到葉數。若所有 ID 皆為 0，常數真值表代表零葉，其他情況代表一葉。`-K 6` 每格用兩個 16-byte 向量存六個葉子 ID 和 64 位元真值表。`-K 5` 的真值表上下半部相同，只存低半部和五個葉子 ID，共三個 8-byte 向量。
 - **每輪工作區。** 前兩趟結束後，回收覆蓋沿用第一趟的 area flow 陣列。第三趟把選中接法的 AND 數寫進選擇字的第 16–23 位，第四趟直接讀取。令 N 為節點總數（含常數與 PI），A 為 AND 數。節點陣列占 28N bytes，cut 區占 A × (C−1) × B bytes，末端對齊到 16 bytes，其中 B 在 `-K 5` 為 24、`-K 6` 為 32。例如 `-C 8` 每個 AND 連同節點陣列占 196 或 252 bytes。另有 cover 快取與計數器。產生替換記錄時這些工作區仍在，提交前全部釋放。
@@ -425,13 +425,13 @@ cut 確定後，求出其中可回收的 MFFC。Divisor 來自 cut 葉子、MFFC
 
 每節點的工作陣列是兩組到達時間與 area flow、兩組需求時間、反向計數、選擇字，以及 7 個 cut（每節點共 172 bytes），全部在提交前釋放。四輸入路徑把同一個極性的各 cube 依實際讀到的最晚葉子統一縮放。每個候選至多 16 個 AND，因此把更早的葉子截到相差 16 層仍不影響根的到達時間。各乘積的權重和先向上取到 2 的冪，再相加求總延遲。第三趟把選中面積存在選擇字的高 16 位，第四趟直接讀取。RTX 4090 上 twenty 的 NVML 峰值約 4.8 GiB，低於 resyn2 本身。速度約為一次 `rewrite`：大圖 0.5–0.8 倍，深窄圖（b19、oski）約 3 倍，因為每層節點的合併與評估是一條依賴鏈。
 
-### `cover`
+### `restructure --area`
 
-`cover [--max-depth N] [-v]` 把圖映射成 4 輸入 cut 的覆蓋，盡量減少 cut 數（啟發式）且深度不超過上限 D（同其他指令，省略時取最近一次 `read` 和當下深度的較大值），再把覆蓋裡的每個 cut 以它的函數重建。`cover` 會重組大部分結構，讓接下來的 `resyn2rs` 從不同的起點出發，單獨執行時 AND 數可能增加。用法是 keep-best 迴圈：`cover; resyn2rs; fraig; resyn2rs`，AND 較少才採用。`-v` 在指令結束時印一行 `cover: …`，列出 AND 數、深度、上限、cut 數、重建的節點數與時間。整個 pass 在裝置上執行。
+`restructure --area [--max-depth N] [-v]` 把圖映射成 4 輸入 cut 的覆蓋，盡量減少 cut 數（啟發式）且深度不超過上限 D（同其他指令，省略時取最近一次 `read` 和當下深度的較大值），再把覆蓋裡的每個 cut 以它的函數重建。`restructure --area` 會重組大部分結構，讓接下來的 `resyn2rs` 從不同的起點出發，單獨執行時 AND 數可能增加。用法是 keep-best 迴圈：`restructure --area; resyn2rs; fraig; resyn2rs`，AND 較少才採用。`-v` 在指令結束時印一行 `restructure --area: …`，列出 AND 數、深度、上限、cut 數、重建的節點數與時間。整個 pass 在裝置上執行。
 
-cut 的列舉、合併、支配過濾與 priority cut 和 `rewrite -d` 共用（每節點 7 個 4 輸入 cut）。一個 cut 的結構從三種裡挑：節點原本的 AND（只限 2 葉的 plain cut）、`rewrite -d` 的平衡積之和（正反兩種極性），以及 4 輸入 NPN 子圖庫的結構。子圖庫每個類別只留在 AND 數與每個輸入深度上都沒有被別的結構全面勝過的結構，最多 4 個，AND 數少的優先，且一定保留最淺的一個；真值表照 NPN 置換對應到葉子，在主機上以真值表逐一驗證。給定葉子的到達時間與 cut 的需求時間，取符合需求時間、AND 最少的結構，同數時取較早到達者。
+cut 的列舉、合併、支配過濾與 priority cut 和 `restructure` 共用（每節點 7 個 4 輸入 cut）。一個 cut 的結構從三種裡挑：節點原本的 AND（只限 2 葉的 plain cut）、`restructure` 的平衡積之和（正反兩種極性），以及 4 輸入 NPN 子圖庫的結構。子圖庫每個類別只留在 AND 數與每個輸入深度上都沒有被別的結構全面勝過的結構，最多 4 個，AND 數少的優先，且一定保留最淺的一個；真值表照 NPN 置換對應到葉子，在主機上以真值表逐一驗證。給定葉子的到達時間與 cut 的需求時間，取符合需求時間、AND 最少的結構，同數時取較早到達者。
 
-一輪依序走十趟，都依層序以 tile 領取節點（同 `rewrite -d`）：
+一輪依序走十趟，都依層序以 tile 領取節點（同 `restructure`）：
 
 1. **延遲（正向）。** 每個節點依到達時間排序保留 cut，取最早到達的候選，得到每個節點的到達時間。
 2. **覆蓋（反向）。** 從輸出往下：輸出的需求時間是 D，覆蓋中的節點把需求時間減去葉子在所選結構中的深度後傳給葉子，並累計每個節點在覆蓋中的使用次數與 cut 數。預期使用次數以 (2 × 舊值 + 本次使用次數) / 3 更新，起始值是 fanout 數。
@@ -452,7 +452,7 @@ AI 探索時要能存下目前的圖，試錯後回到它。`checkpoint NAME` �
 
 紀錄以結構對應建立。新圖的 AND 依無序 fanin 對建雜湊表；舊圖依節點順序由低往高，兩個 fanin 都已對應時查表，命中且新節點尚未被佔用就記為複製。kernel 依 ticket 順序領取節點區段，節點只等編號更小的 fanin，所以等待的都是已在執行或完成的區段。兩張圖的 AND 都把較小的 fanin 放前面時，fanin 順序對調也算複製，重建時再排回去。紀錄列出舊圖每個節點的來源：複製節點的來源是新圖節點，其 fanin 經對應換回舊編號；其餘節點直接存兩個 fanin。PO 以對應預測，只存預測不中的例外。來源有兩種存法，取較小者：逐節點存「來源減去前一個複製節點來源加一」，或逐段存長度與起點的跳距。所有欄位都以 32 個值一塊、各塊自選位元寬度打包，連續複製的節點每個只佔 1 bit。沒有任何節點可複製時（例如 PI 數不同），紀錄只含明確節點與 PO，不讀基準圖。
 
-紀錄大小取決於 pass 實際改了多少結構，以及重新編號打亂了多少順序。一個被替換的節點使它的所有遞移 fanout 在結構上都變成新節點，而 GPU 提交依層數重新編號，所以 `balance`、`rewrite -z` 與 `cover` 這類幾乎重組全圖的 pass，紀錄接近完整複本；`resub`、`refactor`、`rewrite -d` 與 `fraig` 的紀錄小得多。在 RTX 4090 的 resyn2 暖鏈（10 張量測圖）上，每條指令前取一個檢查點時，紀錄總和是同樣數量完整複本的 27%–58%（單一 pass 從 twenty 的 `resub` 1.7% 到 `balance` 78%），鏈時間多 3%–10%；還原一步 0.3–6 ms、跨九個版本 4–190 ms。沒有檢查點時鏈時間與顯存峰值不變。
+紀錄大小取決於 pass 實際改了多少結構，以及重新編號打亂了多少順序。一個被替換的節點使它的所有遞移 fanout 在結構上都變成新節點，而 GPU 提交依層數重新編號，所以 `balance`、`rewrite -z` 與 `restructure --area` 這類幾乎重組全圖的 pass，紀錄接近完整複本；`resub`、`refactor`、`restructure` 與 `fraig` 的紀錄小得多。在 RTX 4090 的 resyn2 暖鏈（10 張量測圖）上，每條指令前取一個檢查點時，紀錄總和是同樣數量完整複本的 27%–58%（單一 pass 從 twenty 的 `resub` 1.7% 到 `balance` 78%），鏈時間多 3%–10%；還原一步 0.3–6 ms、跨九個版本 4–190 ms。沒有檢查點時鏈時間與顯存峰值不變。
 
 ## 第二階段：`rewrite_pair`
 
@@ -494,13 +494,15 @@ GPU 在不同 windows 和候選上同時工作。按 window 大小分批，批�
 
 ## CPU 流程
 
-Linux 下的 [`aig run`](run.md) 是獨立入口，早於 GPU 引擎初始化，首個位置參數以 `.cpp` 結尾時編譯流程檔，否則是指令字串。`search` 啟動內建的長時間搜尋。執行策略用 `run::choose`，只有 CPU。最多 20 個 PI；以 `parse_aiger_file` 保留第一份原圖。用 `search::estimate_memory` 與 `run::resources` 依執行緒數預估記憶體，拒絕超過上限的要求。預設 4096 MiB，同時受可用記憶體預算限制。只有受信任的內建 search 且 cgroup 上限不高於使用者指定值時，依 cgroup 限制實際用量，不另限制虛擬映射；摘要用 settings.cgroup_memory 標記。
+Linux 下的 [`aig run`](run.md) 是獨立入口，早於 GPU 引擎初始化，首個位置參數以 `.cpp` 結尾時編譯流程檔，否則是指令字串。`search` 啟動內建的長時間搜尋。執行策略用 `run::choose`，先以共用表取整串指令支援裝置的交集，僅在開始時選一次。未設實測門檻時，有 GPU 實作且 CUDA 可用就沿用 GPU。動態 C++ 未知會用哪些指令，預設 CPU。可用 `--cpu` 或 `--gpu` 強制；無法執行就報錯，中途不改裝置。最多 20 個 PI；以 `parse_aiger_file` 保留第一份原圖。用 `search::estimate_memory` 與 `run::resources` 依執行緒數預估記憶體，拒絕超過上限的要求。預設 4096 MiB，同時受可用記憶體預算限制。只有受信任的內建 search 且 cgroup 上限不高於使用者指定值時，依 cgroup 限制實際用量，不另限制虛擬映射；摘要用 settings.cgroup_memory 標記。
 
 指令字串和 C++ 都透過同一張有型別的 C 函式表。C++20 標頭嵌在執行檔，內容 SHA-256 為版本；動態載入前先限制子程序，執行入口前先對版本。不可變的 Circuit 共用控制代碼，逐閘操作沿用 `search::Workspace`。兩種入口共用指令解析，常數另用同一解析器在編譯時檢查。全圖操作用 CPU balance、Rewriter、Mapper、sweep；resub 用共用的 search_root 和 canonicalize，一次提交一個根，重建索引後才搜尋下一個，避免同時套用重疊的 don't-care 視窗。resyn2rs 透過 Worker 跑同樣 13 步、依第一次 resub 與 rewrite 的收益選後三次的 -F。CPU 和 GPU 不保證相同閘數。
 
 編譯和執行分別 fork，各有獨立程序群組、記憶體上限和截止時間。預設 Landlock ABI 3 只放行系統讀取、編譯暫存目錄或載入的函式庫，seccomp 禁止開 socket；`--no-sandbox` 不解除程序群組限制。主程序用 pidfd 監看子程序，離開時殺掉整組並回收，不依賴管線 EOF。預設執行限 60 秒實際時間，另可限執行程序 CPU 秒數。主程序透過 Linux 的程序 CPU 時鐘負責截止；只有編譯器、外部流程與一般指令再加 RLIMIT_CPU，受信任的內建 search 由主程序和排程器都用程序 CPU 時鐘計費，避免兩種 CPU 計帳在多執行緒限流時不同步。非預期的終止訊號仍算錯誤。這些限制不等於不可信程式的完整隔離。
 
-keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的種類、PI、PO、總長和驗證暫存上限，再配置 payload。只接受截止前收齊的資料；檢查拓樸，對原圖全真值表比對，重算深度與面積。起點也須通過原圖驗證。固定 epoch 時先暫存整輪前緣，收齊結束標記才一次換入。成功或子程序出錯都以 `run::Summary` 原子寫各張前緣圖和最後的 summary.json。摘要頂層 CPU 時間是主程序，成功執行的子程序另列在 settings.worker_cpu_seconds。
+GPU 模式先在短命程序探測 CUDA，再在受監督的程序群組中啟動獨立 GPU 服務，不讓自訂流程載入 GPU 驅動程式。服務只接收有長度限制的指令與 AIGER，重新檢查 GPU 指令白名單，沿用互動模式的 GraphEngine、命令執行與 GPU 回呼，下載結果後傳回流程。服務不載入自訂程式，也不接收檔案路徑。CUDA 需要較大的虛擬位址空間，流程的位址空間上限不套用在服務上；逾時會一併停止服務。GPU 不建立逐閘真值表，不計入該項預估。
+
+不論裝置，keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的種類、PI、PO、總長和驗證暫存上限，再配置 payload。只接受截止前收齊的資料；檢查拓樸，對原圖全真值表比對，重算深度與面積。起點也須通過原圖驗證。固定 epoch 時先暫存整輪前緣，收齊結束標記才一次換入。成功或子程序出錯都以 `run::Summary` 原子寫各張前緣圖和最後的 summary.json。摘要頂層 CPU 時間是主程序，成功執行的子程序另列在 settings.worker_cpu_seconds，GPU 服務的主機時間另列 settings.gpu_service_cpu_seconds；兩者合計計入流程的 CPU 時間上限。
 
 ## CPU 小型電路搜尋
 
@@ -630,8 +632,8 @@ keep 先在子程序全驗。主程序以非阻塞管線接收，先驗標頭的
 | `balance` | 8 個 PI 組成的偏斜 AND 鏈降至 3 層且最多 7 個 AND。共享和反相邊界的 fixture 通過 CEC。用 `balance → rewrite` 驗證快照銜接。 |
 | `refactor` | 可因式分解的 fixture 確實減少 AND，並測零增益接受條件。跑完整 `resyn2`，依上節記錄品質與各基準的速度對照。 |
 | `resub` | 以 0／1／2 個新增 AND 的 fixture 驗證 divisor 重用、節點預算及等價性。跑完整 `resyn2rs` 並用 `resyn2` 回歸。 |
-| `rewrite -d` | 偏斜 AND 鏈與 AND/OR 交錯鏈降到平衡深度，共享中段、奇偶函數（覆蓋太大不能用）和冗餘 cone 的 fixture 與隨機圖都以主機端全模擬確認等價，深度不高於輸入與目標；兩種覆蓋都要出現。所有 4 輸入函數在多組到達時間下，建出的樹與預測的到達時間、AND 數和函數一致。 |
-| `cover` | 隨機圖（有無深度餘裕）、AND 鏈、奇偶鏈與含冗餘 cone 的 fixture 都以主機端全模擬確認等價，深度不超過上限、結果為規範形；8 輸入 AND 鏈的覆蓋是 3 個 cut；和其他 pass 交接快照，上限低於目前深度時拒絕。 |
+| `restructure` | 偏斜 AND 鏈與 AND/OR 交錯鏈降到平衡深度，共享中段、奇偶函數（覆蓋太大不能用）和冗餘 cone 的 fixture 與隨機圖都以主機端全模擬確認等價，深度不高於輸入與目標；兩種覆蓋都要出現。所有 4 輸入函數在多組到達時間下，建出的樹與預測的到達時間、AND 數和函數一致。 |
+| `restructure --area` | 隨機圖（有無深度餘裕）、AND 鏈、奇偶鏈與含冗餘 cone 的 fixture 都以主機端全模擬確認等價，深度不超過上限、結果為規範形；8 輸入 AND 鏈的覆蓋是 3 個 cut；和其他 pass 交接快照，上限低於目前深度時拒絕。 |
 | `fraig` | fixture 涵蓋含反相成員的類別、常數節點、必須留下的被否證配對、葉子數超過上限而不合併的 window，以及代表取最低層。SAT 階段要證明 window 證不了的奇偶配對、否證超出 window 的假配對、在 conflict 上限內留下開放配對，且單輪的合併結果不隨 CPU 執行緒數改變；被否證的配對在第二輪減少候選；`-C 0` 時不做 SAT 階段，第 3 步的否證照做。PI 不超過 K 個的圖不呼叫 SAT 就分清全部候選，包括只差一組輸入的配對。隨機圖做到不再變化後，以主機端全模擬確認沒有兩個節點功能相同，並和輸入等價。 |
 
 小圖門檻已定案：小於 1,000 AND 的圖只須不慢於 ABC，10× ABC 只要求 1,000 AND 以上的圖。`resyn2rs` 另與 ABC 對照 AND 和深度，並以各圖的 `resyn2` 暖跑時間為速度基準。
