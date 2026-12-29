@@ -94,6 +94,8 @@ Aig step(aig_worker& w, Aig g, const Step& s) {
     return next;
   }
   int limit = s.number("--max-depth", 0, 0, 1000000);
+  if (s.has("--max-depth") && static_cast<unsigned>(limit) < depth(g))
+    throw std::invalid_argument("--max-depth is below the current depth");
   bool zero = s.has("-z") || s.has("--zero-gain");
   if (s.cpu == Cpu::resub)
     return resub(std::move(g), limit,
