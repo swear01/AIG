@@ -89,7 +89,10 @@ int Tables::get() {
     const std::size_t total = (count * row + kChunk - 1) / kChunk * kChunk;
     auto* p = static_cast<char*>(std::aligned_alloc(kChunk, total));
     if (!p) throw std::bad_alloc();
-    madvise(p, total, MADV_HUGEPAGE);  // a hint; plain pages also work
+    // A huge-page fault can cost more than the whole opening. Keep the first
+    // chunk on ordinary pages for small tables, without changing the number
+    // of slots (which contributes to the deterministic work clock).
+    if (words_ > table_words(16) || !chunks_.empty()) madvise(p, total, MADV_HUGEPAGE);
     chunks_.push_back(p);
     for (std::size_t i = 0; i < count; ++i) {
       full_.push_back(reinterpret_cast<Word*>(p + i * row));
@@ -109,10 +112,13 @@ void Tables::reserve_samples(std::size_t rows) {
   if (rows <= sample_rows_) return;
   constexpr std::size_t kPage = std::size_t{1} << 21;
   const std::size_t room = std::max(rows, 2 * sample_rows_);
-  const std::size_t bytes = (room * stride_ * sizeof(Word) + kPage - 1) / kPage * kPage;
-  std::unique_ptr<Word[], Free> grown(static_cast<Word*>(std::aligned_alloc(kPage, bytes)));
+  const std::size_t needed = room * stride_ * sizeof(Word);
+  const bool huge = words_ > table_words(16) || needed >= kPage;
+  const std::size_t alignment = huge ? kPage : 64;
+  const std::size_t bytes = (needed + alignment - 1) / alignment * alignment;
+  std::unique_ptr<Word[], Free> grown(static_cast<Word*>(std::aligned_alloc(alignment, bytes)));
   if (!grown) throw std::bad_alloc();
-  madvise(grown.get(), bytes, MADV_HUGEPAGE);
+  if (huge) madvise(grown.get(), bytes, MADV_HUGEPAGE);
   const std::size_t kept = sample_rows_ * stride_;
   if (kept) std::copy_n(samples_.get(), kept, grown.get());
   std::fill_n(grown.get() + kept, room * stride_ - kept, 0);
