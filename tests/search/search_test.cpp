@@ -137,7 +137,8 @@ void consistency() {
   };
   // These walks replace an operand of a new gate by a shallower equal gate in the same step.
   for (std::uint64_t seed : {1000800ull, 3000473ull}) walk(ones(6), seed, 500);
-  for (std::uint32_t inputs : {1u, 4u, 7u, 10u, 12u}) walk(random_circuit(inputs, 150, 6, inputs), 3, 100);
+  for (std::uint32_t inputs : {1u, 4u, 7u, 10u, 12u})
+    walk(random_circuit(inputs, 150, 6, inputs), 3, 100);
   walk(adder(5), 1, 200);
 }
 

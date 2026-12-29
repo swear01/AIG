@@ -485,10 +485,21 @@ void Engine::substitute(int k, int lit) {
       if (--g_.refs[old] == 0) dead_.push_back(old);
     }
   }
+  // A gate outside the fanout of k may have become shallower by taking over a new gate. Another
+  // new gate that uses it was not in the order yet, so it and its users have too high a level.
+  const bool late = std::any_of(fresh_.begin(), fresh_.end(), [&](int j) {
+    return (marks_[g_.a[j] >> 1] | marks_[g_.b[j] >> 1]) & kAffectsUsers;
+  });
   kill_unused();
   std::fill(marks_.begin(), marks_.end(), 0);
   std::fill(moved_.begin(), moved_.end(), -1);
   sort_gates();
+  if (late) {
+    // Levels only fall here, so the order still lists operands first.
+    for (int j : g_.order)
+      g_.level[j] = 1 + std::max(g_.level[g_.a[j] >> 1], g_.level[g_.b[j] >> 1]);
+    sort_gates();
+  }
 }
 
 Engine::Engine(std::uint64_t seed, const Aig& golden, const Settings& settings)
