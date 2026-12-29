@@ -499,10 +499,14 @@ void bounded_rewrite_list() {
                                    nullptr, graph.num_nodes()};
     std::uint32_t candidates = 0, winners = 0;
     const auto status = evaluator.run_followup(input, hash, 2, nullptr, candidates, winners);
-    if (!status) std::println(stderr, "rewrite follow-up: {}", status.error());
     CHECK(status.has_value());
-    CHECK(candidates == 2 && winners == 2);
-    CHECK(evaluator.followup_capacity().roots == batch);
+    if (status) {
+      CHECK(candidates == 2 && winners == 2);
+      CHECK(evaluator.followup_capacity().roots == batch);
+    } else {
+      std::println(stderr, "rewrite follow-up: {}", status.error());
+      cudaGetLastError();  // Do not pass an allocation failure on to the next test.
+    }
   }
   CHECK(cudaDeviceSetMemPool(device, saved) == cudaSuccess);
   CHECK(cudaMemPoolDestroy(pool) == cudaSuccess);
