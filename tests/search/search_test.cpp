@@ -9,6 +9,7 @@
 #include "search/blend.hpp"
 #include "search/engine.hpp"
 #include "search/mapper.hpp"
+#include "search/nh.hpp"
 #include "search/rewriter.hpp"
 #include "search/search.hpp"
 #include "search/structures.hpp"
@@ -412,6 +413,30 @@ void several_depths() {
   }
 }
 
+// Reference NH, including both 32-bit wraps, the full key offsets and complement handling.
+void keyed_sums() {
+  using Word = std::uint64_t;
+  constexpr std::size_t words = std::size_t{1} << (search::kMaxInputs - 6);
+  std::vector<Word> input(words);
+  std::mt19937_64 data(42);
+  for (auto& x : input) x = data();
+  input[0] = 0xfffffffffffffffeull;
+  std::mt19937_64 keys(0x6a09e667f3bcc909ull);
+  search::detail::Summary::Digest expected{};
+  for (Word& sum : expected)
+    for (Word x : input) {
+      const Word k = keys();
+      constexpr Word mask = 0xffffffff;
+      sum += (((x & mask) + (k & mask)) & mask) * (((x >> 32) + (k >> 32)) & mask);
+    }
+  for (int phase = 0; phase < 2; ++phase) {
+    search::detail::Summary s;
+    for (std::size_t w = 0; w < words; w += 64) s.add(input.data() + w, w, 64);
+    EXPECT(s.digest() == expected);
+    for (auto& x : input) x = ~x;
+  }
+}
+
 // In lane 1 the two products are identical, even with different multipliers.
 // The remaining pieces are all zero. Verify both polarities and the shared twins path.
 void digest_collision() {
@@ -485,6 +510,7 @@ int main() {
   whole_passes();
   sparse_functions();
   digest_collision();
+  keyed_sums();
   engine_steps();
   remaps();
   shakes();
