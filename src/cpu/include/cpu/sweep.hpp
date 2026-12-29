@@ -21,7 +21,8 @@ std::vector<NodeId> needed_gates(const Aig& net, bool by_level);
 
 // For every listed gate, and all inputs, the literal of the first node with the same function up to
 // complement; -1 for the others. `order` lists gates after their operands. Compares digests.
-std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::uint64_t& work, const Stop& stop = {});
+std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order,
+                       std::uint64_t& work, const Stop& stop = {});
 
 // Complete truth tables of all outputs, one after the other; throws for more than kMaxInputs.
 std::vector<std::uint64_t> outputs(const Aig& net);

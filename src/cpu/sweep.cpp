@@ -178,7 +178,8 @@ std::vector<NodeId> needed_gates(const Aig& net, bool by_level) {
   return order;
 }
 
-std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order, std::uint64_t& work, const Stop& stop) {
+std::vector<int> twins(const Aig& net, const std::vector<NodeId>& order,
+                       std::uint64_t& work, const Stop& stop) {
   stop.check();
   if (net.num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
   const std::size_t n = net.num_nodes(), words = table_words(net.num_pis);

@@ -20,10 +20,10 @@ int main() {
   const auto check = [&](auto run) {
     int polls = 0;
     try {
-      run(cpu::Stop{[&] { return ++polls == 2; }});
+      run(cpu::Stop{[&] { return ++polls == 3; }});
       return false;
     } catch (const cpu::Interrupted&) {
-      return polls == 2 && search::equivalent(net, run(cpu::Stop{}));
+      return polls == 3 && search::equivalent(net, run(cpu::Stop{}));
     }
   };
   cpu::Mapper mapper;

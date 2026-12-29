@@ -154,6 +154,7 @@ Aig balance(const Aig& net, std::mt19937_64& rng, std::uint64_t& work, const Sto
       std::map<int, Bucket> buckets;
       for (Lit x : parts) buckets[level[lit_id(x)]].push(x);
       for (std::size_t left = parts.size(); left > 1; --left) {
+        if ((left & 1023) == 0) stop.check();
         auto first = buckets.begin();
         // A lone earliest signal is mandatory. Temporarily append it to
         // the next level, in exactly the position it had in the array.
