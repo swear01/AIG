@@ -376,6 +376,7 @@ void Mapper::pass(const Aig& net, const Options& options, int kind, std::mt19937
   const int leaves = std::clamp(options.leaves, 2, kLeaves);
   std::uint64_t merges = 0, rated = 0, walked = 0;
   for (NodeId node = net.first_and(); node < net.num_nodes(); ++node) {
+    if ((node & 255) == 0) options.stop.check();
     const auto k = static_cast<std::size_t>(node);
     const bool used = kind > 0 && refs_[k] > 0;
     const int required = kind == 0 ? -1 : required_[k];
@@ -685,6 +686,7 @@ void Mapper::prepare(const Aig& net, const Options& options) {
 Aig Mapper::run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
                 std::uint64_t& work) {
   const std::size_t nodes = net.num_nodes();
+  options.stop.check();
   prepare(net, options);
   pass(net, options, 0, rng, work);
   require(net, depth);
@@ -744,6 +746,7 @@ void Mapper::enumerate(const Aig& net, std::size_t points, const Options& option
     curve.erase(curve.begin() + static_cast<std::ptrdiff_t>(least));
   };
   for (NodeId node = net.first_and(); node < net.num_nodes(); ++node) {
+    if ((node & 255) == 0) options.stop.check();
     const auto k = static_cast<std::size_t>(node);
     const std::array<Lit, 2> in{net.fanin0[k], net.fanin1[k]};
     const auto cuts = [&](Lit x) {
@@ -939,6 +942,7 @@ void Mapper::run(const Aig& net, const std::vector<int>& goals, int points,
                  const Options& options, std::mt19937_64& rng, std::uint64_t& work,
                  const std::function<bool(Aig)>& take) {
   const std::size_t nodes = net.num_nodes();
+  options.stop.check();
   prepare(net, options);
   point_stride_ = static_cast<std::size_t>(points);
   points_.resize(nodes * point_stride_);
@@ -946,6 +950,7 @@ void Mapper::run(const Aig& net, const std::vector<int>& goals, int points,
   for (NodeId k = 0; k < net.first_and(); ++k) points_[k * point_stride_] = Point{};
   enumerate(net, point_stride_, options, rng, work);
   for (int goal : goals) {
+    options.stop.check();
     select(net, goal);
     for (int i = 0; i < options.exact_passes; ++i) {
       refine(net, work);

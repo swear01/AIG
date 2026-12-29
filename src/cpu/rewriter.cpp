@@ -697,6 +697,7 @@ bool Rewriter::resubstitute(int k, const Options& options, std::mt19937_64& rng)
 
 Aig Rewriter::run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
                   std::uint64_t& work) {
+  options.stop.check();
   const auto n = static_cast<std::size_t>(net.num_nodes());
   inputs_ = static_cast<int>(net.num_pis);
   stride_ = options.leaves > 4 || options.added >= 0 ? 1 : options.cuts + 1;
@@ -753,6 +754,7 @@ Aig Rewriter::run(const Aig& net, int depth, const Options& options, std::mt1993
   }
   std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return level_[x] < level_[y]; });
   for (int k : order) {
+    if ((k & 255) == 0) options.stop.check();
     if (state_[k] == 2 || refs_[k] == 0) {
       if (state_[k] != 2) {  // never used
         for (int y : {a_[k] >> 1, b_[k] >> 1})

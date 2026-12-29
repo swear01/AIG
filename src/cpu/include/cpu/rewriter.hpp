@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "aig/aig.hpp"
+#include "cpu/stop.hpp"
 
 namespace aig::cpu {
 
@@ -20,6 +21,7 @@ class Rewriter {
     int added = -1;         // from 0: at most so many new gates over other signals of the cut
     int least = 1;          // gates that a replacement must save; 0 also takes equal ones
     bool keep_depth = true; // no output gets later than `depth`
+    Stop stop{};
   };
   Aig run(const Aig& net, int depth, const Options& options, std::mt19937_64& rng,
           std::uint64_t& work);
