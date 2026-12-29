@@ -1,6 +1,7 @@
 #include "command_loop.hpp"
 
 #include "aig/dont_care.hpp"
+#include "run/commands.hpp"
 
 #include <CLI/CLI.hpp>
 
@@ -455,52 +456,14 @@ Result<> cmd_write(Engine& engine, const std::vector<std::string>& args, std::os
 }
 
 const Command kCommands[] = {
-    {"read", cmd_read},       {"rewrite", cmd_rewrite}, {"rewrite_pair", cmd_rewrite_pair},
-    {"cover", cmd_cover},
-    {"balance", cmd_balance}, {"b", cmd_balance}, {"refactor", cmd_refactor},
-    {"dcrefactor", cmd_dcrefactor},
-    {"run", cmd_run},         {"stats", cmd_stats},     {"write", cmd_write},
-    {"resub", cmd_resub},       {"resyn2rs", cmd_resyn2rs}, {"fraig", cmd_fraig}, {"rewire", cmd_rewire},
-    {"checkpoint", cmd_checkpoint}, {"restore", cmd_restore}, {"discard", cmd_discard},
-    {"checkpoints", cmd_checkpoints},
+#define AIG_HANDLER(name, handler, ...) {#name, cmd_##handler},
+    AIG_INTERACTIVE_COMMANDS(AIG_HANDLER)
+#undef AIG_HANDLER
 };
 
-// Named flows: fixed sequences of other commands, run as one command. Steps are separated by
-// "; ". `--max-depth D` is added to every step. Without it every step keeps the depth it starts
-// from, as in resyn2rs, or with `keep_start_depth` every step may use the depth the flow starts
-// from (for graphs already at their target depth). Every step must be a command that takes
-// `--max-depth` and must not set it itself, since the flow appends the bound to each step.
-struct Flow {
-  std::string_view name;
-  std::string_view description;
-  std::string_view steps;
-  bool keep_start_depth = false;
-};
-
-// The one step command that bounds each of its own passes by the depth that pass starts from.
 constexpr std::string_view kResyn2rs = "resyn2rs";
 
-const Flow kFlows[] = {
-    {"kick3", "resyn2rs -F 3, then three rounds of depth restructuring, area recovery and fraig",
-     "resyn2rs -F 3; "
-     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
-     "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
-     "rewrite -d --relax 4; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
-     "resyn2rs -F 3; rewrite -z; refactor -z; rewrite -z; resyn2rs -F 3; "
-     "rewrite -d --relax 2; resyn2rs -F 3; refactor -z -N 6; resub -z -K 6; resyn2rs -F 3; fraig; "
-     "resyn2rs -F 3"},
-    {"qualrs", "resyn2rs, fraig, depth restructuring and two more resyn2rs passes",
-     "resyn2rs; fraig; rewrite -d --relax 1; resyn2rs; resyn2rs"},
-    {"depthrs", "resyn2rs, depth restructuring until the depth stops dropping, then resyn2rs",
-     "resyn2rs; rewrite -d --rounds 0; resyn2rs"},
-    {"cleanrs", "resyn2rs followed by refactor, rewrite -z and balance",
-     "resyn2rs; refactor; rewrite -z; balance"},
-    {"polish", "Area polish within the depth the flow starts from; rerun it until ANDs stop falling",
-     "resyn2rs -F 2; resub -K 12 -N 2 -F 4; rewrite -z; refactor -z -N 12; resub -K 10 -N 2 -F 2 -z",
-     true},
-};
-
-Result<> run_flow(const Flow& flow, Engine& engine, const std::vector<std::string>& args,
+Result<> run_flow(const commands::Command& flow, Engine& engine, const std::vector<std::string>& args,
                   std::ostream& out, const CommandContext& context) {
   CLI::App app(std::string(flow.description), std::string(flow.name));
   app.footer("Steps: " + std::string(flow.steps));
@@ -602,8 +565,8 @@ Result<> execute(Engine& engine, const std::vector<std::string>& tokens, std::os
   if (tokens.empty()) return std::unexpected("empty command");
   auto it = std::ranges::find(kCommands, tokens.front(), &Command::name);
   if (it == std::ranges::end(kCommands)) {
-    auto flow = std::ranges::find(kFlows, tokens.front(), &Flow::name);
-    if (flow != std::ranges::end(kFlows)) {
+    const auto* flow = commands::find(tokens.front());
+    if (flow && flow->gpu == commands::Gpu::flow) {
       std::vector<std::string> args(tokens.begin() + 1, tokens.end());
       try {
         return run_flow(*flow, engine, args, out, context);
