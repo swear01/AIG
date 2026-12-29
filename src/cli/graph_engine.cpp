@@ -13,20 +13,25 @@ std::unexpected<std::string> unavailable(const char* what) {
 }
 }  // namespace
 
+Result<> GraphEngine::load_device(const Aig& raw) {
+  if (!device_.load) return unavailable("device load");
+  const Stats shape{.pis = raw.num_pis, .pos = raw.num_pos()};
+  // Success replaces the device snapshot and its checkpoints; an error leaves them.
+  auto loaded = device_.load(raw);
+  if (!loaded) return std::unexpected(loaded.error());
+  graph_.reset();
+  device_stats_ = shape;
+  device_stats_->ands = loaded->ands;
+  device_stats_->depth = loaded->depth;
+  read_depth_ = loaded->depth;
+  return {};
+}
+
 Result<> GraphEngine::read(const std::filesystem::path& input) {
   if (device_.load) {
     auto raw = parse_aiger_file(input);
     if (!raw) return std::unexpected(raw.error().message);
-    const Stats shape{.pis = raw->num_pis, .pos = raw->num_pos()};
-    // Success replaces the device snapshot and its checkpoints; an error leaves them.
-    auto loaded = device_.load(*raw);
-    if (!loaded) return std::unexpected(loaded.error());
-    graph_.reset();
-    device_stats_ = shape;
-    device_stats_->ands = loaded->ands;
-    device_stats_->depth = loaded->depth;
-    read_depth_ = loaded->depth;
-    return {};
+    return load_device(*raw);
   }
   auto g = read_aiger_file(input);
   if (!g) return std::unexpected(g.error().message);

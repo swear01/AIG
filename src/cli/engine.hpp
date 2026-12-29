@@ -212,6 +212,7 @@ class GraphEngine final : public Engine {
   explicit GraphEngine(DeviceBackend device) : device_(std::move(device)) {}
 
   Result<> read(const std::filesystem::path& input) override;
+  Result<> load_device(const Aig& raw);
   Result<> rewrite(const RewriteOptions& options) override;
   Result<> balance(const BalanceOptions& options) override;
   Result<> refactor(const RefactorOptions& options) override;
