@@ -41,24 +41,24 @@ def run(*args, source=None, error="", net=raw, out=None, timeout=15):
     return summary
 
 
-s = run("-c", "resyn2rs")
+s = run("resyn2rs")
 assert s["device"] == "cpu" and s["settings"]["seconds"] == 60
 assert s["results"][0]["ands"] == 1
 before = Path("1/summary.json").read_bytes()
-run("-c", "balance", error="already", out=Path("1"))
+run("balance", error="already", out=Path("1"))
 assert before == Path("1/summary.json").read_bytes()
 Path("old").mkdir()
 Path("old/x.aig").touch()
-run("-c", "balance", error="already", out=Path("old"))
-run("-c", "rewire", error="CPU")
-run("-c", "rewrite -X", error="flag")
-run("-c", "balance" + " " * 4096, error="too long")
-run("-c", "balance", error="read", net=Path("missing"))
+run("balance", error="already", out=Path("old"))
+run("rewire", error="CPU")
+run("rewrite -X", error="flag")
+run("balance" + " " * 4096, error="too long")
+run("balance", error="read", net=Path("missing"))
 Path("bad").write_text("garbage")
-run("-c", "balance", error="read", net=Path("bad"))
+run("balance", error="read", net=Path("bad"))
 for n in [21, 20]:
     Path("big").write_bytes(f"aig {n+1600} {n} 0 1 1600\n2\n".encode() + b"\x02\x00" * 1600)
-    run("-c", "balance", "--memory-mib", "128", net=Path("big"),
+    run("balance", "--memory-mib", "128", net=Path("big"),
         error="20 inputs" if n == 21 else "memory")
 
 run(source="""
@@ -112,8 +112,8 @@ assert s["settings"]["received"] == 0
 
 run("--no-sandbox", source='if(!fopen("permitted","w")) abort();flow.keep(flow.starts()[0]);')
 assert Path("permitted").exists()
-run("-c", "balance", "--gpu", error="GPU")
-run("-c", "balance", chain, error="differ")
+run("balance", "--gpu", error="GPU")
+run("balance", chain, error="differ")
 run(source="unsigned hdr[]={1,2,1,1}; write(3,hdr,sizeof hdr);", error="truncated")
 run("--seconds", "0.2", source="unsigned hdr[]={1,2,1,1}; write(3,hdr,sizeof hdr);pause();",
     error="time")
@@ -130,7 +130,7 @@ def circuits(summary):
             for item in summary["results"]]
 
 
-direct = circuits(run("-c", "resyn2rs", net=demo))
+direct = circuits(run("resyn2rs", net=demo))
 plugin = circuits(run(source='flow.keep(flow.worker(flow.seed).run(flow.starts()[0],"resyn2rs"));',
                       net=demo))
 assert direct == plugin
@@ -139,6 +139,19 @@ args = (epochs, "--seed", "7", "--epochs", "3")
 assert circuits(run(*args, net=demo)) == circuits(run(*args, net=demo))
 
 Path("twenty.aag").write_text("aag 20 20 0 1 0\n" + "".join(f"{i*2}\n" for i in range(1, 21)) + "2\n")
-run("--cpu", "-c", "balance", "--seed", "0", net=Path("twenty.aag"))
-run("-c", "resub -F 10", error="invalid -F")
-run("-c", "rewrite; rewire", error="rewire")
+run("--cpu", "balance", "--seed", "0", net=Path("twenty.aag"))
+run("resub -F 10", error="invalid -F")
+run("rewrite; rewire", error="rewire")
+
+run("-c", "balance", error="unknown option", out=Path("removed"))
+args = ("search", "--epochs", "3", "--threads", "2", "--seed", "37",
+        "--epoch-ms", "5", "--set", "patience=50")
+search = run(*args, net=demo)
+assert search["settings"]["epochs_done"] == 3
+assert search["steps"][0]["threads"] == 2 and search["steps"][0]["settings"]["patience"] == 50
+assert circuits(search) == circuits(run(*args, net=demo))
+assert run("search", "--cpu-seconds", "0.2", net=demo)["settings"]["worker_cpu_seconds"] >= .18
+run("search", "--epochs", "1", "--set", "nope=1", error="unknown setting", out=Path("nope"))
+run("balance", "--threads", "2", error="search", out=Path("illegal"))
+run("search", "--memory-mib", "128", "--threads", "4", "--epochs", "1", error="memory")
+assert "cut_leaves=10" in subprocess.check_output([exe, "run", "search", "--settings"], text=True)
