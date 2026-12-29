@@ -38,7 +38,7 @@ constexpr Command flow(View name, View description, View steps, bool keep_start_
 #define AIG_INTERACTIVE_COMMANDS(X) \
   X(read, read, none, none, "", "", "", "") \
   X(rewrite, rewrite, rewrite, rewrite, "-C --max-depth", "-z --zero-gain", \
-    "--max-depth --rounds", "-z --zero-gain") \
+    "--max-depth --rounds --relax -K -C", "-z --zero-gain -d --depth -v") \
   X(rewrite_pair, rewrite_pair, none, none, "", "", "--max-depth --max-candidates", "") \
   X(cover, cover, none, none, "", "", "--max-depth", "-v") \
   X(balance, balance, balance, balance, "", "", "--max-depth", "-l") \
@@ -126,6 +126,7 @@ constexpr Target parse(View s, F visit, Target target = Target::cpu) {
     gpu = gpu && cmd->gpu != Gpu::none;
     if (!cpu && !gpu)
       throw std::invalid_argument("unavailable command for this plan: " + std::string(name));
+    bool depth = false, depth_only = false, zero = false;
     visit(name, View{}, View{});
     while (!part.empty()) {
       const auto key = word(part);
@@ -143,7 +144,16 @@ constexpr Target parse(View s, F visit, Target target = Target::cpu) {
         if (value.empty() || value.front() == '-')
           throw std::invalid_argument(std::string(key) + ": flag needs a value");
       }
+      if (cmd->gpu == Gpu::rewrite) {
+        depth |= key == "-d" || key == "--depth";
+        depth_only |= key == "-K" || key == "-C" || key == "--relax" || key == "-v";
+        zero |= key == "-z" || key == "--zero-gain";
+      }
       visit(name, key, value);
+    }
+    if ((depth_only && !depth) || (depth && zero)) {
+      gpu = false;
+      if (!cpu) throw std::invalid_argument("invalid GPU rewrite flags");
     }
     if (sep == s.npos) break;
     s.remove_prefix(sep + 1);
