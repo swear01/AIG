@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "search/balance.hpp"
+#include "cpu/balance.hpp"
 #include "search/blend.hpp"
 #include "search/engine.hpp"
 #include "search/mapper.hpp"
@@ -402,7 +402,7 @@ void versions() {
       o.leaves = i % 2 ? 8 : 4;
       o.keep_depth = i % 3 != 0;
       Aig net = search::Rewriter().run(list.back(), 0, o, rng, work);
-      const Aig balanced = search::balance(net, rng, work);
+      const Aig balanced = cpu::balance(net, rng, work);
       EXPECT(check_topological(balanced).has_value());
       EXPECT(search::equivalent(balanced, golden));
       EXPECT(depth(balanced) <= depth(net));
