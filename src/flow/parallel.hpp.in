@@ -5,5 +5,8 @@ inline constexpr unsigned resub_min = @RESUB_MIN_WORK@;
 inline constexpr unsigned chain_min = @RESUB_CHAIN_WORK@;
 inline constexpr unsigned chain_width = @RESUB_CHAIN_WIDTH@;
 inline constexpr unsigned chunk = @RESUB_CHUNK@;
+inline constexpr unsigned map_work = @MAPPER_MIN_WORK@;
+inline constexpr unsigned map_width = @MAPPER_MIN_WIDTH@;
+inline constexpr unsigned map_chunk = @MAPPER_CHUNK@;
 static_assert(chunk > 0 && cores > 0);
 }

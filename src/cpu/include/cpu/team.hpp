@@ -21,8 +21,13 @@ class Team {
   // No task may outlive this barrier, including when a callback throws.
   template <class F>
   void run(F&& fn) {
+    indexed([&](unsigned) { fn(); });
+  }
+
+  template <class F>
+  void indexed(F&& fn) {
     if (helpers_.empty()) start();
-    task_ = [&fn] { fn(); };
+    task_ = [&fn](unsigned i) { fn(i); };
     pending_ = size_ - 1;
     ++generation_;
     generation_.notify_all();
@@ -37,7 +42,7 @@ class Team {
   void invoke(unsigned i) noexcept {
     errors_[i] = {};
     try {
-      task_();
+      task_(i);
     } catch (...) {
       errors_[i] = std::current_exception();
     }
@@ -74,7 +79,7 @@ class Team {
   unsigned size_;
   std::atomic<unsigned> generation_{0}, pending_{0};
   std::atomic<bool> stopping_{false};
-  std::function<void()> task_;
+  std::function<void(unsigned)> task_;
   std::vector<std::exception_ptr> errors_;
   std::vector<std::jthread> helpers_;
 };

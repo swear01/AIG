@@ -49,6 +49,15 @@ int main() {
     parallel_map.run(input, 0, opts, b, w1, &plan);
     if (plan.used) return 6;
   }
+  auto chain = Aig::with_inputs(12);
+  Lit last = 2;
+  for (unsigned i = 1; i <= 3000; ++i) last = chain.add_and(last, chain.pi_lit(i % 12));
+  chain.add_po(last);
+  cpu::Mapper::Parallel plan{team, 24, 2800, 2};
+  std::uint64_t work = 0;
+  std::mt19937_64 seed(42);
+  auto mapped = parallel_map.run(chain, 0, {}, seed, work, &plan);
+  if (plan.used || !search::equivalent(chain, mapped)) return 7;
   unsigned used = 0;
   auto small = Aig::with_inputs(2);
   small.add_po(small.add_and(2, 4));
