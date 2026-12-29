@@ -613,6 +613,22 @@ void equal_gates() {
   }
 }
 
+// A step can leave equal gates in the engine; the circuits of the front must not have any.
+void merged_gates() {
+  std::uint64_t work = 0;
+  for (std::uint64_t seed = 5; seed <= 10; ++seed) {
+    search::Options o;
+    o.seed = seed;
+    o.epochs = 4;
+    o.epoch_ms = 20;
+    o.settings.opening = 0;
+    for (const auto& [depth, net] : search::search({ones(9)}, o)) {
+      const Aig swept = cpu::sweep(net, work);
+      EXPECT(swept.num_ands() == net.num_ands());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -625,6 +641,7 @@ int main() {
   digest_collision();
   keyed_sums();
   unused_gates();
+  merged_gates();
   engine_steps();
   consistency();
   equal_gates();

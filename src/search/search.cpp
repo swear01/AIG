@@ -170,9 +170,26 @@ struct Worker {
         static_cast<int>(std::prev(after)->second.num_ands()) <= engine.area())
       return;
     if (!engine.correct()) throw std::logic_error("rewriting changed the function");
-    const Aig net = engine.save();
+    // A step can leave equal gates.
+    const Aig saved = engine.save();
+    std::uint64_t work = 0;
+    Aig net = cpu::sweep(saved, work);
+    if (net.num_ands() < saved.num_ands() && !cpu::computes(net, *shared.functions, work)) {
+      warn_invalid();
+      net = saved;
+    }
+    engine.advance(work);
+    add(net);
+  }
+  // Adds a verified circuit to the front and tells the others.
+  void add(const Aig& net) {
+    const int depth = static_cast<int>(aig::depth(net));
     add_verified(front, depth, net);
     batch.found.emplace_back(depth, net);
+  }
+  void warn_invalid() {
+    std::fprintf(stderr, "warning: worker %zu discarded invalid pass (total %llu)\n", index,
+                 static_cast<unsigned long long>(++rejected));
   }
   // Replaces the own circuit of this depth by an equally large one, to go on from there later.
   void drift() {
@@ -500,13 +517,10 @@ struct Worker {
     const bool valid = cpu::computes(net, *shared.functions, work);
     engine.advance(work);
     if (!valid) {
-      std::fprintf(stderr, "warning: worker %zu discarded invalid pass (total %llu)\n", index,
-                   static_cast<unsigned long long>(++rejected));
+      warn_invalid();
       return Offer::invalid;
     }
-    const int depth = static_cast<int>(aig::depth(net));
-    add_verified(front, depth, net);
-    batch.found.emplace_back(depth, net);
+    add(net);
     return Offer::accepted;
   }
   bool improves(const Aig& net) const {
