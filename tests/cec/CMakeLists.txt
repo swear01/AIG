@@ -8,7 +8,7 @@ target_link_libraries(aig_test_process PRIVATE aig_warnings)
 # the tests that need it skip without it.
 add_library(aig_cec STATIC cec.cpp)
 target_include_directories(aig_cec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(aig_cec PUBLIC aig_test_process PRIVATE aig_warnings)
+target_link_libraries(aig_cec PUBLIC aig_test_process aig_run PRIVATE aig_warnings)
 
 # Verdict logic against a fake ABC: always runs, ABC not needed.
 add_executable(fake_abc fake_abc.cpp)

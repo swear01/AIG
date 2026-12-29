@@ -1,10 +1,13 @@
 #include "run/summary.hpp"
 
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <cmath>
 #include <ctime>
 #include <format>
 #include <sstream>
+#include <system_error>
 #include <type_traits>
 
 #include "aig/aiger.hpp"
@@ -71,7 +74,13 @@ std::string encode(const Settings& settings) {
 double Summary::cpu_seconds() {
   timespec t{};
   clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
-  return t.tv_sec + 1e-9 * t.tv_nsec;
+  // The supervisor reaps the worker, compiler, GPU service and provers
+  // before writing the summary, including on timeout or failure.
+  rusage children{};
+  if (getrusage(RUSAGE_CHILDREN, &children) != 0)
+    throw std::system_error(errno, std::generic_category(), "child CPU usage");
+  auto seconds = [](timeval v) { return v.tv_sec + 1e-6 * v.tv_usec; };
+  return t.tv_sec + 1e-9 * t.tv_nsec + seconds(children.ru_utime) + seconds(children.ru_stime);
 }
 
 Result<void> Summary::save(const std::filesystem::path& path, const Aig& net, bool verified) {
@@ -112,13 +121,23 @@ Result<void> Summary::write(const std::filesystem::path& path) const try {
         << R"(,"implementation":)" << quote(step.implementation)
         << R"(,"threads":)" << step.threads << R"(,"settings":)" << encode(step.settings) << '}';
   }
-  out << R"(],"results":[)";
   const auto base = std::filesystem::absolute(path).parent_path();
-  for (const auto& item : results_) {
-    if (&item != &results_.front()) out << ',';
-    out << R"({"depth":)" << item.depth << R"(,"ands":)" << item.ands
-        << R"(,"file":)" << quote(item.file.lexically_relative(base).string()) << R"(,"verified":)" << item.verified << '}';
-  }
+  // Unproved circuits never appear in the list consumed as a verified front.
+  auto entries = [&](bool verified) {
+    bool first = true;
+    for (const auto& item : results_) {
+      if (item.verified != verified) continue;
+      if (!first) out << ',';
+      first = false;
+      out << R"({"depth":)" << item.depth << R"(,"ands":)" << item.ands
+          << R"(,"file":)" << quote(item.file.lexically_relative(base).string())
+          << R"(,"verified":)" << item.verified << '}';
+    }
+  };
+  out << R"(],"results":[)";
+  entries(true);
+  out << R"(],"unproven":[)";
+  entries(false);
   out << "]}\n";
   if (!out) return std::unexpected(Error{ErrorCode::kIo, "cannot encode summary"});
   return write_file_bytes(path, out.view());

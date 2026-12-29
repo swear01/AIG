@@ -11,6 +11,7 @@
 #include "aig/aiger.hpp"
 #include "entry.hpp"
 #include "internal.hpp"
+#include "proof.hpp"
 #include "gpu.hpp"
 #include "run/commands.hpp"
 #include "run/resources.hpp"
@@ -120,6 +121,8 @@ class Receiver {
   uint64_t cap;
   unsigned target;
   bool searching;
+  uint64_t seed;
+  bool wide() const { return reference.num_pis > search::kMaxInputs; }
   Header h{};
   std::vector<Lit> payload;
   size_t offset = 0;
@@ -130,7 +133,10 @@ class Receiver {
     if (h.kind == commit) {
       if ((!target && !searching) || h.ands || h.inputs || h.outputs)
         throw std::runtime_error("invalid epoch");
-      if (staged) front.swap(pending);
+      if (wide())
+        proofs.commit();
+      else if (staged)
+        front.swap(pending);
       received += staged;
       staged = 0;
       ++epochs;
@@ -143,8 +149,18 @@ class Receiver {
     g.fanin1.insert(g.fanin1.end(), it, it + h.ands);
     g.pos.assign(it + h.ands, payload.end());
     if (!check_topological(g)) throw std::runtime_error("invalid circuit");
-    if (!search::equivalent(reference, g))
+    if (!screen(reference, g, seed))
       throw std::runtime_error("received circuit differs from original input");
+    if (wide()) {
+      if (g != reference) proofs.add(g, cap);
+      if (target)
+        ++staged;
+      else {
+        proofs.commit();
+        ++received;
+      }
+      return;
+    }
     if ((target || searching) && !staged) pending = front;
     auto& dest = (target || searching) ? pending : front;
     uint64_t used = payload.size() * sizeof(Lit);
@@ -159,12 +175,14 @@ class Receiver {
 
  public:
   search::Front front;
+  ProofQueue proofs;
   uint64_t received = 0, epochs = 0;
   Receiver(const Aig& g, const Options& o)
       : reference(g),
         cap(std::min(o.memory / 16, 32 * MiB)),
         target(o.epochs),
-        searching(o.searching()) {}
+        searching(o.searching()),
+        seed(o.seed) {}
   void feed(std::span<const char> bytes) {
     while (!bytes.empty()) {
       bool header = offset < sizeof h;
@@ -180,7 +198,8 @@ class Receiver {
         // Reserve scratch for the host verifier: 16 64-bit words per node per graph.
         uint64_t words = 2ULL * h.ands + h.outputs;
         if (h.kind != candidate || h.inputs != reference.num_pis ||
-            h.outputs != reference.num_pos() || words * sizeof(Lit) > cap || h.ands > cap / 256)
+            h.outputs != reference.num_pos() || words * sizeof(Lit) > cap ||
+            (wide() ? h.ands + uint64_t(h.inputs) >= 1000000 : h.ands > cap / 256))
           throw std::runtime_error("invalid circuit size");
         payload.resize(words);
         if (words) continue;
@@ -196,38 +215,57 @@ class Receiver {
   }
 };
 
-void run_flow(Options o, Summary& summary) {
+// Reject unknown commands, bad flag names and duplicate flags before
+// creating any output. Value ranges are checked by the chosen implementation.
+Capabilities plan(const Options& o, Summary& summary) {
+  if (o.searching()) return {true, false};
+  // Dynamic C++ may issue arbitrary commands. Only opt into GPU explicitly.
+  if (!o.source.empty()) return {true, summary.requested == Device::gpu};
+  using commands::Target;
+  Target requested = summary.requested == Device::cpu ? Target::cpu
+                     : summary.requested == Device::gpu ? Target::gpu : Target::any;
+  auto target = commands::parse(o.commands, [&](auto name, auto key, auto value) {
+    if (key.empty()) {
+      summary.steps.push_back({std::string(name), {}, 1, {}});
+    } else {
+      auto& flags = summary.steps.back().settings;
+      auto arg = value.empty() ? Setting(true) : Setting(std::string(value));
+      if (!flags.emplace(std::string(key), std::move(arg)).second)
+        throw std::invalid_argument("duplicate flag: " + std::string(key));
+    }
+  }, requested);
+  return {target != Target::gpu, target != Target::cpu};
+}
+
+void run_flow(Options o, Summary& summary, Capabilities supported) {
   std::vector<Aig> starts;
   for (auto& path : summary.inputs) {
     if (!fs::is_regular_file(path) || fs::file_size(path) > std::min(o.memory / 16, 32 * MiB))
       throw std::runtime_error("cannot read input or input too large: " + path);
     auto g = parse_aiger_file(path, {.max_nodes = 1000000});
     if (!g) throw std::runtime_error("read " + path + ": " + g.error().message);
-    if (g->num_pis > 20) throw std::runtime_error("aig run supports at most 20 inputs");
+    if (g->num_pis > search::kMaxInputs && o.searching())
+      throw std::runtime_error("search requires at most 20 inputs");
     starts.push_back(std::move(*g));
   }
   auto& raw = starts.front();
-  // A dynamic C++ program need not declare its future commands. Keep it
-  // on CPU unless GPU execution was explicitly requested, then enforce that
-  // choice for all literal and dynamically constructed calls.
-  Capabilities supported{true, false};
-  if (!o.source.empty()) {
-    supported.gpu = summary.requested == Device::gpu;
-  } else if (!o.searching()) {
-    const auto target = commands::parse(o.commands, [](auto, auto, auto) {},
-                                        commands::Target::any);
-    supported = {target != commands::Target::gpu, target != commands::Target::cpu};
-  }
   auto choice = choose(summary.requested, supported, {raw.num_ands(), raw.num_pis, {}}, {}, probe_gpu);
   if (!choice) throw std::runtime_error(choice.error() + ": " + o.commands);
   o.gpu = choice->device == Device::gpu;
   if (!o.source.empty() && summary.requested == Device::automatic)
     choice->reason = "dynamic C++ command set unknown at startup";
   summary.decision = *choice;
-  // GPU graph passes do not allocate per-gate CPU truth tables. The parent
-  // still checks input and frame sizes and verifies every returned graph.
-  const auto estimate = o.gpu ? search::MemoryEstimate{0, 0}
-                              : search::estimate_memory(starts, o.search.settings);
+  bool wide = raw.num_pis > search::kMaxInputs;
+  search::MemoryEstimate estimate{};
+  if (!wide && !o.gpu)
+    estimate = search::estimate_memory(starts, o.search.settings);
+  else if (wide) {
+    // Wide graphs only use whole passes. Reserve linear scratch for cuts
+    // and mapping, not the incremental engine's exponential truth tables.
+    for (auto& g : starts)
+      estimate.per_worker = std::max<uint64_t>(
+          estimate.per_worker, 64 * MiB + (o.gpu ? 64ULL : 1024ULL) * g.num_nodes() + 16ULL * g.num_pos());
+  }
   auto threads = unsigned(o.search.threads);
   auto available = resources();
   o.set_memory_budget(available.cgroup_limit, available.memory_budget());
@@ -237,12 +275,21 @@ void run_flow(Options o, Summary& summary) {
   if (!available.workers(threads, estimate.shared, estimate.per_worker) ||
       estimate.shared > o.memory || estimate.per_worker > (o.memory - estimate.shared) / threads)
     throw std::runtime_error(std::format(
-        "insufficient memory: {} threads need {} MiB shared and {} MiB each, limit {} MiB; truth "
-        "tables grow exponentially with inputs",
-        threads, (estimate.shared + MiB - 1) / MiB, (estimate.per_worker + MiB - 1) / MiB,
-        o.memory / MiB));
+        "insufficient memory: {} threads need {} MiB shared and {} MiB each, limit {} MiB", threads,
+        (estimate.shared + MiB - 1) / MiB, (estimate.per_worker + MiB - 1) / MiB, o.memory / MiB));
   Receiver receiver(raw, o);
-  for (auto& g : starts) search::keep(receiver.front, raw, g);
+  if (wide) {
+    // The raw reference itself is identical by construction. No other
+    // start is eligible for the front on the strength of simulation.
+    search::add_verified(receiver.front, depth(raw), raw);
+    for (auto& g : starts)
+      if (g != raw) {
+        if (!screen(raw, g, o.seed)) throw std::runtime_error("starting circuits differ");
+        receiver.proofs.add(g, std::min(o.memory / 16, 32 * MiB));
+      }
+    receiver.proofs.commit();
+  } else
+    for (auto& g : starts) search::keep(receiver.front, raw, g);
   Settings settings;
   if (o.searching()) {
 #define X(name, unused) settings[#name] = o.search.settings.name;
@@ -256,17 +303,8 @@ void run_flow(Options o, Summary& summary) {
                              o.searching() ? "cpu::search" : o.gpu ? "gpu::flow" : "cpu::flow",
                              threads, std::move(settings)});
   } else {
-    commands::parse(o.commands, [&](auto name, auto key, auto value) {
-      if (key.empty()) {
-        const std::string implementation = o.gpu ? "gpu::" : "cpu::";
-        summary.steps.push_back({std::string(name), implementation + std::string(name), 1, {}});
-      } else {
-        auto& flags = summary.steps.back().settings;
-        auto arg = value.empty() ? Setting(true) : Setting(std::string(value));
-        if (!flags.emplace(std::string(key), std::move(arg)).second)
-          throw std::invalid_argument("duplicate flag: " + std::string(key));
-      }
-    }, o.gpu ? commands::Target::gpu : commands::Target::cpu);
+    for (auto& step : summary.steps)
+      step.implementation = (o.gpu ? "gpu::" : "cpu::") + step.command;
   }
   try {
     std::optional<Temp> tmp;
@@ -287,6 +325,10 @@ void run_flow(Options o, Summary& summary) {
   }
   summary.settings["epochs_done"] = receiver.epochs;
   summary.settings["received"] = receiver.received;
+  if (wide) {
+    Temp scratch;
+    receiver.proofs.prove(o, raw, receiver.front, summary, scratch.path);
+  }
   for (auto& [d, g] : receiver.front)
     require(summary.save(o.out / std::format("d{}.aig", d), g, true));
 }
@@ -312,6 +354,7 @@ int command(int argc, char** argv) try {
   }
   Summary summary;
   auto o = parse(argc, argv, summary);
+  auto supported = plan(o, summary);
   fs::create_directories(o.out);
   // Hold the directory lock until the summary rename. Two simultaneous
   // invocations must not both pass the empty-directory check.
@@ -325,11 +368,11 @@ int command(int argc, char** argv) try {
     throw std::runtime_error("cannot lock output directory");
   for (auto& e : fs::directory_iterator(o.out)) {
     auto ext = e.path().extension();
-    if (ext == ".aig" || ext == ".aag" || ext == ".json")
+    if (ext == ".aig" || ext == ".aag" || ext == ".json" || e.path().filename() == "unproven")
       throw std::runtime_error("output already contains a circuit or summary");
   }
   try {
-    run_flow(o, summary);
+    run_flow(o, summary, supported);
   } catch (const std::exception& e) {
     summary.error = e.what();
   }
