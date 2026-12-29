@@ -33,9 +33,10 @@ double process_cpu() {
 bool add(Front& front, int depth, const Aig& net) {
   const auto after = front.upper_bound(depth);
   if (after != front.begin() && std::prev(after)->second.num_ands() <= net.num_ands()) return false;
-  for (auto it = front.lower_bound(depth); it != front.end();)
-    it = it->second.num_ands() >= net.num_ands() ? front.erase(it) : std::next(it);
-  front.emplace(depth, net);
+  // Allocate before erasing: even a failed allocation must leave a publishable front.
+  const auto at = front.insert_or_assign(depth, Aig(net)).first;
+  for (auto it = std::next(at); it != front.end() && it->second.num_ands() >= net.num_ands();)
+    it = front.erase(it);
   return true;
 }
 
@@ -724,20 +725,32 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
       shared.starts.emplace_back(depth, std::move(net));
     }
   }
-  std::vector<std::optional<Worker>> workers(static_cast<std::size_t>(options.threads));
+  std::vector<std::optional<Worker>> workers;
   {
     std::vector<std::jthread> threads;
-    for (int i = 0; i < options.threads; ++i)
-      threads.emplace_back([&, i] {
-        try {
-          // Memory of an engine is touched first by its own thread.
-          workers[static_cast<std::size_t>(i)].emplace(options, shared, i).run();
-        } catch (...) {
-          shared.fail(std::current_exception());
-        }
-      });
+    try {
+      workers = decltype(workers)(static_cast<std::size_t>(options.threads));
+      threads.reserve(workers.size());
+      if (report) report->threads.reserve(report->threads.size() + workers.size());
+      for (int i = 0; i < options.threads; ++i)
+        threads.emplace_back([&, i] {
+          try {
+            // Memory of an engine is touched first by its own thread.
+            workers[static_cast<std::size_t>(i)].emplace(options, shared, i).run();
+          } catch (...) {
+            shared.fail(std::current_exception());
+          }
+        });
+    } catch (...) {
+      // Wake workers waiting for a thread that never started before joining them.
+      shared.fail(std::current_exception());
+    }
   }
-  if (shared.error) std::rethrow_exception(shared.error);
+  if (shared.error) {
+    if (options.partial) *options.partial = std::move(shared.front);
+    if (report) report->epochs = shared.epochs;
+    std::rethrow_exception(shared.error);
+  }
   if (report) {
     report->epochs = shared.epochs;
     report->cpu_seconds = process_cpu() - cpu_start;
