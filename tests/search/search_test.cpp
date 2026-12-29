@@ -10,9 +10,9 @@
 #include "search/engine.hpp"
 #include "search/mapper.hpp"
 #include "search/nh.hpp"
-#include "search/rewriter.hpp"
+#include "cpu/rewriter.hpp"
 #include "search/search.hpp"
-#include "search/structures.hpp"
+#include "cpu/structures.hpp"
 #include "search/sweep.hpp"
 
 namespace {
@@ -290,7 +290,7 @@ void whole_passes() {
   // Every pass keeps the function; mapping reaches its depth and rewriting never adds gates.
   std::mt19937_64 rng(5);
   search::Mapper mapper;
-  search::Rewriter rewriter;
+  cpu::Rewriter rewriter;
   std::uint64_t work = 0;
   for (std::uint32_t inputs : {1u, 3u, 6u, 9u, 13u}) {
     const Aig golden = inputs == 6 ? adder(3) : random_circuit(inputs, 300, 7, inputs);
@@ -308,7 +308,7 @@ void whole_passes() {
         net = mapper.run(net, i % 4 ? before : 0, o, rng, work);
         if (o.leaves == 2 && o.cuts > 1) EXPECT(static_cast<int>(depth(net)) <= before);
       } else {
-        search::Rewriter::Options o;
+        cpu::Rewriter::Options o;
         o.cuts = 1 + i % 9;
         o.leaves = i % 4 == 1 ? 4 : 5 + i % 8;
         o.least = i % 3 != 0;
@@ -382,7 +382,7 @@ void streams() {
 void library() {
   for (int c = 0; c < rwr::kNumClasses; ++c) {
     const auto cls = static_cast<std::uint8_t>(c);
-    const auto all = search::structures(cls);
+    const auto all = cpu::structures(cls);
     EXPECT(!all.empty());
     for (const rwr::Subgraph& g : all) EXPECT(rwr::subgraph_truth(g) == rwr::class_truth(cls));
   }
@@ -397,11 +397,11 @@ void versions() {
     const Aig golden = inputs == 6 ? adder(3) : random_circuit(inputs, 300, 7, inputs + 60);
     std::vector<Aig> list{golden};
     for (int i = 0; i < 12; ++i) {
-      search::Rewriter::Options o;
+      cpu::Rewriter::Options o;
       o.least = 0;
       o.leaves = i % 2 ? 8 : 4;
       o.keep_depth = i % 3 != 0;
-      Aig net = search::Rewriter().run(list.back(), 0, o, rng, work);
+      Aig net = cpu::Rewriter().run(list.back(), 0, o, rng, work);
       const Aig balanced = cpu::balance(net, rng, work);
       EXPECT(check_topological(balanced).has_value());
       EXPECT(search::equivalent(balanced, golden));
@@ -456,7 +456,7 @@ void several_depths() {
   options.settings.retries = 5;
   const Aig golden = random_circuit(10, 400, 6, 3);
   std::uint64_t ignored = 0;
-  const std::vector<Aig> starts{golden, search::Rewriter().run(golden, 0, {}, rng, ignored)};
+  const std::vector<Aig> starts{golden, cpu::Rewriter().run(golden, 0, {}, rng, ignored)};
   for (int threads : {1, 3}) {
     options.threads = threads;
     const search::Front first = checked_search(starts, options);
