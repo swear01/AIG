@@ -19,20 +19,22 @@ struct Options {
   double epoch_ms = 500;     // estimated work of one thread between exchanges
   std::uint64_t epochs = 0;  // stop after this many exchanges; 0: no limit
   // Stop once the process has used this much CPU, including the time before the search, or this
-  // much wall time has passed since the search began (0: no limit). What the threads
-  // found since the last exchange before that is dropped.
+  // much wall time has passed since the search began (0: no limit). Without a fixed epoch
+  // count, retain verified improvements even between exchanges.
   double cpu_seconds = 0;
   double wall_seconds = 0;
   // Called once per complete exchange under the exchange lock. Null means no changes.
   std::function<void(const Front&, const Front*)> publish{};
+  // If set, timed runs stream improvements under the same lock. Then publish
+  // only signals completed exchanges (null next); it does not resend points.
+  std::function<void(const Aig&)> improvement{};
   // Captured before entering a restricted worker which cannot query procfs.
   std::uint64_t available_bytes = 0;
-  Front* partial = nullptr;  // receives counted results on worker or launch failure
+  Front* partial = nullptr;  // receives retained results on worker or launch failure
 };
 
 struct Report {
-  // Exchanges that count: Options::epochs to repeat the run. 0: a limit passed before the first
-  // one, and the result holds only the starts.
+  // Completed exchanges. Timed runs can return improvements even at zero.
   std::uint64_t epochs = 0;
   double cpu_seconds = 0;
   double wall_seconds = 0;
@@ -44,8 +46,8 @@ struct Report {
 //
 // Threads work alone and exchange their fronts after equal amounts of estimated work, in thread
 // order. A thread uses what the others found Settings::lag exchanges ago and waits only for that.
-// The result therefore depends only on the starts, the options and the number of exchanges, not
-// on timing. Time limits are checked only when all threads have reached an exchange.
+// Only fixed-epoch results are independent of timing. Workers still exchange their
+// findings at the same boundaries when a timed run also publishes them immediately.
 Front search(const std::vector<Aig>& starts, const Options& options, Report* report = nullptr);
 
 // Whether two circuits have the same outputs for every input, by simulation from scratch.

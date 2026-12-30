@@ -164,13 +164,14 @@ class Receiver {
       }
       return;
     }
-    if ((target || searching) && !staged) pending = front;
-    auto& dest = (target || searching) ? pending : front;
+    // Only fixed epochs stage candidates until a commit marker.
+    if (target && !staged) pending = front;
+    auto& dest = target ? pending : front;
     uint64_t used = payload.size() * sizeof(Lit);
     for (auto& [d, n] : dest) used += sizeof(Lit) * (2ULL * n.num_nodes() + n.num_pos());
     if (used > cap) throw std::runtime_error("front memory limit");
     search::add_verified(dest, depth(g), g);
-    if (target || searching)
+    if (target)
       ++staged;
     else
       ++received;
@@ -338,6 +339,11 @@ void run_flow(Options o, Summary& summary, Capabilities supported) {
   }
   summary.settings["epochs_done"] = receiver.epochs;
   summary.settings["received"] = receiver.received;
+  if (o.searching()) {
+    summary.settings["improved"] = receiver.received != 0;
+    if (!receiver.received)
+      std::cerr << "aig run search: no verified improvement over the starting circuits\n";
+  }
   if (wide) {
     Temp scratch;
     receiver.proofs.prove(o, raw, receiver.front, summary, scratch.path);
