@@ -6,6 +6,8 @@
 #include <cstring>
 #include <format>
 #include <iostream>
+#include <numeric>
+#include <type_traits>
 #include <optional>
 
 #include "aig/aiger.hpp"
@@ -23,12 +25,63 @@
 namespace aig::run {
 namespace {
 template <class T>
-T number(std::string_view s, T max, bool zero = false) {
+T number(std::string_view name, std::string_view s, T max, bool zero = false) {
   T n{};
   auto [p, e] = std::from_chars(s.data(), s.data() + s.size(), n);
   if (e != std::errc{} || p != s.data() + s.size() || !((n > 0 || (zero && n == 0)) && n <= max))
-    throw std::invalid_argument("invalid numeric argument: " + std::string(s));
+    throw std::invalid_argument(std::format("invalid numeric argument for {}: {}; allowed {}{}, {}]",
+                                            name, s, std::is_integral_v<T> ? "integer " : "",
+                                            zero ? "[0" : std::is_integral_v<T> ? "[1" : "(0", max));
   return n;
+}
+
+// Edit distance with one row bounded by the registered name, not user input.
+size_t distance_to(std::string_view input, std::string_view name) {
+  std::vector<size_t> row(name.size() + 1);
+  std::iota(row.begin(), row.end(), size_t{0});
+  for (char c : input) {
+    auto diagonal = row[0]++;
+    for (size_t j = 1; j <= name.size(); ++j) {
+      auto above = row[j];
+      row[j] = std::min({above + 1, row[j - 1] + 1, diagonal + (c != name[j - 1])});
+      diagonal = above;
+    }
+  }
+  return row.back();
+}
+
+std::string setting_error(std::string_view name, std::string_view value) {
+  std::string option(name);
+  if (option.starts_with("--")) option.erase(0, 2);
+  std::replace(option.begin(), option.end(), '_', '-');
+  for (auto key : {"epoch-ms", "max-depth", "threads", "seed", "epochs", "cpu-seconds",
+                   "seconds", "wall", "memory-mib", "cpu", "gpu", "out", "no-sandbox"})
+    if (option == key)
+      return std::format("unknown setting {}; use --{} instead of --set", name, option);
+
+  struct Entry { std::string_view key, help; };
+  static constexpr Entry entries[] = {
+#define X(field, unused, help) {#field, help},
+    AIG_SEARCH_SETTINGS(X)
+#undef X
+  };
+  for (auto [key, help] : entries)
+    if (key == name) {
+      // Use the same range as search --settings, including dependent bounds.
+      const auto split = help.rfind("; ");
+      const auto range = split == help.npos ? help : help.substr(split + 2);
+      return std::format("invalid numeric argument for {}: {}; allowed {}", name, value, range);
+    }
+  auto closest = entries[0].key;
+  auto best = distance_to(name, closest);
+  for (auto entry : entries) {
+    auto d = distance_to(name, entry.key);
+    if (d < best) {
+      best = d;
+      closest = entry.key;
+    }
+  }
+  return std::format("unknown setting {}; did you mean {}?", name, closest);
 }
 
 Options parse(int argc, char** argv, Summary& summary) {
@@ -41,15 +94,15 @@ Options parse(int argc, char** argv, Summary& summary) {
       return argv[i];
     };
     if (arg == "--seconds" || arg == "--wall")
-      o.seconds = number(next(), 86400.);
+      o.seconds = number(arg, next(), 86400.);
     else if (arg == "--cpu-seconds")
-      o.cpu = number(next(), 86400.);
+      o.cpu = number(arg, next(), 86400.);
     else if (arg == "--memory-mib")
-      o.memory = number(next(), uint64_t(1 << 24)) * MiB;
+      o.memory = number(arg, next(), uint64_t(1 << 24)) * MiB;
     else if (arg == "--epochs")
-      o.epochs = number(next(), UINT32_MAX);
+      o.epochs = number(arg, next(), UINT32_MAX);
     else if (arg == "--seed")
-      o.seed = number(next(), UINT64_MAX, true);
+      o.seed = number(arg, next(), UINT64_MAX, true);
     else if (arg == "--out")
       o.out = next();
     else if (arg == "--cpu" || arg == "--gpu") {
@@ -60,14 +113,19 @@ Options parse(int argc, char** argv, Summary& summary) {
       o.restrict_io = false;
     else if (arg == "--threads" || arg == "--max-depth" || arg == "--epoch-ms" || arg == "--set") {
       search_option = true;
-      if (arg == "--threads") o.search.threads = number(next(), 1024);
-      if (arg == "--max-depth") o.search.max_depth = number(next(), 1000000);
-      if (arg == "--epoch-ms") o.search.epoch_ms = number(next(), 1e8);
+      if (arg == "--threads") o.search.threads = number(arg, next(), 1024);
+      if (arg == "--max-depth") o.search.max_depth = number(arg, next(), 1000000);
+      if (arg == "--epoch-ms") o.search.epoch_ms = number(arg, next(), 1e8);
       if (arg == "--set") {
         auto item = next();
         auto split = item.find('=');
         if (split == item.npos) throw std::invalid_argument("--set expects NAME=VALUE");
-        o.search.settings.set(item.substr(0, split), number(item.substr(split + 1), 1e9, true));
+        auto name = item.substr(0, split), value = item.substr(split + 1);
+        try {
+          o.search.settings.set(name, number(name, value, 1e9, true));
+        } catch (const std::invalid_argument&) {
+          throw std::invalid_argument(setting_error(name, value));
+        }
       }
     } else if (arg.starts_with("-"))
       throw std::invalid_argument("unknown option: " + std::string(arg));
@@ -253,8 +311,16 @@ Capabilities plan(const Options& o, Summary& summary) {
 void run_flow(Options o, Summary& summary, Capabilities supported) {
   std::vector<Aig> starts;
   for (auto& path : summary.inputs) {
-    if (!fs::is_regular_file(path) || fs::file_size(path) > std::min(o.memory / 16, 32 * MiB))
-      throw std::runtime_error("cannot read input or input too large: " + path);
+    const auto status = fs::status(path);
+    if (!fs::exists(status)) {
+      auto hint = path.find_first_of("*?{") == path.npos
+                      ? "" : "; the shell did not expand this pattern";
+      throw std::runtime_error("cannot read input: no such file: " + path + hint);
+    }
+    if (!fs::is_regular_file(status))
+      throw std::runtime_error("cannot read input: not a regular file: " + path);
+    if (fs::file_size(path) > std::min(o.memory / 16, 32 * MiB))
+      throw std::runtime_error("input too large: " + path);
     auto g = parse_aiger_file(path, {.max_nodes = 1000000});
     if (!g) throw std::runtime_error("read " + path + ": " + g.error().message);
     if (g->num_pis > search::kMaxInputs && o.searching())
@@ -268,11 +334,23 @@ void run_flow(Options o, Summary& summary, Capabilities supported) {
   if (!o.source.empty() && summary.requested == Device::automatic)
     choice->reason = "dynamic C++ command set unknown at startup";
   summary.decision = *choice;
+  const auto mismatch = [&](size_t i, std::string_view detail) {
+    return std::runtime_error(std::format("{} differs from {}: {}", summary.inputs[i],
+                                          summary.inputs.front(), detail));
+  };
   bool wide = raw.num_pis > search::kMaxInputs;
   search::MemoryEstimate estimate{};
-  if (!wide && !o.gpu)
-    estimate = search::estimate_memory(starts, o.search.settings);
-  else if (wide) {
+  if (!wide && !o.gpu) {
+    try {
+      estimate = search::estimate_memory(starts, o.search.settings);
+    } catch (const std::invalid_argument&) {
+      // The estimator can reject an interface mismatch before verification.
+      for (size_t i = 1; i < starts.size(); ++i)
+        if (starts[i].num_pis != raw.num_pis || starts[i].num_pos() != raw.num_pos())
+          throw mismatch(i, explain_difference(raw, starts[i], o.seed));
+      throw;
+    }
+  } else if (wide) {
     // Wide graphs only use whole passes. Reserve linear scratch for cuts
     // and mapping, not the incremental engine's exponential truth tables.
     for (auto& g : starts)
@@ -296,14 +374,25 @@ void run_flow(Options o, Summary& summary, Capabilities supported) {
     // The raw reference itself is identical by construction. No other
     // start is eligible for the front on the strength of simulation.
     search::add_verified(receiver.front, depth(raw), raw);
-    for (auto& g : starts)
+    for (size_t i = 0; i < starts.size(); ++i) {
+      const auto& g = starts[i];
       if (g != raw) {
-        if (!screen(raw, g, o.seed)) throw std::runtime_error("starting circuits differ");
+        if (!screen(raw, g, o.seed)) throw mismatch(i, explain_difference(raw, g, o.seed));
         receiver.proofs.add(g, std::min(o.memory / 16, 32 * MiB));
       }
+    }
     receiver.proofs.commit();
-  } else
-    for (auto& g : starts) search::keep(receiver.front, raw, g);
+  } else {
+    for (size_t i = 0; i < starts.size(); ++i) {
+      try {
+        search::keep(receiver.front, raw, starts[i]);
+      } catch (const std::invalid_argument&) {
+        auto detail = explain_difference(raw, starts[i], o.seed);
+        if (detail.empty()) throw;
+        throw mismatch(i, detail);
+      }
+    }
+  }
   Settings settings;
   if (o.searching()) {
 #define X(name, unused, help) settings[#name] = o.search.settings.name;
