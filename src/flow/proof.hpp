@@ -6,6 +6,9 @@ namespace aig::run {
 // An exact test only for small graphs. A wide match must still be proved.
 bool screen(const Aig& ref, const Aig& other, uint64_t seed);
 
+// Diagnostic only, after a failed starting-circuit check.
+std::string explain_difference(const Aig& ref, const Aig& other, uint64_t seed);
+
 // Keep wide candidates separate until SAT has checked each one against the
 // raw reference. In particular a cheap unproved graph must never prune a
 // more expensive but provable one, even provisionally.

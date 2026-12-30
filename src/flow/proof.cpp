@@ -2,6 +2,7 @@
 
 #include <unistd.h>
 
+#include <bit>
 #include <format>
 #include <iostream>
 #include <random>
@@ -49,22 +50,57 @@ cec::Verdict check(Options& proof, const fs::path& dir) {
   }
   return cec::classify_output(output);
 }
+// Replay the wide screen's identical samples for diagnostics. For small
+// graphs enumerate all assignments, 64 at a time, only on a failed check.
+bool compare(const Aig& ref, const Aig& other, uint64_t seed, std::string* diagnostic) {
+  const bool wide = ref.num_pis > search::kMaxInputs;
+  std::vector<Word> a(ref.num_nodes()), b(other.num_nodes());
+  std::mt19937_64 rng(seed);
+  const size_t rounds = wide ? 64 : cpu::table_words(ref.num_pis);
+  for (size_t round = 0; round < rounds; ++round) {
+    for (NodeId i = 1; i <= ref.num_pis; ++i) {
+      Word bits = 0;
+      if (wide)
+        bits = rng();
+      else
+        for (unsigned k = 0; k < 64; ++k)
+          bits |= Word(((64 * round + k) >> (i - 1)) & 1) << k;
+      a[i] = b[i] = bits;
+    }
+    simulate(ref, a);
+    simulate(other, b);
+    for (unsigned i = 0; i < ref.num_pos(); ++i) {
+      const Word x = value(a, ref.pos[i]), y = value(b, other.pos[i]);
+      if (x == y) continue;
+      if (diagnostic) {
+        const int bit = std::countr_zero(x ^ y);
+        std::string pattern;
+        for (NodeId j = 1; j <= ref.num_pis; ++j)
+          pattern += (a[j] >> bit) & 1 ? '1' : '0';
+        *diagnostic = std::format("input (PI order) {}; output #{} is {} vs reference {}",
+                                  pattern.empty() ? "<empty>" : pattern, i + 1,
+                                  (y >> bit) & 1, (x >> bit) & 1);
+      }
+      return false;
+    }
+  }
+  return true;
+}
 }  // namespace
 
 bool screen(const Aig& ref, const Aig& other, uint64_t seed) {
   if (ref.num_pis != other.num_pis || ref.num_pos() != other.num_pos()) return false;
   if (ref.num_pis <= search::kMaxInputs) return search::equivalent(ref, other);
-  std::vector<Word> a(ref.num_nodes()), b(other.num_nodes());
-  std::mt19937_64 rng(seed);
-  // Simulate 4096 patterns with only one word of scratch per node.
-  for (int round = 0; round < 64; ++round) {
-    for (NodeId i = 1; i <= ref.num_pis; ++i) a[i] = b[i] = rng();
-    simulate(ref, a);
-    simulate(other, b);
-    for (unsigned i = 0; i < ref.num_pos(); ++i)
-      if (value(a, ref.pos[i]) != value(b, other.pos[i])) return false;
-  }
-  return true;
+  return compare(ref, other, seed, nullptr);
+}
+
+std::string explain_difference(const Aig& ref, const Aig& other, uint64_t seed) {
+  if (ref.num_pis != other.num_pis || ref.num_pos() != other.num_pos())
+    return std::format("{} inputs, {} outputs vs reference {} inputs, {} outputs",
+                       other.num_pis, other.num_pos(), ref.num_pis, ref.num_pos());
+  std::string diagnostic;
+  compare(ref, other, seed, &diagnostic);
+  return diagnostic;
 }
 
 void ProofQueue::add(const Aig& g, uint64_t cap) {
