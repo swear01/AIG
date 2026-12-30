@@ -111,8 +111,10 @@ numbers, even fractional counts and values above 1 for probability
 parameters when within the printed ranges. A probability of 1 represents
 certainty, not 1 percent. Settings are validated after each assignment. A fixed seed
 alone does not fix how many exchanges fit in a time budget.
-Only completed exchanges publish search candidates. A timed search with
-epochs_done=0 can return success with only starting results. The thread
+With --epochs only completed exchanges publish results. Otherwise verified
+improvements are sent immediately, even when epochs_done=0. The supervisor
+rechecks complete candidates received before the deadline. If no improvement
+was retained, settings.improved is false and stderr says so. The thread
 count excludes the supervisor, which can use substantial additional CPU
 when exchanges are very frequent, including on zero-gate graphs.
 

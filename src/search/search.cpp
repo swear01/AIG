@@ -43,6 +43,9 @@ struct Batch {
 class Shared {
  public:
   decltype(Options::publish) publish;
+  decltype(Options::improvement) improvement;
+  // Separate from front: a late-starting worker must see only the starts.
+  Front timed;
   Starts starts;
   std::shared_ptr<const std::vector<Word>> functions;  // tables of the outputs
   Front front;                                         // of the starts and the counted epochs
@@ -52,6 +55,12 @@ class Shared {
   // over() tells whether a time limit has passed.
   Shared(int threads, std::uint64_t lag, std::uint64_t most, std::function<bool()> over)
       : lag_(lag), most_(most), over_(std::move(over)), rows_(static_cast<std::size_t>(threads)) {}
+
+  void retain(int depth, const Aig& net) {
+    const std::lock_guard lock(mutex_);
+    if (!stop_ && !over_() && add_verified(timed, depth, net) && improvement)
+      improvement(net);
+  }
 
   // Ends `count` epochs of a thread, with all that it did in the first of them.
   void complete(std::size_t index, Batch batch, std::uint64_t count) {
@@ -64,6 +73,10 @@ class Shared {
     // Work that ended after a limit does not count.
     if (all > epochs && !stop_ && over_()) stop_ = true;
     for (; epochs < all && !stop_; ++epochs) {
+      if (!most_) {
+        if (publish) publish(timed, nullptr);
+        continue;
+      }
       // Publish an entire exchange or none of it, even if copying a circuit throws.
       // Most epochs have no finds: avoid copying the front on those.
       std::optional<Front> next;
@@ -187,7 +200,7 @@ struct Worker {
   // Adds a verified circuit to the front and tells the others.
   void add(const Aig& net) {
     const int depth = static_cast<int>(aig::depth(net));
-    add_verified(front, depth, net);
+    if (add_verified(front, depth, net) && !options.epochs) shared.retain(depth, net);
     batch.found.emplace_back(depth, net);
   }
   void warn_invalid() {
@@ -718,6 +731,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
                          over(wall(), options.wall_seconds);
                 });
   shared.publish = options.publish;
+  shared.improvement = options.improvement;
   {
     if (starts[0].num_pis > kMaxInputs) throw std::invalid_argument("too many inputs");
     shared.functions = std::make_shared<const std::vector<Word>>(cpu::outputs(starts[0]));
@@ -738,6 +752,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
       shared.starts.emplace_back(depth, std::move(net));
     }
   }
+  if (!options.epochs) shared.timed = shared.front;
   std::vector<std::optional<Worker>> workers;
   {
     std::vector<std::jthread> threads;
@@ -764,6 +779,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     for (const auto& w : workers)
       if (w) report->rejected_passes += w->rejected;
   }
+  if (!options.epochs) shared.front.swap(shared.timed);
   if (shared.error) {
     if (options.partial) *options.partial = std::move(shared.front);
     if (report) report->epochs = shared.epochs;

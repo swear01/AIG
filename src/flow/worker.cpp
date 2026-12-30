@@ -146,6 +146,12 @@ void send(const void* ptr, size_t bytes) {
   }
 }
 void header(Header h) { send(&h, sizeof h); }
+void send_candidate(const Aig& g) {
+  header({candidate, g.num_pis, g.num_ands(), g.num_pos()});
+  for (auto* v : {&g.fanin0, &g.fanin1})
+    send(v->data() + g.first_and(), g.num_ands() * sizeof(Lit));
+  send(g.pos.data(), g.pos.size() * sizeof(Lit));
+}
 thread_local char error[1024];
 template <class F>
 auto guard(F fn) noexcept -> decltype(fn()) {
@@ -232,10 +238,7 @@ const aig_flow_api table = {
         if (!check_topological(g) || !screen(inputs->front(), g, options->seed))
           throw std::invalid_argument("keep: circuit differs from input");
         if (!running()) throw std::runtime_error("time or epoch limit");
-        header({candidate, g.num_pis, g.num_ands(), g.num_pos()});
-        for (auto* v : {&g.fanin0, &g.fanin1})
-          send(v->data() + g.first_and(), g.num_ands() * sizeof(Lit));
-        send(g.pos.data(), g.pos.size() * sizeof(Lit));
+        send_candidate(g);
         return 1;
       });
     },
@@ -282,6 +285,9 @@ int execute(const Options& o, const std::vector<Aig>& starts) {
     // Reuse the parallel scheduler. Publish only changed points and an
     // exchange marker, not a second copy of every depth on every exchange.
     auto opts = o.search;
+    // Timed points have passed the engine's full verification. Send now;
+    // the supervisor rechecks each complete frame against the original.
+    opts.improvement = send_candidate;
     opts.publish = [](const search::Front& old, const search::Front* next) {
       if (next)
         for (auto& [d, g] : *next) {

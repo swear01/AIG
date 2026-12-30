@@ -37,7 +37,7 @@ AIG_FLOW(my_flow) {
 - 逐閘修改：`w.load(d)` 後可呼叫 `w.shrink(d.depth())`、`w.deepen(目標深度)`、`w.shake(次數)`。用 `flow.keep(w.save())` 送出。每個流程至少要成功送出一次。
 - `--epochs N` 時，每輪最後呼叫 `flow.epoch()`；只有完整的輪次才算。指令字串自動重複 N 輪。固定 `--seed`（預設 1）可重跑用同一亂數來源的流程，不保證任意 C++ 都可重現。
 
-**長時間搜尋。** `./aig run search demo.aig --threads 4 --cpu-seconds 300 --seconds 510 --seed 7 --set patience=600 --out long`。預設 1 個執行緒、`--epoch-ms 500`（每輪的估計工作量）、`--max-depth 64`。每次交換才計入一整輪；`--epochs N` 可固定交換次數。用 `./aig run search --settings` 列出所有可用設定。搜尋跑完時間預算是正常結束，設定固定輪數卻未跑完則報錯。
+**長時間搜尋。** `./aig run search demo.aig --threads 4 --cpu-seconds 300 --seconds 510 --seed 7 --set patience=600 --out long`。預設 1 個執行緒、`--epoch-ms 500`（每輪的估計工作量）、`--max-depth 64`。限時搜尋不等交換完成，每次改善前緣就送交主程序。即使 `settings.epochs_done` 為 0，仍會保留截止前收齊並對原圖驗證通過的改善。若只有起點，`settings.improved` 為 `false`，終端也會明說；時間用完仍是正常結束。每次交換才計入一整輪；`--epochs N` 可固定交換次數。用 `./aig run search --settings` 列出所有可用設定。搜尋跑完時間預算是正常結束，設定固定輪數卻未跑完則報錯。
 
 **限制。** 可給多個同功能、同 PI/PO 順序的組合 AIGER，以第一個原檔為準。最多 20 個輸入時比對所有輸入組合。`--cpu` 指裝置。CPU 的 `resub` 和寬圖上的 `restructure` 在工作量夠大時自動使用最多四核，指令字串與 C++ 的 `w.run` 相同；摘要 `steps[].threads` 記錄這一步使用的最大執行緒數。搜尋仍由各核心獨立搜尋。預設 `--seconds 60` 實際秒，可另限 `--cpu-seconds N`，先到先停。只計截止前主程序收齊的結果。預設 `--memory-mib 4096`，還受機器與 cgroup 可用記憶體限制；20 輸入的單份真值表每閘約 128 KiB，啟動前會連同暫存空間一起估算。
 
