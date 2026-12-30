@@ -73,7 +73,9 @@ class Shared {
     // Work that ended after a limit does not count.
     if (all > epochs && !stop_ && over_()) stop_ = true;
     for (; epochs < all && !stop_; ++epochs) {
-      if (!most_) {
+      // This loop only builds output. Row batches above feed news() in
+      // both modes. With live delivery we only owe the exchange marker.
+      if (!most_ && improvement) {
         if (publish) publish(timed, nullptr);
         continue;
       }
@@ -171,6 +173,8 @@ struct Worker {
     const std::uint64_t count = (engine.clock() - next) / epoch + 1;
     next += count * epoch;
     shared.complete(index, std::exchange(batch, {}), count);
+    // Peer updates come from the lagged row batches, never Shared::front
+    // or Shared::timed. The publication policy must not affect this loop.
     const auto news = shared.news(index);
     if (!news) return false;
     for (const auto& b : *news) {

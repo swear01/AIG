@@ -25,7 +25,7 @@ struct Options {
   double wall_seconds = 0;
   // Called once per complete exchange under the exchange lock. Null means no changes.
   std::function<void(const Front&, const Front*)> publish{};
-  // Timed runs stream improvements under the same lock. In this mode publish
+  // If set, timed runs stream improvements under the same lock. Then publish
   // only signals completed exchanges (null next); it does not resend points.
   std::function<void(const Aig&)> improvement{};
   // Captured before entering a restricted worker which cannot query procfs.
