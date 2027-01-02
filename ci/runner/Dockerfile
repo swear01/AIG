@@ -14,18 +14,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && curl -fsSL -o /tmp/runner.tgz \
       "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
     && echo "${RUNNER_SHA256}  /tmp/runner.tgz" | sha256sum -c - \
-    && tar -xzf /tmp/runner.tgz && rm /tmp/runner.tgz \
+    && tar -xzf /tmp/runner.tgz --no-same-owner && rm /tmp/runner.tgz \
     && ./bin/installdependencies.sh \
     && rm -rf /var/lib/apt/lists/*
-ARG RUNNER_UID=1000
-RUN (userdel -r ubuntu 2>/dev/null || true) \
-    && useradd -m -u "${RUNNER_UID}" -s /bin/bash runner \
-    && install -d -o runner -g runner /work \
-    && chown -R runner:runner /opt/actions-runner
+RUN mkdir -p /work
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint
 COPY --chmod=0755 job-started.sh ask.py /opt/aig-runner/
-ENV ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/aig-runner/job-started.sh
-USER runner
+# Root here is the host account that runs rootless Docker, without capabilities: see README.md.
+ENV ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/aig-runner/job-started.sh RUNNER_ALLOW_RUNASROOT=1
 ENTRYPOINT ["/usr/local/bin/runner-entrypoint"]
 
 FROM nvidia/cuda:13.5.0-devel-ubuntu26.04 AS gpu
@@ -73,19 +69,13 @@ RUN mkdir -p /opt/actions-runner \
     && curl -fsSL -o /tmp/runner.tgz \
       "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
     && echo "${RUNNER_SHA256}  /tmp/runner.tgz" | sha256sum -c - \
-    && tar -xzf /tmp/runner.tgz -C /opt/actions-runner \
+    && tar -xzf /tmp/runner.tgz -C /opt/actions-runner --no-same-owner \
     && rm /tmp/runner.tgz \
     && ./bin/installdependencies.sh \
     && rm -rf /var/lib/apt/lists/*
 
-# Unprivileged runner user. runner.sh passes the host user's UID so the
-# bind-mounted GPU lock file is writable; /work becomes the work volume.
-ARG RUNNER_UID=1000
-RUN (userdel -r ubuntu 2>/dev/null || true) \
-    && useradd -m -u "${RUNNER_UID}" -s /bin/bash runner \
-    && mkdir -p /work \
-    && chown runner:runner /work \
-    && chown -R runner:runner /opt/actions-runner
+# Becomes the work volume.
+RUN mkdir -p /work
 
 # Kitware CMake: Ubuntu's 4.2 does not know the CUDA23 dialect for nvcc.
 RUN curl -fsSL -o /tmp/cmake.tgz \
@@ -100,7 +90,7 @@ RUN curl -fsSL -o /tmp/cmake.tgz \
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint
 # Runs before every job and rejects pull requests from forks (README.md, Security).
 COPY --chmod=0755 job-started.sh /opt/aig-runner/job-started.sh
-ENV ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/aig-runner/job-started.sh
+# Root here is the host account that runs rootless Docker, without capabilities: see README.md.
+ENV ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/aig-runner/job-started.sh RUNNER_ALLOW_RUNASROOT=1
 
-USER runner
 ENTRYPOINT ["/usr/local/bin/runner-entrypoint"]

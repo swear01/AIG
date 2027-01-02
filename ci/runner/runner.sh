@@ -37,7 +37,7 @@ UNIT=aig-gpu-runner.service
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 cmd_build() {
-  docker build --pull --build-arg RUNNER_UID="$(id -u)" --target "$KIND" -t "$IMAGE" "$HERE"
+  docker build --pull --target "$KIND" -t "$IMAGE" "$HERE"
 }
 
 # A crash between the two renames leaves the snapshot directory missing.
@@ -113,6 +113,9 @@ run_once() {
   # Before any API call: a host without the image must not touch GitHub.
   docker image inspect "$IMAGE" >/dev/null 2>&1 \
     || { echo "no image $IMAGE (or Docker is not answering); run: ci/runner/runner.sh build" >&2; return 1; }
+  # The container runs as root, which only rootless Docker maps to this account.
+  [[ $(docker info --format '{{.SecurityOptions}}') == *name=rootless* ]] \
+    || { echo 'this Docker daemon is not rootless' >&2; return 1; }
   local -a options=(--cap-drop ALL --security-opt no-new-privileges)
   local labels
   if [[ $KIND == pick ]]; then
