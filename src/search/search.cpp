@@ -36,6 +36,20 @@ double process_cpu() {
   return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
 }
 
+// Diagnostic (swear01/aig-lab#192).
+double thread_cpu() {
+  timespec t{};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+  return static_cast<double>(t.tv_sec) + 1e-9 * static_cast<double>(t.tv_nsec);
+}
+std::uint64_t digest(const Aig& net) {
+  std::uint64_t h = net.num_pis;
+  const auto mix = [&](std::uint64_t x) { h = (h ^ x) * 0x9e3779b97f4a7c15ull, h ^= h >> 29; };
+  for (NodeId k = net.num_pis + 1; k < net.num_nodes(); ++k) mix(net.fanin0[k]), mix(net.fanin1[k]);
+  for (const Lit x : net.pos) mix(x);
+  return h;
+}
+
 // What a thread found and spent in one epoch.
 struct Batch {
   std::vector<std::pair<int, Aig>> found;
@@ -100,24 +114,36 @@ class Shared {
       for (; x.dropped < known; ++x.dropped) x.batches.pop_front();
     return result;
   }
-  // Diagnostic (swear01/aig-lab#192): estimated work per depth of opening, episodes, passes and area steps.
-  void note(int kind, int depth, double work) {
+  // Diagnostic (swear01/aig-lab#192): CPU seconds per depth of every kind of work, and the start
+  // that every circuit comes from. The search does not read any of it.
+  void note(int kind, int depth, double seconds) {
     const std::lock_guard lock(notes_mutex_);
-    notes_[kind][depth] += work;
+    notes_[kind][depth] += seconds;
+  }
+  void descend(const Aig& net, int origin) {
+    const auto h = digest(net);
+    const std::lock_guard lock(notes_mutex_);
+    origins_.emplace(h, origin);
+  }
+  int origin(const Aig& net) {
+    const auto h = digest(net);
+    const std::lock_guard lock(notes_mutex_);
+    const auto it = origins_.find(h);
+    return it == origins_.end() ? -1 : it->second;
   }
   void print(double cpu) {
-    const std::lock_guard lock(notes_mutex_);
     std::string text = "{\"cpu\":" + std::to_string(cpu) + ",\"front\":[";
     for (const auto& [depth, net] : front)
       text += (text.back() == '[' ? "[" : ",[") + std::to_string(depth) + "," +
-              std::to_string(net.num_ands()) + "]";
+              std::to_string(net.num_ands()) + "," + std::to_string(origin(net)) + "]";
     text += "],\"work\":{";
-    constexpr const char* kNames[] = {"opening", "episode", "rebuild", "polish"};
-    for (int kind = 0; kind < 4; ++kind) {
+    const std::lock_guard lock(notes_mutex_);
+    constexpr const char* kNames[] = {"opening", "pick", "rebuild", "polish", "dive"};
+    for (int kind = 0; kind < 5; ++kind) {
       text += (kind ? ",\"" : "\"") + std::string(kNames[kind]) + "\":{";
       for (const auto& [depth, work] : notes_[kind])
         text += (text.back() == '{' ? "\"" : ",\"") + std::to_string(depth) +
-                "\":" + std::to_string(static_cast<long long>(work / 1e6));
+                "\":" + std::to_string(work);
       text += "}";
     }
     std::fprintf(stderr, "record %s}}\n", text.c_str());
@@ -143,10 +169,19 @@ class Shared {
   std::function<bool()> over_;
   std::vector<Row> rows_;
   bool stop_ = false;
-  std::map<int, double> notes_[4];
+  std::map<int, double> notes_[5];
+  std::map<std::uint64_t, int> origins_;
   std::mutex notes_mutex_;
   std::mutex mutex_;
   std::condition_variable changed_;
+};
+
+// Diagnostic: the CPU time of this thread until the end of the scope, as work of the opening.
+struct Timed {
+  Shared& shared;
+  int depth;
+  double began = thread_cpu();
+  ~Timed() { shared.note(0, depth, thread_cpu() - began); }
 };
 
 struct Worker {
@@ -168,6 +203,7 @@ struct Worker {
   // Episodes of area steps only: own work per depth, and the size that the last one left.
   std::map<int, std::pair<double, std::uint32_t>> polished;
   double polish_work = 0;
+  int origin = -1;  // diagnostic: the start that the circuit in work comes from
 
   Worker(const Options& o, Shared& s, int i)
       : options(o),
@@ -216,6 +252,7 @@ struct Worker {
   void add(const Aig& net) {
     const int depth = static_cast<int>(aig::depth(net));
     add_verified(front, depth, net);
+    shared.descend(net, origin);
     batch.found.emplace_back(depth, net);
   }
   void warn_invalid() {
@@ -228,6 +265,7 @@ struct Worker {
     if (own != front.end() && static_cast<int>(own->second.num_ands()) == engine.area()) {
       if (!engine.correct()) throw std::logic_error("rewriting changed the function");
       own->second = engine.save();
+      shared.descend(own->second, origin);
     }
   }
   // Smallest known area at this depth, or that of the shallowest circuit.
@@ -347,6 +385,7 @@ struct Worker {
       Aig net;
       double gain;  // share of the gates that the last round saved, or a guess
       int rounds = 0, misses = 0;
+      int origin = -1;
     };
     constexpr double kGuess = 0.1;
     std::vector<Track> tracks;
@@ -362,16 +401,18 @@ struct Worker {
       const auto depth = aig::depth(net);
       for (Track& t : tracks)
         if (aig::depth(t.net) == depth) {
-          if (net.num_ands() < t.net.num_ands()) t = {std::move(net), kGuess};
+          if (net.num_ands() < t.net.num_ands()) t = {std::move(net), kGuess, 0, 0, origin};
           return;
         }
-      tracks.push_back({std::move(net), kGuess});
+      tracks.push_back({std::move(net), kGuess, 0, 0, origin});
     };
     // Zero-gain replacements change the structure, which lets later rounds save more. Once they
     // save little, a round also resubstitutes, balances and maps, and then combines the versions.
     const auto round = [&](Track& t, std::uint64_t& work) {
       const auto before = static_cast<double>(t.net.num_ands());
       const int depth = static_cast<int>(aig::depth(t.net));
+      const Timed timed{shared, depth};
+      origin = t.origin;
       std::vector<Aig> versions;
       const auto rewrite = [&](int leaves) {
         cpu::Rewriter::Options o;
@@ -430,6 +471,8 @@ struct Worker {
     double noise = 0;
     const auto map = [&](const Aig& net, int leaves, std::uint64_t& work) {
       const int depth = static_cast<int>(aig::depth(net));
+      const Timed timed{shared, depth};
+      origin = shared.origin(net);
       cpu::Mapper::Options o;
       o.noise = noise;
       o.leaves = leaves;
@@ -472,6 +515,8 @@ struct Worker {
     // Gate by gate, which costs less area than a new mapping when few paths are too long. Takes
     // about `limit` of work.
     const auto dive = [&](const Aig& net, std::uint64_t limit) {
+      const Timed timed{shared, static_cast<int>(aig::depth(net))};
+      origin = shared.origin(net);
       const auto began = engine.clock();
       engine.load(net);
       const int area = engine.area();
@@ -486,7 +531,12 @@ struct Worker {
     const auto cycle = [&](const std::vector<Aig>& from) {
       std::uint64_t work = 0;
       tracks.clear();
-      for (const Aig& net : from) follow(net);
+      for (const Aig& net : from) {
+        origin = shared.origin(net);
+        std::fprintf(stderr, "opened %zu %d %u %d\n", index, static_cast<int>(aig::depth(net)),
+                     static_cast<unsigned>(net.num_ands()), origin);
+        follow(net);
+      }
       for (const Aig& net : from)
         if (!map(net, 4, work) || !rounds(2)) return false;
       for (const Aig& net : from) {
@@ -499,9 +549,12 @@ struct Worker {
     // The other ways to begin: two mappings for depth in a row, or area first.
     const auto deep = [&](const Aig& net) {
       std::uint64_t work = 0;
+      std::fprintf(stderr, "opened %zu %d %u %d\n", index, static_cast<int>(aig::depth(net)),
+                   static_cast<unsigned>(net.num_ands()), shared.origin(net));
       return map(net, 6, work) && map(Aig(front.begin()->second), 6, work) && rounds(INT_MAX);
     };
     const auto small = [&](const Aig& net) {
+      origin = shared.origin(net);
       follow(net);
       return rounds(INT_MAX);
     };
@@ -525,6 +578,8 @@ struct Worker {
     for (const auto& [depth, net] : Front(front)) {
       const auto at = front.find(depth);
       if (at == front.end()) continue;
+      const Timed timed{shared, depth};
+      origin = shared.origin(at->second);
       engine.load(at->second);
       int low = engine.area();
       for (int dry = 0; dry < static_cast<int>(cfg.opening_dry); ++dry) {
@@ -571,9 +626,11 @@ struct Worker {
       }
     }
     Aig net = front.at(from);
+    origin = shared.origin(net);
     for (int left = static_cast<int>(options.settings.rebuild_steps); left > 0 && proceed();
          --left) {
       const auto began = engine.clock();
+      const double cpu = thread_cpu();
       std::uint64_t work = 0;
       const double share = options.settings.ladder;
       net = share > 0 && uniform() < share ? ladder(net, work) : pass(net, work);
@@ -585,7 +642,7 @@ struct Worker {
       const auto spent_now = static_cast<double>(engine.clock() - began);
       rebuild_work += spent_now;
       rebuilt[from] += spent_now;
-      shared.note(2, from, spent_now);
+      shared.note(2, from, thread_cpu() - cpu);
       if (outcome == Offer::invalid) break;
     }
   }
@@ -628,11 +685,13 @@ struct Worker {
       }
     }
     const auto began = engine.clock();
+    const double cpu = thread_cpu();
+    origin = shared.origin(front.at(from));
     engine.load(front.at(from));
     shrink(from, proceed);
     const auto work = static_cast<double>(engine.clock() - began);
     polish_work += work;
-    shared.note(3, from, work);
+    shared.note(3, from, thread_cpu() - cpu);
     auto& [total, size] = polished[from];
     total += work;
     if (const auto it = front.find(from); it != front.end()) size = it->second.num_ands();
@@ -662,9 +721,7 @@ struct Worker {
       return going;
     };
     if (cfg.opening >= 1 && front.begin()->second.num_ands() > 0) {
-      const auto began = engine.clock();
       open(proceed);
-      shared.note(0, 0, static_cast<double>(engine.clock() - began));
     }
     while (proceed()) {
       if (front.begin()->second.num_ands() == 0) {  // wires only: nothing to improve
@@ -678,6 +735,8 @@ struct Worker {
       const auto [served_depth, goal, net] =
           aig::search::pick(front, shared.starts, spent, options.max_depth, cfg, engine);
       std::uint64_t began = engine.clock();
+      double cpu = thread_cpu();
+      int from = origin = shared.origin(net);
       engine.load(net);
       if (engine.uniform() < cfg.remap_probability) {
         engine.remap(goal);
@@ -691,11 +750,14 @@ struct Worker {
       while (engine.depth() > goal && proceed()) {
         if (cfg.pause > 0 && behind()) {
           const auto stopped = engine.clock();
+          const double paused = thread_cpu();
           const Aig held = engine.save();
           while (behind() && proceed()) serve(proceed);
           if (!going) break;
           engine.load(held);
           began += engine.clock() - stopped;
+          cpu += thread_cpu() - paused;
+          origin = from;
         }
         const int depth = engine.depth();
         if (depth <= aim) aim = depth - 1 - static_cast<int>(cfg.stride * depth * engine.uniform());
@@ -723,7 +785,7 @@ struct Worker {
       const auto work = static_cast<double>(engine.clock() - began);
       spent[served_depth] += work;
       batch.served[served_depth] += work;
-      shared.note(1, served_depth, work);
+      shared.note(goal == 1 ? 4 : 1, served_depth, thread_cpu() - cpu);
     }
   }
 };
@@ -744,12 +806,13 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
   };
 
   std::uint64_t rejected_starts = 0;
-  int printed = 0;  // quarters of the CPU budget, or nothing without one
+  constexpr double kShares[] = {0.05, 0.1, 0.2, 0.25, 0.35, 0.5, 0.75, 1};  // of the CPU budget
+  std::size_t printed = 0;
   Shared shared(options.threads, static_cast<std::uint64_t>(options.settings.lag), options.epochs,
                 [&] {
                   // Diagnostic: the search itself is not changed.
-                  while (options.cpu_seconds > 0 && printed < 4 &&
-                         process_cpu() >= options.cpu_seconds * (printed + 1) / 4) {
+                  while (options.cpu_seconds > 0 && printed < std::size(kShares) &&
+                         process_cpu() >= options.cpu_seconds * kShares[printed]) {
                     ++printed;
                     shared.print(process_cpu());
                   }
@@ -777,6 +840,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
       }
       const int depth = static_cast<int>(aig::depth(net));
       add_verified(shared.front, depth, net);
+      shared.descend(net, static_cast<int>(shared.starts.size()));
       shared.starts.emplace_back(depth, std::move(net));
     }
   }
@@ -811,7 +875,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     if (report) report->epochs = shared.epochs;
     std::rethrow_exception(shared.error);
   }
-  if (printed < 4) shared.print(process_cpu());
+  if (printed < std::size(kShares)) shared.print(process_cpu());
   if (report) {
     report->epochs = shared.epochs;
     report->cpu_seconds = process_cpu() - cpu_start;
