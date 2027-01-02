@@ -100,6 +100,28 @@ class Shared {
       for (; x.dropped < known; ++x.dropped) x.batches.pop_front();
     return result;
   }
+  // Diagnostic (swear01/aig-lab#192): estimated work per depth of opening, episodes, passes and area steps.
+  void note(int kind, int depth, double work) {
+    const std::lock_guard lock(notes_mutex_);
+    notes_[kind][depth] += work;
+  }
+  void print(double cpu) {
+    const std::lock_guard lock(notes_mutex_);
+    std::string text = "{\"cpu\":" + std::to_string(cpu) + ",\"front\":[";
+    for (const auto& [depth, net] : front)
+      text += (text.back() == '[' ? "[" : ",[") + std::to_string(depth) + "," +
+              std::to_string(net.num_ands()) + "]";
+    text += "],\"work\":{";
+    constexpr const char* kNames[] = {"opening", "episode", "rebuild", "polish"};
+    for (int kind = 0; kind < 4; ++kind) {
+      text += (kind ? ",\"" : "\"") + std::string(kNames[kind]) + "\":{";
+      for (const auto& [depth, work] : notes_[kind])
+        text += (text.back() == '{' ? "\"" : ",\"") + std::to_string(depth) +
+                "\":" + std::to_string(static_cast<long long>(work / 1e6));
+      text += "}";
+    }
+    std::fprintf(stderr, "record %s}}\n", text.c_str());
+  }
   void fail(std::exception_ptr e) {
     const std::lock_guard lock(mutex_);
     if (!error) error = std::move(e);
@@ -121,6 +143,8 @@ class Shared {
   std::function<bool()> over_;
   std::vector<Row> rows_;
   bool stop_ = false;
+  std::map<int, double> notes_[4];
+  std::mutex notes_mutex_;
   std::mutex mutex_;
   std::condition_variable changed_;
 };
@@ -561,6 +585,7 @@ struct Worker {
       const auto spent_now = static_cast<double>(engine.clock() - began);
       rebuild_work += spent_now;
       rebuilt[from] += spent_now;
+      shared.note(2, from, spent_now);
       if (outcome == Offer::invalid) break;
     }
   }
@@ -607,6 +632,7 @@ struct Worker {
     shrink(from, proceed);
     const auto work = static_cast<double>(engine.clock() - began);
     polish_work += work;
+    shared.note(3, from, work);
     auto& [total, size] = polished[from];
     total += work;
     if (const auto it = front.find(from); it != front.end()) size = it->second.num_ands();
@@ -635,7 +661,11 @@ struct Worker {
       while (going && engine.clock() >= next) going = exchange();
       return going;
     };
-    if (cfg.opening >= 1 && front.begin()->second.num_ands() > 0) open(proceed);
+    if (cfg.opening >= 1 && front.begin()->second.num_ands() > 0) {
+      const auto began = engine.clock();
+      open(proceed);
+      shared.note(0, 0, static_cast<double>(engine.clock() - began));
+    }
     while (proceed()) {
       if (front.begin()->second.num_ands() == 0) {  // wires only: nothing to improve
         engine.advance(next - engine.clock());
@@ -693,6 +723,7 @@ struct Worker {
       const auto work = static_cast<double>(engine.clock() - began);
       spent[served_depth] += work;
       batch.served[served_depth] += work;
+      shared.note(1, served_depth, work);
     }
   }
 };
@@ -713,19 +744,14 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
   };
 
   std::uint64_t rejected_starts = 0;
-  bool checkpointed = false;
+  int printed = 0;  // quarters of the CPU budget, or nothing without one
   Shared shared(options.threads, static_cast<std::uint64_t>(options.settings.lag), options.epochs,
                 [&] {
-                  // Diagnostic (swear01/aig-lab#165): write the front that the same search with
-                  // 1,800 CPU seconds less would return. The search itself is not changed.
-                  if (!checkpointed && options.cpu_seconds > 0 &&
-                      process_cpu() >= options.cpu_seconds - 1800) {
-                    checkpointed = true;
-                    for (const auto& [depth, net] : shared.front)
-                      if (!write_aiger_file(net, "/out/earlier-d" + std::to_string(depth) + ".aig"))
-                        throw std::runtime_error("cannot write the earlier front");
-                    std::fprintf(stderr, "earlier front at %.3f s, epoch %llu\n", process_cpu(),
-                                 static_cast<unsigned long long>(shared.epochs));
+                  // Diagnostic: the search itself is not changed.
+                  while (options.cpu_seconds > 0 && printed < 4 &&
+                         process_cpu() >= options.cpu_seconds * (printed + 1) / 4) {
+                    ++printed;
+                    shared.print(process_cpu());
                   }
                   const auto over = [](double now, double limit) {
                     return limit > 0 && now >= limit;
@@ -785,6 +811,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     if (report) report->epochs = shared.epochs;
     std::rethrow_exception(shared.error);
   }
+  if (printed < 4) shared.print(process_cpu());
   if (report) {
     report->epochs = shared.epochs;
     report->cpu_seconds = process_cpu() - cpu_start;
