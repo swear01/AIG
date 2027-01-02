@@ -9,8 +9,10 @@ The runner lives in a Docker container:
 - Image (`Dockerfile`): CUDA 13.5 devel on Ubuntu 26.04, GCC 16.2 from
   conda-forge in `/opt/gcc-16.2` (`g++-16`/`gcc-16` on `PATH`), Kitware CMake 4.4, Ninja,
   Python 3, Berkeley ABC built from source, and the GitHub Actions runner.
-- It runs as an unprivileged user with all capabilities dropped and
-  `no-new-privileges`. There is no Docker socket in the container. The only
+- It needs rootless Docker. Root in the container is then the host account that runs the
+  daemon, so it can use that account's files that are mounted (the GPU lock, the dispatcher's
+  socket), and nothing on the host as root. `runner.sh` refuses any other daemon. All
+  capabilities are dropped and `no-new-privileges` is set. There is no Docker socket in the container. The only
   mounts are the work volume (`aig-runner-work` at `/work`, on Docker's local
   storage) and the host GPU lock file `/tmp/aig-ge-gpu.lock`.
 - It is ephemeral: each container registers, runs one job, unregisters and
@@ -24,8 +26,8 @@ The runner lives in a Docker container:
 
 ## Requirements on the host
 
-- An NVIDIA GPU, Docker with the NVIDIA container runtime (`nvidia-ctk`), and
-  membership in the `docker` group.
+- An NVIDIA GPU, and rootless Docker with the NVIDIA container runtime (`nvidia-ctk`).
+  The systemd user services must reach it, for example through `DOCKER_HOST`.
 - `gh` logged in as a repository admin (registration tokens need admin rights).
 - systemd user services with lingering enabled, so the service starts at boot:
   `loginctl enable-linger "$USER"`.

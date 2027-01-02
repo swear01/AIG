@@ -23,6 +23,7 @@ cat > "$dir/bin/docker" <<'EOF'
 echo "docker $*" >> "$STUB/calls"
 case "$*" in
   "image inspect"*) [[ ! -e $STUB/no_image ]] ;;
+  info*) [[ -e $STUB/rootful ]] && echo '[name=seccomp,profile=builtin]' || echo '[name=seccomp,profile=builtin name=rootless]' ;;
   *aig-sccache-promote*--mount*) # the copy: write into the directory bound at /dest
     all="$*"; dest=${all#*type=bind,src=}; echo new > "${dest%%,dst=/dest*}/cache" ;;
   "run --rm -i"*) cat > /dev/null; cat "$STUB/output" ;;
@@ -57,6 +58,8 @@ calls 1 'startswith("aig-gpu-host1-")'
 calls 1 'RUNNER_NAME=aig-gpu-host1-'
 
 reset 'no image'; touch "$STUB/no_image"; run 1; calls 0 '^gh'
+
+reset 'rootful Docker'; touch "$STUB/rootful"; run 1; calls 0 '^gh'; calls 0 'docker run'
 
 reset 'offline runners of this host'; printf '11\n12\n' > "$STUB/runners"; run 0; calls 2 'DELETE.*runners/1[12]$'
 
