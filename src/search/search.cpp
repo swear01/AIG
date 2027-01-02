@@ -275,6 +275,37 @@ struct Worker {
     return static_cast<int>(it->second.num_ands());
   }
 
+  // Up to `most` circuits of the front, chosen one by one so that together they come closest to it:
+  // the least sum over the depths of ln(area / area of the front) / depth, where a depth that no
+  // chosen circuit reaches, or reaches with more than twice the area, counts as twice the area.
+  // Only shallow circuits would leave the depths where the area drops without an opening.
+  std::vector<Aig> covering(std::size_t most) const {
+    const int last = std::prev(front.end())->first;
+    std::vector<double> lag(static_cast<std::size_t>(last) + 1, std::log(2.0));
+    std::vector<Aig> chosen;
+    while (chosen.size() < most) {
+      const auto after = [&](const Aig& net, int depth, int at) {
+        const double old = lag[static_cast<std::size_t>(at)];
+        if (at < depth) return old;
+        const double floor = std::max(1U, static_cast<unsigned>(std::prev(front.upper_bound(at))->second.num_ands()));
+        return std::min(old, std::log(std::max(1.0, net.num_ands() / floor)));
+      };
+      auto best = front.end();
+      double most_gain = 0;
+      for (auto it = front.begin(); it != front.end(); ++it) {
+        double gain = 0;
+        for (int at = std::max(1, it->first); at <= last; ++at)
+          gain += (lag[static_cast<std::size_t>(at)] - after(it->second, it->first, at)) / at;
+        if (gain > most_gain) most_gain = gain, best = it;
+      }
+      if (best == front.end()) break;
+      for (int at = std::max(1, best->first); at <= last; ++at)
+        lag[static_cast<std::size_t>(at)] = after(best->second, best->first, at);
+      chosen.push_back(best->second);
+    }
+    return chosen;
+  }
+
   double uniform() { return static_cast<double>(rng() >> 11) * 0x1p-53; }
   int pick(int n) { return static_cast<int>(rng() % static_cast<unsigned>(n)); }
   // Maybe maps the circuit anew, then merges equal gates and rewrites it.
@@ -377,10 +408,7 @@ struct Worker {
   template <class Proceed>
   void open(Proceed proceed) {
     const Settings& cfg = options.settings;
-    std::vector<Aig> nets;
-    for (const auto& [depth, net] : front) nets.push_back(net);
-    if (nets.size() > static_cast<std::size_t>(cfg.opening))
-      nets.resize(static_cast<std::size_t>(cfg.opening));
+    std::vector<Aig> nets = covering(static_cast<std::size_t>(cfg.opening));
     struct Track {
       Aig net;
       double gain;  // share of the gates that the last round saved, or a guess
@@ -813,8 +841,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
                   // Diagnostic: the search itself is not changed.
                   while (options.cpu_seconds > 0 && printed < std::size(kShares) &&
                          process_cpu() >= options.cpu_seconds * kShares[printed]) {
-                    ++printed;
-                    shared.print(process_cpu());
+                    if (++printed < std::size(kShares)) shared.print(process_cpu());
                   }
                   const auto over = [](double now, double limit) {
                     return limit > 0 && now >= limit;
@@ -875,7 +902,7 @@ Front search(const std::vector<Aig>& starts, const Options& options, Report* rep
     if (report) report->epochs = shared.epochs;
     std::rethrow_exception(shared.error);
   }
-  if (printed < std::size(kShares)) shared.print(process_cpu());
+  shared.print(process_cpu());
   if (report) {
     report->epochs = shared.epochs;
     report->cpu_seconds = process_cpu() - cpu_start;
