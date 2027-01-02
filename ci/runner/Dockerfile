@@ -92,5 +92,7 @@ COPY --chmod=0755 entrypoint.sh /usr/local/bin/runner-entrypoint
 COPY --chmod=0755 job-started.sh /opt/aig-runner/job-started.sh
 # Root here is the host account that runs rootless Docker, without capabilities: see README.md.
 ENV ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/aig-runner/job-started.sh RUNNER_ALLOW_RUNASROOT=1
+# Root would give extracted files their archive's owner, which needs a capability.
+ENV TAR_OPTIONS=--no-same-owner
 
 ENTRYPOINT ["/usr/local/bin/runner-entrypoint"]
